@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "fea": {
+      "type": "http",
+      "url": "http://127.0.0.1:${FEA_ENGINE_PORT:-47815}/mcp",
+      "headersHelper": "\".venv/Scripts/fea.exe\" mcp-headers",
+      "timeout": 600000
+    }
+  }
+}

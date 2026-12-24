@@ -1,0 +1,51 @@
+"""The keys the in-house nonlinear solver reads from ``study.solver.extra``: name, default, meaning.
+
+This table is the one place these defaults are written: ``fea.nonlinear.driver`` takes its constants from it, and
+the unknown-key check and the descriptions read it. It imports nothing, so reading it costs nothing. Its keys act in
+``nonlinear_static`` studies on the in-house path only; a key that starts with ``nl_`` and is not here is refused.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+#: key -> (default, what it does). ``None``: the text says what happens when it is not given.
+EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
+    # older names of fields of ``study.nonlinear``: a control given both ways is refused
+    "nl_residual_tolerance": (1.0e-8, "Newton stops when the out-of-balance force is below this share of the applied force (older name of nonlinear.residual_tolerance)."),
+    "nl_correction_tolerance": (1.0e-6, "Newton stops when the last correction is below this share of the displacement change (older name of nonlinear.correction_tolerance)."),
+    "nl_max_iterations": (20, "Newton iterations allowed in one increment before it is cut (older name of nonlinear.max_iterations)."),
+    "nl_arc_length": (False, "Follow the equilibrium path through a limit load by arc length (older name of nonlinear.arc_length)."),
+    "nl_load_stiffness": ("auto", "What a follower pressure adds to the stiffness: auto, symmetric, full or none (older name of nonlinear.load_stiffness)."),
+    "nl_pressure": (None, "follower: a pressure stays normal to the deformed face; dead: it keeps its first direction and area (older name of nonlinear.pressure). Not given: follower with large deformation, else dead."),
+    # the material model and the element rule
+    "nl_model": ("auto", "Material model of every body by name (linear_elastic, j2_small, svk, neo_hookean, hencky, j2_log); auto takes it from large_deformation, plasticity and the materials."),
+    "nl_rule_points": (4, "Integration points per element: 4, 14, 15 or 24. Not given: what solver.integration says (standard 4, full 15)."),
+    "nl_element_device": ("auto", "Where the elements are computed: auto (a usable GPU from 1,000 elements on), gpu or cpu. It changes the time, not the answer."),
+    # Newton's method
+    "nl_linear_bypass": (1.0e-2, "A residual below this share of its tolerance is accepted without the correction test (a linear increment)."),
+    "nl_line_search": (True, "Shorten a Newton step that does not lower the out-of-balance force."),
+    "nl_line_search_tolerance": (0.8, "Line search: a step is accepted when the work left is below this share of its value before the step."),
+    "nl_line_search_steps": (5, "Line search: trial lengths allowed per Newton step."),
+    "nl_divergence_factor": (1.0e3, "An increment is given up when its residual exceeds this many times its first value (or 1, if that is larger)."),
+    # load increments
+    "nl_cut_factor": (0.25, "An increment that failed is tried again at this fraction of its size."),
+    "nl_growth_factor": (1.5, "After an easy increment the next one is this much larger."),
+    "nl_grow_iterations": (5, "An increment counts as easy up to this many iterations."),
+    "nl_shrink_factor": (0.75, "After a hard increment the next one is this much smaller."),
+    "nl_shrink_iterations": (10, "An increment counts as hard above this many iterations."),
+    "nl_load_points": ((), "Load factors (above 0, up to 1) that an increment must end on exactly."),
+    "nl_output_every": (1, "Keep a result step for every n-th converged increment; the last one is always kept."),
+    # arc length: only with nonlinear.arc_length
+    "nl_arc_length_initial": (None, "Arc length: first arc in m (norm of the displacement change of all nodes). Not given: what nonlinear.initial_increment would make it."),
+    "nl_arc_length_max": (None, "Arc length: largest arc in m. Not given: only nonlinear.max_increment limits it."),
+    "nl_arc_full_load_stop": (True, "Arc length: stop when the path first reaches the full load on a rising branch."),
+    "nl_arc_increments": (None, "Arc length: stop after this many increments, wherever the load is then. Not given: no such stop."),
+    "nl_arc_stop_displacement": (None, "Arc length: stop when the largest displacement reaches this, in m. Not given: no such stop."),
+    "nl_arc_branch": ("report", "Arc length, at a buckling point: report it and stay on the path, or switch to the buckled path."),
+}
+
+
+def default_of(name: str) -> Any:
+    """The default of one key of the table."""
+    return EXTRA_OPTIONS[name][0]

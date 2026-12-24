@@ -1,0 +1,640 @@
+"""Warp kernels of the explicit core, built once per working precision.
+
+One time step is four launches: ``begin_step`` (bookkeeping), ``kick_drift`` (half velocity update,
+boundary conditions, displacement update), ``element_forces`` (stress update and element nodal
+forces) and ``gather_update`` (nodal assembly, acceleration, second half velocity update, energy).
+Nodal assembly is a gather over a fixed node-to-element list, so a rerun is bit-identical.
+
+Kinematics are total Lagrangian: gradients are taken with respect to the reference configuration
+and strains come from the displacement gradient ``H`` (not from ``F - I``), so float32 keeps its
+relative accuracy at small strain. Displacements are always stored in float64 and each element works with
+displacements relative to its first node, so in float32 a long rigid flight does not eat the strain
+digits (measured: without this a translating block gained 3 % energy in 66 000 steps). Stresses are Kirchhoff stresses ``tau = J sigma``; the nodal
+force of node ``a`` is ``sum_q w_q tau_q F_q^{-T} grad_X N_a``.
+"""
+
+# No "from __future__ import annotations" here: Warp reads the kernel argument annotations as objects,
+# and kernels defined inside a function need them evaluated (measured on Python 3.14 with Warp 1.20.1).
+from types import SimpleNamespace
+
+from fea.core.gpu import build_once, warp
+
+#: Material model ids used inside the kernels.
+MODEL_IDS = {"linear": 0, "neo_hookean": 1, "svk": 2, "j2": 3}
+
+#: Slots of the small float64 control array shared by the kernels.
+SCAL_TIME, SCAL_DT, SCAL_DT_LAST, SCAL_DT_CHUNK = 0, 1, 2, 3
+
+#: "No bound yet" value for the time-step slots.
+DT_UNSET = 1.0e300
+
+
+@build_once
+def kernels(dtype: str) -> SimpleNamespace:
+    """The kernels and vector types for ``dtype`` (``"float32"`` or ``"float64"``)."""
+    # cpu_only: defining kernels touches no card, and Warp's CPU device must work when GPU use is switched off.
+    # The caller has already asked ``fea.core.gpu`` for the device it runs on.
+    wp = warp(cpu_only=True)
+    mod = f"fea_explicit_{dtype}"
+    S = wp.float64 if dtype == "float64" else wp.float32
+    V = wp.types.vector(3, S)
+    V4 = wp.types.vector(4, S)
+    V6 = wp.types.vector(6, S)
+    M = wp.types.matrix((3, 3), S)
+    M103 = wp.types.matrix((10, 3), S)
+    E6 = wp.types.vector(6, wp.float64)
+    f64 = wp.float64
+
+    # ------------------------------------------------------------------ small helpers
+    @wp.func
+    def log1p_s(x: S):
+        """log(1 + x) without cancellation for small x."""
+        y = wp.log(S(1.0) + x)
+        if wp.abs(x) < S(0.02):
+            y = x * (S(1.0) - x * (S(0.5) - x * (S(1.0) / S(3.0) - x * (S(0.25) - x / S(5.0)))))
+        return y
+
+    @wp.func
+    def pow_m23_m1(x: S):
+        """(1 + x)^(-2/3) - 1 without cancellation for small x."""
+        y = wp.pow(S(1.0) + x, S(-2.0) / S(3.0)) - S(1.0)
+        if wp.abs(x) < S(0.02):
+            y = x * (S(-2.0) / S(3.0) + x * (S(5.0) / S(9.0) + x * (S(-40.0) / S(81.0) + x * S(110.0) / S(243.0))))
+        return y
+
+    @wp.func
+    def jminus1(h: M):
+        """det(I + h) - 1 from the invariants of h."""
+        i2 = (
+            h[0, 0] * h[1, 1] - h[0, 1] * h[1, 0] + h[0, 0] * h[2, 2] - h[0, 2] * h[2, 0]
+            + h[1, 1] * h[2, 2] - h[1, 2] * h[2, 1]
+        )
+        return wp.trace(h) + i2 + wp.determinant(h)
+
+    @wp.func
+    def largest_eigenvalue(a: M):
+        """Largest eigenvalue of a symmetric 3 x 3 matrix (the trigonometric closed form)."""
+        q = wp.trace(a) / S(3.0)
+        d0 = a[0, 0] - q
+        d1 = a[1, 1] - q
+        d2 = a[2, 2] - q
+        p2 = d0 * d0 + d1 * d1 + d2 * d2 + S(2.0) * (a[0, 1] * a[0, 1] + a[0, 2] * a[0, 2] + a[1, 2] * a[1, 2])
+        p = wp.sqrt(p2 / S(6.0))
+        top = q
+        if p > S(1.0e-7) * wp.abs(q):  # else the matrix is a multiple of the identity
+            b = (a - q * wp.identity(3, S)) / p
+            r = wp.clamp(wp.determinant(b) / S(2.0), S(-1.0), S(1.0))
+            top = q + S(2.0) * p * wp.cos(wp.acos(r) / S(3.0))
+        return top
+
+    @wp.func
+    def norm_inf(m: M):
+        """Largest absolute row sum: an upper bound on the spectral norm of a symmetric matrix."""
+        r0 = wp.abs(m[0, 0]) + wp.abs(m[0, 1]) + wp.abs(m[0, 2])
+        r1 = wp.abs(m[1, 0]) + wp.abs(m[1, 1]) + wp.abs(m[1, 2])
+        r2 = wp.abs(m[2, 0]) + wp.abs(m[2, 1]) + wp.abs(m[2, 2])
+        return wp.max(r0, wp.max(r1, r2))
+
+    @wp.func
+    def sym6(m: M):
+        """Symmetric matrix to (xx, yy, zz, xy, yz, zx)."""
+        return V6(m[0, 0], m[1, 1], m[2, 2], m[0, 1], m[1, 2], m[0, 2])
+
+    @wp.func
+    def mat6(v: V6):
+        return M(v[0], v[3], v[5], v[3], v[1], v[4], v[5], v[4], v[2])
+
+    @wp.func
+    def radial_return(
+        q_trial: S, mu3: S, alpha: S, k0: int, k1: int, hard_eps: wp.array(dtype=S), hard_sig: wp.array(dtype=S)
+    ):
+        """Plastic strain increment for a piecewise-linear hardening curve. Returns (d_alpha, yield after, yield before).
+
+        Solves ``q_trial - mu3 * d = sigma_y(alpha + d)`` exactly, walking along the curve segments.
+        Past the last point of the curve the yield stress stays constant.
+        """
+        i = k0
+        while i + 1 < k1 and hard_eps[i + 1] <= alpha:
+            i += 1
+        slope = S(0.0)
+        sy = hard_sig[k1 - 1]
+        if i + 1 < k1:
+            slope = (hard_sig[i + 1] - hard_sig[i]) / (hard_eps[i + 1] - hard_eps[i])
+            sy = hard_sig[i] + slope * (alpha - hard_eps[i])
+        d = S(0.0)
+        sy_new = sy
+        if q_trial > sy:
+            d = (q_trial - sy) / (mu3 + slope)
+            while i + 1 < k1 and alpha + d > hard_eps[i + 1]:
+                i += 1
+                slope = S(0.0)
+                if i + 1 < k1:
+                    slope = (hard_sig[i + 1] - hard_sig[i]) / (hard_eps[i + 1] - hard_eps[i])
+                d = (q_trial - hard_sig[i] - slope * (alpha - hard_eps[i])) / (mu3 + slope)
+            sy_new = q_trial - mu3 * d
+        return d, sy_new, sy
+
+    @wp.func
+    def hyperelastic(md: int, la: S, mm: S, h: M):
+        """Kirchhoff stress, J - 1 and the wave modulus of the elastic models from the displacement gradient."""
+        eye = wp.identity(3, S)
+        ht = wp.transpose(h)
+        tau = M()
+        jm1 = S(0.0)
+        wave = la + S(2.0) * mm
+        if md == 0:  # linear, small strain
+            tau = la * wp.trace(h) * eye + mm * (h + ht)
+        elif md == 1:  # compressible neo-Hookean: W = mu/2 (I1 - 3) - mu ln J + lambda/2 (ln J)^2
+            jm1 = jminus1(h)
+            lnj = log1p_s(jm1)
+            tau = mm * (h + ht + h * ht) + la * lnj * eye
+            wave = wp.max(la + S(2.0) * mm - S(2.0) * la * lnj, mm) + norm_inf(tau)
+        else:  # St. Venant-Kirchhoff: S = lambda tr(E) I + 2 mu E
+            jm1 = jminus1(h)
+            e = S(0.5) * (h + ht + ht * h)
+            f = eye + h
+            tau = f * (la * wp.trace(e) * eye + S(2.0) * mm * e) * wp.transpose(f)
+            nb = norm_inf(f * wp.transpose(f))
+            wave = (la + S(2.0) * mm) * nb * nb + norm_inf(tau)
+        return tau, jm1, wave
+
+    @wp.func
+    def relative(u: wp.array(dtype=wp.vec3d), n: int, origin: wp.vec3d):
+        """Displacement of node n relative to ``origin``, in the working precision."""
+        d = u[n] - origin
+        return V(S(d[0]), S(d[1]), S(d[2]))
+
+    # ------------------------------------------------------------------ step kernels
+    @wp.kernel(enable_backward=False, module=mod)
+    def begin_step(scal: wp.array(dtype=f64), cnt: wp.array(dtype=wp.int32)):
+        """Fold the last time-step bound into the chunk minimum, advance the step counter and the clock."""
+        scal[3] = wp.min(scal[3], scal[2])
+        scal[2] = f64(1.0e300)
+        cnt[0] = cnt[0] + 1
+        scal[0] = scal[0] + scal[1]
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def kick_drift(
+        u: wp.array(dtype=wp.vec3d),
+        vel: wp.array(dtype=wp.vec3d),
+        v: wp.array(dtype=V),
+        acc: wp.array(dtype=V),
+        bc_mask: wp.array(dtype=wp.int32),
+        bc_amp: wp.array(dtype=wp.vec3i),
+        bc_scale: wp.array(dtype=wp.vec3d),
+        amp_bc: wp.array2d(dtype=f64),
+        scal: wp.array(dtype=f64),
+        cnt: wp.array(dtype=wp.int32),
+        damping: S,
+    ):
+        """v(n+1/2) = v(n) + dt/2 a(n); impose fixed and prescribed dofs; u(n+1) = u(n) + dt v(n+1/2).
+
+        ``vel`` is the velocity in float64 and ``v`` its copy in the working precision, which every other kernel reads.
+        The sum has to be float64: in free fall one step adds g dt, about 1e-7 of the speed, and float32 rounds that to
+        nothing or to twice its size (measured on a falling block: 0 to 1.5 times the gravity asked for).
+        """
+        i = wp.tid()
+        dtd = scal[1]
+        half = f64(0.5) * dtd
+        j = cnt[0]
+        ai = acc[i]
+        vh = vel[i] * (f64(1.0) - half * f64(damping)) + half * wp.vec3d(f64(ai[0]), f64(ai[1]), f64(ai[2]))
+        ui = u[i]
+        mask = bc_mask[i]
+        for c in range(3):
+            if (mask >> c) & 1 != 0:
+                k = bc_amp[i][c]
+                target = f64(0.0)
+                if k >= 0:
+                    target = bc_scale[i][c] * amp_bc[j, k]
+                vh[c] = (target - ui[c]) / dtd
+                ui[c] = target
+            else:
+                ui[c] = ui[c] + dtd * vh[c]
+        vel[i] = vh
+        v[i] = V(S(vh[0]), S(vh[1]), S(vh[2]))
+        u[i] = ui
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def element_forces(
+        conn: wp.array2d(dtype=wp.int32),
+        mat: wp.array(dtype=wp.int32),
+        model: wp.array(dtype=wp.int32),
+        lam: wp.array(dtype=S),
+        mu: wp.array(dtype=S),
+        hard_off: wp.array(dtype=wp.int32),
+        hard_eps: wp.array(dtype=S),
+        hard_sig: wp.array(dtype=S),
+        dnref: wp.array2d(dtype=V),
+        jit: wp.array2d(dtype=M),
+        wdet: wp.array(dtype=V4),
+        gm: wp.array2d(dtype=V6),
+        u: wp.array(dtype=wp.vec3d),
+        v: wp.array(dtype=V),
+        scal: wp.array(dtype=f64),
+        b1: S,
+        b2: S,
+        ebar: wp.array2d(dtype=V6),
+        alpha: wp.array2d(dtype=S),
+        dt_elem: wp.array(dtype=S),
+        floc: wp.array2d(dtype=V),
+        e_plast: wp.array(dtype=f64),
+        e_visc: wp.array(dtype=f64),
+        qv_ip: wp.array2d(dtype=S),
+    ):
+        """Stress update at the four integration points, element nodal forces and the element's stable step."""
+        e = wp.tid()
+        m = mat[e]
+        md = model[m]
+        la = lam[m]
+        mm = mu[m]
+        dt = S(scal[1])
+        dte = dt_elem[e]
+        eye = wp.identity(3, S)
+        ue = M103()
+        ve = M103()
+        fe = M103()
+        n0 = conn[e, 0]
+        u0 = u[n0]
+        v0 = v[n0]
+        for a in range(10):
+            n = conn[e, a]
+            ue[a] = relative(u, n, u0)  # a rigid shift of the element changes no gradient
+            ve[a] = v[n] - v0
+        w4 = wdet[e]
+        moment = M()  # sum of w * wave * grad N_a (x) grad N_a / m_a, scaled: its largest eigenvalue bounds the frequency
+        fwd = eye  # F^-1 at the integration point (the identity for the linear model)
+        ev_min = S(0.0)
+        d_plast = f64(0.0)
+        d_visc = f64(0.0)
+        for q in range(4):
+            jt = jit[e, q]
+            w = w4[q]
+            gq = M103()
+            h = M()
+            hdot = M()
+            for a in range(10):
+                g = jt * dnref[q, a]
+                gq[a] = g
+                h += wp.outer(ue[a], g)
+                hdot += wp.outer(ve[a], g)
+            tau = M()
+            wave = la + S(2.0) * mm
+            evr = wp.trace(hdot)
+            finv_t = eye
+            if md == 0:
+                tau, jm1, wave = hyperelastic(md, la, mm, h)
+            else:
+                f = eye + h
+                finv = wp.inverse(f)
+                fwd = finv
+                finv_t = wp.transpose(finv)
+                evr = wp.trace(hdot * finv)
+                if md == 3:
+                    # J2 flow with isotropic hardening, multiplicative split, radial return on the
+                    # Kirchhoff stress (Simo 1988). State: ebar = bbar_e - I and the plastic strain.
+                    dh = dt * hdot
+                    hrel = dh * wp.inverse(f - dh)  # f_rel - I, with f_rel = F(n+1) F(n)^-1
+                    c = pow_m23_m1(jminus1(hrel))
+                    frel = eye + hrel
+                    et = c * eye + (S(1.0) + c) * (
+                        hrel + wp.transpose(hrel) + hrel * wp.transpose(hrel)
+                        + frel * mat6(ebar[e, q]) * wp.transpose(frel)
+                    )
+                    tre = wp.trace(et) / S(3.0)
+                    st = mm * (et - tre * eye)
+                    qtr = wp.sqrt(S(1.5) * wp.ddot(st, st))
+                    mub = mm * (S(1.0) + tre)
+                    al = alpha[e, q]
+                    dal, sy_new, sy_old = radial_return(qtr, S(3.0) * mub, al, hard_off[m], hard_off[m + 1], hard_eps, hard_sig)
+                    if dal > S(0.0):
+                        st = st * (sy_new / qtr)
+                        alpha[e, q] = al + dal
+                        d_plast += f64(w * S(0.5) * (sy_old + sy_new) * dal)
+                    # store bbar_e - I with det(bbar_e) = 1: trace/3 - 1 = |e|^2 / 6 - det(e) / 3 to third order in e.
+                    # (Keeping the trial trace, as in the 1988 algorithm, lets the stored energy grow with plastic flow.)
+                    ed = st / mm
+                    ebar[e, q] = sym6(ed + (wp.ddot(ed, ed) / S(6.0) - wp.determinant(ed) / S(3.0)) * eye)
+                    jm1 = jminus1(h)
+                    kap = la + S(2.0) * mm / S(3.0)
+                    tau = S(0.5) * kap * jm1 * (jm1 + S(2.0)) * eye + st
+                    jj = S(1.0) + jm1
+                    wave = kap * wp.max(S(1.0), jj * jj) + S(4.0) * mub / S(3.0) + norm_inf(tau)
+                else:
+                    tau, jm1, wave = hyperelastic(md, la, mm, h)
+            # bulk viscosity: linear term in both directions, quadratic term in compression only
+            qv = wave * dte * evr * (b1 - b2 * b2 * dte * wp.min(evr, S(0.0)))
+            tau = tau + qv * eye
+            # work of the viscous pressure over the step by the trapezoid rule, as the nodal forces do it.
+            # (Using the new pressure alone overstates the loss of motion the step does not resolve.)
+            d_visc += f64(w * S(0.5) * (qv_ip[e, q] + qv) * evr * dt)
+            qv_ip[e, q] = qv
+            ev_min = wp.min(ev_min, evr)
+            if md != 0:
+                # the current gradients are F^-T grad_X N_a, so their moment is F^-T (the stored reference moment) F^-1
+                moment += (w * wave) * (finv_t * mat6(gm[e, q]) * fwd)
+            for a in range(10):
+                g = gq[a]
+                if md != 0:
+                    g = finv_t * g
+                fe[a] = fe[a] + w * (tau * g)
+        for a in range(10):
+            floc[e, a] = fe[a]
+        dt0 = dte  # the linear model keeps its reference gradients, and with them its step
+        if md != 0:
+            # the step follows the steepest direction of the current gradients: a flattened element is limited by its thickness
+            dt0 = S(2.0) / wp.sqrt(largest_eigenvalue(moment))
+        xi = b1 - b2 * b2 * dt0 * ev_min
+        dt_elem[e] = dt0
+        step = f64(dt0 * (wp.sqrt(S(1.0) + xi * xi) - xi))
+        # The stored minimum only falls, so an element that is not below it can skip the atomic: without
+        # this test a million threads contend for one address at the start of every step (measured 1.9 ms).
+        if step < scal[2]:
+            wp.atomic_min(scal, 2, step)
+        e_plast[e] = e_plast[e] + d_plast
+        e_visc[e] = e_visc[e] + d_visc
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def gather_update(
+        adj_off: wp.array(dtype=wp.int32),
+        adj_slot: wp.array(dtype=wp.int32),
+        floc: wp.array2d(dtype=V),
+        mass: wp.array(dtype=S),
+        load_pat: wp.array2d(dtype=V),
+        amp_load: wp.array2d(dtype=S),
+        load_free: wp.array(dtype=V),
+        grav: wp.array(dtype=V),
+        bc_mask: wp.array(dtype=wp.int32),
+        vel: wp.array(dtype=wp.vec3d),
+        v: wp.array(dtype=V),
+        acc: wp.array(dtype=V),
+        fint: wp.array(dtype=V),
+        fext: wp.array(dtype=V),
+        work: wp.array(dtype=wp.vec3d),
+        scal: wp.array(dtype=f64),
+        cnt: wp.array(dtype=wp.int32),
+        damping: S,
+        fcon: wp.array(dtype=V),
+        has_contact: int,
+    ):
+        """Assemble nodal forces, a(n+1) = (f_ext + f_contact - f_int) / m, v(n+1) = v(n+1/2) + dt/2 a(n+1), and add the work of the step.
+
+        ``fcon`` is the contact object's nodal force (read only when ``has_contact`` is not zero). Its work is counted
+        by the contact object, not here. ``vel`` is the velocity in float64, ``v`` its copy (see ``kick_drift``).
+        """
+        i = wp.tid()
+        dtd = scal[1]
+        j = cnt[0]
+        f = V()
+        for p in range(adj_off[i], adj_off[i + 1]):
+            s = adj_slot[p]
+            e = s // 10
+            f += floc[e, s - 10 * e]
+        m = mass[i]
+        fx = m * grav[j] + load_free[i]
+        for k in range(load_pat.shape[0]):
+            fx += amp_load[j, k] * load_pat[k, i]
+        vh = vel[i]
+        f_old = fint[i]
+        fx_old = fext[i]
+        mask = bc_mask[i]
+        half = f64(0.5) * dtd
+        damp = f64(damping)
+        a = (fx - f) / m
+        if has_contact != 0:
+            a = (fx + fcon[i] - f) / m
+        vn = vh
+        dw = wp.vec3d()  # internal work, external work, mass-damping dissipation
+        for c in range(3):
+            wi = half * vh[c] * (f64(f_old[c]) + f64(f[c]))
+            dw[0] += wi
+            if (mask >> c) & 1 != 0:
+                dw[1] += wi  # a constrained dof: the support does the work the internal force asks for
+                a[c] = S(0.0)
+            else:
+                dw[1] += half * vh[c] * (f64(fx_old[c]) + f64(fx[c]))
+                vn[c] = (vh[c] + half * f64(a[c])) / (f64(1.0) + half * damp)
+                dw[2] += dtd * damp * f64(m) * vh[c] * vh[c]
+        work[i] = work[i] + dw
+        fint[i] = f
+        fext[i] = fx
+        acc[i] = a
+        vel[i] = vn
+        v[i] = V(S(vn[0]), S(vn[1]), S(vn[2]))
+
+    # ------------------------------------------------------------------ reporting kernels
+    @wp.kernel(enable_backward=False, module=mod)
+    def node_energy(
+        mass: wp.array(dtype=S), v: wp.array(dtype=V), acc: wp.array(dtype=V), bc_mask: wp.array(dtype=wp.int32),
+        work: wp.array(dtype=wp.vec3d), scal: wp.array(dtype=f64), out: wp.array(dtype=E6),
+    ):
+        """Per node: kinetic energy, kinetic energy of constrained dofs, nodal internal work, external work, damping
+        loss, and m a^2 / 8 (times dt^2: what the kinetic energy at a step has over the leapfrog product)."""
+        i = wp.tid()
+        m = f64(mass[i])
+        ke = f64(0.0)
+        kec = f64(0.0)
+        shadow = f64(0.0)
+        for c in range(3):
+            k = f64(0.5) * m * f64(v[i][c]) * f64(v[i][c])
+            ke += k
+            if (bc_mask[i] >> c) & 1 != 0:
+                kec += k
+            shadow += f64(0.125) * m * f64(acc[i][c]) * f64(acc[i][c])
+        out[i] = E6(ke, kec, work[i][0], work[i][1], work[i][2], shadow)
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def body_kinetic(
+        start: wp.array(dtype=wp.int32), item: wp.array(dtype=wp.int32), share: wp.array(dtype=f64), node_e: wp.array(dtype=E6),
+        out: wp.array(dtype=f64),
+    ):
+        """Per block of nodes of one body: their kinetic energy (``share``: the part of a node's mass that belongs to the body)."""
+        b = wp.tid()
+        total = f64(0.0)
+        for p in range(start[b], start[b + 1]):
+            total += share[p] * node_e[item[p]][0]
+        out[b] = total
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def body_internal(
+        start: wp.array(dtype=wp.int32), item: wp.array(dtype=wp.int32), elem_e: wp.array(dtype=wp.vec3d), out: wp.array(dtype=f64),
+    ):
+        """Per block of elements of one body: stored elastic energy plus plastic dissipation."""
+        b = wp.tid()
+        total = f64(0.0)
+        for p in range(start[b], start[b + 1]):
+            total += elem_e[item[p]][0] + elem_e[item[p]][1]
+        out[b] = total
+
+    @wp.func
+    def log1p_d(x: f64):
+        y = wp.log(f64(1.0) + x)
+        if wp.abs(x) < f64(1.0e-4):
+            y = x * (f64(1.0) - x * (f64(0.5) - x * (f64(1.0) / f64(3.0) - x * f64(0.25))))
+        return y
+
+    @wp.func
+    def to_d(h: M):
+        return wp.mat33d(
+            f64(h[0, 0]), f64(h[0, 1]), f64(h[0, 2]), f64(h[1, 0]), f64(h[1, 1]), f64(h[1, 2]), f64(h[2, 0]), f64(h[2, 1]), f64(h[2, 2])
+        )
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def elem_energy(
+        conn: wp.array2d(dtype=wp.int32),
+        mat: wp.array(dtype=wp.int32),
+        model: wp.array(dtype=wp.int32),
+        lam: wp.array(dtype=S),
+        mu: wp.array(dtype=S),
+        dnref: wp.array2d(dtype=V),
+        jit: wp.array2d(dtype=M),
+        wdet: wp.array(dtype=V4),
+        u: wp.array(dtype=wp.vec3d),
+        ebar: wp.array2d(dtype=V6),
+        e_plast: wp.array(dtype=f64),
+        e_visc: wp.array(dtype=f64),
+        out: wp.array(dtype=wp.vec3d),
+    ):
+        """Per element: stored elastic energy from the energy function of its material, plastic and viscous dissipation.
+
+        The energy function is evaluated in float64 whatever the working precision, so the energy
+        balance measures the solution and not the arithmetic of the check.
+        """
+        e = wp.tid()
+        m = mat[e]
+        md = model[m]
+        la = f64(lam[m])
+        mm = f64(mu[m])
+        half = f64(0.5)
+        total = f64(0.0)
+        u0 = u[conn[e, 0]]
+        for q in range(4):
+            jt = jit[e, q]
+            h = M()
+            for a in range(10):
+                h += wp.outer(relative(u, conn[e, a], u0), jt * dnref[q, a])
+            hd = to_d(h)
+            ht = wp.transpose(hd)
+            psi = f64(0.0)
+            if md == 0:
+                eps = half * (hd + ht)
+                psi = half * la * wp.trace(hd) * wp.trace(hd) + mm * wp.ddot(eps, eps)
+            elif md == 2:
+                eg = half * (hd + ht + ht * hd)
+                psi = half * la * wp.trace(eg) * wp.trace(eg) + mm * wp.ddot(eg, eg)
+            else:
+                i2 = (
+                    hd[0, 0] * hd[1, 1] - hd[0, 1] * hd[1, 0] + hd[0, 0] * hd[2, 2] - hd[0, 2] * hd[2, 0]
+                    + hd[1, 1] * hd[2, 2] - hd[1, 2] * hd[2, 1]
+                )
+                jm1 = wp.trace(hd) + i2 + wp.determinant(hd)
+                lnj = log1p_d(jm1)
+                if md == 1:
+                    psi = mm * (wp.trace(hd) + half * wp.ddot(hd, hd) - lnj) + half * la * lnj * lnj
+                else:
+                    eb = to_d(mat6(ebar[e, q]))
+                    ed = eb - (wp.trace(eb) / f64(3.0)) * wp.identity(3, f64)
+                    kap = la + f64(2.0) * mm / f64(3.0)
+                    psi = half * kap * (jm1 + half * jm1 * jm1 - lnj) + half * mm * (half * wp.ddot(ed, ed) - wp.determinant(ed))
+            total += f64(wdet[e][q]) * psi
+        out[e] = wp.vec3d(total, e_plast[e], e_visc[e])
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def recover_stress(
+        conn: wp.array2d(dtype=wp.int32),
+        mat: wp.array(dtype=wp.int32),
+        model: wp.array(dtype=wp.int32),
+        lam: wp.array(dtype=S),
+        mu: wp.array(dtype=S),
+        dnref: wp.array2d(dtype=V),
+        jit: wp.array2d(dtype=M),
+        u: wp.array(dtype=wp.vec3d),
+        ebar: wp.array2d(dtype=V6),
+        alpha: wp.array2d(dtype=S),
+        sig_ip: wp.array2d(dtype=V6),
+        sig_loc: wp.array2d(dtype=V6),
+        eps_loc: wp.array2d(dtype=S),
+    ):
+        """Cauchy stress at the integration points, and stress and plastic strain extrapolated to the ten nodes."""
+        e = wp.tid()
+        m = mat[e]
+        md = model[m]
+        la = lam[m]
+        mm = mu[m]
+        eye = wp.identity(3, S)
+        total = V6()
+        ptotal = S(0.0)
+        u0 = u[conn[e, 0]]
+        for q in range(4):
+            jt = jit[e, q]
+            h = M()
+            for a in range(10):
+                h += wp.outer(relative(u, conn[e, a], u0), jt * dnref[q, a])
+            tau = M()
+            jm1 = S(0.0)
+            if md == 3:
+                eb = mat6(ebar[e, q])
+                jm1 = jminus1(h)
+                kap = la + S(2.0) * mm / S(3.0)
+                tau = S(0.5) * kap * jm1 * (jm1 + S(2.0)) * eye + mm * (eb - (wp.trace(eb) / S(3.0)) * eye)
+                ptotal += alpha[e, q]
+            else:
+                tau, jm1, wave = hyperelastic(md, la, mm, h)
+            s = sym6(tau) / (S(1.0) + jm1)
+            sig_ip[e, q] = s
+            total += s
+        # the integration points sit on the lines from the centroid to the corners: extrapolate linearly
+        ca = wp.sqrt(S(5.0))  # 1 / (A - B) for the four-point rule, whose points have one barycentric
+        cb = (ca - S(1.0)) / S(4.0)  # coordinate A = (5 + 3 sqrt 5) / 20 and three equal to B = (5 - sqrt 5) / 20
+        for a in range(4):
+            sig_loc[e, a] = ca * sig_ip[e, a] - cb * total
+            p = S(0.0)
+            if md == 3:
+                p = wp.max(ca * alpha[e, a] - cb * ptotal, S(0.0))
+            eps_loc[e, a] = p
+        for a in range(6):
+            c0 = 0
+            c1 = 1
+            if a == 1:
+                c0 = 1
+                c1 = 2
+            elif a == 2:
+                c1 = 2
+            elif a == 3:
+                c1 = 3
+            elif a == 4:
+                c0 = 1
+                c1 = 3
+            elif a == 5:
+                c0 = 2
+                c1 = 3
+            sig_loc[e, 4 + a] = S(0.5) * (sig_loc[e, c0] + sig_loc[e, c1])
+            eps_loc[e, 4 + a] = S(0.5) * (eps_loc[e, c0] + eps_loc[e, c1])
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def node_average(
+        adj_off: wp.array(dtype=wp.int32),
+        adj_slot: wp.array(dtype=wp.int32),
+        sig_loc: wp.array2d(dtype=V6),
+        eps_loc: wp.array2d(dtype=S),
+        sig_node: wp.array(dtype=V6),
+        eps_node: wp.array(dtype=S),
+    ):
+        """Average the element values that meet at each node."""
+        i = wp.tid()
+        s = V6()
+        p = S(0.0)
+        for k in range(adj_off[i], adj_off[i + 1]):
+            slot = adj_slot[k]
+            e = slot // 10
+            s += sig_loc[e, slot - 10 * e]
+            p += eps_loc[e, slot - 10 * e]
+        n = S(adj_off[i + 1] - adj_off[i])
+        sig_node[i] = s / n
+        eps_node[i] = p / n
+
+    return SimpleNamespace(
+        S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
+        begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, gather_update=gather_update,
+        node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
+    )

@@ -1,0 +1,18 @@
+<section id="review" class="dark">
+<div class="head">
+<p class="eyebrow">AFTER THE TOOL REVIEW</p>
+<h2>What the tool review changed</h2>
+</div>
+<div style="display:grid; grid-template-columns:1fr 1fr; column-gap:80px; row-gap:40px">
+<div class="xp"><p class="n">1</p><div><p class="t">GPU path: FP32 factor, FP64 loop</p><p class="d">cuDSS factors an FP32 copy of the matrix; it preconditions our own FP64 CG/GMRES.</p></div></div>
+<div class="xp"><p class="n">5</p><div><p class="t">SolidCraft can write face names</p><p class="d">Into the STEP, when the export asks for them. Whether to use them is D6.</p></div></div>
+<div class="xp"><p class="n">2</p><div><p class="t">MUMPS is the open CPU reference</p><p class="d">FP64, in-process. MKL PARDISO (closed) becomes an optional comparison.</p></div></div>
+<div class="xp"><p class="n">6</p><div><p class="t">VTK/PyVista does post-processing</p><p class="d">In the Python engine. three.js only displays what it computes.</p></div></div>
+<div class="xp"><p class="n">3</p><div><p class="t">code_aster now runs natively on Windows</p><p class="d">A conda-forge build: a candidate second checker for nonlinear and contact.</p></div></div>
+<div class="xp"><p class="n">7</p><div><p class="t">Python 3.14 + uv + a pixi side environment</p><p class="d">uv for the engine; a locked pixi environment for CalculiX and MUMPS. No installer.</p></div></div>
+<div class="xp"><p class="n">4</p><div><p class="t">The geometry gate reads the raw STEP</p><p class="d">Healing off, check, then explicit healing with a recorded history.</p></div></div>
+<div class="xp"><p class="n">8</p><div><p class="t">A backup comes first</p><p class="d">There is none today. A private git remote is the first step of day 1.</p></div></div>
+</div>
+<p class="body" style="width:1600px">Also corrected: 3970X about 1.9 TFLOPS FP64 (E); Claude Code floor v2.1.331; FV52 test targets.</p>
+<div class="footer"><p>Source: build-plan.md section 1, from the 8 tool reviews</p><p class="page"></p></div>
+</section>

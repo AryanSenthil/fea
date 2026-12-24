@@ -1,0 +1,29 @@
+<section id="gpu">
+<div class="head">
+<p class="eyebrow">SOLVER AND GPU STRATEGY</p>
+<h2>An FP32 factor on the GPU drives our FP64 solver</h2>
+</div>
+<div style="display:grid; grid-template-columns:820px 1fr; gap:80px">
+<div style="display:flex; flex-direction:column; gap:40px">
+<div class="barchart" style="gap:14px">
+<p class="charttitle">Peak compute, TFLOPS</p>
+<div class="barrow"><p class="who">A6000, FP64</p><div class="bar gpu" style="width:7px; height:40px"></div><p class="val">0.6</p></div>
+<div class="barrow"><p class="who">3970X (B), FP64</p><div class="bar cpu" style="width:22px; height:40px"></div><p class="val">~1.9 (E)</p></div>
+<div class="barrow"><p class="who">3990X (A), FP64</p><div class="bar cpu" style="width:34px; height:40px"></div><p class="val">~3 (E)</p></div>
+<div class="barrow"><p class="who">A6000, FP32</p><div class="bar gpu" style="width:440px; height:40px"></div><p class="val">38.7</p></div>
+</div>
+<div class="barchart" style="gap:14px">
+<p class="charttitle">Memory bandwidth, GB/s</p>
+<div class="barrow"><p class="who">3990X, third-party</p><div class="bar cpu" style="width:32px; height:40px"></div><p class="val">~55</p></div>
+<div class="barrow"><p class="who">A6000</p><div class="bar gpu" style="width:440px; height:40px"></div><p class="val">768</p></div>
+</div>
+</div>
+<div style="display:flex; flex-direction:column; gap:28px">
+<div><h3>GPU does</h3><p>Assembly. cuDSS factors an FP32 copy of the matrix, which preconditions our own FP64 CG/GMRES. Then stress recovery.</p></div>
+<div><h3>CPU does</h3><p>MUMPS in FP64: the open reference, and the fallback when the loop stalls. CalculiX checks every type.</p></div>
+<div><h3>Your call</h3><p>cuDSS is closed but free. Suggested: keep it behind one solver interface, plus a 1-day open STRUMPACK spike (D1).</p></div>
+</div>
+</div>
+<p class="body" style="width:1600px"><span class="warn">Kill switch (suggested):</span> if the GPU is under 2× the CPU in the first two weeks, it keeps only assembly and rendering.</p>
+<div class="footer"><p>Sources: build-plan.md, review-01 · CPU peaks are estimates (E) · 55 GB/s not measured here</p><p class="page"></p></div>
+</section>

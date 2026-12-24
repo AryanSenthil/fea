@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pixi/
+.pytest_cache/
+.ruff_cache/
+# Build and run output
+build/
+dist/
+runs/
+scratch/
+*.log
+# Generated
+deck/preview.html
+# Per-machine settings and secrets
+machine.toml
+.env
+*.token
+# Large solver and mesh outputs (use git-lfs if any must be kept)
+*.frd
+*.msh
+*.vtkhdf
+*.h5
+# Downloaded tool archives (hashes live in tools.lock.json)
+tools/*.zip
+tools/*/

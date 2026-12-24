@@ -1,0 +1,910 @@
+"""The contact side of the explicit study adapter: its options, the engine's contact set-up, checks and summary.
+
+Contact pairs come from ``study.contacts`` (``frictionless`` and ``frictional``; ``bonded`` pairs must share
+their nodes), rigid walls from ``study.rigid_walls`` and contact of everything with everything from
+``study.general_contact``. What those fields cannot say, and the older form of the last two, is read from
+``study.solver.extra`` (a field and its older key together are refused):
+
+``explicit_rigid_walls``
+    A list of rigid planes, each ``{"point": [x, y, z], "normal": [nx, ny, nz]}`` with the optional keys
+    ``"friction"`` (Coulomb coefficient, default 0), ``"velocity"`` (``[vx, vy, vz]`` in m/s, constant, default at
+    rest), ``"faces"`` (CAD face ids whose nodes can touch the wall; default every surface node), ``"name"`` and
+    ``"penalty"``. The normal points to the side the bodies are on; it need not have unit length.
+``explicit_general_contact``
+    ``true``, or ``{"friction": mu, "bodies": [ids]}``: every outer face (of those bodies) against every other
+    and against itself. It cannot be combined with contact pairs in ``study.contacts``.
+``explicit_contact_penalty``, ``explicit_contact_friction_stiffness``, ``explicit_contact_max_penetration``,
+``explicit_contact_initial_penetration`` (``"refuse"``, ``"offset"`` or ``"allow"``),
+``explicit_contact_initial_penetration_tolerance``, ``explicit_contact_search_margin``,
+``explicit_contact_search_speed_factor``, ``explicit_contact_max_candidates``, ``explicit_contact_frequency_floor``, ``explicit_contact_scheme``
+    The fields of ``fea.explicit.contact.ContactOptions`` with the same names. Not set: that module's defaults.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+
+from fea.core.errors import InputError
+from fea.core.mesh import Mesh
+from fea.core.results import Check
+from fea.core.study import StudySpec, added_inputs
+from fea.explicit.extras import EXTRA_OPTIONS, default_of
+from fea.explicit.options import ContactSetup, ExplicitResult
+
+WALLS_KEY = "explicit_rigid_walls"
+GENERAL_KEY = "explicit_general_contact"
+CONTACT_PREFIX = "explicit_contact_"
+PENALTY_KEY = CONTACT_PREFIX + "penalty"
+GENERAL_NAME = "general contact"
+INITIAL_PENETRATION_CHOICES = ("refuse", "offset", "allow")
+#: Where the contact module looks for contact: at the surface nodes, or at points inside the surface triangles.
+SCHEME_CHOICES = ("nodes", "points")
+
+#: The contact keys of ``study.solver.extra``. None: not given, so the contact module takes its own default (``fea.explicit.extras``).
+CONTACT_DEFAULTS: dict[str, Any] = {
+    name: None for name in EXTRA_OPTIONS if name in (WALLS_KEY, GENERAL_KEY) or name.startswith(CONTACT_PREFIX)}
+_POSITIVE = ("penalty", "friction_stiffness", "max_penetration", "search_margin")
+_NOT_NEGATIVE = ("initial_penetration_tolerance", "search_speed_factor", "frequency_floor")
+_WALL_KEYS = ("point", "normal", "friction", "velocity", "faces", "name", "penalty")
+
+#: Energy and contact records over the event when contact is on and the owner names no interval: impacts are short.
+CONTACT_ENERGY_RECORDS = 1000
+#: The penetration check passes up to this share of the smallest element size.
+PENETRATION_PASS = 0.1
+#: The contact energy check passes while the energy contact created or lost stays below this share of the largest energy.
+CONTACT_ENERGY_PASS = 0.01
+#: The contact step check passes while contact leaves at least this share of the stable step the elements allow.
+CONTACT_STEP_PASS = 0.8
+#: A start overlap of curved faces up to this share of the element size is put down to the facets of two meshes.
+FACET_OVERLAP = 0.05
+#: Check names.
+CHECK_MADE = "contact_made"
+CHECK_STEP = "contact_time_step"
+CHECK_PENETRATION = "contact_penetration"
+CHECK_CONTACT_ENERGY = "contact_energy"
+CHECK_RELEASED = "contact_released"
+CHECK_POINT_FRICTION = "contact_points_friction"
+CHECK_FLUSH = "contact_flush_edges"
+CHECK_CROSSED = "contact_edges_crossed"
+CHECK_FORCE_STEADY = "contact_force_steady"
+#: Record intervals that the averaged force of a wall or pair spans, and the moving mean of the check ``contact_force_steady``.
+FORCE_WINDOW_RECORDS = 4
+#: That check passes while three quarters of the records (``FORCE_SWING_QUANTILE``, in percent) lie within this share of the
+#: largest averaged force of their moving mean.
+FORCE_SWING_PASS = 0.1
+FORCE_SWING_QUANTILE = 75.0
+#: Records whose moving mean is below this share of the largest carry next to nothing and are left out of that check, and
+#: with fewer than ``FORCE_SWING_MIN_RECORDS`` records left the contact was too short for its records to say anything.
+FORCE_SWING_FLOOR = 0.05
+FORCE_SWING_MIN_RECORDS = 20
+#: Damping ratio of the slowest motion of the part that the ``transient.rayleigh_alpha`` named for a quasi-static event gives.
+QUASI_STATIC_DAMPING_RATIO = 0.5
+#: From this friction coefficient on the result says that an undamped body can shake itself while it slides.
+CHATTER_FRICTION = 0.3
+#: Units of ``summary["contact_history"]``.
+CONTACT_UNITS = {"time": "s", "max_penetration": "m", "active": "1", "released": "1", "wall_force": "N", "pair_force": "N",
+                 "wall_impulse": "N s", "pair_impulse": "N s"}
+
+ProblemTuple = tuple[str, str, str, bool]  # code, reason, hint, whether the study is wrong on any engine
+
+
+# ------------------------------------------------------------------------------------------ option values
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _vector(value: Any) -> tuple[float, float, float] | None:
+    if isinstance(value, (list, tuple)) and len(value) == 3 and all(_number(x) for x in value):
+        return (float(value[0]), float(value[1]), float(value[2]))
+    return None
+
+
+def _ids(value: Any) -> list[int] | None:
+    ok = isinstance(value, (list, tuple)) and len(value) > 0 and all(isinstance(x, int) and not isinstance(x, bool) for x in value)
+    return [int(x) for x in value] if ok else None
+
+
+def _wall(index: int, item: Any) -> dict[str, Any] | None:
+    """One rigid wall in the checked form, or None when it is unusable."""
+    if not isinstance(item, Mapping) or set(item) - set(_WALL_KEYS):
+        return None
+    point, normal = _vector(item.get("point")), _vector(item.get("normal"))
+    velocity = _vector(item.get("velocity", [0.0, 0.0, 0.0]))
+    friction, penalty, faces, name = item.get("friction", 0.0), item.get("penalty"), item.get("faces"), item.get("name", f"wall {index}")
+    length = math.sqrt(sum(x * x for x in normal)) if normal else 0.0
+    if point is None or velocity is None or not length > 0.0 or not (_number(friction) and friction >= 0.0) or not isinstance(name, str):
+        return None
+    if not (penalty is None or (_number(penalty) and penalty > 0.0)) or not (faces is None or _ids(faces)):
+        return None
+    return {"point": point, "normal": tuple(x / length for x in normal), "velocity": velocity, "friction": float(friction),
+            "penalty": None if penalty is None else float(penalty), "faces": None if faces is None else _ids(faces), "name": name}
+
+
+def check_contact_option(name: str, value: Any) -> tuple[Any, str]:
+    """The value of one contact option in the form the adapter uses, or the reason it is unusable: (value, problem)."""
+    if name == WALLS_KEY:
+        items = [value] if isinstance(value, Mapping) else [] if value is None else value
+        walls = [_wall(i, item) for i, item in enumerate(items)] if isinstance(items, (list, tuple)) else [None]
+        problem = ('must be a list of {"point": [x, y, z], "normal": [nx, ny, nz]} with the optional keys "friction" (0 or more), '
+                   '"velocity" [vx, vy, vz], "faces" [ids], "name" and "penalty" (positive); the normal cannot be zero')
+        return ([], problem) if any(w is None for w in walls) else (walls, "")
+    if name == GENERAL_KEY:
+        if value is None or value is False:
+            return None, ""
+        asked = {} if value is True else value
+        problem = 'must be true, or {"friction": mu, "bodies": [ids]} with a friction of 0 or more'
+        if not isinstance(asked, Mapping) or set(asked) - {"friction", "bodies"}:
+            return None, problem
+        friction, bodies = asked.get("friction", 0.0), asked.get("bodies")
+        if not (_number(friction) and friction >= 0.0) or not (bodies is None or _ids(bodies)):
+            return None, problem
+        return {"friction": float(friction), "bodies": None if bodies is None else _ids(bodies)}, ""
+    if value is None:
+        return None, ""
+    key = name[len(CONTACT_PREFIX):]
+    if key in ("initial_penetration", "scheme"):
+        choices = INITIAL_PENETRATION_CHOICES if key == "initial_penetration" else SCHEME_CHOICES
+        ok = isinstance(value, str) and value in choices
+        return (value if ok else None), "" if ok else f"must be one of {', '.join(choices)}"
+    if key == "max_candidates":
+        ok = _number(value) and int(value) == value and value >= 1
+        return (int(value) if ok else None), "" if ok else "must be a whole number of at least 1"
+    if key in _NOT_NEGATIVE:
+        ok = _number(value) and value >= 0.0
+        return (float(value) if ok else None), "" if ok else "must be a number of zero or more"
+    ok = _number(value) and value > 0.0
+    return (float(value) if ok else None), "" if ok else "must be a positive number"
+
+
+# ------------------------------------------------------------------------------------------ what is asked for
+def given_as(study: StudySpec, field: str, key: str) -> str:
+    """Where the study gives an input: its own field, or the older ``solver.extra`` key."""
+    return field if field and field in added_inputs(study) else f"solver.extra['{key}']"
+
+
+def sliding_pairs(study: StudySpec) -> list[tuple[int, Any]]:
+    """(index, contact) of every contact of the study that can slide and separate."""
+    return [(index, contact) for index, contact in enumerate(study.contacts) if contact.kind != "bonded"]
+
+
+def has_contact(study: StudySpec, options: Mapping[str, Any]) -> bool:
+    """Whether the run needs the contact module."""
+    return bool(sliding_pairs(study) or options.get(WALLS_KEY) or options.get(GENERAL_KEY) is not None)
+
+
+def pair_names(study: StudySpec, options: Mapping[str, Any]) -> list[str]:
+    """A name for each surface pair, in the order the engine gets them."""
+    names = [f"contacts[{index}] ({contact.kind})" for index, contact in sliding_pairs(study)]
+    return names + ([GENERAL_NAME] if options.get(GENERAL_KEY) is not None else [])
+
+
+def module_missing() -> str:
+    """Why contact cannot run in this build; empty when it can."""
+    try:
+        import fea.explicit.contact  # noqa: F401
+    except ImportError as exc:
+        return f"this build has no contact module for the explicit engine ({exc})"
+    return ""
+
+
+def study_problems(study: StudySpec, options: Mapping[str, Any]) -> list[ProblemTuple]:
+    """What the study's contact asks for that cannot be run."""
+    if not has_contact(study, options):
+        return []
+    out: list[ProblemTuple] = []
+    missing = module_missing()
+    if missing:
+        out.append(("contact_not_available", f"the study has contact and {missing}",
+                    "use backend 'ccx' for contact, or leave the contact out if the parts never meet", False))
+    if options.get(GENERAL_KEY) is not None and sliding_pairs(study):
+        out.append(("bad_option", f"{given_as(study, 'general_contact', GENERAL_KEY)} already covers every outer face, and the study also names contact "
+                    "pairs: the same surfaces would be pushed apart twice", "name contact pairs or general contact, not both", True))
+    return out
+
+
+def study_notes(study: StudySpec) -> list[str]:
+    """What the adapter does with the study's contacts that the owner may not expect."""
+    return [f"contacts[{index}] is frictionless: its friction coefficient {contact.friction:g} is not used"
+            for index, contact in sliding_pairs(study) if contact.kind == "frictionless" and contact.friction > 0.0]
+
+
+def wall_nodes(mesh: Mesh, wall: Mapping[str, Any]) -> np.ndarray:
+    """Nodes that can touch a wall: those of its faces, or every surface node."""
+    return np.unique(mesh.tris) if wall["faces"] is None else mesh.face_nodes(list(wall["faces"]))
+
+
+def wall_gaps(points: np.ndarray, wall: Mapping[str, Any], time: float = 0.0) -> np.ndarray:
+    """Distance [m] of points in front of a wall at ``time`` (negative: behind it)."""
+    at = np.asarray(wall["point"]) + time * np.asarray(wall["velocity"])
+    return (np.asarray(points) - at) @ np.asarray(wall["normal"])
+
+
+def _triple(values: Any) -> str:
+    return "(" + ", ".join(f"{float(x):.4g}" for x in values) + ")"
+
+
+def _walls_facing_away(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], part_of: np.ndarray) -> list[ProblemTuple]:
+    """Walls that have a whole part behind them: the normal points away from it."""
+    out: list[ProblemTuple] = []
+    if options.get(CONTACT_PREFIX + "initial_penetration") in ("offset", "allow"):  # the owner accepts such a start
+        return out
+    for wall in options.get(WALLS_KEY) or []:
+        nodes = wall_nodes(mesh, wall)
+        gaps = wall_gaps(mesh.nodes[nodes], wall)
+        parts = np.unique(part_of[nodes])
+        behind = [int(p) for p in parts if p >= 0 and gaps[part_of[nodes] == p].max() < 0.0]
+        if behind:
+            bodies = sorted({int(b) for b in mesh.tet_body[np.isin(part_of[mesh.tets[:, 0]], behind)]})
+            who = "the model lies" if len(behind) == parts.size else f"body id(s) {bodies} lie"
+            out.append(("wall_facing_away",
+                        f"{who} entirely behind rigid wall '{wall['name']}': its normal {_triple(wall['normal'])} must point to the side "
+                        "the parts are on, away from the wall's own material",
+                        f"turn the normal round, to {_triple([-x + 0.0 for x in wall['normal']])}"
+                        + ("" if len(behind) == parts.size else ", or give the wall the 'faces' that are to touch it"
+                           + (f" (only a wall in solver.extra['{WALLS_KEY}'] takes them)" if study.rigid_walls else "")
+                           + ": the plane is infinite and acts on every surface node otherwise"), True))
+    return out
+
+
+def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node_part: np.ndarray) -> list[ProblemTuple]:
+    """Bonded pairs must share their nodes (there is no tie between separate meshes); sliding pairs must not; no wall may
+    face away from the parts (``node_part``: the part of every node, from ``part_labels``)."""
+    out = _walls_facing_away(study, mesh, options, node_part)
+    for index, contact in enumerate(study.contacts):
+        a = mesh.face_nodes(list(contact.faces_a.ids))
+        b = mesh.face_nodes(list(contact.faces_b.ids))
+        common, smaller = int(np.intersect1d(a, b).size), int(min(a.size, b.size))
+        if contact.kind != "bonded":
+            if common:
+                out.append(("contact_on_shared_nodes", f"contact {index} is {contact.kind}, and its two sides share {common} of "
+                            f"{smaller} nodes: they are one mesh there and cannot slide or separate",
+                            "mesh the bodies with conformal_interfaces off so that each side has its own nodes", True))
+        elif common < smaller:
+            out.append(("contact_not_supported", f"bonded contact {index} joins faces that do not share their nodes ({common} of "
+                        f"{smaller} are common): the explicit engine has no tie between separate meshes",
+                        "mesh the bodies conformally (shared nodes), or use backend 'ccx' for a tied contact", False))
+    return out
+
+
+def part_labels(mesh: Mesh) -> tuple[int, np.ndarray]:
+    """Number of groups of elements that share no node with the others, and the group of every node."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    first = np.repeat(mesh.tets[:, 0], 9)
+    graph = coo_matrix((np.ones(first.size, dtype=np.int8), (first, mesh.tets[:, 1:].ravel())), shape=(mesh.n_nodes, mesh.n_nodes))
+    count, label = connected_components(graph, directed=False)
+    used = np.unique(label[mesh.tets[:, 0]])  # a node no element uses is a group of its own: not a part
+    renumber = np.full(count, -1, dtype=np.int64)
+    renumber[used] = np.arange(used.size)
+    return int(used.size), renumber[label]
+
+
+def parts_in_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
+                     node_part: np.ndarray) -> set[tuple[int, int]]:
+    """Pairs of parts (index into ``parts``, the smaller one first) that a contact pair or general contact keeps apart."""
+    covered: set[tuple[int, int]] = set()
+    general = options.get(GENERAL_KEY)
+    inside = [True] * len(parts)
+    if general is not None and general["bodies"] is not None:
+        inside = [bool(set(part) & set(general["bodies"])) for part in parts]
+    for _, contact in sliding_pairs(study):
+        side_a = np.unique(node_part[mesh.face_nodes(list(contact.faces_a.ids))])
+        side_b = np.unique(node_part[mesh.face_nodes(list(contact.faces_b.ids))])
+        covered.update((min(int(i), int(j)), max(int(i), int(j))) for i in side_a for j in side_b if i != j)
+    if general is not None:
+        covered.update((i, j) for i in range(len(parts)) for j in range(i + 1, len(parts)) if inside[i] and inside[j])
+    return covered
+
+
+def parts_without_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
+                          node_part: np.ndarray) -> list[list[list[int]]]:
+    """Pairs of parts (as lists of body ids) that no contact pair and no general contact keeps apart."""
+    covered = parts_in_contact(mesh, study, options, parts, node_part)
+    return [[list(parts[i]), list(parts[j])] for i in range(len(parts)) for j in range(i + 1, len(parts)) if (i, j) not in covered]
+
+
+# ------------------------------------------------------------------------------------------ the engine input
+def contact_setup(mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> ContactSetup | None:
+    """The contact of a planned study for ``run_explicit``; None when the study has none."""
+    if not has_contact(study, options):
+        return None
+    from fea.explicit.contact import ContactOptions, RigidWall, SurfacePair
+
+    pairs = [SurfacePair(faces_a=tuple(contact.faces_a.ids), faces_b=tuple(contact.faces_b.ids),
+                         friction=float(contact.friction) if contact.kind == "frictional" else 0.0)
+             for _, contact in sliding_pairs(study)]
+    general = options.get(GENERAL_KEY)
+    if general is not None:
+        from fea.explicit.contact_surface import exterior_faces
+
+        pairs.append(SurfacePair(faces_a=tuple(exterior_faces(mesh, general["bodies"])), friction=general["friction"]))
+    walls = [RigidWall(point=w["point"], normal=w["normal"], velocity=w["velocity"], friction=w["friction"], penalty=w["penalty"],
+                       faces=None if w["faces"] is None else tuple(w["faces"]), name=w["name"])
+             for w in options.get(WALLS_KEY) or []]
+    given = {key[len(CONTACT_PREFIX):]: value for key, value in options.items() if key.startswith(CONTACT_PREFIX) and value is not None}
+    return ContactSetup(pairs=tuple(pairs), walls=tuple(walls), options=ContactOptions(**given) if given else None)
+
+
+def _places(scheme: str | None) -> str:
+    """What the contact counts: surface nodes, or the points inside the surface triangles."""
+    return "contact point(s)" if scheme == "points" else "node(s)"
+
+
+def explain_start_penetration(exc: InputError, mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> InputError:
+    """The contact module's refusal of an overlapping start in the words of the study: which contact, where, how deep, what to do."""
+    worst = list(exc.details.get("worst", []))
+    if not worst:
+        return exc
+    first, count = worst[0], int(exc.details.get("count", len(worst)))
+    depth, size = float(first["depth"]), element_size(mesh)
+    walls, names = options.get(WALLS_KEY) or [], pair_names(study, options)
+    key = f"solver.extra['{CONTACT_PREFIX}initial_penetration']"
+    if first.get("wall") is not None and int(first["wall"]) < len(walls):
+        wall = walls[int(first["wall"])]
+        against = f"rigid wall '{wall['name']}'"
+        move = f"move the part along {_triple(wall['normal'])} by {depth:.4g} m or more, or move the wall back by that much"
+    else:
+        pair = first.get("pair")
+        name = names[int(pair)] if pair is not None and int(pair) < len(names) else str(first.get("against", "a surface"))
+        against = f"CAD face {first['face']} in {name}" if first.get("face") is not None else name
+        move = f"move the parts apart by {depth:.4g} m or more"
+        if depth <= FACET_OVERLAP * size:
+            move += (" (an overlap this small is often two curved faces that touch in the CAD model and were meshed apart: their flat "
+                     "facets cut into each other)")
+    return InputError(
+        f"the parts overlap at the start: {count} {_places(options.get(f'{CONTACT_PREFIX}scheme'))} lie inside another surface or behind a wall, the deepest by {depth:.4g} m "
+        f"({100.0 * depth / size:.2g} % of the smallest element) at {_triple(first['position'])} m, into {against}. Penalty contact "
+        "would throw them apart in the first step",
+        code=exc.code, details=exc.details,
+        hint=f"{move}; or set {key} to 'offset' to take this start as touching without force ('allow' starts with the force)")
+
+
+#: How the engine's own names for the contact options read in a study.
+_OPTION_WORDS = ("search_margin", "max_candidates", "max_penetration")
+
+
+def explain_missed(hint: str) -> str:
+    """The engine's advice on a missed contact with the option names a study uses."""
+    for word in _OPTION_WORDS:
+        hint = hint.replace(word, f"{CONTACT_PREFIX}{word}")
+    hint = hint.replace("dt_safety", "explicit_dt_safety").replace("max_chunk_steps", "explicit_max_chunk_steps")
+    return f"{hint} (all in solver.extra)"
+
+
+def explain_divergence(hint: str, options: Mapping[str, Any]) -> str:
+    """The engine's advice on a run that blew up, with the option names a study uses; a contact penalty above its default comes first."""
+    default = default_of(PENALTY_KEY)
+    given = options.get(PENALTY_KEY)
+    raised = [f"solver.extra['{PENALTY_KEY}'] is {given:g}"] if given is not None and given > default else []
+    raised += [f"the penalty of rigid wall '{wall['name']}' is {wall['penalty']:g}" for wall in options.get(WALLS_KEY) or []
+               if wall["penalty"] is not None and wall["penalty"] > default]
+    hint = hint.replace(" (or dt_fixed)", "")
+    hint = re.sub(r"\b(dt_safety|energy_balance_limit)\b", r"explicit_\1 (in solver.extra)", hint)
+    if not raised:
+        return hint
+    return f"{' and '.join(raised)}, where the default is {default:g}: contact that stiff can make a run diverge, so lower it first. Otherwise: {hint}"
+
+
+# ------------------------------------------------------------------------------------------ what the run found
+def _report(outcome: ExplicitResult) -> dict[str, Any]:
+    report = outcome.contact.get("report")
+    if report is None or isinstance(report, dict):
+        return dict(report or {})
+    return report.to_dict() if hasattr(report, "to_dict") else {}
+
+
+def _at_nodes(outcome: ExplicitResult) -> bool:
+    """Whether the run looked for contact at the surface nodes (scheme "nodes") and not at points inside the triangles."""
+    return _report(outcome).get("scheme", "nodes") == "nodes"
+
+
+def element_size(mesh: Mesh) -> float:
+    """Edge length [m] of a regular tetrahedron with the volume of the smallest element."""
+    return float((6.0 * math.sqrt(2.0) * np.abs(mesh.corner_volumes()).min()) ** (1.0 / 3.0))
+
+
+def _distance(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], index: int, points: np.ndarray) -> float | None:
+    """About how far apart the two sides of pair ``index`` are [m]: the smallest distance between their nodes."""
+    from scipy.spatial import cKDTree
+
+    sliding = sliding_pairs(study)
+    if index < len(sliding):
+        contact = sliding[index][1]
+        sides = [mesh.face_nodes(list(contact.faces_a.ids)), mesh.face_nodes(list(contact.faces_b.ids))]
+    else:  # general contact: the parts of the mesh against each other
+        count, label = part_labels(mesh)
+        skin = np.unique(mesh.tris)
+        if count < 2:
+            return None
+        sides = [skin[label[skin] == p] for p in range(count)]
+    trees = [cKDTree(points[nodes]) for nodes in sides if nodes.size]
+    found = [float(trees[i].query(trees[j].data)[0].min()) for i in range(len(trees)) for j in range(i + 1, len(trees))]
+    return min(found) if found else None
+
+
+def _time_to_meet(gap: float, closing: float, pull: float) -> float | None:
+    """Seconds until a distance ``gap`` is closed at speed ``closing`` and acceleration ``pull``; None when it never is."""
+    reach = closing * closing + 2.0 * pull * gap
+    if reach < 0.0 or (closing <= 0.0 and pull <= 0.0):
+        return None
+    return 2.0 * gap / (closing + math.sqrt(reach)) if closing + math.sqrt(reach) > 0.0 else None
+
+
+def _still_away(mesh: Mesh, wall: Mapping[str, Any], end: Any, name: str) -> tuple[float, str]:
+    """How far the nearest part is from a wall at the last output step [m], and in words when it would get there."""
+    nodes = wall_nodes(mesh, wall)
+    gaps = wall_gaps(mesh.nodes[nodes] + end.node_fields["displacement"][nodes], wall, end.value)
+    near = int(gaps.argmin())
+    part = part_labels(mesh)[1]
+    same = nodes[part[nodes] == part[nodes[near]]]  # the whole part, so that its vibration averages out
+    normal = np.asarray(wall["normal"])
+    closing = -float((end.node_fields["velocity"][same].mean(axis=0) - np.asarray(wall["velocity"])) @ normal)
+    pull = -float(end.node_fields["acceleration"][same].mean(axis=0) @ normal)
+    gap = float(gaps[near])
+    wait = _time_to_meet(gap, closing, pull)
+    more = "and does not move towards it" if wait is None else f"and closes at {closing:.3g} m/s: it needs about {wait:.3g} s more"
+    return gap, f"{name}: the nearest part is still {gap:.3g} m away {more}"
+
+
+def _made_check(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> Check:
+    """Whether the surfaces met at all, when they first did, and how far apart the ones that did not still are."""
+    seen, time = outcome.contact, np.asarray(outcome.contact["time"], dtype=np.float64)
+    walls = options.get(WALLS_KEY) or []
+    sides = [("wall", i, f"rigid wall '{wall['name']}'") for i, wall in enumerate(walls)]
+    sides += [("pair", i, name) for i, name in enumerate(pair_names(study, options))]
+    touched, apart = {}, []
+    end = outcome.steps[-1] if outcome.steps else None
+    for kind, index, name in sides:
+        met = _general_met(seen) if name == GENERAL_NAME else _in_contact(seen[f"{kind}_force"][:, index], seen[f"{kind}_impulse"][:, index])
+        if met.any():
+            touched[name] = float(time[int(np.argmax(met))])
+            continue
+        gap = None
+        if end is not None:
+            if kind == "wall":
+                gap, text = _still_away(mesh, walls[index], end, name)
+                apart.append((name, gap, text))
+                continue
+            gap = _distance(mesh, study, options, index, mesh.nodes + end.node_fields["displacement"])
+        apart.append((name, gap, name + (f": the nearest nodes are still {gap:.3g} m apart" if gap is not None else "")))
+    apart = [(name, gap, text[0].upper() + text[1:]) for name, gap, text in apart]
+    details = {"first_contact": touched, "never_touched": {name: gap for name, gap, _ in apart}}
+    if not touched:
+        return Check(
+            name=CHECK_MADE, status="warn", value=0.0, details=details,
+            message=f"Nothing touched by {outcome.time_reached:.4g} s, so this run shows no impact. " + ". ".join(text for *_, text in apart)
+                    + ". Make transient.duration longer, start the parts closer, or give them the speed they arrive with "
+                      "(sqrt(2 g h) after a fall from height h).")
+    first = min(touched.values())
+    text = "First contact: " + "; ".join(f"{name} at {when:.4g} s" for name, when in touched.items()) + "."
+    if apart:
+        text += " Never touched: " + ". ".join(text for *_, text in apart) + "."
+    return Check(name=CHECK_MADE, status="pass", value=first, unit="s", message=text, details=details)
+
+
+def _step_check(outcome: ExplicitResult) -> Check:
+    """What contact did to the stable time step."""
+    report = _report(outcome)
+    alone = float(outcome.info.get("stable_dt_elements", 0.0))
+    at_start = outcome.stable_dt_estimate / alone if alone > 0.0 else 1.0
+    worst = 1.0 / math.sqrt(1.0 + float(np.max(outcome.contact["frequency_ratio"])))  # the most contact asked for in any step
+    share = min(at_start, worst, 1.0)
+    penalty = max((float(p) for p in report.get("penalty", [])), default=0.0)
+    text = (f"Contact (largest penalty {penalty:g}) leaves {100 * share:.3g} % of the stable time step the elements alone allow "
+            f"({alone:.3g} s at the start)")
+    slow = share < CONTACT_STEP_PASS
+    if slow:
+        text += (f": the run takes about {1.0 / share:.2g} times as many steps as it would without contact. A stiff penalty does this; lower "
+                 f"solver.extra['{CONTACT_PREFIX}penalty'] (or the 'penalty' of a wall in solver.extra['{WALLS_KEY}']) as long as the check '{CHECK_PENETRATION}' still passes")
+    return Check(name=CHECK_STEP, status="warn" if slow else "pass", value=share, limit=CONTACT_STEP_PASS, message=text + ".",
+                 details={"penalty": penalty, "stable_dt_elements": alone, "stable_dt_start": outcome.stable_dt_estimate})
+
+
+def contact_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> list[Check]:
+    """Whether contact was made, what it did to the step, penetration, energy created or lost, and nodes that went through."""
+    seen = outcome.contact
+    if not seen or not len(seen["time"]):
+        return []
+    checks = [_made_check(outcome, mesh, study, options), _step_check(outcome)]
+    if not np.any(seen["active"]) and not np.any(seen["released"]) and not np.any(outcome.energy["contact_penalty"]):
+        return checks  # nothing met: the checks below would pass on nothing
+    size, depth = element_size(mesh), float(np.max(seen["max_penetration"]))
+    share = depth / size
+    checks += [Check(
+        name=CHECK_PENETRATION, status="pass" if share <= PENETRATION_PASS else "warn", value=share, limit=PENETRATION_PASS,
+        message=f"Contact surfaces went into each other by {depth:.3g} m at most, {100 * share:.2g} % of the smallest element "
+                f"({size:.3g} m). Penalty contact needs a small penetration to push back"
+                + ("." if share <= PENETRATION_PASS else ": this one is large; either the penalty is too soft for this impact (raise "
+                f"solver.extra['{CONTACT_PREFIX}penalty']) or the mesh is too coarse where the parts meet."),
+        details={"max_penetration": depth, "smallest_element": size})]
+    energy = outcome.energy
+    scale = max(float(np.max(np.abs(energy[key]))) for key in ("kinetic", "internal", "external"))
+    error = float(np.max(np.abs(energy["contact_energy_error"])))
+    part = error / scale if scale > 0.0 else 0.0
+    advice = "" if part <= CONTACT_ENERGY_PASS else (
+        f" That is much: lower solver.extra['{CONTACT_PREFIX}penalty'] (stiff contact is resolved by too few steps) or 'explicit_dt_safety'.")
+    checks.append(Check(
+        name=CHECK_CONTACT_ENERGY, status="pass" if part <= CONTACT_ENERGY_PASS else "warn", value=part, limit=CONTACT_ENERGY_PASS,
+        message=f"Contact created or lost {error:.3g} J at most, {100 * part:.2g} % of the largest energy in the run: the work of the "
+                "contact forces against what the penalty springs store, friction dissipates and moving walls put in." + advice,
+        details={"energy_error": error, "friction_dissipated": float(energy["contact_friction"][-1]),
+                 "stored_at_end": float(energy["contact_penalty"][-1]), "wall_work": float(energy["contact_wall_work"][-1])}))
+    released = int(np.max(seen["released"]))
+    checks.append(Check(
+        name=CHECK_RELEASED, status="warn" if released else "pass", value=float(released), limit=0.0,
+        message=(f"{released} {_places(_report(outcome).get('scheme'))} went deeper than the cut-off depth of contact and got no force: they are passing through a "
+                 f"surface, and the result near them is wrong. Raise solver.extra['{CONTACT_PREFIX}penalty']; a thin part also needs more "
+                 "than one element through its thickness."
+                 if released else "No node went through a contact surface."),
+        details={"released": released}))
+    friction = largest_friction(study, options)
+    if not _at_nodes(outcome) and friction > 0.0:
+        checks.append(Check(
+            name=CHECK_POINT_FRICTION, status="warn", value=friction, limit=0.0,
+            message=(f"Friction ({friction:g}) with contact at points ({CONTACT_PREFIX}scheme 'points') is not reliable close to the angle at which a "
+                     "part starts to slip: a damped block at 1.05 times that angle slid 3.4 times too fast, and an undamped one can slip from 0.8 "
+                     f"times the angle on. Take 'points' for the stress at a contact, and 'nodes' (the default) for whether and how far parts slide."),
+            details={"friction": friction}))
+    steady = _steady_check(outcome, study, options)
+    if steady is not None:
+        checks.append(steady)
+    return checks
+
+
+def _swing(force: np.ndarray, impulse: np.ndarray, time: np.ndarray) -> tuple[float, float, int] | None:
+    """How far the force of one wall or pair at single records lies from its moving mean: the share, the window of that
+    mean in s and the records judged; None when too few records carry force.
+
+    The moving mean of a record is the gain in impulse over ``FORCE_WINDOW_RECORDS`` record intervals around it, which is the
+    true mean however the force chatters between records. The share is the distance that ``FORCE_SWING_QUANTILE`` percent of
+    the records stay within, over the largest moving mean: one spike at first contact does not move it, a contact that
+    chatters all the time does.
+    """
+    count, half = time.size, FORCE_WINDOW_RECORDS // 2
+    if count < FORCE_SWING_MIN_RECORDS:
+        return None
+    low = np.clip(np.arange(count) - half, 0, count - 1)
+    high = np.clip(np.arange(count) + FORCE_WINDOW_RECORDS - half, 0, count - 1)
+    span = time[high] - time[low]
+    mean = (impulse[high] - impulse[low]) / span[:, None]
+    size = np.linalg.norm(mean, axis=1)
+    top = float(size.max())
+    carrying = size >= FORCE_SWING_FLOOR * top
+    if not top > 0.0 or int(carrying.sum()) < FORCE_SWING_MIN_RECORDS:
+        return None
+    away = np.linalg.norm(force - mean, axis=1)[carrying] / top
+    return float(np.percentile(away, FORCE_SWING_QUANTILE)), float(np.median(span[carrying])), int(carrying.sum())
+
+
+def fitting_alpha(outcome: ExplicitResult) -> tuple[float, float] | None:
+    """A ``transient.rayleigh_alpha`` (1/s, one significant digit) that damps the slowest motion of the part with the ratio
+    ``QUASI_STATIC_DAMPING_RATIO``, and the frequency (Hz) it was sized for; None when the run does not tell.
+
+    The frequency is a Rayleigh quotient of the stored state that moved most: twice its elastic energy over its mass
+    (scaled mass included) times the mean square displacement of its nodes. An estimate, good for sizing a damping.
+    """
+    stored, time = np.asarray(outcome.energy.get("strain", ())), np.asarray(outcome.energy.get("time", ()))
+    if not outcome.steps or not stored.size:
+        return None
+    moved, at = max((float((step.node_fields["displacement"] ** 2).sum(axis=1).mean()), float(step.value)) for step in outcome.steps)
+    energy = float(np.interp(at, time, stored))
+    if not (moved > 0.0 and energy > 0.0 and outcome.mass_total > 0.0):
+        return None
+    omega = math.sqrt(2.0 * energy / (outcome.mass_total * moved))
+    return float(f"{2.0 * QUASI_STATIC_DAMPING_RATIO * omega:.1g}"), omega / (2.0 * math.pi)
+
+
+def _steady_check(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any]) -> Check | None:
+    """Whether the forces of walls and pairs at single records stay near their moving mean. The share of kinetic energy does
+    not see a contact that chatters: its energy is small, its force at one instant is not."""
+    seen, time = outcome.contact, np.asarray(outcome.contact["time"], dtype=np.float64)
+    sides = [("wall", i, f"rigid wall '{wall['name']}'") for i, wall in enumerate(options.get(WALLS_KEY) or [])]
+    sides += [("pair", i, name) for i, name in enumerate(pair_names(study, options)) if name != GENERAL_NAME]  # its force cancels
+    judged = {}
+    for kind, index, name in sides:
+        swing = _swing(np.asarray(seen[f"{kind}_force"])[:, index], np.asarray(seen[f"{kind}_impulse"])[:, index], time)
+        if swing is not None:
+            judged[name] = swing
+    if not judged:
+        return None
+    name, (share, window, records) = max(judged.items(), key=lambda item: item[1][0])
+    steady = share <= FORCE_SWING_PASS
+    text = (f"The force of {name} at single records stays within {100 * share:.2g} % of the largest averaged force around its moving "
+            f"mean over {window:.3g} s, for {FORCE_SWING_QUANTILE:g} % of the {records} records with contact (passes up to "
+            f"{100 * FORCE_SWING_PASS:g} %).")
+    details: dict[str, Any] = {"swing": {key: value[0] for key, value in judged.items()}, "window": window, "records": records}
+    if not steady:
+        text += (" The contact chatters: its penalty springs ring, so a force, a reaction or a stress read at one instant can be far "
+                 "from what the part carries, and the share of kinetic energy does not show it. Quote forces as averages over a "
+                 "window (summary['wall_force_max'] and 'window_force' of each wall and pair), not from one record or one stored time.")
+        if study.type == "quasi_static":
+            fit, now = fitting_alpha(outcome), float(study.transient.rayleigh_alpha)
+            details.update(rayleigh_alpha=now, rayleigh_alpha_suggested=fit[0] if fit else None)
+            if fit is not None and now < fit[0]:
+                text += (f" Damping by mass calms it in a quasi-static event: set transient.rayleigh_alpha to about {fit[0]:g} 1/s"
+                         + (f" (it is {now:g} now)" if now > 0.0 else "") + f", a damping ratio of {QUASI_STATIC_DAMPING_RATIO:g} for the "
+                         f"slowest motion of the part, estimated at {fit[1]:.2g} Hz with the scaled mass.")
+            else:
+                text += (" Damping by mass (transient.rayleigh_alpha" + (f", {now:g} 1/s now" if now > 0.0 else "") + ") calms it in a "
+                         "quasi-static event; so do more steps (solver.extra['explicit_quasi_static_steps']).")
+    return Check(name=CHECK_FORCE_STEADY, status="pass" if steady else "warn", value=share, limit=FORCE_SWING_PASS, unit="1",
+                 message=text, details=details)
+
+
+def largest_friction(study: StudySpec, options: Mapping[str, Any]) -> float:
+    """The largest friction coefficient that acts in the run: contact pairs, general contact and rigid walls."""
+    general = options.get(GENERAL_KEY)
+    return max([float(c.friction) for c in study.contacts if c.kind == "frictional"]
+               + [float(general["friction"]) if general else 0.0] + [float(w["friction"]) for w in options.get(WALLS_KEY) or []])
+
+
+def gap_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
+               node_part: np.ndarray) -> list[Check]:
+    """What contact between parts cannot see (``contact_gaps``): flush edges in general contact, and edges found inside another part."""
+    pairs = sorted(parts_in_contact(mesh, study, options, parts, node_part))
+    if not pairs:
+        return []
+    from fea.explicit.contact_gaps import CROSSED_SHARE, crossed_edges, flush_edges
+
+    checks = []
+    nodes = _at_nodes(outcome)
+    if options.get(GENERAL_KEY) is not None and nodes:  # contact points lie inside the triangles: none is on an edge
+        flush = flush_edges(mesh, node_part, pairs)
+        shown = "; ".join(f"bodies {f.bodies[0]} and {f.bodies[1]} ({f.nodes} nodes, one at {_triple(f.place)} m)" for f in flush[:6])
+        checks.append(Check(
+            name=CHECK_FLUSH, status="warn" if flush else "pass", value=float(len(flush)), limit=0.0,
+            message=(f"{len(flush)} pair(s) of bodies have edges that lie flush with each other: {shown}{'; ...' if len(flush) > 6 else ''}. "
+                     "General contact gives the nodes on such an edge no force: the parts sink into each other there, and the joint comes "
+                     "out too soft. Name the touching faces as contact pairs in study.contacts and leave general contact out: a named pair "
+                     "holds these nodes."
+                     if flush else "No two bodies start with edges that lie flush with each other, which general contact would not hold."),
+            details={"pairs": [{"bodies": list(f.bodies), "nodes": f.nodes, "place": list(f.place)} for f in flush]}))
+    depth = float(np.max(outcome.contact["max_penetration"])) if len(outcome.contact.get("time", ())) else 0.0
+    zero = np.zeros((mesh.n_nodes, 3))
+    at = [(0.0, lambda: zero)] if not outcome.steps or outcome.steps[0].value > 0.0 else []
+    at += [(float(step.value), lambda step=step: step.node_fields["displacement"]) for step in outcome.steps]
+    found = crossed_edges(mesh, node_part, pairs, at, penetration=depth, device=outcome.device)
+    looked = f"{found.times_checked} stored output time(s)"
+    if found.times_found:
+        text = (f"An edge of body {found.body} was found {found.depth:.3g} m deep inside body {found.inside} at t = {found.time:.6g} s, near "
+                f"{_triple(found.place)} m, with both ends of that piece of edge outside: {100 * found.share:.2g} % of the element edge there. "
+                f"Contact compares {'nodes' if nodes else 'points of one surface'} with the faces of the other, so two edges that cross push on "
+                f"each other only once a {'node' if nodes else 'contact point'} arrives. Edges were crossed at "
+                f"{found.times_found} of {looked}, first at {found.first_time:.6g} s: the parts met later and softer than they should. Use smaller "
+                "elements on the edges that meet, or round these edges in the geometry.")
+    else:
+        text = (f"No edge was found crossing another part at the {looked} (deeper than {100 * CROSSED_SHARE:g} % of an element "
+                "edge and twice the contact penetration). What happened between these times was not looked at.")
+    checks.append(Check(
+        name=CHECK_CROSSED, status="warn" if found.times_found else "pass", value=found.share or 0.0, limit=CROSSED_SHARE, message=text,
+        details={"times_checked": found.times_checked, "times_found": found.times_found, "body": found.body, "inside": found.inside,
+                 "depth": found.depth, "time": found.time, "first_time": found.first_time, "place": list(found.place) if found.place else None}))
+    return checks
+
+
+def _in_contact(force: np.ndarray, impulse: np.ndarray) -> np.ndarray:
+    """Per record of one wall or pair ((n, 3) each): whether it carried force there or at any time since the record before."""
+    met = np.asarray(force).any(axis=1)
+    met[1:] |= np.diff(np.asarray(impulse), axis=0).any(axis=1)  # a blow that begins and ends between two records
+    return met
+
+
+#: Why general contact has no force in the summary.
+NO_GENERAL_FORCE = ("general contact is one surface against itself: what one part feels and what the other feels are in the same sum and "
+                    "cancel. For the force between two parts, name their faces as a contact pair in study.contacts")
+
+
+def _general_met(seen: Mapping[str, Any]) -> np.ndarray:
+    """Per record: whether general contact carried force there or since the record before. Its force is a sum that nearly
+    cancels, and can cancel exactly, so without walls the number of contacts at work counts too."""
+    met = _in_contact(seen["pair_force"][:, 0], seen["pair_impulse"][:, 0])
+    return met if seen["wall_force"].shape[1] else met | (np.asarray(seen["active"]) > 0)
+
+
+def _window_force(impulse: np.ndarray, time: np.ndarray) -> tuple[float, float, float] | None:
+    """The largest force of one wall or pair averaged over ``FORCE_WINDOW_RECORDS`` record intervals: its size in N, the
+    middle of that window and its length in s. None with a single record.
+
+    The average is the gain in impulse over the window, so it holds however the force chatters between two records."""
+    reach = min(FORCE_WINDOW_RECORDS, time.size - 1)
+    if reach < 1:
+        return None
+    span = time[reach:] - time[:-reach]
+    mean = np.linalg.norm(impulse[reach:] - impulse[:-reach], axis=1) / span
+    top = int(mean.argmax())
+    return float(mean[top]), float(0.5 * (time[top] + time[top + reach])), float(span[top])
+
+
+def _peaks(force: np.ndarray, impulse: np.ndarray, time: np.ndarray, names: Sequence[str]) -> list[dict[str, Any]]:
+    """Largest force, impulse and times of contact of each wall or pair. ``peak_force`` is the largest force at a record;
+    ``peak_mean_force`` the largest mean force between two records (the gain in impulse over the time between them), which
+    does not depend on where in a chattering contact the records fall; ``window_force`` the largest mean over
+    ``FORCE_WINDOW_RECORDS`` record intervals, with the middle ``window_time`` and the length ``window`` of that window (the
+    force to quote: a single record, and the first interval of a contact, hold the spike of the penalty springs).
+    ``first_contact`` and ``last_contact`` are the first and the last record with contact (None: it never touched), so they
+    are late by up to one record interval."""
+    out = []
+    steps = np.diff(time)
+    for index in range(force.shape[1]):
+        size = np.linalg.norm(force[:, index], axis=1)
+        top = int(size.argmax())
+        met = np.flatnonzero(_in_contact(force[:, index], impulse[:, index]))
+        window = _window_force(impulse[:, index], time) or (float(size[top]), float(time[top]), 0.0)
+        out.append({
+            "name": names[index] if index < len(names) else str(index), "peak_force": float(size[top]),
+            "peak_force_vector": force[top, index].tolist(), "peak_time": float(time[top]),
+            "peak_mean_force": float((np.linalg.norm(np.diff(impulse[:, index], axis=0), axis=1) / steps).max()) if time.size > 1 else 0.0,
+            "window_force": window[0], "window_time": window[1], "window": window[2],
+            "impulse": impulse[-1, index].tolist(),
+            "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
+        })
+    return out
+
+
+def contact_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any], keep: np.ndarray) -> dict[str, Any]:
+    """Summary entries of a run with contact: ``contact`` (headline numbers) and ``contact_history`` (the records in ``keep``)."""
+    seen = outcome.contact
+    if not seen or not len(seen["time"]):
+        return {}
+    time = np.asarray(seen["time"], dtype=np.float64)
+    walls = [w["name"] for w in options.get(WALLS_KEY) or []]
+    energy = outcome.energy
+    pairs = _peaks(seen["pair_force"], seen["pair_impulse"], time, pair_names(study, options))
+    hidden: tuple[str, ...] = ()
+    if options.get(GENERAL_KEY) is not None:  # one surface against itself: action and reaction are in the same sum
+        hidden = ("pair_force", "pair_impulse")
+        met = np.flatnonzero(_general_met(seen))
+        pairs = [{"name": pairs[0]["name"], **dict.fromkeys(("peak_force", "peak_force_vector", "peak_time", "peak_mean_force", "window_force",
+                                                            "window_time", "window", "impulse")),
+                  "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
+                  "why_no_force": NO_GENERAL_FORCE}]
+    headline = {
+        "walls": _peaks(seen["wall_force"], seen["wall_impulse"], time, walls), "pairs": pairs,
+        "impulse_every_step": bool(seen["impulse_every_step"]),
+        "max_penetration": float(np.max(seen["max_penetration"])), "max_active": int(np.max(seen["active"])),
+        "released": int(np.max(seen["released"])), "energy_error": float(np.max(np.abs(energy["contact_energy_error"]))),
+        "friction_dissipated": float(energy["contact_friction"][-1]), "frequency_ratio": float(np.max(seen["frequency_ratio"])),
+        "records": int(time.size), "record_interval": float(np.median(np.diff(time))) if time.size > 1 else 0.0,
+        "setup": _report(outcome),
+    }
+    history = {key: [None] * len(keep) if key in hidden else np.asarray(seen[key])[keep].tolist() for key in CONTACT_UNITS}
+    out = {"contact": headline, "contact_history": history, "contact_units": dict(CONTACT_UNITS)}
+    if headline["walls"]:
+        out["wall_force_max"] = wall_force_max(headline["walls"])
+    return out
+
+
+def _newtons(value: float) -> str:
+    return f"{float(f'{value:.4g}'):,.10g} N"
+
+
+def wall_force_max(walls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The largest force a rigid wall carried: ``{"value": N, "peak": N, "time": s, "wall": name, "window": s, "text": sentence}``.
+
+    ``value`` is the largest force averaged over a short window, ``window`` s long with ``time`` its middle (``window_force``
+    of ``_peaks``); ``peak`` is the largest force at a single record of that wall, which at first contact is a spike of the
+    penalty springs and not a force the wall carried. Both come from the records of the wall forces, which are far finer
+    than the stored output times: a blow that begins and ends between two output times is in them. ``time`` is None when
+    nothing touched a wall; ``window`` is 0 when the run has a single record, and ``value`` is then that record.
+    """
+    top = max(walls, key=lambda wall: (wall.get("window_force", wall["peak_force"]), wall["peak_force"]))
+    peak = float(top["peak_force"])
+    others = f" (the largest of {len(walls)} walls)" if len(walls) > 1 else ""
+    if peak <= 0.0:
+        what = f"rigid wall '{top['name']}'" if len(walls) == 1 else f"any of the {len(walls)} rigid walls"
+        return {"value": 0.0, "peak": 0.0, "time": None, "wall": top["name"], "window": 0.0, "text": f"Nothing touched {what} during the run."}
+    window = float(top.get("window", 0.0))
+    if not window > 0.0:
+        return {"value": peak, "peak": peak, "time": float(top["peak_time"]), "wall": top["name"], "window": 0.0,
+                "text": f"Rigid wall '{top['name']}' carried {_newtons(peak)} at t = {top['peak_time']:.4g} s{others}: the one record of "
+                        "the wall force there is, so it is not an average and may be a spike of the contact."}
+    value, when = float(top["window_force"]), float(top["window_time"])
+    over = peak / value - 1.0 if value > 0.0 else math.inf
+    single = f"the largest single record, {_newtons(peak)} at t = {top['peak_time']:.4g} s, "
+    if over > FORCE_SWING_PASS:
+        single += f"is a spike of the contact ({100 * over:.0f} % above that average) and not a force the wall carried for any length of time"
+    elif over < -FORCE_SWING_PASS:
+        single += "lies below that average, because the records are single instants of a force that chatters between them"
+    else:
+        single += f"is within {100 * abs(over):.2g} % of that average, so the contact did not spike"
+    return {"value": value, "peak": peak, "time": when, "wall": top["name"], "window": window,
+            "text": f"Rigid wall '{top['name']}' carried {_newtons(value)} at most, averaged over {window:.3g} s around t = {when:.4g} s"
+                    f"{others}; {single}."}
+
+
+def extreme_records(outcome: ExplicitResult) -> set[int]:
+    """Records the thinned history must keep: the deepest penetration, and of every wall and pair the largest force, the
+    largest and smallest value of each force component, the ends of the steepest rise in impulse, and the first and last contact."""
+    seen = outcome.contact
+    if not seen or not len(seen["time"]):
+        return set()
+    must = {int(np.argmax(seen["max_penetration"]))}
+    steps = np.diff(np.asarray(seen["time"], dtype=np.float64))
+    for kind in ("wall", "pair"):
+        force, impulse = seen[f"{kind}_force"], seen[f"{kind}_impulse"]
+        for index in range(force.shape[1]):
+            of = force[:, index]
+            must.update(int(i) for i in (np.linalg.norm(of, axis=1).argmax(), *of.argmax(axis=0), *of.argmin(axis=0)))
+            if steps.size:
+                steepest = int((np.linalg.norm(np.diff(impulse[:, index], axis=0), axis=1) / steps).argmax())
+                must.update((steepest, steepest + 1))
+            met = np.flatnonzero(_in_contact(of, impulse[:, index]))
+            if met.size:
+                must.update((int(met[0]), int(met[-1])))
+    return must
+
+
+def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any], mesh_bodies: Sequence[int]) -> list[tuple[str, str]]:
+    """(text, source) of what the run assumed about contact; ``mesh_bodies``: the body ids of the mesh."""
+    report = _report(outcome)
+    pairs, general, walls = sliding_pairs(study), options.get(GENERAL_KEY), options.get(WALLS_KEY) or []
+    where = []
+    if pairs:
+        where.append(f"the {len(pairs)} contact pair(s) of the study")
+    if general is not None:
+        where.append("every outer face against every other and against itself"
+                     + (f" (bodies {general['bodies']})" if general["bodies"] is not None else "")
+                     + f", friction coefficient {general['friction']:g} ({given_as(study, 'general_contact', GENERAL_KEY)})")
+    if walls:
+        where.append(f"{len(walls)} rigid wall(s)")
+    out = [(f"Contact acts between {' and '.join(where)}. Surfaces that are not named pass through each other and through themselves.",
+            "engine" if general is None else "owner")]
+    depth = float(np.max(outcome.contact["max_penetration"])) if len(outcome.contact.get("time", ())) else 0.0
+    penalty = sorted({float(p) for p in report.get("penalty", [])})
+    stated = f" (penalty {', '.join(f'{p:g}' for p in penalty)} of the element stiffness scale)" if penalty else ""
+    out.append((f"Contact is by a penalty method{stated}: surfaces push back in proportion to how far they have gone into each other "
+                f"({depth:.3g} m at most here), and each lowers the stable time step a little.", "engine"))
+    if _at_nodes(outcome):
+        out.append(("Contact pushes on every surface node by itself. The force, the impulse and the duration of a contact settle as the mesh "
+                    "is refined; the stress right at the contact does not, because neighbouring nodes carry unequal shares (a ball on a rigid "
+                    "plane: 3, 7 and 17 % below Hertz at the first point of contact on three finer and finer meshes). For the stress at a "
+                    f"contact set {CONTACT_PREFIX}scheme to 'points': within 1.4 % there, at a higher cost per step.", "engine"))
+    else:
+        out.append(("Contact acts at 12 points inside every surface triangle. A sharp corner goes in by about a tenth of an element edge "
+                    "before a point feels it, and a node at the border of a contact can lie behind the surface by as much.", "engine"))
+    if pairs or general is not None:
+        what, overlap, part = (("node", " between their nodes", "a quarter") if _at_nodes(outcome)
+                               else ("contact point (there are several in every surface triangle)", "", "0.15"))
+        out.append((f"Contact between parts is found where a {what} of one surface goes behind a face of the other. Two edges that cross{overlap} "
+                    f"are not felt until a {what.split(' (')[0]} arrives: they can overlap by up to about {part} of an element edge "
+                    "without any force, so sharp edges that meet need small elements there.", "engine"))
+    if general is not None and _at_nodes(outcome) and len(np.unique(mesh_bodies)) > 1:
+        out.append(("In general contact the nodes on an edge that lies flush with an edge of another part (two boxes of the same outline, "
+                    "stacked) carry nothing; the nodes inside the touching faces carry the load, and the joint is softer than it is. Contact "
+                    "pairs of the touching faces in study.contacts, instead of general contact, do not have this limit.", "engine"))
+    if report.get("faceting_count"):
+        out.append((f"{report['faceting_count']} {_places(report.get('scheme'))} of closely fitting curved faces started inside the flat facets of the other face, by up "
+                    f"to {report.get('faceting_max', 0.0):.3g} m: that is the difference between the mesh and the round shape, taken as touching "
+                    "without force.", "engine"))
+    friction = largest_friction(study, options)
+    if friction > 0.0:
+        out.append(("Friction follows Coulomb's law with one constant coefficient for sticking and sliding; sticking is a stiff "
+                    "spring, so a stuck surface creeps by a small elastic slip.", "engine"))
+    smooth = [f"on rigid wall '{wall['name']}'" for wall in walls if wall["friction"] == 0.0]
+    smooth += ["in general contact"] if general is not None and general["friction"] == 0.0 else []
+    if smooth:
+        out.append((f"Contact {' and '.join(smooth)} is frictionless, because no friction coefficient above 0 was given (the default is 0): parts "
+                    "slide there without resistance.", "default"))
+    if friction >= CHATTER_FRICTION:
+        out.append((f"With a friction coefficient as high as {friction:g} an elastic body without damping can shake itself while it slides. "
+                    "While it slides slower than it shakes, it feels less friction than coefficient times normal force and goes further than a "
+                    "rigid body (10 to 15 % for a soft block starting from rest at 0.5, 1 to 2 % at 0.3). Fast sliding is hardly affected.", "engine"))
+    for wall in walls:
+        moving = f", moving at ({', '.join(f'{x:g}' for x in wall['velocity'])}) m/s" if any(wall["velocity"]) else ""
+        on = "every surface node" if wall["faces"] is None else f"the nodes of faces {wall['faces']}"
+        out.append((f"Rigid wall '{wall['name']}' through ({', '.join(f'{x:g}' for x in wall['point'])}) m with normal "
+                    f"({', '.join(f'{x:.4g}' for x in wall['normal'])}), friction coefficient {wall['friction']:g}{moving}: it does not "
+                    f"deform, has no mass, is infinite, and acts on {on} ({given_as(study, 'rigid_walls', WALLS_KEY)}).", "owner"))
+    choice = report.get("initial_penetration")
+    if report.get("initial_penetration_count") and choice in ("offset", "allow"):
+        what = "taken as the starting position without force" if choice == "offset" else "pushed apart from the first step"
+        out.append((f"{report['initial_penetration_count']} {_places(report.get('scheme'))} started inside another surface or behind a wall (deepest "
+                    f"{report.get('initial_penetration_max', 0.0):.3g} m): {what} "
+                    f"(solver.extra['{CONTACT_PREFIX}initial_penetration'] = '{choice}').", "owner"))
+    return out

@@ -1,0 +1,250 @@
+"""fea doctor: the report on this machine, failure paths, timeouts, and comparing two machines."""
+
+from __future__ import annotations
+
+import sys
+import time
+
+import pytest
+
+from fea.core.config import settings
+from fea.engine import doctor
+from fea.engine.doctor import (
+    AREAS,
+    DoctorCheck,
+    DoctorReport,
+    ProbeOutcome,
+    ProcResult,
+    compare,
+    run_doctor,
+    run_probe,
+)
+
+
+def _is_machine_a(report: DoctorReport) -> bool:
+    return "3990X" in str(report.facts.get("machine.cpu", "")) and report.facts.get("gpu.count") == 2
+
+
+@pytest.fixture(scope="module")
+def report() -> DoctorReport:
+    return run_doctor()
+
+
+@pytest.fixture
+def fresh_settings():
+    """Clear the settings cache before and after a test that changes FEA_* variables."""
+    settings.cache_clear()
+    yield
+    settings.cache_clear()
+
+
+def test_report_covers_every_area_without_failures(report):
+    assert set(report.by_area()) == set(AREAS) - {"deep"}
+    fails = [f"{c.name}: {c.message}" for c in report.checks if c.status == "fail"]
+    assert not fails, fails
+    assert report.status in ("pass", "warn")
+    for c in report.checks:
+        if c.status in ("warn", "fail"):
+            assert c.hint, f"{c.name} has no hint"
+    print("\n" + report.text())
+
+
+def test_report_json_round_trip(report):
+    again = DoctorReport.model_validate_json(report.model_dump_json())
+    assert again == report
+    assert all(isinstance(c.to_check().name, str) for c in report.checks)
+
+
+def test_machine_a_facts(report):
+    if not _is_machine_a(report):
+        pytest.skip("not machine A (3990X with two GPUs)")
+    f = report.facts
+    assert f["gpu.names"] == ["NVIDIA RTX A6000", "NVIDIA RTX A6000"]
+    assert f["gpu.driver"] == "597.06"
+    assert f["gpu.display"] == [0]  # the display is on the first card in bus order
+    assert f["gpu.compute.drives_display"] is False
+    assert f["python.version"] == "3.14.11"
+    assert "uv" in report.check("python.interpreter").message
+    assert f["machine.physical_cores"] == 64
+    assert f["machine.processor_groups"] == [64, 64]
+    assert f["machine.volumes"] == ["C:\\"]
+    for name in ("tools.ccx_multisolver", "tools.ccx_conda", "tools.oracle_imports", "tools.gmsh", "tools.ocp",
+                 "tools.archive.ccx_multisolver", "python.pins", "python.lock"):
+        assert report.check(name).status == "pass", report.check(name)
+
+
+def test_missing_calculix_is_a_fail_with_a_hint(monkeypatch, tmp_path, fresh_settings):
+    monkeypatch.setenv("FEA_CCX_EXE", str(tmp_path / "nowhere" / "ccx.exe"))
+    monkeypatch.setenv("FEA_ORACLE_ENV", str(tmp_path / "no-oracle"))
+    settings.cache_clear()
+    rep = run_doctor(areas=["tools"])
+    ccx = rep.check("tools.ccx_multisolver")
+    assert ccx.status == "fail"
+    assert "nowhere" in ccx.message and "FEA_CCX_EXE" in ccx.hint
+    for name in ("tools.oracle_imports", "tools.ccx_conda"):
+        assert rep.check(name).status == "fail" and "pixi install" in rep.check(name).hint
+    assert rep.status == "fail"
+
+
+@pytest.mark.gpu
+def test_missing_calculix_fails_its_deep_check(monkeypatch, tmp_path, fresh_settings):
+    monkeypatch.setenv("FEA_CCX_EXE", str(tmp_path / "nowhere" / "ccx.exe"))
+    settings.cache_clear()
+    rep = run_doctor(deep=True, areas=["runtime"])
+    deep = rep.check("deep.ccx_multisolver")
+    assert deep.status == "fail" and "not found" in deep.message and "FEA_CCX_EXE" in deep.hint
+
+
+def test_compute_device_out_of_range(monkeypatch, fresh_settings):
+    monkeypatch.setenv("FEA_GPU_DEVICE", "7")
+    settings.cache_clear()
+    rep = run_doctor(areas=["gpu"])
+    if not rep.facts.get("gpu.count"):
+        pytest.skip("no NVIDIA GPU")
+    chk = rep.check("gpu.compute_device")
+    assert chk.status == "fail" and "gpu_device" in chk.hint
+
+
+def test_conflicting_device_order_fails(monkeypatch):
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "FASTEST_FIRST")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    rep = run_doctor(areas=["runtime"])
+    assert rep.check("runtime.env.CUDA_DEVICE_ORDER").status == "fail"
+    assert rep.check("runtime.env.CUDA_VISIBLE_DEVICES").status == "warn"
+
+
+def _probe(code: str, timeout: float) -> doctor.Probe:
+    def evaluate(r: ProcResult) -> ProbeOutcome:
+        p = r.payload()
+        return ProbeOutcome([DoctorCheck(area="deep", name="deep.test", status="pass", message=str(p))])
+
+    return doctor.Probe(name="deep.test", area="deep", what="the test probe",
+                        argv=lambda d: [sys.executable, "-I", "-c", code], evaluate=evaluate, timeout=timeout)
+
+
+def test_hanging_probe_is_stopped_by_its_timeout():
+    t0 = time.perf_counter()
+    out = run_probe(_probe("import time; time.sleep(120)", timeout=2.0))
+    took = time.perf_counter() - t0
+    (chk,) = out.checks
+    assert chk.status == "fail" and "did not finish within 2 s" in chk.message
+    assert took < 15.0, took
+
+
+def test_crashing_probe_is_a_failed_check():
+    (chk,) = run_probe(_probe("import os; os._exit(7)", timeout=30.0)).checks
+    assert chk.status == "fail" and "exit code 7" in chk.message
+
+
+def test_probe_result_is_read():
+    code = "import json; print('noise'); print('FEA_DOCTOR_RESULT ' + json.dumps({'x': 1}))"
+    (chk,) = run_probe(_probe(code, timeout=30.0)).checks
+    assert chk.status == "pass" and chk.message == "{'x': 1}" and chk.seconds is not None
+
+
+def test_deep_run_with_a_hanging_check_is_cut_off(monkeypatch):
+    monkeypatch.setattr(doctor, "_deep_tasks", lambda ctx: [lambda: run_probe(_probe("import time; time.sleep(120)", 2.0))])
+    t0 = time.perf_counter()
+    rep = run_doctor(deep=True, areas=["runtime"])
+    assert time.perf_counter() - t0 < 20.0
+    assert rep.check("deep.test").status == "fail"
+
+
+@pytest.mark.gpu
+@pytest.mark.ccx
+def test_deep_checks_pass_on_this_machine():
+    t0 = time.perf_counter()
+    rep = run_doctor(deep=True, areas=["gpu", "tools"])
+    took = time.perf_counter() - t0
+    deep = rep.by_area()["deep"]
+    print("\n" + "\n".join(f"{c.status} {c.name} [{c.seconds:.2f} s] {c.message}" for c in deep), f"\ntotal {took:.1f} s")
+    bad = [f"{c.name}: {c.message}" for c in deep if c.status != "pass"]
+    assert not bad, bad
+    names = {c.name for c in deep}
+    assert {"deep.warp.fp64", "deep.warp.fp32", "deep.cupy", "deep.device_order", "deep.cudss.fp64", "deep.cudss.fp32",
+            "deep.mumps", "deep.cholmod", "deep.ccx_multisolver", "deep.ccx_conda"} <= names
+    assert rep.check("deep.cudss.fp64").value <= doctor.CUDSS_FP64_MAX_RESIDUAL
+    assert took < 60.0
+
+
+def test_progress_and_cancel_hooks():
+    events = []
+    run_doctor(areas=["machine"], progress=lambda f, m: events.append((f, m)))
+    assert events[-1][0] == 1.0 and events[0][0] == 0.0
+
+    class Stop(Exception):
+        pass
+
+    def cancel():
+        raise Stop
+
+    with pytest.raises(Stop):
+        run_doctor(areas=["machine"], check_cancelled=cancel)
+
+
+def test_unknown_area_is_an_input_error():
+    from fea.core.errors import InputError
+
+    with pytest.raises(InputError):
+        run_doctor(areas=["kitchen"])
+
+
+def _fake(**facts) -> DoctorReport:
+    base = {
+        "machine.host": "A", "machine.physical_cores": 64, "gpu.count": 2, "gpu.driver": "597.06",
+        "gpu.compute.name": "NVIDIA RTX A6000", "python.packages": {"numpy": "2.5.5", "scipy": "1.18.1"},
+        "tools.ccx_multisolver.sha256": "aa", "lock.uv_lock": "11",
+    }
+    base.update(facts)
+    checks = [DoctorCheck(area="gpu", name="gpu.compute_device", status="pass", message="ok")]
+    return DoctorReport(engine_version="0", host=base["machine.host"], created="2026-12-21T00:00:00+00:00", deep=False,
+                        status="pass", summary="", seconds=1.0, checks=checks, facts=base)
+
+
+def test_compare_separates_what_matters_from_what_is_expected():
+    a = _fake()
+    b = _fake(**{"machine.host": "B", "machine.physical_cores": 32, "gpu.count": 1, "gpu.driver": "621.24",
+                 "python.packages": {"numpy": "2.5.5", "scipy": "1.18.0"}, "tools.ccx_multisolver.sha256": "bb"})
+    b.checks[0].status = "warn"
+    rows = {r["key"]: r for r in compare(a, b)}
+    for key in ("gpu.driver", "python.packages.scipy", "tools.ccx_multisolver.sha256", "status:gpu.compute_device"):
+        assert rows[key]["kind"] == "matters", key
+    for key in ("machine.physical_cores", "gpu.count", "machine.host"):
+        assert rows[key]["kind"] == "expected", key
+    assert "python.packages.numpy" not in rows and "lock.uv_lock" not in rows
+    assert rows["gpu.driver"]["a"] == "597.06" and rows["gpu.driver"]["b"] == "621.24"
+    # Works on JSON-loaded reports too, and a report equals itself.
+    assert compare(a.model_dump(mode="json"), b.model_dump(mode="json")) == compare(a, b)
+    assert compare(a, a) == []
+
+
+def test_compare_real_report_with_itself(report):
+    assert compare(report, report) == []
+
+
+def test_machine_toml_gpu_device_zero_is_honoured(monkeypatch, tmp_path):
+    """``gpu_device = 0`` in machine.toml (the one-GPU machine) reaches the settings and the doctor agrees.
+
+    fea.core.config once dropped a value of 0 as "unset"; the doctor's mismatch check stays as the guard.
+    """
+    from fea.core.config import project_root
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    (tmp_path / "machine.toml").write_text("gpu_device = 0\n", encoding="utf-8")
+    monkeypatch.setenv("FEA_ROOT", str(tmp_path))
+    monkeypatch.delenv("FEA_GPU_DEVICE", raising=False)
+    project_root.cache_clear()
+    settings.cache_clear()
+    try:
+        resolved = settings().gpu_device
+        rep = run_doctor(areas=["gpu"])
+    finally:
+        monkeypatch.undo()
+        project_root.cache_clear()
+        settings.cache_clear()
+    assert resolved == 0
+    if not rep.facts.get("gpu.count"):
+        pytest.skip("no NVIDIA GPU")
+    chk = rep.check("gpu.compute_device")
+    assert chk.status != "fail" and chk.value == 0, chk
+    assert "ignores" not in (chk.hint or "")

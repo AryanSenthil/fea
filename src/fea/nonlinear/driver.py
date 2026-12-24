@@ -1,0 +1,942 @@
+"""Newton-Raphson with automatic load incrementation for the in-house nonlinear static solver.
+
+The load factor runs from 0 to 1. External forces and prescribed displacements are arrays (scaled by
+the load factor) or functions of the load factor (any history, for example load, unload, reload).
+
+Each increment starts with a predictor that uses the tangent of the last converged state and moves
+the prescribed displacements to their new values, then iterates ``K du = -r`` with the consistent
+tangent. Convergence needs both (norms are Euclidean, over the free degrees of freedom):
+
+* residual force: ``||f_int - f_ext|| <= residual_tolerance * force scale``, where the force scale is
+  the largest of the applied force, the reaction force, and those of earlier increments; a residual
+  below the force floor (the force of a 1e-12 strain) also passes, so a stress-free motion converges;
+* correction: ``||du|| <= correction_tolerance * ||u - u_start_of_increment||``; this second test is
+  waived when the residual is already ``linear_bypass`` times below its tolerance.
+
+A failed increment (no convergence, divergence, an inverted element, a singular tangent) is retried
+from the last converged state at ``cut_factor`` times the size; quick convergence grows the next one.
+
+Supports are single fixed or prescribed degrees of freedom (``fixed_dofs``), or the linear constraints
+of ``fea.fem.constraints.build_constraints`` (``constraints``): sliding on an oblique plane, symmetry
+planes, prescribed displacements scaled by the load factor. The second form runs in rotated nodal axes
+(``fea.nonlinear.frame``) and gives the reduction of the linear path, ``u = u0 + T u_f``.
+
+Loads beyond the dead load ``f_ext``: loads whose force depends on the displacement and whose load stiffness
+joins the tangent (``fea.nonlinear.follower``: pressure; ``fea.nonlinear.moment``: a moment that keeps its direction
+while its faces turn), and thermal strain (``thermal_strain``, the linear expansion ``alpha dT`` at load factor 1), an
+initial strain in the kernels. All are scaled by the load factor. A load stiffness that couples too many nodes for the
+matrix comes as a product ``U V^T`` with few columns and is added in the solve by the Woodbury formula:
+``(K + U V^T)^-1 b = x - Z (I + V^T Z)^-1 V^T x`` with ``K x = b`` and ``K Z = U``, one factorisation of ``K``.
+
+Load control cannot pass a limit load (snap-through, buckling, collapse): the tangent becomes singular and
+the increments are cut until the run stops. ``NewtonControls.arc_length`` switches to arc-length continuation
+(``fea.nonlinear.arclength``), in which the load factor is an unknown and may fall and rise again.
+
+The elements are evaluated on the GPU when one may be used and the mesh is large enough (``NewtonControls.element_device``,
+``fea.nonlinear.gpu_element``); the tangent then stays on the card for a GPU linear solver. The numbers agree with the
+CPU kernel to rounding. A card that runs out of memory during the run hands over to the CPU kernel.
+
+Every converged increment gives a ``ResultStep`` (kind ``increment``, value = load factor) with nodal
+``displacement``, ``stress`` (Cauchy), ``strain`` (small strain, or Green-Lagrange for the finite
+models), ``plastic_strain`` (equivalent) and ``reaction_force``, the integration-point fields
+``stress_ip``, ``strain_ip`` and ``plastic_strain_ip``, and ``meta`` with the iteration count, the
+cut-backs before it and the converged flag.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+
+from fea.core.errors import ConvergenceError, InputError, JobCancelled, SolverError
+from fea.core.materials import Material
+from fea.core.mesh import Mesh
+from fea.core.results import ResultStep
+from fea.core.study import NonlinearOptions
+from fea.nonlinear.assembly import TangentPattern
+from fea.nonlinear.extras import default_of
+from fea.nonlinear.frame import NodalFrame, supports_from_constraints
+from fea.nonlinear.gpu_element import ELEMENT_DEVICES, DeviceBlocks, DeviceEvaluation, choose_kernel
+from fea.nonlinear.kernels import ElementKernel, Evaluation, IntegrationState
+from fea.nonlinear.linsolve import LinearSolve, SessionSolve
+from fea.nonlinear.models import AUTO, PLASTIC_MODELS, has_yield_data, resolve_model
+from fea.nonlinear.recovery import to_nodes
+from fea.results.yield_limit import limit_to_yield
+
+log = logging.getLogger(__name__)
+
+# The values below that a study can set are written in ``fea.nonlinear.extras``, the table of the ``nl_`` options.
+#: Residual force tolerance, relative to the force scale (build plan run gate: residual <= 1e-8).
+RESIDUAL_TOLERANCE = default_of("nl_residual_tolerance")
+#: Last displacement correction, relative to the displacement of the increment.
+CORRECTION_TOLERANCE = default_of("nl_correction_tolerance")
+#: A residual below this share of its tolerance converges without the correction test (a linear increment).
+LINEAR_BYPASS = default_of("nl_linear_bypass")
+#: Newton iterations (linear solves) allowed in one increment before it is cut.
+MAX_ITERATIONS = default_of("nl_max_iterations")
+#: Line search: accept a step when |du . r(eta)| <= this times |du . r(0)|.
+LINE_SEARCH_TOLERANCE = default_of("nl_line_search_tolerance")
+#: Line search: residual evaluations allowed per Newton step.
+LINE_SEARCH_STEPS = default_of("nl_line_search_steps")
+#: A failed increment is retried at this fraction of its size.
+CUT_FACTOR = default_of("nl_cut_factor")
+#: An increment that converged within GROW_ITERATIONS solves is followed by one this much larger.
+GROWTH_FACTOR = default_of("nl_growth_factor")
+GROW_ITERATIONS = default_of("nl_grow_iterations")
+#: An increment that needed more than SHRINK_ITERATIONS solves is followed by one this much smaller.
+SHRINK_FACTOR = default_of("nl_shrink_factor")
+SHRINK_ITERATIONS = default_of("nl_shrink_iterations")
+#: The increment is abandoned when the relative residual exceeds this times max(1, its starting value).
+DIVERGENCE_FACTOR = default_of("nl_divergence_factor")
+#: Force floor: this strain times the largest diagonal stiffness times the model size. Forces below it count as zero.
+FORCE_FLOOR_STRAIN = 1.0e-12
+#: Arc-length continuation, what to do at a bifurcation point: report it and stay on the path being followed,
+#: or leave it along the buckling mode.
+ARC_BRANCH_REPORT = "report"
+ARC_BRANCH_SWITCH = "switch"
+ARC_BRANCHES = (ARC_BRANCH_REPORT, ARC_BRANCH_SWITCH)
+#: Clip negative nodal equivalent plastic strain (an artefact of extrapolation) to zero.
+CLIP_NEGATIVE_NODAL_PEEQ = True
+_LOAD_EPS = 1.0e-12
+
+
+@dataclass(frozen=True)
+class NewtonControls:
+    """Tolerances and step control of the Newton driver; every default is a named constant above."""
+
+    residual_tolerance: float = RESIDUAL_TOLERANCE
+    correction_tolerance: float = CORRECTION_TOLERANCE
+    linear_bypass: float = LINEAR_BYPASS
+    max_iterations: int = MAX_ITERATIONS
+    line_search: bool = default_of("nl_line_search")
+    line_search_tolerance: float = LINE_SEARCH_TOLERANCE
+    line_search_steps: int = LINE_SEARCH_STEPS
+    cut_factor: float = CUT_FACTOR
+    growth_factor: float = GROWTH_FACTOR
+    grow_iterations: int = GROW_ITERATIONS
+    shrink_factor: float = SHRINK_FACTOR
+    shrink_iterations: int = SHRINK_ITERATIONS
+    divergence_factor: float = DIVERGENCE_FACTOR
+    #: Load factors an increment must end on exactly (turning points of a load history).
+    load_points: tuple[float, ...] = default_of("nl_load_points")
+    #: Keep a ResultStep for every n-th converged increment (the last one is always kept).
+    output_every: int = default_of("nl_output_every")
+    #: Integration points per element: 4 (the CalculiX C3D10 rule), 14, 15 or 24.
+    rule_points: int = default_of("nl_rule_points")
+    threads: int | None = None
+    #: Arc-length continuation (``fea.nonlinear.arclength``) in place of load control: passes limit loads.
+    arc_length: bool = default_of("nl_arc_length")
+    #: Length of the first arc [m]: the norm of the displacement increment of all nodes. ``None``: the length that
+    #: the first increment of load control (``NonlinearOptions.initial_increment``) would have.
+    arc_length_initial: float | None = default_of("nl_arc_length_initial")
+    #: Largest arc [m]; ``None``: no limit but ``NonlinearOptions.max_increment`` on the load factor of the predictor.
+    arc_length_max: float | None = default_of("nl_arc_length_max")
+    #: End the run when the path first reaches the full load (load factor 1) on a rising branch.
+    arc_full_load_stop: bool = default_of("nl_arc_full_load_stop")
+    #: End the run after this many converged increments, wherever the load factor is then (a path trace).
+    arc_increments: int | None = default_of("nl_arc_increments")
+    #: End the run when the largest nodal displacement reaches this [m] (a path trace).
+    arc_stop_displacement: float | None = default_of("nl_arc_stop_displacement")
+    #: At a bifurcation point: ``"report"`` it and stay on the path, or ``"switch"`` to the buckled branch.
+    arc_branch: str = default_of("nl_arc_branch")
+    #: Where the elements are evaluated: ``"auto"`` (a usable GPU from ``gpu_element.GPU_MIN_ELEMENTS`` elements on, unless
+    #: the linear solver was told to stay on the CPU), ``"gpu"`` (at any size) or ``"cpu"``.
+    element_device: str = default_of("nl_element_device")
+
+
+@dataclass
+class IncrementReport:
+    """What happened in one increment attempt."""
+
+    index: int  # count of converged increments including this one; the attempt number is implicit in the list
+    load_factor: float  # load factor at the end of the attempt
+    increment: float  # size of the attempt
+    converged: bool
+    iterations: int  # linear solves
+    residuals: list[float]  # ||r_free|| / force scale before each solve, then at acceptance
+    corrections: list[float]  # ||du|| / ||u - u_start|| of each step after the predictor
+    force_scale: float  # N
+    yielding_points: int  # integration points with plastic flow in this increment
+    plastic_points: int  # integration points with any plastic strain so far
+    line_search_steps: int
+    stiffness_sign: int  # sign of du . K du on the predictor: -1 hints at a limit point or buckling
+    negative_pivots: int | None  # negative pivots of the last factorisation, when the solver reports them
+    wall_time: float  # seconds
+    timings: dict[str, float] = field(default_factory=dict)  # seconds: kernel, assembly, solve
+    reason: str = ""  # why a failed attempt was abandoned
+    arc_length: float | None = None  # arc-length continuation: the length of this increment [m]
+    #: Arc-length continuation: stiffness along the load direction over its value at the start (Bergan's current
+    #: stiffness parameter): 1 at the start, 0 at a limit point, negative on a falling branch.
+    stiffness_parameter: float | None = None
+
+    @property
+    def cutback(self) -> bool:
+        """True when the attempt was abandoned and retried with a smaller increment."""
+        return not self.converged
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe record; also valid input for ``fea.studies.gates.nonlinear_gates``."""
+        return {**asdict(self), "cutback": self.cutback}
+
+
+@dataclass
+class NonlinearState:
+    """A converged state that a later call can start from."""
+
+    u: np.ndarray  # (n_dof,)
+    plastic_strain: np.ndarray  # (n_tets, n_ip, 6)
+    peeq: np.ndarray  # (n_tets, n_ip)
+
+
+@dataclass
+class NonlinearResult:
+    """Converged increments, the per-increment reports and the final state."""
+
+    steps: list[ResultStep]
+    reports: list[IncrementReport]
+    state: NonlinearState
+    model: str
+    converged: bool
+    summary: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def u(self) -> np.ndarray:
+        """Final displacement (n_nodes, 3)."""
+        return self.state.u.reshape(-1, 3)
+
+    def increment_history(self) -> list[dict[str, Any]]:
+        """Every attempt in order, JSON-safe: load factor, iterations, converged, cutback, residual history."""
+        return [r.to_dict() for r in self.reports]
+
+
+def _history(value, n: int, what: str) -> Callable[[float], np.ndarray]:
+    """A function of the load factor from ``None``, an array (scaled by the factor) or a callable."""
+    if value is None:
+        zero = np.zeros(n)
+        return lambda t: zero
+    if callable(value):
+        def call(t: float) -> np.ndarray:
+            out = np.asarray(value(t), dtype=np.float64).reshape(-1)
+            if out.shape != (n,) or not np.isfinite(out).all():
+                raise InputError(f"{what}({t}) must return {n} finite values, got shape {out.shape}")
+            return out
+        return call
+    base = np.asarray(value, dtype=np.float64).reshape(-1)
+    if base.shape != (n,) or not np.isfinite(base).all():
+        raise InputError(f"{what} must hold {n} finite values, got shape {base.shape}")
+    return lambda t: t * base
+
+
+def _cancelled(cancel) -> bool:
+    if cancel is None:
+        return False
+    if hasattr(cancel, "is_set"):
+        return bool(cancel.is_set())
+    return bool(cancel())
+
+
+class _Solver:
+    """State of one ``solve_nonlinear`` call."""
+
+    def __init__(self, mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
+                 constraints=None, follower=None, thermal_strain=None):
+        self.mesh, self.options, self.controls = mesh, options, controls
+        self.model = resolve_model(model, options, materials)
+        n = mesh.n_dof
+        #: Rotated nodal axes for oblique supports; ``None`` when every support is a single degree of freedom.
+        #: With a frame, ``self.u``, forces and the tangent are all in local axes; results are rotated back.
+        self.frame: NodalFrame | None = None
+        if constraints is not None:
+            if (fixed_dofs is not None and np.size(fixed_dofs)) or fixed_values is not None:
+                raise InputError("give either constraints or fixed_dofs with fixed_values, not both",
+                                 hint="with constraints the prescribed displacements are constraints.u0 times the load factor")
+            supports = supports_from_constraints(constraints, n)
+            self.fixed, self.frame = supports.fixed, supports.frame
+            prescribed = supports.values
+            self.fixed_values = lambda t: t * prescribed
+        else:
+            fixed = np.asarray(fixed_dofs if fixed_dofs is not None else [], dtype=np.int64).reshape(-1)
+            if fixed.size and (fixed.min() < 0 or fixed.max() >= n):
+                raise InputError("fixed_dofs holds indices outside 0 .. n_dof - 1")
+            if np.unique(fixed).size != fixed.size:
+                raise InputError("fixed_dofs holds duplicates", hint="give each constrained degree of freedom once")
+            order = np.argsort(fixed, kind="stable")
+            self.fixed = fixed[order]
+            values = _history(fixed_values, fixed.size, "fixed_values")
+            self.fixed_values = lambda t: values(t)[order]
+        dead = _history(f_ext, n, "f_ext")
+        self.f_ext = dead if self.frame is None else (lambda t: self.frame.to_local(dead(t)))
+        mask = np.ones(n, dtype=bool)
+        mask[self.fixed] = False
+        self.free = np.flatnonzero(mask)
+
+        self._materials = materials
+        solver_device = getattr(linear_solve, "device", None)  # "cpu" or a card's index when the caller's solver names one
+        #: The element kernel, and why it is not the GPU one when that was wanted and could not be had.
+        self.kernel, self.element_note = choose_kernel(
+            mesh, materials, self.model, device=controls.element_device, rule_points=controls.rule_points,
+            threads=controls.threads, keep_off_gpu=solver_device == "cpu",
+            card=solver_device if type(solver_device) is int else None)
+        self.pattern = TangentPattern(mesh.tets, mesh.n_nodes)
+        if self.frame is not None:
+            self.frame.bind(self.pattern)
+        self.k_ff = self.pattern.submatrix(self.free, self.free)
+        self.k_fc = self.pattern.submatrix(self.free, self.fixed)
+        self.followers = [] if follower is None else (list(follower) if isinstance(follower, (list, tuple)) else [follower])
+        for load in self.followers:
+            bind = getattr(load, "bind", None)
+            if callable(bind):
+                bind(self.pattern)
+        self.thermal: np.ndarray | None = None
+        if thermal_strain is not None:
+            self.thermal = np.asarray(thermal_strain, dtype=np.float64)
+            points = (mesh.n_tets, self.kernel.n_ip)
+            if self.thermal.shape not in (points[:1], points) or not np.isfinite(self.thermal).all():
+                raise InputError(f"thermal_strain must hold one finite value per element ({mesh.n_tets}) or per integration point {points}")
+            if not self.thermal.any():
+                self.thermal = None
+
+        if initial_state is None:
+            self.u = np.zeros(n)
+            self.state = self.kernel.new_state()
+        else:
+            self.u = np.array(initial_state.u, dtype=np.float64).reshape(-1)
+            self.state = IntegrationState(np.array(initial_state.plastic_strain, dtype=np.float64),
+                                          np.array(initial_state.peeq, dtype=np.float64))
+            shape = (mesh.n_tets, self.kernel.n_ip)
+            if self.u.shape != (n,) or self.state.peeq.shape != shape or self.state.plastic_strain.shape != (*shape, 6):
+                raise InputError("initial_state does not match the mesh and the integration rule")
+            if self.frame is not None:
+                self.u = self.frame.to_local(self.u)
+        for load in self.followers:  # a load left on "auto": symmetric part or all of it, by what it is on the unknowns
+            if getattr(load, "undecided", False):
+                load.settle(self._asymmetry(load))
+        self.symmetric = all(getattr(f, "symmetric", True) for f in self.followers)
+        self.owns_linear_solve = linear_solve is None
+        self.linear_solve: LinearSolve = linear_solve if linear_solve is not None else SessionSolve(threads=controls.threads)
+        if not self.symmetric:
+            if not hasattr(self.linear_solve, "symmetric"):
+                log.warning("the tangent is not symmetric (full follower load stiffness) and the linear solve given "
+                            "does not say whether it accepts that")
+            else:
+                self.linear_solve.symmetric = False
+        self.peak_force = 0.0
+        self.force_floor = 0.0
+        self.timings = {"kernel": 0.0, "assembly": 0.0, "solve": 0.0}
+        self._spare: Any = None  # a tangent whose memory the next one may use
+        self._update: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None  # Z, V and I + V^T Z of the last solve
+        self._diagonal: np.ndarray | None = None  # places of the diagonal in the values of the free-free tangent
+        self.reference = Evaluation(ok=True)
+        self.path: dict[str, Any] = {}  # what the arc-length continuation adds to the summary
+
+    def _asymmetry(self, load) -> float:
+        """Largest unsymmetric part of a follower load's stiffness on the unknowns at the start, over its largest entry."""
+        blocks = self.pattern.new_blocks()
+        load.evaluate(self._global(self.u), blocks=blocks, scale=1.0)
+        if self.frame is not None:
+            self.frame.rotate_blocks(blocks)
+        k = self.k_ff.matrix(blocks)
+        size = abs(k).max() if k.nnz else 0.0
+        return float(abs(k - k.T).max() / size) if size > 0.0 else 0.0
+
+    def close(self) -> None:
+        """Stop the kernel's threads, give back what is on the card and close the linear solver if this run created it."""
+        self._spare, self.reference, self.state = None, Evaluation(ok=True), None
+        self.kernel.close()
+        if self.owns_linear_solve:
+            close = getattr(self.linear_solve, "close", None)
+            if callable(close):
+                close()
+
+    # ------------------------------------------------------------ primitives
+    def evaluate(self, u: np.ndarray, lam: float, *, tangent: bool, clock: dict[str, float]) -> Evaluation:
+        """Internal force, follower force and (optionally) tangent at ``u`` and load factor ``lam``, in the driver's axes."""
+        blocks = None
+        if tangent:
+            blocks, self._spare = self._spare, None
+            if isinstance(blocks, DeviceBlocks) != hasattr(self.kernel, "layout"):  # from before the run left the GPU
+                blocks = None
+        frame = self.frame
+        u_global = u if frame is None else frame.to_global(u)
+        thermal = None if self.thermal is None else lam * self.thermal
+        try:
+            ev = self.kernel.evaluate(u_global, self.state, tangent=tangent, pattern=self.pattern, blocks=blocks, thermal=thermal)
+        except SolverError as exc:
+            if exc.code != "gpu_out_of_memory":
+                raise
+            blocks = None
+            self.leave_gpu(exc.message)
+            ev = self.kernel.evaluate(u_global, self.state, tangent=tangent, pattern=self.pattern, thermal=thermal)
+        if not ev.ok and tangent:
+            self._spare = blocks
+        for key, value in ev.timings.items():
+            clock[key] += value
+        if not ev.ok:
+            return ev
+        t0 = time.perf_counter()
+        if self.followers:
+            ev.f_follower = np.zeros(u.size)
+            for load in self.followers:
+                ev.f_follower += load.evaluate(u_global, blocks=ev.blocks, scale=lam)
+            if tangent and lam != 0.0:
+                ev.low_rank = self._low_rank(u_global, lam)
+        if frame is not None:
+            ev.f_int = frame.to_local(ev.f_int)
+            if ev.f_follower is not None:
+                ev.f_follower = frame.to_local(ev.f_follower)
+            if tangent:
+                frame.rotate_blocks(ev.blocks)
+        clock["assembly"] += time.perf_counter() - t0
+        return ev
+
+    def _low_rank(self, u_global: np.ndarray, lam: float) -> tuple[np.ndarray, np.ndarray] | None:
+        """The load stiffness of the loads that give it as ``U V^T``, side by side, in the driver's axes."""
+        parts = [(load.dofs, load.low_rank(u_global, scale=lam)) for load in self.followers if hasattr(load, "low_rank")]
+        if not parts:
+            return None
+        out = []
+        for side in (0, 1):
+            columns = []
+            for dofs, pair in parts:
+                full = np.zeros((self.mesh.n_dof, pair[side].shape[1]))
+                full[dofs] = pair[side]
+                columns.append(full)
+            joined = np.concatenate(columns, axis=1)
+            if self.frame is not None:
+                joined = np.stack([self.frame.to_local(c) for c in joined.T], axis=1)
+            out.append(joined)
+        return out[0], out[1]
+
+    def leave_gpu(self, why: str) -> None:
+        """Go on with the CPU element kernel from the same state (the card, which others use too, has no room left)."""
+        log.warning("the element kernel moves to the CPU: %s", why)
+        self.element_note = f"moved to the CPU during the run: {why}"
+        self._spare = None
+        self.state = IntegrationState(self.state.plastic_strain, self.state.peeq)
+        if isinstance(self.reference, DeviceEvaluation):
+            self.reference = self.reference.to_host(self.pattern)
+        self.kernel.close()
+        self.kernel = ElementKernel(self.mesh, self._materials, self.model, rule_points=self.controls.rule_points,
+                                    threads=self.controls.threads)
+
+    @staticmethod
+    def residual(ev: Evaluation, f_ext: np.ndarray, lam: float) -> np.ndarray:
+        """Out-of-balance force: internal minus dead load minus follower load at load factor ``lam``."""
+        r = ev.f_int - f_ext
+        if ev.f_follower is not None:
+            r -= lam * ev.f_follower
+        return r
+
+    def release(self, ev: Evaluation) -> None:
+        """Give the tangent buffer of an evaluation that is no longer needed back for reuse."""
+        if ev.blocks is not None and ev.blocks is not self.reference.blocks:
+            self._spare, ev.blocks = ev.blocks, None
+
+    def free_tangent(self, blocks: Any) -> Any:
+        """The free-free tangent: on the card when it is there and the linear solver works on that card, else SciPy CSR."""
+        if isinstance(blocks, DeviceBlocks):
+            takes = getattr(self.linear_solve, "takes_matrix_on", None)
+            if callable(takes) and takes(blocks.device, self.free.size):
+                try:
+                    return blocks.matrix(self.k_ff)
+                except MemoryError as exc:  # CuPy's out-of-memory error is one
+                    log.warning("no room on the card for the tangent of the solver (%s); it goes through the host", exc)
+        return self.k_ff.matrix(blocks)
+
+    def _checked(self, x: Any, rhs: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)
+        if x.shape != rhs.shape or not np.isfinite(x).all():
+            raise SolverError("the linear solve returned a wrong-shaped or non-finite solution", code="linear_solve_failed")
+        return x
+
+    def _updated(self, x: np.ndarray) -> np.ndarray:
+        """The answer for ``K + U V^T`` from the answer for ``K``."""
+        if self._update is None:
+            return x
+        z, v, small = self._update
+        return x - z @ np.linalg.solve(small, v.T @ x)
+
+    def fixed_coupling(self, ev: Evaluation, duc: np.ndarray) -> np.ndarray:
+        """Force on the free degrees of freedom from a displacement ``duc`` of the held ones, by the tangent of ``ev``."""
+        force = self.k_fc.matrix(ev.blocks) @ duc
+        if ev.low_rank is not None:
+            u, v = ev.low_rank
+            force = force + u[self.free] @ (v[self.fixed].T @ duc)
+        return force
+
+    def solve_info(self) -> dict[str, Any]:
+        """What the linear solver said about its last factorisation. With a load stiffness outside the matrix its count
+        of negative pivots is not that of the whole tangent, so it is not passed on."""
+        info = dict(getattr(self.linear_solve, "info", {}) or {})
+        if self._update is not None:
+            info["negative_pivots"] = None
+        return info
+
+    def solve(self, ev: Evaluation, rhs: np.ndarray, clock: dict[str, float], *, shift: float = 0.0) -> np.ndarray:
+        """Solve with the tangent of ``ev``; ``shift`` times its largest diagonal entry is added to the diagonal."""
+        t0 = time.perf_counter()
+        self._update = None
+        a = self.free_tangent(ev.blocks)
+        if shift:
+            if self._diagonal is None:
+                k = self.k_ff
+                self._diagonal = np.flatnonzero(np.repeat(np.arange(k.shape[0]), np.diff(k.indptr)) == k.indices)
+            a.data[self._diagonal] += shift * float(abs(a.data[self._diagonal]).max())
+        try:
+            x = self._checked(self.linear_solve(a, rhs), rhs)
+            if ev.low_rank is None:
+                return x
+            u, v = (part[self.free] for part in ev.low_rank)
+            again = getattr(self.linear_solve, "again", None)
+            z = np.stack([self._checked(again(c) if callable(again) else self.linear_solve(a, c), c)
+                          for c in np.ascontiguousarray(u.T)], axis=1)
+            self._update = (z, v, np.eye(z.shape[1]) + v.T @ z)
+            return self._checked(self._updated(x), rhs)
+        except np.linalg.LinAlgError as exc:
+            raise SolverError("the tangent stiffness with the stiffness of the moment load is singular", code="singular_tangent") from exc
+        finally:
+            clock["solve"] += time.perf_counter() - t0
+
+    def solve_again(self, ev: Evaluation, rhs: np.ndarray, clock: dict[str, float]) -> np.ndarray:
+        """Another right-hand side for the tangent of the last ``solve``; its factor is reused when the solver can."""
+        again = getattr(self.linear_solve, "again", None)
+        if not callable(again):
+            return self.solve(ev, rhs, clock)
+        t0 = time.perf_counter()
+        x = self._updated(self._checked(again(rhs), rhs))
+        clock["solve"] += time.perf_counter() - t0
+        return x
+
+    def force_scale(self, f_ext: np.ndarray, ev: Evaluation, lam: float) -> float:
+        load = f_ext if ev.f_follower is None else f_ext + lam * ev.f_follower
+        applied = float(np.linalg.norm(load[self.free]))
+        reaction = float(np.linalg.norm(ev.f_int[self.fixed])) if self.fixed.size else 0.0
+        return max(applied, reaction, self.peak_force, self.force_floor)
+
+    # ----------------------------------------------------------- line search
+    def line_search(self, u_prev, du, s0, ev, f_ext, lam, clock):
+        """Shorten a Newton step that overshoots or inverts an element. Returns (eta, evaluation, u, trials)."""
+        c, free = self.controls, self.free
+
+        def slope(e: Evaluation) -> float:
+            return float(du @ self.residual(e, f_ext, lam)[free]) if e.ok else np.inf
+
+        def accept(e: Evaluation, s: float, eta: float) -> bool:
+            return e.ok and (s0 >= 0.0 or abs(s) <= c.line_search_tolerance * abs(s0) or (s < 0.0 and eta == 1.0))
+
+        eta, s = 1.0, slope(ev)
+        u = u_prev.copy()
+        u[free] += du
+        if accept(ev, s, eta):
+            return eta, ev, u, 0
+        lo, s_lo, hi, s_hi = 0.0, s0, 1.0, s
+        best: tuple[float, float] | None = None
+        trials = 0
+        self.release(ev)
+        while trials < c.line_search_steps:
+            if np.isfinite(s_hi) and s_hi > s_lo:
+                eta = lo + (hi - lo) * (-s_lo) / (s_hi - s_lo)
+                eta = min(max(eta, lo + 0.1 * (hi - lo)), lo + 0.9 * (hi - lo))
+            else:
+                eta = 0.5 * (lo + hi)
+            u = u_prev.copy()
+            u[free] += eta * du
+            trial = self.evaluate(u, lam, tangent=False, clock=clock)
+            trials += 1
+            s = slope(trial)
+            if trial.ok and (best is None or abs(s) < best[1]):
+                best = (eta, abs(s))
+            if accept(trial, s, eta):
+                break
+            if trial.ok and s < 0.0:
+                lo, s_lo = eta, s
+            else:
+                hi, s_hi = eta, s
+        if best is None:
+            return 0.0, Evaluation(ok=False), u_prev, trials
+        eta = best[0]
+        u = u_prev.copy()
+        u[free] += eta * du
+        return eta, self.evaluate(u, lam, tangent=True, clock=clock), u, trials
+
+    # ------------------------------------------------------------- increment
+    def attempt(self, lam_new: float, step: float, index: int):
+        """Try to reach ``lam_new`` from the last converged state. Returns (report, evaluation or None, u)."""
+        c, free, fixed = self.controls, self.free, self.fixed
+        t_start = time.perf_counter()
+        clock = {"kernel": 0.0, "assembly": 0.0, "solve": 0.0}
+        f_ext = self.f_ext(lam_new)
+        uc = self.fixed_values(lam_new)
+        ref = self.reference
+        start = ref
+        if self.thermal is not None:  # the internal force of the last state changes with the temperature
+            start = self.evaluate(self.u, lam_new, tangent=False, clock=clock)
+        rhs = -self.residual(start, f_ext, lam_new)[free] if start.ok else np.zeros(free.size)
+        duc = uc - self.u[fixed]
+        if fixed.size and np.any(duc != 0.0) and free.size:
+            rhs = rhs - self.fixed_coupling(ref, duc)
+        scale = self.force_scale(f_ext, start if start.ok else ref, lam_new)
+        residuals = [float(np.linalg.norm(rhs)) / scale]
+        corrections: list[float] = []
+        info: dict[str, Any] = {}
+        ls_steps = 0
+        iterations = 0
+        reason = ""
+        ev: Evaluation | None = None
+        sign = 1
+        u = self.u.copy()
+
+        def report(converged: bool) -> IncrementReport:
+            yielding = int(ev.yielding.sum()) if converged else 0
+            plastic = int(np.count_nonzero(ev.state.peeq > 0.0)) if converged else int(np.count_nonzero(self.state.peeq > 0.0))
+            for key, value in clock.items():
+                self.timings[key] += value
+            return IncrementReport(
+                index=index, load_factor=lam_new, increment=step, converged=converged, iterations=iterations,
+                residuals=residuals, corrections=corrections, force_scale=scale, yielding_points=yielding, plastic_points=plastic,
+                line_search_steps=ls_steps, stiffness_sign=sign, negative_pivots=info.get("negative_pivots"),
+                wall_time=time.perf_counter() - t_start, timings=dict(clock), reason=reason,
+            )
+
+        if not start.ok:
+            reason = "the thermal strain of this increment inverts an element or gives a stress that is not finite"
+            return report(False), None, u
+        du = np.zeros(free.size)
+        if free.size:
+            try:
+                du = self.solve(ref, rhs, clock)
+            except SolverError as exc:
+                reason = f"the linear solve failed: {exc.message}"
+                return report(False), None, u
+            info = self.solve_info()
+            iterations = 1
+            energy = float(du @ rhs)
+            sign = 1 if energy > 0.0 else (-1 if energy < 0.0 else 0)
+            u[free] += du
+        u[fixed] = uc
+        u_prev, s0 = self.u, 0.0
+
+        while True:
+            ev = self.evaluate(u, lam_new, tangent=True, clock=clock)
+            if iterations >= 2 and c.line_search and free.size:
+                s1 = float(du @ self.residual(ev, f_ext, lam_new)[free]) if ev.ok else np.inf
+                if not ev.ok or (s0 < 0.0 and s1 > c.line_search_tolerance * abs(s0)):
+                    eta, ev, u, trials = self.line_search(u_prev, du, s0, ev, f_ext, lam_new, clock)
+                    ls_steps += trials
+                    du = eta * du
+            if not ev.ok:
+                reason = "an element inverted (det F <= 0) or a stress is not finite"
+                return report(False), None, u
+            r_free = self.residual(ev, f_ext, lam_new)[free]
+            new_scale = self.force_scale(f_ext, ev, lam_new)
+            if len(residuals) == 1:  # the starting imbalance is reported against the scale the predictor produced
+                residuals[0] *= scale / new_scale
+            scale = new_scale
+            rel = float(np.linalg.norm(r_free)) / scale
+            residuals.append(rel)
+            if iterations >= 2:
+                moved = float(np.linalg.norm(u - self.u))
+                corrections.append(float(np.linalg.norm(du)) / moved if moved > 0.0 else 0.0)
+            small_correction = iterations >= 2 and corrections[-1] <= c.correction_tolerance
+            tolerance = max(c.residual_tolerance, self.force_floor / scale)  # below the floor a force counts as zero
+            if rel <= tolerance and (small_correction or rel <= tolerance * c.linear_bypass or not free.size):
+                return report(True), ev, u
+            if not np.isfinite(rel) or rel > c.divergence_factor * max(1.0, residuals[0]):
+                reason = f"the residual diverged (relative residual {rel:.3e})"
+                self.release(ev)
+                return report(False), None, u
+            if iterations >= c.max_iterations:
+                reason = f"no convergence in {c.max_iterations} iterations (relative residual {rel:.3e})"
+                self.release(ev)
+                return report(False), None, u
+            try:
+                du = self.solve(ev, -r_free, clock)
+            except SolverError as exc:
+                reason = f"the linear solve failed: {exc.message}"
+                self.release(ev)
+                return report(False), None, u
+            info = self.solve_info()
+            iterations += 1
+            s0 = float(du @ r_free)
+            self.release(ev)
+            u_prev = u
+            u = u.copy()
+            u[free] += du
+
+    # ------------------------------------------------------------------ run
+    def start(self) -> None:
+        """Evaluate the starting state (the reference of the first predictor) and set the force floor."""
+        ref = self.evaluate(self.u, 0.0, tangent=True, clock=self.timings)
+        if not ref.ok:
+            raise InputError("the initial state is not admissible (an element is inverted)")
+        self.reference = ref
+        diag = self.pattern.diagonal(ref.blocks)
+        lo, hi = self.mesh.bbox()
+        self.force_floor = FORCE_FLOOR_STRAIN * float(np.abs(diag).max()) * float(np.linalg.norm(hi - lo))
+
+    def accept(self, report: IncrementReport, ev: Evaluation, u: np.ndarray, lam: float, steps: list[ResultStep],
+               reports: list[IncrementReport], *, last: bool) -> None:
+        """Make a converged increment the new state and keep its ``ResultStep`` when it is due."""
+        self.u, self.state = u, ev.state
+        self._spare, self.reference = self.reference.blocks, ev
+        self.peak_force = max(self.peak_force, report.force_scale)
+        if report.index % max(1, self.controls.output_every) == 0 or last:
+            failed = 0
+            for earlier in reversed(reports[:-1]):
+                if earlier.converged:
+                    break
+                failed += 1
+            steps.append(self._result_step(len(steps), lam, ev, self.f_ext(lam), report, failed))
+            self.last_reaction = steps[-1].node_fields["reaction_force"]
+
+    def run(self, progress, cancel) -> NonlinearResult:
+        o, c = self.options, self.controls
+        if c.arc_length:
+            from fea.nonlinear.arclength import ArcLength  # that module builds on this one
+
+            return ArcLength(self).run(progress, cancel)
+        t_run = time.perf_counter()
+        self.start()
+
+        targets = sorted({float(p) for p in c.load_points if _LOAD_EPS < p < 1.0 - _LOAD_EPS} | {1.0})
+        steps: list[ResultStep] = []
+        reports: list[IncrementReport] = []
+        lam, dlam, done, cuts = 0.0, float(o.initial_increment), 0, 0
+        while lam < 1.0 - _LOAD_EPS:
+            if _cancelled(cancel):
+                raise JobCancelled("the nonlinear solve was cancelled")
+            if done >= o.max_increments:
+                raise self._give_up(f"the load factor reached only {lam:.6g} after {done} increments (max_increments)", steps, reports)
+            target = next(t for t in targets if t > lam + _LOAD_EPS)
+            step = min(dlam, float(o.max_increment), target - lam)
+            if target - (lam + step) < max(0.01 * step, _LOAD_EPS):
+                step = target - lam
+            lam_new = target if step == target - lam else lam + step
+            report, ev, u = self.attempt(lam_new, step, done + 1)
+            reports.append(report)
+            if not report.converged:
+                cuts += 1
+                dlam = step * c.cut_factor
+                log.info("increment to load factor %.6g failed (%s); cutting to %.3g", lam_new, report.reason, dlam)
+                if dlam < o.min_increment:
+                    raise self._give_up(
+                        f"no convergence at load factor {lam_new:.6g}: the increment fell below the minimum {o.min_increment:g} "
+                        f"({report.reason})", steps, reports)
+                continue
+            done += 1
+            lam = lam_new
+            self.accept(report, ev, u, lam, steps, reports, last=lam >= 1.0 - _LOAD_EPS)
+            if report.iterations <= c.grow_iterations:
+                dlam = max(dlam, step) * c.growth_factor
+            elif report.iterations > c.shrink_iterations:
+                dlam = step * c.shrink_factor
+            else:
+                dlam = max(dlam, step)
+            if progress is not None:
+                progress(lam, f"increment {done}: load factor {lam:.4g}, {report.iterations} iterations")
+        summary = self._summary(reports, cuts, time.perf_counter() - t_run)
+        return NonlinearResult(steps=steps, reports=reports, state=self._state(), model=self.model, converged=True, summary=summary)
+
+    # -------------------------------------------------------------- helpers
+    def _global(self, v: np.ndarray) -> np.ndarray:
+        """A vector of the driver's axes in global axes (a copy)."""
+        return v.copy() if self.frame is None else self.frame.to_global(v)
+
+    def _state(self) -> NonlinearState:
+        return NonlinearState(self._global(self.u), self.state.plastic_strain.copy(), self.state.peeq.copy())
+
+    def _result_step(self, index: int, lam: float, ev: Evaluation, f_ext: np.ndarray, report: IncrementReport,
+                     cut_backs: int) -> ResultStep:
+        mesh = self.mesh
+        reaction = np.zeros(mesh.n_dof)
+        reaction[self.fixed] = self.residual(ev, f_ext, lam)[self.fixed]  # zero along every free direction
+        reaction = self._global(reaction)
+        peeq = to_nodes(mesh, ev.state.peeq)
+        if CLIP_NEGATIVE_NODAL_PEEQ:
+            peeq = np.maximum(peeq, 0.0)
+        stress, limit = to_nodes(mesh, ev.stress_ip), None
+        if self.model in PLASTIC_MODELS:  # the fit to the nodes overshoots where the stress stops at yield
+            laws = {body: m for body, m in self._materials.items() if has_yield_data(m)}
+            stress, limit = limit_to_yield(mesh, stress, laws, ev.state.peeq, ev.stress_ip)
+        return ResultStep(
+            index=index, kind="increment", value=float(lam), label=f"load factor {lam:.6g}",
+            node_fields={
+                "displacement": self._global(self.u).reshape(-1, 3),
+                "stress": stress,
+                "strain": to_nodes(mesh, ev.strain_ip),
+                "plastic_strain": peeq,
+                "reaction_force": reaction.reshape(-1, 3),
+            },
+            elem_fields={"stress_ip": ev.stress_ip, "strain_ip": ev.strain_ip, "plastic_strain_ip": ev.state.peeq.copy()},
+            meta={
+                "converged": True,
+                "increment": int(report.index),
+                "increment_size": float(report.increment),
+                "iterations": int(report.iterations),
+                "iteration_limit": int(self.controls.max_iterations),
+                "cut_backs": int(cut_backs),  # failed attempts between the previous accepted increment and this one
+                "residual": float(report.residuals[-1]),
+                "yielding_points": int(report.yielding_points),
+                "plastic_points": int(report.plastic_points),
+                "line_search_steps": int(report.line_search_steps),
+                "stiffness_sign": int(report.stiffness_sign),
+                "negative_pivots": report.negative_pivots,
+                "model": self.model,
+                **({} if limit is None else {"yield_limit": limit.record()}),
+                **({} if report.arc_length is None else {"arc_length": float(report.arc_length),
+                                                         "stiffness_parameter": report.stiffness_parameter}),
+            },
+        )
+
+    def _summary(self, reports: list[IncrementReport], cuts: int, wall: float) -> dict[str, Any]:
+        good = [r for r in reports if r.converged]
+        return {
+            "model": self.model,
+            "plasticity": self.model in PLASTIC_MODELS,
+            "increments": len(good),
+            "cuts": cuts,
+            "load_factor": float(good[-1].load_factor) if good else 0.0,
+            "max_iterations": int(self.controls.max_iterations),
+            "increments_at_iteration_limit": [r.index for r in good if r.iterations >= self.controls.max_iterations],
+            "iterations": int(sum(r.iterations for r in reports)),
+            "n_dof": int(self.mesh.n_dof),
+            "n_free": int(self.free.size),
+            "n_elements": int(self.mesh.n_tets),
+            "integration_points": int(self.kernel.n_ip),
+            "threads": int(self.kernel.threads),
+            "element_device": getattr(self.kernel, "device_name", "cpu"),
+            "element_device_note": self.element_note,
+            "max_peeq": float(self.state.peeq.max()) if self.state.peeq.size else 0.0,
+            "plastic_points": int(np.count_nonzero(self.state.peeq > 0.0)),
+            "linear_solver": str(getattr(self.linear_solve, "info", {}).get("backend", getattr(self.linear_solve, "__name__", "custom"))),
+            "linear_solves": _plain_stats(getattr(self.linear_solve, "stats", None)),
+            "oblique_nodes": 0 if self.frame is None else int(self.frame.nodes.size),
+            "follower_loads": len(self.followers),
+            "load_stiffness": [str(mode) for mode in (getattr(f, "stiffness", "custom") for f in self.followers) if mode is not None],
+            "load_stiffness_asymmetry": [getattr(f, "asymmetry", None) for f in self.followers],
+            "thermal_strain": self.thermal is not None,
+            "symmetric_tangent": bool(self.symmetric),
+            "load_stiffness_outside_the_matrix": sum(hasattr(f, "low_rank") for f in self.followers),
+            "wall_time": float(wall),
+            "timings": {k: float(v) for k, v in self.timings.items()},
+            "arc_length": bool(self.controls.arc_length),
+            **self.path,
+        }
+
+    def limit_load_suspected(self, reports: list[IncrementReport]) -> bool:
+        """Whether a stopped load-controlled run looks like a limit load: the last attempts met a tangent that is not positive."""
+        tail: list[IncrementReport] = []
+        for r in reversed(reports):
+            if r.converged and tail:
+                tail.append(r)  # the last converged increment counts too
+                break
+            tail.append(r)
+        return any(r.stiffness_sign < 0 or (r.negative_pivots or 0) > 0 or "singular" in r.reason for r in tail)
+
+    def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
+        good = [r for r in reports if r.converged]
+        last = good[-1].load_factor if good else 0.0
+        details = {"last_load_factor": last, "model": self.model, "reports": [r.to_dict() for r in reports]}
+        if self.controls.arc_length:
+            hint = (f"the last converged load factor was {last:.6g}. The arc-length continuation was on: a smaller first arc "
+                    "(arc_length_initial), more increments, or a path that never reaches the full load (end the trace "
+                    "with arc_increments or arc_stop_displacement) are the usual causes; see details['reports']")
+        else:
+            suspected = self.limit_load_suspected(reports)
+            details.update({"limit_load_suspected": suspected, "arc_length_offered": True})
+            offer = ("The tangent stiffness lost its positive sign in the last attempts, which is what a limit load "
+                     "(snap-through, buckling, plastic collapse) looks like under load control. " if suspected else
+                     "A limit load, a missing support or an increment that is too large are the usual causes. ")
+            hint = (f"the last converged load factor was {last:.6g}. {offer}Arc-length continuation follows the path "
+                    "through a limit load: set the study's nonlinear.arc_length to true (older key nl_arc_length, in code NewtonControls.arc_length); "
+                    "see details['reports'] for the residual history")
+        err = ConvergenceError(f"nonlinear solve did not converge: {message}", hint=hint, details=details)
+        err.reports = reports
+        err.partial = NonlinearResult(steps=steps, reports=reports, state=self._state(), model=self.model, converged=False,
+                                      summary=self._summary(reports, len(reports) - len(good), 0.0))
+        return err
+
+
+def _plain_stats(stats: Any) -> dict[str, Any] | None:
+    """A copy of a linear solver's running totals that later solves do not change."""
+    if not isinstance(stats, dict):
+        return None
+    return {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in stats.items()}
+
+
+def solve_nonlinear(
+    mesh: Mesh,
+    materials: Mapping[int, Material],
+    *,
+    f_ext,
+    fixed_dofs=None,
+    fixed_values=None,
+    model: str = AUTO,
+    options: NonlinearOptions | None = None,
+    linear_solve: LinearSolve | None = None,
+    progress: Callable[[float, str], None] | None = None,
+    cancel: Callable[[], Any] | None = None,
+    controls: NewtonControls | None = None,
+    initial_state: NonlinearState | None = None,
+    constraints: Any = None,
+    follower: Any = None,
+    thermal_strain=None,
+) -> NonlinearResult:
+    """Solve a nonlinear static problem on a TET10 mesh by Newton-Raphson with load incrementation.
+
+    ``f_ext`` (n_dof,) and ``fixed_values`` (one per entry of ``fixed_dofs``) are arrays scaled by the
+    load factor, or functions of the load factor in 0..1. ``model`` is one of ``fea.nonlinear.MODELS``
+    or ``"auto"`` (chosen from ``options`` and the materials). ``linear_solve(A, b)`` returns ``x``; the
+    default is one ``SessionSolve`` kept open for the run and closed at its end.
+    ``progress(fraction, message)`` is called after each increment; ``cancel()`` returning true (or
+    raising ``JobCancelled``) stops the run. Raises ``ConvergenceError`` with the history when it gives up.
+
+    ``constraints`` (a ``fea.fem.constraints.Constraints``) replaces ``fixed_dofs`` and ``fixed_values``:
+    its prescribed displacements ``u0`` are scaled by the load factor. ``follower`` is one follower load or
+    a list of them (``fea.nonlinear.follower.FollowerPressure``, ``fea.nonlinear.moment.FaceMoment``).
+    ``thermal_strain`` is the linear thermal expansion ``alpha dT`` at load factor 1 of every element (n_tets,) or
+    of every integration point (n_tets, n_ip).
+    """
+    options = options if options is not None else NonlinearOptions()
+    controls = controls if controls is not None else NewtonControls()
+    if not (0.0 < options.min_increment <= options.initial_increment and options.max_increment > 0.0):
+        raise InputError("increments must satisfy 0 < min_increment <= initial_increment and max_increment > 0")
+    if controls.element_device not in ELEMENT_DEVICES:
+        raise InputError(f"unknown element_device '{controls.element_device}'", hint=f"choices: {', '.join(ELEMENT_DEVICES)}")
+    solver = _Solver(mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
+                     constraints=constraints, follower=follower, thermal_strain=thermal_strain)
+    try:
+        return solver.run(progress, cancel)
+    finally:
+        solver.close()
+
+
+def tangent_and_force(
+    mesh: Mesh,
+    materials: Mapping[int, Material],
+    u: np.ndarray,
+    *,
+    model: str,
+    state: NonlinearState | None = None,
+    pattern: TangentPattern | None = None,
+    rule_points: int = 4,
+    threads: int | None = None,
+    thermal_strain=None,
+):
+    """Tangent stiffness (CSR, n_dof x n_dof) and internal force (n_dof,) at displacement ``u`` (n_nodes, 3) or (n_dof,).
+
+    ``thermal_strain`` (n_tets,) is the linear thermal expansion ``alpha dT`` of every element, or ``None``.
+    """
+    kernel = ElementKernel(mesh, materials, model, rule_points=rule_points, threads=threads)
+    ip = kernel.new_state() if state is None else IntegrationState(np.asarray(state.plastic_strain), np.asarray(state.peeq))
+    pattern = pattern if pattern is not None else TangentPattern(mesh.tets, mesh.n_nodes)
+    ev = kernel.evaluate(np.asarray(u, dtype=np.float64).reshape(-1), ip, pattern=pattern, thermal=thermal_strain)
+    kernel.close()
+    if not ev.ok:
+        raise InputError("the displacement inverts an element (det F <= 0)")
+    return pattern.to_csr(ev.blocks), ev.f_int

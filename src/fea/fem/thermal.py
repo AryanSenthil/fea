@@ -1,0 +1,1059 @@
+"""Heat conduction on TET10 meshes: conductivity, capacity, boundary and body heat terms, solvers.
+
+Model: ``rho c_p dT/dt - div(k grad T) = Q`` in the body. On the boundary the heat flux *into* the body,
+``q_in = k grad T . n``, is a given flux, ``h (T_amb - T)`` (convection), ``eps sigma (T_amb^4 - T^4)``
+(radiation to an ambient at ``T_amb``, no view factors), or the temperature is fixed.
+
+Heat flow, heat flux and internal heat may follow a load history (``amplitude``), a factor on their power.
+With no time given they act in full, like the structural loads.
+
+Thermal dof = node. Global matrices are SciPy CSR, float64, both triangles stored, indices sorted.
+Elements are processed ``CHUNK_ELEMENTS`` at a time to bound memory. Temperatures are kelvin.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from scipy.sparse import csgraph
+
+from fea.core.errors import ConvergenceError, InputError, SolverError
+from fea.core.materials import Material
+from fea.core.mesh import Mesh
+from fea.core.study import (
+    Amplitude,
+    Convection,
+    FixedTemperature,
+    HeatFlow,
+    HeatFluxLoad,
+    InternalHeat,
+    Radiation,
+    StudySpec,
+)
+from fea.fem.elemgeom import tet_geometry, tri_geometry
+from fea.fem.loads import amplitude_integral, amplitude_value, find_amplitude
+from fea.fem.shape import CONDUCTIVITY_RULE_POINTS, TET10_NODES, tet10_shape, tet_rule, tri_rule_degree
+
+log = logging.getLogger(__name__)
+
+#: Stefan-Boltzmann constant, W/(m^2 K^4) (CODATA 2018, exact in SI).
+STEFAN_BOLTZMANN = 5.670374419e-8
+#: Elements (or surface triangles) per assembly chunk.
+CHUNK_ELEMENTS = 100_000
+#: Capacity rule: 15 points (degree 5) is exact for straight-sided TET10 (degree 4). CalculiX uses 4 points
+#: (measured, tests/fem/test_thermal_ccx.py): pass ``rule_points=4`` to ``assemble_capacity`` for same-mesh parity.
+CAPACITY_RULE_POINTS = 15
+#: Body-load rule: 15 points (degree 5) is exact for N * det(J) of curved TET10 (degree 2 + 3).
+LOAD_RULE_POINTS = 15
+#: Rule whose points heat flux is evaluated at and extrapolated from.
+FLUX_RULE_POINTS = 4
+#: Surface rule degree: exact for N_a N_b (degree 4) on flat TRI6; approximate on curved TRI6.
+SURFACE_RULE_DEGREE = 4
+#: The 3-point face rule CalculiX uses for film and radiation on 6-node faces (for same-mesh parity runs).
+CCX_SURFACE_RULE_DEGREE = 2
+#: Radiation (Newton) iteration stops when max|T_new - T| <= NEWTON_TOLERANCE * max|T_new|.
+NEWTON_TOLERANCE = 1e-10
+NEWTON_MAX_ITERATIONS = 50
+#: Transient runs without a time step take this many equal backward-Euler steps.
+DEFAULT_TRANSIENT_STEPS = 100
+#: A relative linear residual above this is logged and noted on the system (not raised).
+RESIDUAL_WARN = 1e-8
+#: A transient notes a load history whose energy, as the time steps see it, is off by more than this fraction.
+HISTORY_ENERGY_WARN = 0.05
+#: SuperLU column ordering for the default solver; minimum degree on A^T + A suits symmetric matrices.
+DEFAULT_PERMC_SPEC = "MMD_AT_PLUS_A"
+
+Solve = Callable[[sp.csr_matrix, np.ndarray], np.ndarray]
+
+_TINY = 1e-300
+
+
+# ----------------------------------------------------------------- helpers
+def _chunks(n: int, size: int = CHUNK_ELEMENTS) -> Iterator[slice]:
+    for start in range(0, n, size):
+        yield slice(start, min(start + size, n))
+
+
+def _canonical(A: sp.spmatrix) -> sp.csr_matrix:
+    A = sp.csr_matrix(A, dtype=np.float64)
+    A.sum_duplicates()
+    A.sort_indices()
+    return A
+
+
+def _symmetric_global(A: sp.spmatrix) -> sp.csr_matrix:
+    """Exactly symmetric copy: SciPy sums duplicate entries in an unstable order, so K_ij and K_ji can differ by 1 ulp."""
+    A = _canonical(A)
+    return _canonical(0.5 * (A + A.T))
+
+
+def _scatter_matrix(n: int, conn: np.ndarray, blocks: np.ndarray) -> sp.csr_matrix:
+    """Sum element blocks (ne, m, m) into an (n, n) CSR matrix."""
+    ne, m = conn.shape
+    rows = np.broadcast_to(conn[:, :, None], (ne, m, m)).ravel()
+    cols = np.broadcast_to(conn[:, None, :], (ne, m, m)).ravel()
+    return sp.coo_matrix((blocks.ravel(), (rows, cols)), shape=(n, n)).tocsr()
+
+
+def _scatter_vector(n: int, conn: np.ndarray, values: np.ndarray) -> np.ndarray:
+    return np.bincount(conn.ravel(), weights=values.ravel(), minlength=n)
+
+
+def _symmetric(blocks: np.ndarray) -> np.ndarray:
+    return 0.5 * (blocks + blocks.transpose(0, 2, 1))
+
+
+def _material_of(materials: dict[int, Material], body: int) -> Material:
+    mat = materials.get(int(body))
+    if mat is None:
+        raise InputError(
+            f"body {int(body)} has no material", code="missing_material",
+            hint="assign a material to every body in the mesh", details={"body": int(body)},
+        )
+    return mat
+
+
+def _per_tet(mesh: Mesh, materials: dict[int, Material], value: Callable[[Material], float]) -> np.ndarray:
+    bodies, inverse = np.unique(mesh.tet_body, return_inverse=True)
+    vals = np.array([value(_material_of(materials, b)) for b in bodies], dtype=np.float64)
+    return vals[inverse.reshape(-1)] if len(bodies) else np.zeros(0)
+
+
+def _conductivity(mat: Material) -> float:
+    k = mat.conductivity
+    if k is None:
+        raise InputError(
+            f"material '{mat.name}' has no thermal conductivity", code="missing_property",
+            hint="set 'conductivity' on the material, e.g. '167 W/(m*K)'",
+            details={"material": mat.name, "property": "conductivity"},
+        )
+    if not k > 0.0:
+        raise InputError(f"material '{mat.name}' has a non-positive thermal conductivity ({k} W/(m*K))",
+                         code="invalid_property", details={"material": mat.name, "property": "conductivity"})
+    return float(k)
+
+
+def _volumetric_heat_capacity(mat: Material) -> float:
+    c = mat.specific_heat
+    if c is None:
+        raise InputError(
+            f"material '{mat.name}' has no specific heat", code="missing_property",
+            hint="set 'specific_heat' on the material, e.g. '900 J/(kg*K)'; transient runs need it",
+            details={"material": mat.name, "property": "specific_heat"},
+        )
+    if not c > 0.0:
+        raise InputError(f"material '{mat.name}' has a non-positive specific heat ({c} J/(kg*K))",
+                         code="invalid_property", details={"material": mat.name, "property": "specific_heat"})
+    return float(mat.density) * float(c)
+
+
+def _check_field(mesh_or_n: Mesh | int, temperature: np.ndarray, name: str = "temperature") -> np.ndarray:
+    n = mesh_or_n if isinstance(mesh_or_n, int) else mesh_or_n.n_nodes
+    T = np.asarray(temperature, dtype=np.float64)
+    if T.shape != (n,):
+        raise InputError(f"{name} must have shape ({n},), got {T.shape}", code="bad_shape")
+    return T
+
+
+def _outer(N: np.ndarray) -> np.ndarray:
+    """(nq, m) -> (nq, m*m) with entries N_a N_b (exactly symmetric in a, b)."""
+    return (N[:, :, None] * N[:, None, :]).reshape(len(N), -1)
+
+
+# --------------------------------------------------------------- volume terms
+def _conductivity_blocks(nodes: np.ndarray, conn: np.ndarray, k: np.ndarray, pts, wts) -> np.ndarray:
+    dN, wdet, _ = tet_geometry(nodes, conn, pts, wts)  # (ne, nq, 10, 3), (ne, nq)
+    ne, nq = wdet.shape
+    G = dN.transpose(0, 2, 1, 3).reshape(ne, 10, nq * 3)
+    Gw = (dN * (wdet * k[:, None])[:, :, None, None]).transpose(0, 2, 1, 3).reshape(ne, 10, nq * 3)
+    return _symmetric(Gw @ G.transpose(0, 2, 1))
+
+
+def _capacity_blocks(nodes: np.ndarray, conn: np.ndarray, rc: np.ndarray, pts, wts, lumped: bool) -> np.ndarray:
+    _, wdet, _ = tet_geometry(nodes, conn, pts, wts)
+    blocks = _symmetric(((wdet * rc[:, None]) @ _outer(tet10_shape(pts))).reshape(-1, 10, 10))
+    if lumped:  # HRZ: scale the diagonal to keep the element's total capacity (positive for TET10)
+        i = np.arange(10)
+        diag = blocks[:, i, i]
+        diag = diag * (blocks.sum(axis=(1, 2)) / diag.sum(axis=1))[:, None]
+        blocks = np.zeros_like(blocks)
+        blocks[:, i, i] = diag
+    return blocks
+
+
+def element_conductivity(
+    mesh: Mesh, materials: dict[int, Material], *, rule_points: int = CONDUCTIVITY_RULE_POINTS, elements=None
+) -> np.ndarray:
+    """Element conductivity matrices (ne, 10, 10) in W/K, for all or the listed elements."""
+    idx = np.arange(mesh.n_tets) if elements is None else np.asarray(elements, dtype=np.int64)
+    k = _per_tet(mesh, materials, _conductivity)[idx]
+    return _conductivity_blocks(mesh.nodes, mesh.tets[idx], k, *tet_rule(rule_points))
+
+
+def element_capacity(
+    mesh: Mesh, materials: dict[int, Material], *, rule_points: int = CAPACITY_RULE_POINTS, lumped: bool = False,
+    elements=None,
+) -> np.ndarray:
+    """Element heat-capacity matrices (ne, 10, 10) in J/K, consistent or HRZ-lumped."""
+    idx = np.arange(mesh.n_tets) if elements is None else np.asarray(elements, dtype=np.int64)
+    rc = _per_tet(mesh, materials, _volumetric_heat_capacity)[idx]
+    return _capacity_blocks(mesh.nodes, mesh.tets[idx], rc, *tet_rule(rule_points), lumped)
+
+
+def assemble_conductivity(
+    mesh: Mesh, materials: dict[int, Material], *, rule_points: int = CONDUCTIVITY_RULE_POINTS
+) -> sp.csr_matrix:
+    """Global conductivity matrix ``K_ab = int k grad N_a . grad N_b dV`` (W/K), shape (n, n)."""
+    k = _per_tet(mesh, materials, _conductivity)
+    pts, wts = tet_rule(rule_points)
+    n = mesh.n_nodes
+    K = sp.csr_matrix((n, n))
+    for s in _chunks(mesh.n_tets):
+        conn = mesh.tets[s]
+        K = K + _scatter_matrix(n, conn, _conductivity_blocks(mesh.nodes, conn, k[s], pts, wts))
+    return _symmetric_global(K)
+
+
+def assemble_capacity(
+    mesh: Mesh, materials: dict[int, Material], *, rule_points: int = CAPACITY_RULE_POINTS, lumped: bool = False
+) -> sp.csr_matrix:
+    """Global heat-capacity matrix ``C_ab = int rho c_p N_a N_b dV`` (J/K); ``lumped`` uses HRZ diagonal scaling.
+
+    Row-sum lumping is not offered: it gives negative corner capacities for TET10.
+    """
+    rc = _per_tet(mesh, materials, _volumetric_heat_capacity)
+    pts, wts = tet_rule(rule_points)
+    n = mesh.n_nodes
+    if lumped:
+        d = np.zeros(n)
+        for s in _chunks(mesh.n_tets):
+            conn = mesh.tets[s]
+            blocks = _capacity_blocks(mesh.nodes, conn, rc[s], pts, wts, True)
+            i = np.arange(10)
+            d += _scatter_vector(n, conn, blocks[:, i, i])
+        return _canonical(sp.diags(d, format="csr"))
+    C = sp.csr_matrix((n, n))
+    for s in _chunks(mesh.n_tets):
+        conn = mesh.tets[s]
+        C = C + _scatter_matrix(n, conn, _capacity_blocks(mesh.nodes, conn, rc[s], pts, wts, False))
+    return _symmetric_global(C)
+
+
+def _unit_body_load(mesh: Mesh, tet_idx: np.ndarray, rule_points: int) -> tuple[np.ndarray, float]:
+    """``(int N_a dV over the elements, their volume)``."""
+    pts, wts = tet_rule(rule_points)
+    N = tet10_shape(pts)
+    g = np.zeros(mesh.n_nodes)
+    volume = 0.0
+    for s in _chunks(len(tet_idx)):
+        conn = mesh.tets[tet_idx[s]]
+        _, wdet, _ = tet_geometry(mesh.nodes, conn, pts, wts)
+        g += _scatter_vector(mesh.n_nodes, conn, wdet @ N)
+        volume += float(wdet.sum())
+    return g, volume
+
+
+def internal_heat_vector(
+    mesh: Mesh, body_ids: Sequence[int] | int, power: float, *, rule_points: int = LOAD_RULE_POINTS
+) -> np.ndarray:
+    """Load vector (W) of a total ``power`` generated uniformly per volume in the selected bodies."""
+    ids = np.atleast_1d(np.asarray(body_ids, dtype=np.int32))
+    tet_idx = mesh.body_tets(ids)
+    if tet_idx.size == 0:
+        raise InputError(f"bodies {ids.tolist()} have no elements in the mesh", code="unknown_body")
+    g, volume = _unit_body_load(mesh, tet_idx, rule_points)
+    if not volume > 0.0:
+        raise InputError(f"bodies {ids.tolist()} have zero volume", code="empty_selection")
+    return (float(power) / volume) * g
+
+
+# -------------------------------------------------------------- surface terms
+def _surface(mesh: Mesh, face_ids, degree: int = SURFACE_RULE_DEGREE):
+    """``(tris (nt, 6), N (nq, 6), wdA (nt, nq))`` of the triangles on the given faces."""
+    ids = np.atleast_1d(np.asarray(face_ids, dtype=np.int32))
+    if ids.size == 0:
+        raise InputError("no faces were selected", code="empty_selection")
+    tris = mesh.tris[mesh.face_tris(ids)]
+    pts, wts = tri_rule_degree(degree)
+    N = None
+    wdA = np.empty((len(tris), len(wts)))
+    for s in _chunks(len(tris)):
+        N, wdA[s], _, _ = tri_geometry(mesh.nodes, tris[s], pts, wts)
+    if N is None:
+        raise InputError(f"faces {ids.tolist()} have no triangles", code="empty_selection")
+    return tris, N, wdA
+
+
+def surface_matrix(n: int, tris: np.ndarray, N: np.ndarray, wq: np.ndarray) -> sp.csr_matrix:
+    """``int w N_a N_b dA`` with ``wq`` (nt, nq) = weight times quadrature weight times surface Jacobian."""
+    NN = _outer(N)
+    H = sp.csr_matrix((n, n))
+    for s in _chunks(len(tris)):
+        H = H + _scatter_matrix(n, tris[s], _symmetric((wq[s] @ NN).reshape(-1, 6, 6)))
+    return _symmetric_global(H)
+
+
+def surface_vector(n: int, tris: np.ndarray, N: np.ndarray, wq: np.ndarray) -> np.ndarray:
+    """``int w N_a dA`` with ``wq`` (nt, nq) = weight times quadrature weight times surface Jacobian."""
+    return _scatter_vector(n, tris, wq @ N)
+
+
+def surface_area(mesh: Mesh, face_ids, *, degree: int = SURFACE_RULE_DEGREE) -> float:
+    """Area (m^2) of the given faces, integrated over the TRI6 surface."""
+    return float(_surface(mesh, face_ids, degree)[2].sum())
+
+
+def flux_vector(mesh: Mesh, face_ids, flux: float, *, degree: int = SURFACE_RULE_DEGREE) -> np.ndarray:
+    """Load vector (W) of a uniform heat flux ``flux`` (W/m^2, positive into the body) on the faces."""
+    tris, N, wdA = _surface(mesh, face_ids, degree)
+    return float(flux) * surface_vector(mesh.n_nodes, tris, N, wdA)
+
+
+def heat_flow_vector(mesh: Mesh, face_ids, power: float, *, degree: int = SURFACE_RULE_DEGREE) -> np.ndarray:
+    """Load vector (W) of a total ``power`` (W, positive into the body) spread as a uniform flux on the faces."""
+    tris, N, wdA = _surface(mesh, face_ids, degree)
+    area = float(wdA.sum())
+    if not area > 0.0:
+        raise InputError(f"faces {np.atleast_1d(face_ids).tolist()} have zero area", code="empty_selection")
+    return (float(power) / area) * surface_vector(mesh.n_nodes, tris, N, wdA)
+
+
+def convection_terms(
+    mesh: Mesh, face_ids, coefficient: float, ambient: float, *, degree: int = SURFACE_RULE_DEGREE
+) -> tuple[sp.csr_matrix, np.ndarray]:
+    """Film condition ``q_in = h (T_amb - T)``: returns ``(H, rhs)`` to add to ``K`` and ``f``."""
+    if not coefficient >= 0.0:
+        raise InputError(f"film coefficient must be non-negative, got {coefficient}", code="invalid_input")
+    tris, N, wdA = _surface(mesh, face_ids, degree)
+    hw = float(coefficient) * wdA
+    return surface_matrix(mesh.n_nodes, tris, N, hw), float(ambient) * surface_vector(mesh.n_nodes, tris, N, hw)
+
+
+@dataclass(eq=False)
+class RadiationSurface:
+    """Radiation to ambient from a set of triangles, with its quadrature kept for re-linearisation."""
+
+    tris: np.ndarray
+    N: np.ndarray
+    wdA: np.ndarray
+    emissivity: float
+    ambient: float
+
+    def _tq(self, T: np.ndarray) -> np.ndarray:
+        return T[self.tris] @ self.N.T  # (nt, nq)
+
+    def linearized(self, n: int, T: np.ndarray) -> tuple[sp.csr_matrix, np.ndarray]:
+        es = self.emissivity * STEFAN_BOLTZMANN
+        tq = self._tq(T)
+        H = surface_matrix(n, self.tris, self.N, 4.0 * es * tq**3 * self.wdA)
+        rhs = surface_vector(n, self.tris, self.N, es * (3.0 * tq**4 + self.ambient**4) * self.wdA)
+        return H, rhs
+
+    def residual(self, n: int, T: np.ndarray) -> np.ndarray:
+        """``int eps sigma (T^4 - T_amb^4) N_a dA``: heat leaving through node a."""
+        es = self.emissivity * STEFAN_BOLTZMANN
+        return surface_vector(n, self.tris, self.N, es * (self._tq(T) ** 4 - self.ambient**4) * self.wdA)
+
+
+def _radiation_surface(
+    mesh: Mesh, face_ids, emissivity: float, ambient: float, degree: int = SURFACE_RULE_DEGREE
+) -> RadiationSurface:
+    if not 0.0 < emissivity <= 1.0:
+        raise InputError(f"emissivity must be in (0, 1], got {emissivity}", code="invalid_input")
+    if not ambient >= 0.0:
+        raise InputError(f"radiation ambient must be an absolute temperature >= 0 K, got {ambient}", code="invalid_input")
+    tris, N, wdA = _surface(mesh, face_ids, degree)
+    return RadiationSurface(tris, N, wdA, float(emissivity), float(ambient))
+
+
+def radiation_terms(
+    mesh: Mesh, face_ids, emissivity: float, ambient: float, temperature: np.ndarray, *,
+    degree: int = SURFACE_RULE_DEGREE,
+) -> tuple[sp.csr_matrix, np.ndarray]:
+    """Radiation ``q_in = eps sigma (T_amb^4 - T^4)`` linearised (Newton) about ``temperature``: ``(H, rhs)``.
+
+    ``H = int 4 eps sigma T*^3 N N dA`` and ``rhs = int eps sigma (3 T*^4 + T_amb^4) N dA``; solving
+    ``(K + H) T = f + rhs`` repeatedly is Newton's method on the radiating problem.
+    """
+    T = _check_field(mesh, temperature)
+    return _radiation_surface(mesh, face_ids, emissivity, ambient, degree).linearized(mesh.n_nodes, T)
+
+
+# ------------------------------------------------------------------ system
+@dataclass(eq=False)
+class ThermalTerm:
+    """One assembled thermal condition, kept for re-linearisation and the heat balance."""
+
+    kind: str  # fixed_temperature, heat_flow, heat_flux, convection, radiation, internal_heat
+    index: int  # position in StudySpec.thermal
+    ids: tuple[int, ...]  # face ids, or body ids for internal_heat
+    f: np.ndarray | None = None  # load vector at the system's time, W
+    H: sp.csr_matrix | None = None  # convection surface matrix, W/K
+    nodes: np.ndarray | None = None  # fixed_temperature: nodes this condition sets (last condition wins)
+    radiation: RadiationSurface | None = None
+    history: Amplitude | None = None  # load history that scales the power over time
+    f_full: np.ndarray | None = None  # with a history: the load vector at factor 1, W
+
+
+@dataclass(eq=False)
+class ThermalSystem:
+    """``K T = f`` with fixed temperatures. With radiation, ``K`` and ``f`` are linearised at ``temperature``.
+
+    ``f`` holds the powers at ``time`` (None: every power in full); ``at_time`` gives the system at another one.
+    """
+
+    n: int
+    K: sp.csr_matrix  # conductivity + convection (+ radiation linearised at `temperature`), W/K
+    f: np.ndarray  # heat flow, flux, internal heat, convection (+ radiation) right-hand side, W
+    fixed: np.ndarray  # sorted node indices with a fixed temperature
+    fixed_values: np.ndarray  # their temperatures, K
+    nonlinear: bool  # True when radiation is present
+    K_linear: sp.csr_matrix  # everything but radiation
+    f_linear: np.ndarray
+    terms: list[ThermalTerm] = field(default_factory=list)
+    temperature: np.ndarray | None = None  # linearisation point of K and f (radiation only)
+    notes: list[str] = field(default_factory=list)
+    stats: dict[str, Any] = field(default_factory=dict)  # filled by the solvers: iterations, residual, ...
+    #: Bodies in a connected part of the mesh with no fixed, film or radiating face (steady solve impossible).
+    floating_bodies: list[int] = field(default_factory=list)
+    time: float | None = None  # when the load histories were evaluated, s; None = full loads
+
+    @property
+    def time_dependent(self) -> bool:
+        """True when a power follows a load history."""
+        return any(t.history is not None for t in self.terms)
+
+    def at_time(self, time: float | None) -> ThermalSystem:
+        """This system with its load histories evaluated at ``time`` (s); None applies every power in full.
+
+        The matrices are shared, not copied. A system without load histories is returned as it is.
+        """
+        if not self.time_dependent:
+            return self
+        terms = [
+            t if t.history is None
+            else replace(t, f=(1.0 if time is None else amplitude_value(t.history, time)) * t.f_full)
+            for t in self.terms
+        ]
+        f_linear = np.zeros(self.n)
+        for t in terms:
+            if t.f is not None:
+                f_linear += t.f
+        f = self.f + (f_linear - self.f_linear) if self.nonlinear else f_linear  # keeps the radiation part of f
+        return replace(self, terms=terms, f=f, f_linear=f_linear, time=time, notes=list(self.notes), stats={})
+
+    @property
+    def anchored(self) -> bool:
+        """True when every connected part has a fixed temperature, convection or radiation (steady is unique)."""
+        if self.floating_bodies:
+            return False
+        return self.fixed.size > 0 or any(t.kind in ("convection", "radiation") for t in self.terms)
+
+    def radiation_surfaces(self) -> list[RadiationSurface]:
+        return [t.radiation for t in self.terms if t.radiation is not None]
+
+    def linearized(self, temperature: np.ndarray) -> tuple[sp.csr_matrix, np.ndarray]:
+        """``(K, f)`` with radiation linearised at ``temperature``."""
+        T = _check_field(self.n, temperature)
+        K, f = self.K_linear, self.f_linear.copy()
+        for rad in self.radiation_surfaces():
+            H, rhs = rad.linearized(self.n, T)
+            K = K + H
+            f += rhs
+        return _canonical(K), f
+
+    def residual(self, temperature: np.ndarray) -> np.ndarray:
+        """Nonlinear residual ``K_lin T + R_rad(T) - f_lin`` at every node (W); zero at free nodes when solved."""
+        T = _check_field(self.n, temperature)
+        r = self.K_linear @ T - self.f_linear
+        for rad in self.radiation_surfaces():
+            r += rad.residual(self.n, T)
+        return r
+
+
+def _face_ids(sel: Any, index: int) -> tuple[int, ...]:
+    if getattr(sel, "by", None) != "id":
+        raise InputError(
+            f"thermal condition {index} uses a '{getattr(sel, 'by', '?')}' face selector", code="unresolved_selector",
+            hint="resolve the study (fea.core.study.resolve_study) before assembling",
+        )
+    if not sel.ids:
+        raise InputError(f"thermal condition {index} selects no faces", code="empty_selection")
+    return tuple(int(i) for i in sel.ids)
+
+
+def _body_ids(mesh: Mesh, sel: Any, index: int) -> tuple[int, ...]:
+    by = getattr(sel, "by", None)
+    if by == "all":
+        return tuple(int(b) for b in mesh.body_ids())
+    if by == "id":
+        if not sel.ids:
+            raise InputError(f"thermal condition {index} selects no bodies", code="empty_selection")
+        return tuple(int(i) for i in sel.ids)
+    raise InputError(
+        f"thermal condition {index} uses a '{by}' body selector", code="unresolved_selector",
+        hint="resolve the study (fea.core.study.resolve_study) before assembling",
+    )
+
+
+def floating_bodies(mesh: Mesh, anchors: np.ndarray) -> list[int]:
+    """Body ids of connected mesh parts that contain none of the ``anchors`` nodes."""
+    if mesh.n_tets == 0:
+        return []
+    n = mesh.n_nodes
+    rows = np.repeat(mesh.tets[:, 0], 9)
+    graph = sp.coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, mesh.tets[:, 1:].ravel())), shape=(n, n))
+    n_parts, label = csgraph.connected_components(graph, directed=False)
+    anchored = np.zeros(n_parts, dtype=bool)
+    anchored[label[anchors]] = True
+    floating = ~anchored[label[mesh.tets[:, 0]]]
+    return sorted({int(b) for b in mesh.tet_body[floating]})
+
+
+def _history(study: StudySpec, cond: HeatFlow | HeatFluxLoad | InternalHeat, vec: np.ndarray) -> dict[str, Any]:
+    """The ``ThermalTerm`` fields of a power that follows an amplitude (none when it has no amplitude)."""
+    return {} if cond.amplitude is None else {"history": find_amplitude(study, cond.amplitude), "f_full": vec}
+
+
+def _start_temperature(study: StudySpec | None, system: ThermalSystem) -> float:
+    """A uniform start for radiation iterations: the highest temperature named anywhere in the problem."""
+    values = [float(v) for v in system.fixed_values]
+    values += [t.radiation.ambient for t in system.terms if t.radiation is not None]
+    if study is not None:
+        values += [float(c.ambient_temperature) for c in study.thermal if isinstance(c, Convection)]
+        values.append(float(study.thermal_options.initial_temperature))
+    return max(values) if values else 293.15
+
+
+def assemble_thermal(
+    mesh: Mesh, study: StudySpec, materials: dict[int, Material], *, temperature: np.ndarray | None = None,
+    rule_points: int = CONDUCTIVITY_RULE_POINTS, surface_degree: int = SURFACE_RULE_DEGREE,
+    time: float | None = None,
+) -> ThermalSystem:
+    """Assemble the steady heat-conduction system of a resolved study's thermal conditions.
+
+    With ``time`` (s) each power (heat flow, heat flux, internal heat) is scaled by its amplitude at that
+    time; without it the full power is applied. ``solve_transient`` evaluates the amplitudes itself.
+
+    Fixed temperatures on shared nodes: the later condition in ``study.thermal`` wins (noted on the system).
+    With radiation, ``K`` and ``f`` are linearised at ``temperature`` (default: a uniform field at the
+    highest fixed, ambient or initial temperature in the study). ``surface_degree`` sets the face rule
+    (``CCX_SURFACE_RULE_DEGREE`` reproduces CalculiX's film and radiation integration).
+    """
+    n = mesh.n_nodes
+    K = assemble_conductivity(mesh, materials, rule_points=rule_points)
+    f = np.zeros(n)
+    terms: list[ThermalTerm] = []
+    notes: list[str] = []
+    owner = np.full(n, -1, dtype=np.int64)
+    value = np.full(n, np.nan)
+    for index, cond in enumerate(study.thermal):
+        if isinstance(cond, FixedTemperature):
+            ids = _face_ids(cond.faces, index)
+            nodes = mesh.face_nodes(ids)
+            clash = int(np.count_nonzero((owner[nodes] >= 0) & (value[nodes] != cond.temperature)))
+            if clash:
+                msg = f"fixed temperature {index} overrides an earlier fixed temperature at {clash} shared nodes"
+                notes.append(msg)
+                log.warning(msg)
+            owner[nodes] = len(terms)
+            value[nodes] = float(cond.temperature)
+            terms.append(ThermalTerm("fixed_temperature", index, ids))
+        elif isinstance(cond, HeatFlow):
+            ids = _face_ids(cond.faces, index)
+            vec = heat_flow_vector(mesh, ids, cond.power, degree=surface_degree)
+            f += vec
+            terms.append(ThermalTerm("heat_flow", index, ids, f=vec, **_history(study, cond, vec)))
+        elif isinstance(cond, HeatFluxLoad):
+            ids = _face_ids(cond.faces, index)
+            vec = flux_vector(mesh, ids, cond.flux, degree=surface_degree)
+            f += vec
+            terms.append(ThermalTerm("heat_flux", index, ids, f=vec, **_history(study, cond, vec)))
+        elif isinstance(cond, Convection):
+            ids = _face_ids(cond.faces, index)
+            H, rhs = convection_terms(mesh, ids, cond.coefficient, cond.ambient_temperature, degree=surface_degree)
+            K = K + H
+            f += rhs
+            terms.append(ThermalTerm("convection", index, ids, f=rhs, H=H))
+        elif isinstance(cond, Radiation):
+            ids = _face_ids(cond.faces, index)
+            rad = _radiation_surface(mesh, ids, cond.effective_emissivity, cond.ambient_temperature, surface_degree)
+            terms.append(ThermalTerm("radiation", index, ids, radiation=rad))
+        elif isinstance(cond, InternalHeat):
+            ids = _body_ids(mesh, cond.bodies, index)
+            vec = internal_heat_vector(mesh, ids, cond.power)
+            f += vec
+            terms.append(ThermalTerm("internal_heat", index, ids, f=vec, **_history(study, cond, vec)))
+        else:  # pragma: no cover - the contract's union is closed
+            raise InputError(f"unknown thermal condition kind '{getattr(cond, 'kind', cond)}'")
+    for i, term in enumerate(terms):
+        if term.kind == "fixed_temperature":
+            term.nodes = np.flatnonzero(owner == i)
+    anchors = [np.flatnonzero(owner >= 0)] + [
+        np.unique(t.radiation.tris) if t.radiation is not None else np.unique(t.H.indices[t.H.data != 0.0])
+        for t in terms if t.kind in ("convection", "radiation")
+    ]
+    floating = floating_bodies(mesh, np.concatenate(anchors).astype(np.int64))
+    orphans = np.flatnonzero((np.bincount(mesh.tets.ravel(), minlength=n) == 0) & (owner < 0))
+    if orphans.size:  # nodes no element uses would leave empty rows in K: pin them so the system stays regular
+        owner[orphans] = len(terms)
+        value[orphans] = max([float(v) for v in value[owner >= 0] if np.isfinite(v)] or [study.thermal_options.initial_temperature])
+        notes.append(f"{orphans.size} nodes belong to no element; they are held at {value[orphans[0]]:.6g} K")
+        log.warning(notes[-1])
+    fixed = np.flatnonzero(owner >= 0)
+    K = _canonical(K)
+    system = ThermalSystem(
+        n=n, K=K, f=f, fixed=fixed, fixed_values=value[fixed], nonlinear=False, K_linear=K, f_linear=f,
+        terms=terms, notes=notes, floating_bodies=floating,
+    )
+    if system.radiation_surfaces():
+        T0 = (np.full(n, _start_temperature(study, system)) if temperature is None
+              else _check_field(n, temperature).copy())
+        T0[fixed] = system.fixed_values
+        system.nonlinear = True
+        system.temperature = T0
+        system.K, system.f = system.linearized(T0)
+    return system if time is None else system.at_time(time)
+
+
+# ------------------------------------------------------------------ solvers
+def default_solve(A: sp.spmatrix, b: np.ndarray) -> np.ndarray:
+    """SciPy's direct sparse solve; suits small meshes (slow above about 50k nodes)."""
+    return spla.spsolve(sp.csc_matrix(A), b, permc_spec=DEFAULT_PERMC_SPEC)
+
+
+class _Reduced:
+    """The free-free block of a system with fixed temperatures eliminated."""
+
+    def __init__(self, A: sp.csr_matrix, fixed: np.ndarray, n: int):
+        self.n = n
+        mask = np.ones(n, dtype=bool)
+        mask[fixed] = False
+        self.free = np.flatnonzero(mask)
+        self.fixed = fixed
+        rows = A[self.free]
+        self.A_ff = _canonical(rows[:, self.free])
+        self.A_fc = _canonical(rows[:, fixed])
+
+    def rhs(self, b: np.ndarray, values: np.ndarray) -> np.ndarray:
+        return b[self.free] - self.A_fc @ values
+
+    def expand(self, x: np.ndarray, values: np.ndarray) -> np.ndarray:
+        T = np.empty(self.n)
+        T[self.free] = x
+        T[self.fixed] = values
+        return T
+
+    def residual(self, x: np.ndarray, rhs: np.ndarray) -> float:
+        den = float(np.linalg.norm(rhs))
+        return float(np.linalg.norm(rhs - self.A_ff @ x)) / (den if den > 0 else 1.0)
+
+
+def _checked(x: np.ndarray, size: int) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64).reshape(-1)
+    if x.shape != (size,) or not np.isfinite(x).all():
+        raise SolverError(
+            "the thermal system could not be solved (singular matrix or non-finite result)", code="singular_system",
+            hint="every body needs a fixed temperature, convection or radiation in a steady run",
+        )
+    return x
+
+
+def _linear_solve(red: _Reduced, rhs: np.ndarray, solve: Solve) -> np.ndarray:
+    if red.free.size == 0:
+        return np.zeros(0)
+    try:
+        x = solve(red.A_ff, rhs)
+    except RuntimeError as exc:  # SuperLU: "Factor is exactly singular"
+        raise SolverError(f"the thermal system is singular: {exc}", code="singular_system",
+                          hint="every body needs a fixed temperature, convection or radiation in a steady run") from exc
+    return _checked(x, red.free.size)
+
+
+def _note_residual(system: ThermalSystem, residual: float) -> None:
+    system.stats["residual"] = residual
+    if residual > RESIDUAL_WARN:
+        msg = f"relative linear residual {residual:.2e} exceeds {RESIDUAL_WARN:.0e}"
+        system.notes.append(msg)
+        log.warning(msg)
+
+
+def _require_anchor(system: ThermalSystem) -> None:
+    if not system.anchored:
+        where = f" on bodies {system.floating_bodies}" if system.floating_bodies else ""
+        raise InputError(
+            f"the steady temperature is not determined{where}: no fixed temperature, convection or radiation",
+            code="unanchored_thermal", hint="add a fixed temperature or a film/radiation condition, or run a transient",
+            details={"bodies": system.floating_bodies},
+        )
+
+
+def solve_steady(
+    system: ThermalSystem, *, solve: Solve | None = None, initial: np.ndarray | float | None = None,
+    tolerance: float = NEWTON_TOLERANCE, max_iterations: int = NEWTON_MAX_ITERATIONS,
+) -> np.ndarray:
+    """Steady temperature (n,) in K. ``solve(A, b)`` defaults to SciPy ``spsolve``.
+
+    Radiation is solved by Newton's method until ``max|dT| <= tolerance * max|T|``, starting from
+    ``initial`` or the system's linearisation point. ``system.stats`` receives ``iterations``, ``residual``
+    (relative, free nodes, of the nonlinear equations) and ``converged``.
+    """
+    _require_anchor(system)
+    solve = solve or default_solve
+    if not system.nonlinear:
+        values = system.fixed_values
+        red = _Reduced(system.K, system.fixed, system.n)
+        rhs = red.rhs(system.f, values)
+        x = _linear_solve(red, rhs, solve)
+        system.stats.update(iterations=1, converged=True)
+        _note_residual(system, red.residual(x, rhs) if x.size else 0.0)
+        return red.expand(x, values)
+
+    if initial is None:
+        T = system.temperature.copy() if system.temperature is not None else np.full(system.n, _start_temperature(None, system))
+    else:
+        T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (system.n,)).copy()
+    try:
+        T, history, residual = _newton(system, T, solve, tolerance, max_iterations)
+    except ConvergenceError as exc:
+        system.stats.update(iterations=max_iterations, converged=False, changes=exc.details.get("changes"))
+        raise
+    system.stats.update(iterations=len(history), converged=True, changes=history)
+    _note_residual(system, residual)
+    system.temperature = T
+    system.K, system.f = system.linearized(T)
+    return T
+
+
+def _newton(
+    system: ThermalSystem, T: np.ndarray, solve: Solve, tolerance: float, max_iterations: int, *,
+    shift: sp.csr_matrix | None = None, base: np.ndarray | None = None, where: str = "",
+) -> tuple[np.ndarray, list[float], float]:
+    """Newton iterations on the radiating system until ``max|dT| <= tolerance * max|T|``.
+
+    ``shift`` (C/dt) and ``base`` (C/dt T_n) add a backward-Euler step. Returns the field, the relative
+    changes and the relative nonlinear residual at the free nodes.
+    """
+    values = system.fixed_values
+    T = T.copy()
+    T[system.fixed] = values
+    history: list[float] = []
+    for _ in range(max_iterations):
+        K, f = system.linearized(T)
+        if shift is not None:
+            K, f = _canonical(shift + K), f + base
+        red = _Reduced(K, system.fixed, system.n)
+        rhs = red.rhs(f, values)
+        T_new = red.expand(_linear_solve(red, rhs, solve), values)
+        change = float(np.max(np.abs(T_new - T))) / max(float(np.max(np.abs(T_new))), _TINY)
+        history.append(change)
+        T = T_new
+        if change <= tolerance:
+            r = system.residual(T)
+            if shift is not None:
+                r += shift @ T - base
+            den = float(np.linalg.norm(rhs))
+            return T, history, float(np.linalg.norm(r[red.free])) / (den if den > 0 else 1.0)
+    raise ConvergenceError(
+        f"radiation iterations did not converge in {max_iterations} steps{where} (last relative change {history[-1]:.2e})",
+        hint="check emissivities and ambient temperatures, or give a better initial temperature",
+        details={"changes": history},
+    )
+
+
+@dataclass(eq=False)
+class TransientResult:
+    """Temperatures of a backward-Euler run at the stored times."""
+
+    times: np.ndarray  # (n_out,) s, starting at 0
+    temperatures: np.ndarray  # (n_out, n) K
+    dt: float  # the step used, s
+    n_steps: int
+    stats: dict[str, Any] = field(default_factory=dict)
+    fixed: np.ndarray | None = None  # nodes with a fixed temperature
+    fixed_heat: np.ndarray | None = None  # (n_out, n_fixed) W the fixed temperatures put in; NaN at the start
+    notes: list[str] = field(default_factory=list)
+
+    def reaction_heat(self, index: int = -1) -> np.ndarray:
+        """The ``reaction_heat`` result field (n,) in W at a stored time, zero away from fixed temperatures.
+
+        It includes the heat stored at the fixed nodes, so the balance of the step closes. At the start it is
+        NaN at the fixed nodes: a temperature imposed as a jump has no finite heat flow at that instant.
+        """
+        out = np.zeros(self.temperatures.shape[1])
+        out[self.fixed] = self.fixed_heat[index]
+        return out
+
+
+def transient_steps(duration: float, dt: float | None = None) -> tuple[float, int]:
+    """The time-step rule: ``n = ceil(duration / dt)`` equal steps (``DEFAULT_TRANSIENT_STEPS`` if ``dt`` is None).
+
+    The step is shortened to ``duration / n`` so the run ends exactly at ``duration``.
+    """
+    if not duration > 0.0:
+        raise InputError(f"transient duration must be positive, got {duration}", code="invalid_input")
+    if dt is None:
+        n = DEFAULT_TRANSIENT_STEPS
+    else:
+        if not dt > 0.0:
+            raise InputError(f"time step must be positive, got {dt}", code="invalid_input")
+        n = max(1, math.ceil(duration / dt * (1.0 - 1e-12)))
+    return duration / n, n
+
+
+def solve_transient(
+    system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float,
+    dt: float | None = None, output_every: int = 1, solve: Solve | None = None,
+    tolerance: float = NEWTON_TOLERANCE, max_iterations: int = NEWTON_MAX_ITERATIONS, start_time: float = 0.0,
+) -> TransientResult:
+    """Backward Euler ``(C/dt + K) T_{n+1} = C/dt T_n + f`` from ``initial`` to ``duration``.
+
+    First order in time, unconditionally stable; the step follows ``transient_steps``. Fixed temperatures hold
+    from t = 0 (they overwrite ``initial`` at their nodes, as CalculiX does). Every ``output_every``-th step and
+    the last are stored. Without ``solve`` the linear case is factorised once (SuperLU); with radiation each
+    step runs Newton iterations to ``tolerance``. For same-mesh parity with CalculiX use
+    ``assemble_capacity(..., rule_points=4)`` and ``assemble_thermal(..., surface_degree=CCX_SURFACE_RULE_DEGREE)``.
+
+    Load histories: the step from t_n to t_{n+1} uses each power at t_{n+1}, the end of the step. Backward
+    Euler enforces the heat balance at that instant, so ``f`` belongs there together with ``K T_{n+1}``; the
+    balance of every step then closes exactly, and CalculiX does the same. The price is first-order: the
+    heat put in is the sum of dt * power(t_{n+1}), which leads a ramp by half a step and misses a pulse that
+    fits between two time levels. ``stats["heat_input"]`` compares that energy with the exact one, and a note
+    is added above ``HISTORY_ENERGY_WARN``. ``start_time`` is where the run sits on the load histories (for a
+    restart); ``times`` are on the same clock. The ``time`` the system was assembled at does not matter here.
+    """
+    n = system.n
+    T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
+    if capacity.shape != (n, n):
+        raise InputError(f"capacity matrix must be ({n}, {n}), got {capacity.shape}", code="bad_shape")
+    step, n_steps = transient_steps(duration, dt)
+    output_every = max(1, int(output_every))
+    C = _canonical(capacity) * (1.0 / step)
+    values = system.fixed_values
+    T[system.fixed] = values
+    start_time = float(start_time)
+    if not math.isfinite(start_time):
+        raise InputError(f"start_time must be a finite time, got {start_time}", code="invalid_input")
+    times, fields = [start_time], [T.copy()]
+    heat = [np.full(system.fixed.size, np.nan)]
+    residual, newton_total = 0.0, 0
+
+    step_solve: Callable[[np.ndarray], np.ndarray] | None = None
+    if not system.nonlinear:
+        red = _Reduced(_canonical(C + system.K), system.fixed, n)
+        if red.free.size:
+            if solve is None:
+                try:
+                    lu = spla.splu(sp.csc_matrix(red.A_ff), permc_spec=DEFAULT_PERMC_SPEC)
+                except RuntimeError as exc:
+                    raise SolverError(f"the transient system is singular: {exc}", code="singular_system") from exc
+                step_solve = lu.solve
+            else:
+                step_solve = lambda b: solve(red.A_ff, b)  # noqa: E731
+
+    for k in range(1, n_steps + 1):
+        T_old, now = T, system.at_time(start_time + k * step)
+        if not system.nonlinear:
+            rhs = red.rhs(C @ T + now.f, values)
+            x = _checked(step_solve(rhs), red.free.size) if red.free.size else np.zeros(0)
+            residual = max(residual, red.residual(x, rhs) if x.size else 0.0)
+            T = red.expand(x, values)
+        else:
+            T, history, res = _newton(now, T, solve or default_solve, tolerance, max_iterations, shift=C,
+                                      base=C @ T, where=f" at step {k} (t = {start_time + k * step:.6g} s)")
+            newton_total += len(history)
+            residual = max(residual, res)
+        if k % output_every == 0 or k == n_steps:
+            times.append(start_time + k * step)
+            fields.append(T.copy())
+            heat.append((now.residual(T) + C @ (T - T_old))[system.fixed])
+    stats: dict[str, Any] = {"max_residual": residual, "scheme": "backward_euler"}
+    if system.nonlinear:
+        stats["newton_iterations"] = newton_total
+    if residual > RESIDUAL_WARN:
+        log.warning("transient: max relative linear residual %.2e exceeds %.0e", residual, RESIDUAL_WARN)
+    notes: list[str] = []
+    if system.time_dependent:
+        stats["heat_input"] = _heat_input(system, start_time, step, n_steps, notes)
+    return TransientResult(np.array(times), np.array(fields), step, n_steps, stats, fixed=system.fixed,
+                           fixed_heat=np.array(heat), notes=notes)
+
+
+def _heat_input(system: ThermalSystem, start: float, step: float, n_steps: int, notes: list[str]) -> list[dict[str, Any]]:
+    """Energy (J) each time-varying power put in, as the steps applied it and as its history specifies it."""
+    out = []
+    levels = start + step * np.arange(1, n_steps + 1)
+    end = float(levels[-1])
+    for term in system.terms:
+        if term.history is None:
+            continue
+        power = float(term.f_full.sum())
+        factors = np.array([amplitude_value(term.history, t) for t in levels])
+        applied, specified = step * float(factors.sum()), amplitude_integral(term.history, start, end)
+        size = max(step * float(np.abs(factors).sum()), amplitude_integral(term.history, start, end, magnitude=True))
+        error = abs(applied - specified) / size if size > 0.0 else 0.0
+        out.append({"index": term.index, "kind": term.kind, "applied": power * applied,
+                    "specified": power * specified, "relative_error": error})
+        if error > HISTORY_ENERGY_WARN:
+            notes.append(f"thermal condition {term.index} ({term.kind}): the time steps put in {power * applied:.4g} J, its "
+                         f"amplitude '{term.history.name}' asks for {power * specified:.4g} J; use a shorter time step")
+            log.warning(notes[-1])
+    return out
+
+
+# -------------------------------------------------------------- post-process
+def heat_flux_ip(
+    mesh: Mesh, materials: dict[int, Material], temperature: np.ndarray, *, rule_points: int = FLUX_RULE_POINTS
+) -> np.ndarray:
+    """Heat flux ``q = -k grad T`` (W/m^2) at the integration points of ``tet_rule(rule_points)``: (n_tets, nq, 3)."""
+    T = _check_field(mesh, temperature)
+    k = _per_tet(mesh, materials, _conductivity)
+    pts, wts = tet_rule(rule_points)
+    out = np.empty((mesh.n_tets, len(wts), 3))
+    for s in _chunks(mesh.n_tets):
+        conn = mesh.tets[s]
+        dN, _, _ = tet_geometry(mesh.nodes, conn, pts, wts)
+        out[s] = -k[s, None, None] * np.einsum("eqai,ea->eqi", dN, T[conn])
+    return out
+
+
+def _extrapolation(points: np.ndarray) -> np.ndarray:
+    """(10, nq): least-squares linear fit through the integration points, evaluated at the TET10 nodes."""
+
+    def lin(x: np.ndarray) -> np.ndarray:
+        return np.column_stack([1.0 - x.sum(axis=1), x])
+
+    return lin(TET10_NODES) @ np.linalg.pinv(lin(points))
+
+
+def heat_flux_nodal(
+    mesh: Mesh, materials: dict[int, Material], temperature: np.ndarray, *, rule_points: int = FLUX_RULE_POINTS
+) -> np.ndarray:
+    """Nodal heat flux (n_nodes, 3) W/m^2: integration-point values extrapolated linearly, then averaged."""
+    q_ip = heat_flux_ip(mesh, materials, temperature, rule_points=rule_points)
+    E = _extrapolation(tet_rule(rule_points)[0])
+    n = mesh.n_nodes
+    acc = np.zeros((n, 3))
+    for s in _chunks(mesh.n_tets):
+        conn = mesh.tets[s]
+        qn = np.einsum("aq,eqi->eai", E, q_ip[s])
+        for i in range(3):
+            acc[:, i] += _scatter_vector(n, conn, qn[..., i])
+    count = np.bincount(mesh.tets.ravel(), minlength=n)
+    return acc / np.maximum(count, 1)[:, None]
+
+
+@dataclass
+class HeatBalance:
+    """Power through each condition (positive into the body) and the global balance, in W."""
+
+    power_in: float
+    power_out: float
+    stored: float  # rate of heat stored in the body (transient), W
+    imbalance: float  # power_in - power_out - stored
+    relative: float  # |imbalance| / max(power_in, power_out, |stored|)
+    by_condition: list[dict[str, Any]]
+
+
+def reaction_heat(
+    system: ThermalSystem, temperature: np.ndarray, *, capacity: sp.spmatrix | None = None,
+    rate: np.ndarray | None = None, time: float | None = None,
+) -> np.ndarray:
+    """Heat (W) the fixed temperatures put into the body at each node, (n,): the ``reaction_heat`` result field.
+
+    It is what the assembled equations leave over at the fixed nodes, ``K T - f`` (plus radiation, and
+    ``C dT/dt`` in a transient), not an integral of a recovered flux, so with the other conditions it balances
+    to round-off. Exactly zero at every other node. ``capacity``, ``rate`` and ``time`` as in ``heat_balance``.
+    """
+    r = (system if time is None else system.at_time(time)).residual(temperature)
+    if capacity is not None and rate is not None:
+        r = r + capacity @ _check_field(system.n, rate, "rate")
+    out = np.zeros(system.n)
+    out[system.fixed] = r[system.fixed]
+    return out
+
+
+def heat_balance(
+    system: ThermalSystem, temperature: np.ndarray, *, capacity: sp.spmatrix | None = None,
+    rate: np.ndarray | None = None, time: float | None = None,
+) -> HeatBalance:
+    """Heat entering and leaving through every condition at ``temperature``.
+
+    Fixed-temperature faces carry the reaction heat flow of their nodes (``reaction_heat``). For a transient
+    step pass ``capacity`` and ``rate`` (dT/dt, K/s, e.g. ``(T1 - T0) / dt``) so stored heat is counted, and
+    ``time`` (the end of the step) when powers follow load histories.
+    """
+    if time is not None:
+        system = system.at_time(time)
+    T = _check_field(system.n, temperature)
+    r = reaction_heat(system, T, capacity=capacity, rate=rate)
+    stored = 0.0
+    if capacity is not None and rate is not None:
+        stored = float((capacity @ _check_field(system.n, rate, "rate")).sum())
+    entries = []
+    for term in system.terms:
+        if term.kind == "fixed_temperature":
+            p = float(r[term.nodes].sum())  # K T - f (+ C dT/dt) at fixed nodes = heat supplied there
+        elif term.kind == "convection":
+            p = float(term.f.sum() - (term.H @ T).sum())
+        elif term.kind == "radiation":
+            p = -float(term.radiation.residual(system.n, T).sum())
+        else:
+            p = float(term.f.sum())
+        entries.append({"kind": term.kind, "index": term.index, "ids": list(term.ids), "power": p})
+    p_in = sum(e["power"] for e in entries if e["power"] > 0.0)
+    p_out = -sum(e["power"] for e in entries if e["power"] < 0.0)
+    imbalance = p_in - p_out - stored
+    scale = max(p_in, p_out, abs(stored), _TINY)
+    return HeatBalance(p_in, p_out, stored, imbalance, abs(imbalance) / scale, entries)
+
+
+#: The names these had while only this module used them.
+_surface_matrix, _surface_vector = surface_matrix, surface_vector
+_RadiationSurface, _floating_bodies = RadiationSurface, floating_bodies
+
+__all__ = [
+    "CAPACITY_RULE_POINTS",
+    "CCX_SURFACE_RULE_DEGREE",
+    "CONDUCTIVITY_RULE_POINTS",
+    "DEFAULT_TRANSIENT_STEPS",
+    "HISTORY_ENERGY_WARN",
+    "NEWTON_MAX_ITERATIONS",
+    "NEWTON_TOLERANCE",
+    "STEFAN_BOLTZMANN",
+    "SURFACE_RULE_DEGREE",
+    "HeatBalance",
+    "RadiationSurface",
+    "ThermalSystem",
+    "ThermalTerm",
+    "TransientResult",
+    "assemble_capacity",
+    "assemble_conductivity",
+    "assemble_thermal",
+    "convection_terms",
+    "default_solve",
+    "element_capacity",
+    "element_conductivity",
+    "floating_bodies",
+    "flux_vector",
+    "heat_balance",
+    "heat_flow_vector",
+    "heat_flux_ip",
+    "heat_flux_nodal",
+    "internal_heat_vector",
+    "radiation_terms",
+    "reaction_heat",
+    "solve_steady",
+    "solve_transient",
+    "surface_area",
+    "surface_matrix",
+    "surface_vector",
+    "transient_steps",
+]

@@ -1,0 +1,100 @@
+[project]
+name = "fea-engine"
+version = "0.0.1"
+description = "Local, GPU-accelerated FEA engine with MCP, HTTP and CLI interfaces"
+requires-python = "==3.14.*"
+dependencies = [
+  # numerics
+  "numpy==2.5.5",
+  "scipy==1.18.1",
+  "pyamg==5.4.1",
+  "scikit-fem==12.0.2",
+  # GPU
+  "warp-lang==1.20.1",
+  "nvmath-python[cu13]==1.1.0",
+  "nvidia-cudss-cu13==1.0.0.35",
+  "cupy-cuda13x[ctk]==14.3.0",
+  "cuda-toolkit==13.5.1",
+  "nvidia-ml-py==13.620.70",
+  # geometry and meshing
+  "cadquery-ocp-novtk==8.0.1.1.0",
+  "gmsh==5.0.0",
+  "pytetwild==0.4.2",
+  # storage
+  "h5py==3.16.0",
+  "duckdb==2.0.1",
+  "pyarrow==26.0.1",
+  # post-processing and rendering
+  "vtk==9.7.2",
+  "pyvista==0.49.3",
+  # engine and interfaces
+  "fastmcp[tasks]==4.2.10",
+  "fastapi==0.168.3",
+  "starlette==1.11.1",
+  "uvicorn==0.58.0",
+  "pydantic==2.14.4",
+  "cyclopts==5.8.1",
+  "pint==0.26.2",
+  "structlog",
+  "httpx",
+  "pyyaml",
+  "pywin32==312",
+  "psutil==7.2.2",
+]
+
+[project.scripts]
+fea = "fea.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+  "pytest-regressions==3.0.0",
+  "pytest-xdist==3.9.0",
+  "pytest-timeout",
+  "hypothesis==6.177.1",
+  "ruff==0.17.8",
+  "ty==1.5.0",
+  "py-spy==0.4.4",
+  "nvtx==0.2.17",
+  "mcp==2.4.0",
+  "build123d==0.14.0",
+  "meshio==5.3.5",
+  "jsonschema",
+  "sympy",
+  "playwright==1.66.1",
+]
+# Closed-source comparison lane (decision D2); not installed by default.
+compare = ["mkl==2026.1.0", "pydiso==0.3.1"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fea"]
+
+[tool.uv]
+required-version = ">=0.14.0,<0.15"
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+default-groups = ["dev"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider --timeout=600"
+markers = [
+  "smoke: fast install and GPU smoke tests",
+  "gpu: needs a CUDA device",
+  "ccx: needs the CalculiX executable",
+  "slow: longer than about 30 s",
+  "t0: per-commit verification tier",
+  "t1: nightly verification tier",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py314"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY"]
+ignore = ["E501", "E741", "B008"]

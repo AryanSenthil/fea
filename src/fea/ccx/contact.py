@@ -1,0 +1,458 @@
+"""CalculiX cards for the interactions between bodies: bonded, frictionless and frictional contact.
+
+``contact_cards`` returns two texts: model-definition cards (surfaces, ties, surface interactions, contact
+pairs), which must stand before the first ``*STEP``, and step cards (contact output requests and contact
+controls). The model is referred to only through ``fea.ccx.names``; where one side of a contact has several
+CAD faces a combined element-face surface is written here from the mesh (element number = index + 1, local
+face k = ``S(k+1)``).
+
+Choices, each from the CalculiX 2.24 manual and checked by ``tests/ccx/test_contact*.py``:
+
+* ``bonded`` is a ``*TIE`` (multi-point constraints from the dependent nodes to the independent faces).
+  It keeps a linear model linear. Measured on two blocks with meshes that do not match: displacements and
+  the transmitted force are right to 0.4 %, but a uniform stress comes out between -17 % and +9 % at the
+  interface. ``bonded_method="tied_contact"`` writes face-to-face penalty contact with
+  ``PRESSURE-OVERCLOSURE=TIED`` instead, which reproduces the uniform stress to seven digits (the manual
+  says the same in section 6.7.7) at the price of a nonlinear solution with a penalty-soft interface.
+* ``frictionless`` and ``frictional`` are ``*CONTACT PAIR, TYPE=SURFACE TO SURFACE`` (face-to-face penalty).
+  The manual advises against node-to-face contact for quadratic elements (golden rule 5); measured here on
+  C3D10, node-to-face misses a uniform-pressure patch test by 17 % while face-to-face passes it to 1e-6.
+* Pressure-overclosure is ``LINEAR`` with slope ``K = stiffness_factor * E / reference_length``. The manual
+  says "5 to 50 times the E-modulus" (and defaults to 50), a number that carries the manual's length unit,
+  the millimetre; decks here are SI, so the default reference length is 1 mm. ``E`` is the smaller Young's
+  modulus of the two sides.
+* The stick slope of friction is ``K / 100`` ("about 100 times smaller than the spring constant", 7.64).
+* Dependent (slave) and independent (master) sides: see ``choose_dependent``.
+* Contact needs separate nodes on the two bodies. Faces that share nodes are a conformal interface:
+  for ``bonded`` nothing is written (shared nodes already bond the bodies); for contact it is an
+  ``InputError``.
+
+Options come from ``study.solver.extra`` (keys ``ccx_contact_*``, see ``ContactOptions``) or are passed in.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from typing import Any, Literal
+
+import numpy as np
+
+from fea.ccx import names
+from fea.core.errors import InputError, NotSupportedError
+from fea.core.materials import Material, get_material
+from fea.core.mesh import Mesh
+from fea.core.study import Contact, EdgeDisplacement, StudySpec, StudyType
+from fea.fem.constraints import support_edge_nodes
+
+log = logging.getLogger(__name__)
+
+#: CalculiX reads a real from at most 20 characters and a line of at most 132.
+MAX_FIELD_CHARS = 20
+MAX_LINE_CHARS = 132
+#: ``K = STIFFNESS_FACTOR * E / REFERENCE_LENGTH``: the manual's 50 (its default; 5 to 50 advised) per millimetre.
+STIFFNESS_FACTOR = 50.0
+REFERENCE_LENGTH = 1.0e-3  # m
+#: Stick slope as a fraction of the normal stiffness (manual 7.64: about 100 times smaller).
+STICK_SLOPE_RATIO = 0.01
+#: Mean triangle areas of the two sides closer than this (relative) count as equally fine.
+MESH_TIE_TOL = 0.10
+#: Total areas of the two sides closer than this (relative) count as equal.
+AREA_TIE_TOL = 0.01
+#: A bonded dependent node counts as touching when a node of the other side is within this many
+#: element edge lengths (of the other side).
+TOUCH_FACTOR = 1.0
+#: CalculiX defaults of ``*CONTROLS, PARAMETERS=CONTACT`` (manual 7.24): delcon, alea, kscalemax, itf2f.
+CONTROLS_CONTACT_DEFAULTS = (0.001, 0.1, 100, 60)
+#: Prefix of option keys in ``study.solver.extra``.
+EXTRA_PREFIX = "ccx_contact_"
+
+ContactType = Literal["surface_to_surface", "node_to_surface", "mortar"]
+_TYPE_TEXT = {"surface_to_surface": "SURFACE TO SURFACE", "node_to_surface": "NODE TO SURFACE", "mortar": "MORTAR"}
+
+
+@dataclass(frozen=True)
+class ContactOptions:
+    """Knobs of the contact formulation; every default is a suggestion the owner can change.
+
+    Set them in ``study.solver.extra`` as ``ccx_contact_<field>`` or pass an instance.
+    """
+
+    #: Formulation of every contact pair in the deck (CalculiX allows only one type per deck).
+    type: ContactType = "surface_to_surface"
+    #: ``"tie"``: ``*TIE`` constraints. ``"tied_contact"``: penalty contact with ``PRESSURE-OVERCLOSURE=TIED``.
+    bonded_method: Literal["tie", "tied_contact"] = "tie"
+    #: Slope of the linear pressure-overclosure curve in Pa/m; ``None`` = ``stiffness_factor * E / reference_length``.
+    normal_stiffness: float | None = None
+    stiffness_factor: float = STIFFNESS_FACTOR
+    #: Length the stiffness factor refers to, in m; ``None`` = element edge length on the dependent side.
+    reference_length: float | None = REFERENCE_LENGTH
+    #: Stick slope of friction in Pa/m; ``None`` = ``stick_slope_ratio * K``.
+    stick_slope: float | None = None
+    stick_slope_ratio: float = STICK_SLOPE_RATIO
+    #: ``*TIE, POSITION TOLERANCE`` in m; ``None`` = the CalculiX default (2.5 % of the typical element size).
+    tie_position_tolerance: float | None = None
+    #: ``*CONTACT PAIR, ADJUST`` in m: dependent nodes closer than this are moved onto the other side. ``None`` = off.
+    adjust: float | None = None
+    #: Force which side is dependent for every contact: ``"a"`` or ``"b"``; ``None`` = ``choose_dependent``.
+    dependent: Literal["a", "b"] | None = None
+    #: ``*CONTROLS, PARAMETERS=CONTACT``; ``None`` keeps the CalculiX default of that entry.
+    delcon: float | None = None
+    alea: float | None = None
+    kscalemax: int | None = None
+    max_iterations: int | None = None
+    #: Write ``*CONTACT FILE`` (CDIS, CSTR to the .frd) and ``*CONTACT PRINT`` force totals per pair.
+    output: bool = True
+
+    def __post_init__(self) -> None:
+        if self.type not in _TYPE_TEXT:
+            raise InputError(f"unknown contact type '{self.type}'", hint=f"choices: {', '.join(_TYPE_TEXT)}")
+        if self.bonded_method not in ("tie", "tied_contact"):
+            raise InputError(f"unknown bonded method '{self.bonded_method}'", hint="choices: tie, tied_contact")
+        for name in ("normal_stiffness", "stiffness_factor", "reference_length", "stick_slope", "stick_slope_ratio"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value > 0.0):
+                raise InputError(f"contact option '{name}' must be positive, got {value}")
+        for name in ("tie_position_tolerance", "adjust"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value >= 0.0):
+                raise InputError(f"contact option '{name}' must not be negative, got {value}")
+        if self.dependent not in (None, "a", "b"):
+            raise InputError(f"contact option 'dependent' must be 'a' or 'b', got '{self.dependent}'")
+
+
+def contact_options(study: StudySpec) -> ContactOptions:
+    """Options from ``study.solver.extra`` (keys ``ccx_contact_<field>``); unknown keys are an error."""
+    known = {f.name for f in fields(ContactOptions)}
+    given: dict[str, Any] = {}
+    for key, value in study.solver.extra.items():
+        if not key.startswith(EXTRA_PREFIX):
+            continue
+        name = key[len(EXTRA_PREFIX):]
+        if name not in known:
+            raise InputError(f"unknown contact option '{key}'", hint=f"known: {', '.join(sorted(EXTRA_PREFIX + n for n in known))}")
+        given[name] = value
+    return ContactOptions(**given)
+
+
+@dataclass(frozen=True)
+class ContactPlan:
+    """What is written for one entry of ``study.contacts``, and why."""
+
+    index: int  # position in study.contacts
+    kind: str  # bonded | frictionless | frictional
+    method: str  # "tie" | "tied_contact" | "contact_pair" | "shared_nodes" (nothing written)
+    dependent: str = ""  # "a" or "b": the side written as the slave surface
+    reason: str = ""  # why that side is dependent
+    dependent_surface: str = ""
+    independent_surface: str = ""
+    interaction: str = ""  # name of the *SURFACE INTERACTION, if any
+    normal_stiffness: float | None = None  # Pa/m
+    stick_slope: float | None = None  # Pa/m
+    friction: float = 0.0
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Side:
+    faces: tuple[int, ...]
+    tris: np.ndarray
+    nodes: np.ndarray
+    bodies: tuple[int, ...]
+    area: float
+    mean_tri_area: float
+
+    @property
+    def edge(self) -> float:
+        """Edge length of an equilateral triangle with the mean triangle area."""
+        return math.sqrt(4.0 * self.mean_tri_area / math.sqrt(3.0))
+
+
+def _fmt(value: float) -> str:
+    x = float(value)
+    if not math.isfinite(x):
+        raise InputError(f"cannot write the non-finite number {x} into a CalculiX deck", code="bad_value")
+    text = repr(x)
+    return text if len(text) <= MAX_FIELD_CHARS else f"{x:.13g}"  # 13 digits never exceed 20 characters
+
+
+def _face_ids(selector: Any, what: str) -> tuple[int, ...]:
+    if getattr(selector, "by", None) != "id":
+        raise InputError(f"{what} is an unresolved selector ('{getattr(selector, 'by', '?')}')", code="unresolved_selector",
+                         hint="run fea.core.study.resolve_study before writing CalculiX cards")
+    ids = tuple(sorted({int(i) for i in selector.ids}))
+    if not ids:
+        raise InputError(f"{what} selects no faces", code="no_faces")
+    return ids
+
+
+def _side(mesh: Mesh, faces: tuple[int, ...]) -> _Side:
+    tris = mesh.face_tris(list(faces))
+    area, _ = mesh.tri_areas_normals(tris)
+    bodies = tuple(int(b) for b in np.unique(mesh.tet_body[mesh.tri_tet[tris]]))
+    return _Side(faces, tris, np.unique(mesh.tris[tris]), bodies, float(area.sum()), float(area.mean()))
+
+
+def body_materials(study: StudySpec, mesh: Mesh) -> dict[int, Material]:
+    """Material of every body from the study's assignments (a later assignment wins, as in ``fea.ccx.model``)."""
+    out: dict[int, Material] = {}
+    mesh_bodies = [int(b) for b in mesh.body_ids()]
+    for assignment in study.materials:
+        by = getattr(assignment.bodies, "by", None)
+        if by == "all":
+            ids = mesh_bodies
+        elif by == "id":
+            ids = [int(b) for b in assignment.bodies.ids]
+        else:
+            raise InputError(f"a material assignment selects bodies by '{by}'", code="unresolved_selector",
+                             hint="run fea.core.study.resolve_study before writing CalculiX cards")
+        material = get_material(assignment.material)
+        for body in ids:
+            out[body] = material
+    return out
+
+
+def supported_nodes(study: StudySpec, mesh: Mesh) -> np.ndarray:
+    """Sorted nodes on faces and edges that carry a support (they get single-point constraints)."""
+    faces: set[int] = set()
+    nodes = [np.empty(0, dtype=np.int64)]
+    for support in study.supports:
+        if isinstance(support, EdgeDisplacement):
+            nodes.append(support_edge_nodes(mesh, support, "an edge support"))
+        else:
+            faces.update(_face_ids(support.faces, "a support"))
+    if faces:
+        nodes.append(mesh.face_nodes(sorted(faces)))
+    return np.unique(np.concatenate(nodes))
+
+
+def choose_dependent(a: _Side, b: _Side, constrained: np.ndarray, *, tie: bool) -> tuple[str, str]:
+    """Which side is the dependent (slave) surface, and why.
+
+    The rule, first match wins:
+
+    1. For a ``*TIE``: a side with nodes on supported faces should not be dependent, so the other side is.
+       Measured on 2.24: a degree of freedom that already carries a support is left out of the tie with the
+       warning "no tied constraint is generated"; the support wins and the bond is weaker there.
+    2. The side with the finer surface mesh is dependent (manual 6.7.6: the dependent mesh should be at
+       least as fine as the independent one).
+    3. Equally fine: the side with the smaller area is dependent, so each of its points faces the other side.
+    4. Otherwise side ``a``.
+    """
+    if tie and constrained.size:
+        a_hit = bool(np.isin(a.nodes, constrained, assume_unique=True).any())
+        b_hit = bool(np.isin(b.nodes, constrained, assume_unique=True).any())
+        if a_hit != b_hit:
+            return ("b", "side a has supported nodes") if a_hit else ("a", "side b has supported nodes")
+    if abs(a.mean_tri_area - b.mean_tri_area) > MESH_TIE_TOL * max(a.mean_tri_area, b.mean_tri_area):
+        return ("a", "finer mesh") if a.mean_tri_area < b.mean_tri_area else ("b", "finer mesh")
+    if abs(a.area - b.area) > AREA_TIE_TOL * max(a.area, b.area):
+        return ("a", "smaller area") if a.area < b.area else ("b", "smaller area")
+    return "a", "sides are alike; side a by convention"
+
+
+def _surface_name(index: int, side: str, faces: tuple[int, ...]) -> str:
+    if len(faces) == 1:
+        return names.face_surface(faces[0])
+    return f"CS{index + 1}{side.upper()}"
+
+
+def _surface_cards(mesh: Mesh, name: str, side: _Side) -> str:
+    """A combined element-face surface for a side with several CAD faces."""
+    lines = [f"*SURFACE, NAME={name}, TYPE=ELEMENT\n"]
+    lines += [f"{int(mesh.tri_tet[i]) + 1}, S{int(mesh.tri_local[i]) + 1}\n" for i in side.tris]
+    return "".join(lines)
+
+
+def _touching(mesh: Mesh, dep: _Side, ind: _Side) -> int:
+    """How many dependent nodes have a node of the independent side within one of its edge lengths."""
+    from scipy.spatial import cKDTree
+
+    dist, _ = cKDTree(mesh.nodes[ind.nodes]).query(mesh.nodes[dep.nodes])
+    return int(np.count_nonzero(dist <= TOUCH_FACTOR * ind.edge))
+
+
+def _softer_modulus(materials: Mapping[int, Material], a: _Side, b: _Side) -> float:
+    moduli = []
+    for body in (*a.bodies, *b.bodies):
+        if body not in materials:
+            raise InputError(f"body {body} has no material", code="missing_material",
+                             hint="contact stiffness defaults need the Young's modulus of both bodies")
+        moduli.append(float(materials[body].youngs_modulus))
+    return min(moduli)
+
+
+def plan_contacts(
+    study: StudySpec, mesh: Mesh, materials: Mapping[int, Material] | None = None, options: ContactOptions | None = None,
+) -> list[ContactPlan]:
+    """Decide, for every contact of the study, what is written: method, dependent side, stiffnesses."""
+    opts = options or contact_options(study)
+    plans: list[ContactPlan] = []
+    if not study.contacts:
+        return plans
+    mats = dict(materials) if materials is not None else body_materials(study, mesh)
+    constrained = supported_nodes(study, mesh)
+    for index, contact in enumerate(study.contacts):
+        plans.append(_plan_one(index, contact, mesh, mats, constrained, opts))
+    return plans
+
+
+def _plan_one(index: int, contact: Contact, mesh: Mesh, mats: Mapping[int, Material], constrained: np.ndarray,
+              opts: ContactOptions) -> ContactPlan:
+    label = f"contact {index + 1} ({contact.kind})"
+    faces_a = _face_ids(contact.faces_a, f"{label}: faces_a")
+    faces_b = _face_ids(contact.faces_b, f"{label}: faces_b")
+    both = sorted(set(faces_a) & set(faces_b))
+    if both:
+        raise InputError(f"{label}: face(s) {both} are on both sides", code="contact_same_face")
+    a, b = _side(mesh, faces_a), _side(mesh, faces_b)
+    if set(a.bodies) & set(b.bodies):
+        raise InputError(
+            f"{label}: both sides belong to body(ies) {sorted(set(a.bodies) & set(b.bodies))}", code="contact_same_body",
+            hint="a contact joins faces of two different bodies; self-contact is not supported",
+        )
+
+    shared = np.intersect1d(a.nodes, b.nodes, assume_unique=True)
+    if shared.size:
+        whole = shared.size == min(a.nodes.size, b.nodes.size)
+        if contact.kind == "bonded" and whole:
+            note = f"faces {list(faces_a)} and {list(faces_b)} share their {shared.size} nodes: already bonded, nothing written"
+            log.info("%s: %s", label, note)
+            return ContactPlan(index, contact.kind, "shared_nodes", notes=(note,))
+        raise InputError(
+            f"{label}: the two sides share {shared.size} mesh nodes (a conformal interface)", code="conformal_interface",
+            hint="contact needs separate nodes on the two bodies: mesh with conformal_interfaces=false"
+            + ("" if contact.kind != "bonded" else "; a fully shared interface needs no bonded contact at all"),
+            details={"shared_nodes": int(shared.size), "faces_a": list(faces_a), "faces_b": list(faces_b)},
+        )
+
+    tie = contact.kind == "bonded" and opts.bonded_method == "tie"
+    if opts.dependent is not None:
+        dependent, reason = opts.dependent, "set by the 'dependent' option"
+    else:
+        dependent, reason = choose_dependent(a, b, constrained, tie=tie)
+    dep, ind = (a, b) if dependent == "a" else (b, a)
+    other = "b" if dependent == "a" else "a"
+    notes: list[str] = []
+
+    if contact.kind == "bonded":
+        near = _touching(mesh, dep, ind)
+        if near == 0:
+            raise InputError(
+                f"{label}: faces {list(faces_a)} and {list(faces_b)} do not touch", code="contact_gap",
+                hint="bonded faces must lie on each other; check the face selection",
+            )
+        if near < dep.nodes.size:
+            notes.append(f"{dep.nodes.size - near} of {dep.nodes.size} dependent nodes are farther than one element "
+                         "edge from the other side and may stay unconnected")
+        if tie and constrained.size and np.isin(dep.nodes, constrained, assume_unique=True).any():
+            notes.append("dependent nodes also carry supports; CalculiX leaves the supported degrees of freedom "
+                         "of those nodes out of the tie")
+
+    plan = {
+        "index": index, "kind": contact.kind, "dependent": dependent, "reason": reason,
+        "dependent_surface": _surface_name(index, dependent, dep.faces),
+        "independent_surface": _surface_name(index, other, ind.faces),
+    }
+    if tie:
+        return ContactPlan(method="tie", notes=tuple(notes), **plan)
+
+    stiffness = opts.normal_stiffness
+    if stiffness is None:
+        length = opts.reference_length if opts.reference_length is not None else dep.edge
+        stiffness = opts.stiffness_factor * _softer_modulus(mats, a, b) / length
+    stick = opts.stick_slope if opts.stick_slope is not None else opts.stick_slope_ratio * stiffness
+    interaction = f"CI{index + 1}"
+    if contact.kind == "bonded":
+        return ContactPlan(method="tied_contact", interaction=interaction, normal_stiffness=stiffness, stick_slope=stick,
+                           notes=tuple(notes), **plan)
+    if contact.kind == "frictional":
+        if not contact.friction > 0.0:
+            raise InputError(f"{label}: frictional contact needs a friction coefficient above zero", code="no_friction",
+                             hint="set 'friction', or use kind 'frictionless'")
+        return ContactPlan(method="contact_pair", interaction=interaction, normal_stiffness=stiffness, stick_slope=stick,
+                           friction=float(contact.friction), notes=tuple(notes), **plan)
+    if contact.friction > 0.0:
+        notes.append(f"friction {contact.friction:g} is ignored: the contact is frictionless")
+    return ContactPlan(method="contact_pair", interaction=interaction, normal_stiffness=stiffness, notes=tuple(notes), **plan)
+
+
+def _comment(text: str) -> str:
+    return f"** {text}"[:MAX_LINE_CHARS] + "\n"
+
+
+def contact_cards(
+    study: StudySpec,
+    mesh: Mesh,
+    materials: Mapping[int, Material] | None = None,
+    options: ContactOptions | None = None,
+    *,
+    output_parameters: str = "",
+) -> tuple[str, str]:
+    """Cards for ``study.contacts``: ``(model_cards, step_cards)``.
+
+    ``model_cards`` (surfaces, ``*TIE``, ``*SURFACE INTERACTION``, ``*CONTACT PAIR``) must be placed before
+    the first ``*STEP``. ``step_cards`` (contact output and contact controls) go inside each step;
+    ``output_parameters`` is appended to the output keyword lines, e.g. ``", TIME POINTS=TPOUT"``.
+    """
+    opts = options or contact_options(study)
+    plans = plan_contacts(study, mesh, materials, opts)
+    model: list[str] = []
+    step: list[str] = []
+    written: set[str] = set()
+    pairs = [p for p in plans if p.method in ("contact_pair", "tied_contact")]
+    if opts.type == "mortar" and study.type == StudyType.DYNAMIC and pairs:
+        raise NotSupportedError("mortar contact is available in static steps only (CalculiX manual 6.7.8)",
+                                hint="use the default face-to-face penalty contact")
+    if opts.type == "mortar" and pairs:
+        log.warning("mortar contact crashed both CalculiX 2.24 builds on the two-block test of this platform; "
+                    "face-to-face penalty contact is the tested formulation")
+
+    for plan in plans:
+        contact = study.contacts[plan.index]
+        if plan.method == "shared_nodes":
+            model.append(_comment(f"contact {plan.index + 1}: {plan.notes[0]}"))
+            continue
+        model.append(_comment(f"contact {plan.index + 1}: {plan.kind}, {plan.method}; dependent side {plan.dependent} "
+                              f"({plan.reason})"))
+        for side_name, selector in (("a", contact.faces_a), ("b", contact.faces_b)):
+            faces = _face_ids(selector, "contact faces")
+            name = _surface_name(plan.index, side_name, faces)
+            if len(faces) > 1 and name not in written:
+                model.append(_surface_cards(mesh, name, _side(mesh, faces)))
+                written.add(name)
+        if plan.method == "tie":
+            tol = f", POSITION TOLERANCE={_fmt(opts.tie_position_tolerance)}" if opts.tie_position_tolerance is not None else ""
+            model.append(f"*TIE, NAME=TIE{plan.index + 1}{tol}\n{plan.dependent_surface}, {plan.independent_surface}\n")
+            continue
+        model.append(f"*SURFACE INTERACTION, NAME={plan.interaction}\n")
+        if plan.method == "tied_contact":
+            model.append(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED\n{_fmt(plan.normal_stiffness)}\n")
+            # the friction coefficient is irrelevant for tied behaviour; the stick slope is what counts
+            model.append(f"*FRICTION\n1., {_fmt(plan.stick_slope)}\n")
+            kind = _TYPE_TEXT["surface_to_surface"]
+        else:
+            model.append(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n{_fmt(plan.normal_stiffness)}\n")
+            if plan.friction > 0.0:
+                model.append(f"*FRICTION\n{_fmt(plan.friction)}, {_fmt(plan.stick_slope)}\n")
+            kind = _TYPE_TEXT[opts.type]
+        adjust = f", ADJUST={_fmt(opts.adjust)}" if opts.adjust is not None else ""
+        model.append(f"*CONTACT PAIR, INTERACTION={plan.interaction}, TYPE={kind}{adjust}\n"
+                     f"{plan.dependent_surface}, {plan.independent_surface}\n")
+
+    if pairs:
+        if any(p.method == "tied_contact" for p in pairs) and opts.type != "surface_to_surface":
+            raise NotSupportedError("tied contact needs face-to-face penalty contact for every pair of the deck",
+                                    hint="keep ccx_contact_type at 'surface_to_surface', or bond with bonded_method='tie'")
+        if opts.output:
+            step.append(f"*CONTACT FILE{output_parameters}\nCDIS, CSTR\n")
+            if opts.type == "surface_to_surface":
+                step += [f"*CONTACT PRINT{output_parameters}, SLAVE={p.dependent_surface}, MASTER={p.independent_surface}\nCF\n"
+                         for p in pairs]
+        controls = (opts.delcon, opts.alea, opts.kscalemax, opts.max_iterations)
+        if any(v is not None for v in controls):
+            values = [d if v is None else v for v, d in zip(controls, CONTROLS_CONTACT_DEFAULTS, strict=True)]
+            step.append(f"*CONTROLS, PARAMETERS=CONTACT\n{_fmt(values[0])}, {_fmt(values[1])}, {int(values[2])}, {int(values[3])}\n")
+    return "".join(model), "".join(step)

@@ -1,0 +1,21 @@
+<section id="stack" style="gap:32px">
+<div class="head">
+<p class="eyebrow">THE STACK</p>
+<h2>Final stack after review</h2>
+</div>
+<table class="tight" style="width:100%; font-size:24px">
+<tr><th style="padding:8px 14px; width:11%">Layer</th><th style="padding:8px 14px; width:55%">Pick</th><th style="padding:8px 14px; width:8%">Open?</th><th style="padding:8px 14px">Fallback</th></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Driver</td><td style="padding:8px 14px">NVIDIA RTX Enterprise: 597.06 baseline, then newest R620 (D8)</td><td style="padding:8px 14px" class="warn">closed</td><td style="padding:8px 14px">Stay on R595, CUDA 13.2</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">CUDA</td><td style="padding:8px 14px">cuda-toolkit 13.5.1 wheels; full toolkit for dev only</td><td style="padding:8px 14px" class="warn">closed</td><td style="padding:8px 14px">Lock CUDA 13.2</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Math</td><td style="padding:8px 14px">cuDSS FP32 + our FP64 CG/GMRES; Warp, CuPy; MUMPS; SciPy eigsh</td><td style="padding:8px 14px" class="warn">mixed</td><td style="padding:8px 14px">STRUMPACK (D1); PARDISO (D2)</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Solvers</td><td style="padding:8px 14px">CalculiX 2.24; code_aster (D4); later OpenCourant, OpenFOAM</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">conda-forge CalculiX</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Geometry</td><td style="padding:8px 14px">OpenCascade 8.0.1 (OCP), raw STEP read; build123d test parts</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">Default read as cross-check</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Meshing</td><td style="padding:8px 14px">Gmsh 5.0.0 quadratic tets, minDetJac gate; pytetwild if dirty</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">Gmsh 4.15.2; Netgen</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Engine</td><td style="padding:8px 14px">Python 3.14.11 via uv; pixi side env; asyncio + SQLite jobs</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">Python 3.12.16 (D12)</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Interfaces</td><td style="padding:8px 14px">One registry: FastMCP 4.2.10, FastAPI, cyclopts CLI; pydantic</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">Typer for the CLI</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Storage</td><td style="padding:8px 14px">SQLite WAL as the record; VTKHDF fields; Parquet + DuckDB</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">Exodus II export</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Viz/UI</td><td style="padding:8px 14px">Tauri + React + three.js display; VTK/PyVista post-processing</td><td style="padding:8px 14px" class="ok">open</td><td style="padding:8px 14px">PySide6 + VTK</td></tr>
+<tr><td style="padding:8px 14px" class="rowlabel">Dev tooling</td><td style="padding:8px 14px">Git + private remote, pytest, ruff, ty, prek; Nsight (D3)</td><td style="padding:8px 14px" class="warn">mixed</td><td style="padding:8px 14px">mypy; pre-commit</td></tr>
+</table>
+<div class="footer"><p>Every pick is suggested until you review it · pins as of 2026-12-19 · build-plan.md section 2</p><p class="page"></p></div>
+</section>

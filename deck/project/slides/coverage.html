@@ -1,0 +1,18 @@
+<section id="coverage" style="gap:32px">
+<div class="head">
+<p class="eyebrow">COVERAGE</p>
+<h2>The agreed build order: every type on CalculiX first</h2>
+</div>
+<table class="tight" style="width:100%; font-size:24px">
+<tr><th style="padding:9px 14px; width:6%">Step</th><th style="padding:9px 14px; width:27%">Study types</th><th style="padding:9px 14px; width:39%">Solver path</th><th>Why in this order</th></tr>
+<tr><td style="padding:9px 14px"><b>1</b></td><td style="padding:9px 14px">Static stress</td><td style="padding:9px 14px">CalculiX, then <b>our GPU solver takes over first</b></td><td style="padding:9px 14px">The base every type reuses</td></tr>
+<tr><td style="padding:9px 14px"><b>2</b></td><td style="padding:9px 14px">Structural buckling, with modal</td><td style="padding:9px 14px">CalculiX, then our GPU eigen solver</td><td style="padding:9px 14px">One eigen solver serves both</td></tr>
+<tr><td style="padding:9px 14px"><b>3</b></td><td style="padding:9px 14px">Thermal, then thermal stress</td><td style="padding:9px 14px">CalculiX; GPU takes over steady thermal</td><td style="padding:9px 14px">Simplest solve; feeds static</td></tr>
+<tr><td style="padding:9px 14px"><b>4</b></td><td style="padding:9px 14px">Nonlinear static: plasticity, large deformation, then contact</td><td style="padding:9px 14px">Stays on CalculiX; code_aster as a possible second checker (your call)</td><td style="padding:9px 14px">Contact is the long pole</td></tr>
+<tr><td style="padding:9px 14px"><b>5</b></td><td style="padding:9px 14px">Quasi-static event</td><td style="padding:9px 14px">CalculiX, implicit</td><td style="padding:9px 14px">Nonlinear static plus a load history</td></tr>
+<tr><td style="padding:9px 14px"><b>6</b></td><td style="padding:9px 14px">Dynamic event</td><td style="padding:9px 14px">OpenCourant (your call); CalculiX explicit as fallback</td><td style="padding:9px 14px">A separate explicit solver</td></tr>
+<tr><td style="padding:9px 14px"><b>7</b></td><td style="padding:9px 14px">Electronics cooling</td><td style="padding:9px 14px">OpenFOAM</td><td style="padding:9px 14px">A separate CFD project</td></tr>
+</table>
+<p class="body" style="font-size:28px">Your order breaks ties: static, buckling and nonlinear first; then thermal; events later.</p>
+<div class="footer"><p>Source: owner-decisions.md need 1 (order agreed on the call) · build-plan.md</p><p class="page"></p></div>
+</section>

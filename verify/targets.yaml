@@ -1,0 +1,4021 @@
+# Verification targets: one entry per benchmark case, with every number the harness compares.
+# Generated from src/fea/verify/cases by `python -m fea.verify.cases`; do not edit by hand.
+# Values are SI. A target misses a band when |computed - value| > max(relative * |value|, absolute).
+# Tolerances are suggestions for the owner to review. status: confirmed = checked against its source or a
+# closed form; unconfirmed = not to be used as a pass criterion.
+schema_version: 1
+cases:
+- id: patch_uniaxial
+  title: Uniaxial patch test (block in uniform tension)
+  study_type: static
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid patch
+      test in MacNeal and Harder (1985)
+    access: paid
+    note: the exact field is u = (s/E) x, v = -nu (s/E) y, w = -nu (s/E) z; every element reproducing linear fields
+      must match it to round-off
+  targets:
+  - name: sxx_max
+    quantity: largest stress xx over all nodes
+    value: 100000000.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: xx
+      statistic: max
+      at: last
+    formula: F / (W H)
+  - name: sxx_min
+    quantity: smallest stress xx over all nodes
+    value: 100000000.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: xx
+      statistic: min
+      at: last
+    formula: F / (W H)
+  - name: syy_zero
+    quantity: largest |stress yy| over all nodes (exactly zero in uniaxial tension)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution of the boundary-value problem
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: yy
+      statistic: max_abs
+      at: last
+    formula: '0'
+  - name: szz_zero
+    quantity: largest |stress zz| over all nodes (exactly zero in uniaxial tension)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution of the boundary-value problem
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: zz
+      statistic: max_abs
+      at: last
+    formula: '0'
+  - name: sxy_zero
+    quantity: largest |stress xy| over all nodes (exactly zero in uniaxial tension)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution of the boundary-value problem
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: xy
+      statistic: max_abs
+      at: last
+    formula: '0'
+  - name: syz_zero
+    quantity: largest |stress yz| over all nodes (exactly zero in uniaxial tension)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution of the boundary-value problem
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: yz
+      statistic: max_abs
+      at: last
+    formula: '0'
+  - name: szx_zero
+    quantity: largest |stress zx| over all nodes (exactly zero in uniaxial tension)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution of the boundary-value problem
+    extraction:
+      kind: field_extreme
+      field: stress
+      component: zx
+      statistic: max_abs
+      at: last
+    formula: '0'
+  - name: ux_corner
+    quantity: displacement x at the far corner
+    value: 4.761904761904762e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.04
+      - 0.02
+      at: last
+    formula: sigma0 L / E
+  - name: uy_corner
+    quantity: displacement y at the far corner
+    value: -5.714285714285714e-06
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution
+    extraction:
+      kind: point
+      field: displacement
+      component: y
+      point:
+      - 0.1
+      - 0.04
+      - 0.02
+      at: last
+    formula: -nu sigma0 W / E
+  - name: uz_corner
+    quantity: displacement z at the far corner
+    value: -2.857142857142857e-06
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: exact solution
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.1
+      - 0.04
+      - 0.02
+      at: last
+    formula: -nu sigma0 H / E
+  - name: reaction_x
+    quantity: reaction force x on the x = 0 symmetry face
+    value: -80000.0
+    unit: N
+    tolerances:
+    - kind: fail
+      relative: 1.0e-10
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Uniform uniaxial stress in a linear-elastic block (Hooke's law); patch-test idea of Irons, solid
+        patch test in MacNeal and Harder (1985)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: equilibrium
+    extraction:
+      kind: reaction_resultant
+      faces:
+      - sym_x
+      component: x
+      at: last
+    formula: -sigma0 W H
+- id: cantilever_static
+  title: Cantilever bar with a tip load (beam theory)
+  study_type: static
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Euler-Bernoulli beam theory (any strength-of-materials text, e.g. Timoshenko, Strength of Materials)
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: tip_uz
+    quantity: vertical displacement at the centre of the tip face
+    value: -0.007938984126984126
+    unit: m
+    tolerances:
+    - kind: warn
+      relative: 0.01
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Euler-Bernoulli beam theory (any strength-of-materials text, e.g. Timoshenko, Strength of Materials)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: closed form evaluated in code; bending part 7.936508e-03 m, shear part 2.476e-06 m
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: last
+    formula: -(P L^3 / (3 E I) + P L / (kappa G A)), kappa = 5/6
+  - name: sxx_mid_top
+    quantity: bending stress xx on the top surface at mid-span
+    value: 24999999.999999996
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Euler-Bernoulli beam theory (any strength-of-materials text, e.g. Timoshenko, Strength of Materials)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: beam theory; exact in Saint-Venant flexure away from the ends
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.5
+      - 0.0
+      - 0.01
+      at: last
+    formula: P (L/2) (h/2) / I
+  - name: root_reaction_z
+    quantity: reaction force z on the fixed root face
+    value: 100.0
+    unit: N
+    tolerances:
+    - kind: fail
+      relative: 0.001
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Euler-Bernoulli beam theory (any strength-of-materials text, e.g. Timoshenko, Strength of Materials)
+      access: paid
+      note: closed form evaluated in code
+    confirmation: equilibrium
+    extraction:
+      kind: reaction_resultant
+      faces:
+      - root
+      component: z
+      at: last
+    formula: P
+- id: lame_cylinder
+  title: Lame thick cylinder under internal pressure (plane strain)
+  study_type: static
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+    section: s33 (thick cylinder)
+    access: paid
+  targets:
+  - name: ur_bore
+    quantity: radial displacement (x) at the bore, on the y = 0 plane
+    value: 9.079365079365079e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.0
+      - 0.01
+      at: last
+    formula: (1+nu) p a [(1-2nu) a^2 + b^2] / (E (b^2 - a^2))
+  - name: ur_outer
+    quantity: radial displacement (x) at the outer surface, on the y = 0 plane
+    value: 5.7777777777777776e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.2
+      - 0.0
+      - 0.01
+      at: last
+    formula: (1+nu)/E [(1-2nu) A b + B/b], A = p a^2/(b^2-a^2), B = A b^2
+  - name: hoop_bore
+    quantity: hoop stress (yy on the y = 0 plane) at the bore
+    value: 166666666.66666663
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 0.1
+      - 0.0
+      - 0.01
+      at: last
+    formula: p (b^2 + a^2) / (b^2 - a^2)
+  - name: radial_bore
+    quantity: radial stress (xx on the y = 0 plane) at the bore
+    value: -99999999.99999996
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.1
+      - 0.0
+      - 0.01
+      at: last
+    formula: -p
+  - name: hoop_outer
+    quantity: hoop stress (yy on the y = 0 plane) at the outer surface
+    value: 66666666.66666665
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 0.2
+      - 0.0
+      - 0.01
+      at: last
+    formula: 2 p a^2 / (b^2 - a^2)
+  - name: axial_mid
+    quantity: axial stress zz at mid-wall (uniform in plane strain)
+    value: 19999999.999999996
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: s33 (thick cylinder)
+      access: paid
+    confirmation: closed form evaluated in code; the same formula reproduces the independent u(a) values of SAP2000
+      Verification Example 4-002 (0.004582 at nu = 0.3) and MacNeal-Harder Table 5
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 0.15000000000000002
+      - 0.0
+      - 0.01
+      at: last
+    formula: 2 nu p a^2 / (b^2 - a^2)
+- id: kirsch_plate
+  title: Kirsch plate with a circular hole in tension (Kt = 3)
+  study_type: static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+    section: 's35 (Kirsch, 1898: circular hole in a plate in tension)'
+    access: paid
+  targets:
+  - name: kt_hole_top
+    quantity: stress xx at the hole edge on the y axis (peak hoop stress)
+    value: 300000000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: 's35 (Kirsch, 1898: circular hole in a plate in tension)'
+      access: paid
+    confirmation: Kirsch closed form for an infinite plate, evaluated in code; the in-plane stresses of this traction
+      problem do not depend on the elastic constants (Michell), so plane strain gives the plane-stress values
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.0
+      - 0.01
+      - 0.005
+      at: last
+    formula: 3 sigma0 (infinite plate)
+  - name: hoop_hole_side
+    quantity: stress yy at the hole edge on the x axis (load axis)
+    value: -100000000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: 's35 (Kirsch, 1898: circular hole in a plate in tension)'
+      access: paid
+    confirmation: Kirsch closed form for an infinite plate, evaluated in code; the in-plane stresses of this traction
+      problem do not depend on the elastic constants (Michell), so plane strain gives the plane-stress values
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 0.01
+      - 0.0
+      - 0.005
+      at: last
+    formula: -sigma0 (infinite plate)
+  - name: reaction_x
+    quantity: reaction force x on the x = 0 symmetry face
+    value: -200000.0
+    unit: N
+    tolerances:
+    - kind: fail
+      relative: 0.001
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko and Goodier, Theory of Elasticity, 3rd ed. (1970)
+      section: 's35 (Kirsch, 1898: circular hole in a plate in tension)'
+      access: paid
+    confirmation: equilibrium
+    extraction:
+      kind: reaction_resultant
+      faces:
+      - sym_x
+      component: x
+      at: last
+    formula: -sigma0 W t
+- id: macneal_harder_cylinder
+  title: MacNeal-Harder thick-walled cylinder, nu = 0.4999 (locking check)
+  study_type: static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite Elements
+      in Analysis and Design 1 (1985) 3-20
+    section: thick-walled cylinder, Fig. 10 and Table 5
+    access: paid
+  targets:
+  - name: ur_bore
+    quantity: radial displacement (x) at the bore, on the y = 0 plane
+    value: 5.0622749925e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.03
+      - 0.0
+      - 0.005
+      at: last
+    formula: (1+nu) p a [(1-2nu) a^2 + b^2] / (E (b^2 - a^2))
+  - name: ur_outer
+    quantity: radial displacement (x) at the outer surface, on the y = 0 plane
+    value: 1.6877249775e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.09
+      - 0.0
+      - 0.005
+      at: last
+    formula: (1+nu)/E [(1-2nu) A b + B/b], A = p a^2/(b^2-a^2), B = A b^2
+  - name: hoop_bore
+    quantity: hoop stress (yy on the y = 0 plane) at the bore
+    value: 1250000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 0.03
+      - 0.0
+      - 0.005
+      at: last
+    formula: p (b^2 + a^2) / (b^2 - a^2)
+  - name: radial_bore
+    quantity: radial stress (xx on the y = 0 plane) at the bore
+    value: -1000000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.03
+      - 0.0
+      - 0.005
+      at: last
+    formula: -p
+  - name: hoop_outer
+    quantity: hoop stress (yy on the y = 0 plane) at the outer surface
+    value: 250000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 0.09
+      - 0.0
+      - 0.005
+      at: last
+    formula: 2 p a^2 / (b^2 - a^2)
+  - name: axial_mid
+    quantity: axial stress zz at mid-wall (uniform in plane strain)
+    value: 124975.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: MacNeal and Harder, A proposed standard set of problems to test finite element accuracy, Finite
+        Elements in Analysis and Design 1 (1985) 3-20
+      section: thick-walled cylinder, Fig. 10 and Table 5
+      access: paid
+    confirmation: Lame plane-strain closed form gives u(a) = 5.062275e-05 m; MacNeal-Harder Table 5 gives 5.0623e-3
+      for radius 3, i.e. 5.0623e-05 m at this scale; SAP2000 VE 4-002 (free) lists 0.005062
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 0.06
+      - 0.0
+      - 0.005
+      at: last
+    formula: 2 nu p a^2 / (b^2 - a^2)
+- id: nafems_le1
+  title: NAFEMS LE1 elliptic membrane (plane-strain slice)
+  study_type: static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS, The Standard NAFEMS Benchmarks (TNSB), Rev. 3, 1990 (publication P18)
+    section: LE1 elliptic membrane
+    access: paid
+    url: https://nafems.org/publications/resource_center/p18
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: sigma_yy_D
+    quantity: tangential (hoop) stress sigma_yy at D = (2000, 0) mm, mid-slice
+    value: 92700000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: LE1 elliptic membrane
+      access: free
+      url: https://ceae-server.colorado.edu/v2016/books/bmk/ch04s02anf01.html
+      note: target sigma_yy at D = 92.7 MPa; also on help.altair.com nafems_test_problem_le1_r.htm
+    confirmation: read on the Abaqus Benchmarks mirror and Altair's LE1 page (2026-12-21); COMSOL quotes 92.65817
+      MPa as a more precise 2D value
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 2.0
+      - 0.0
+      - 0.05
+      at: last
+- id: nafems_le1_plane_stress_3d
+  title: NAFEMS LE1 elliptic membrane as a 3D plate (plane stress by free faces)
+  study_type: static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS, The Standard NAFEMS Benchmarks (TNSB), Rev. 3, 1990 (publication P18)
+    section: LE1 elliptic membrane
+    access: paid
+    url: https://nafems.org/publications/resource_center/p18
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: sigma_yy_D_mean
+    quantity: sigma_yy at D averaged through the thickness (mid-plane to free face)
+    value: 92700000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: LE1 elliptic membrane
+      access: free
+      url: https://ceae-server.colorado.edu/v2016/books/bmk/ch04s02anf01.html
+      note: target sigma_yy at D = 92.7 MPa; also on help.altair.com nafems_test_problem_le1_r.htm
+    confirmation: 'the 2D plane-stress target (read 2026-12-21); a 3D plate departs from it by a small through-thickness
+      effect (Fusion''s 100 mm solid: 92.83 MPa, +0.14 %)'
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 2.0
+      - 0.0
+      - 0.0
+      end:
+      - 2.0
+      - 0.0
+      - 0.05
+      samples: 11
+      at: last
+- id: nafems_le10
+  title: NAFEMS LE10 thick plate under pressure
+  study_type: static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS, The Standard NAFEMS Benchmarks (TNSB), Rev. 3, 1990 (publication P18)
+    section: LE10 thick plate pressure
+    access: paid
+    url: https://nafems.org/publications/resource_center/p18
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: sigma_yy_D
+    quantity: sigma_yy at D = (2000, 0, 300) mm, on the loaded top face
+    value: -5380000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: published
+    citation:
+      document: FeenoX / Fino NAFEMS LE10 case (restates the NAFEMS target)
+      access: free
+      url: https://www.seamplex.com/fino/cases/012-nafems-le10
+      note: also COMSOL thick_plate model doc and the Abaqus Benchmarks mirror (unsigned there)
+    confirmation: 'read 2026-12-21: -5.38 MPa on the FeenoX/Fino and COMSOL pages; Abaqus, Altair and SimScale print
+      it unsigned while their computed values are negative'
+    extraction:
+      kind: point
+      field: stress
+      component: yy
+      point:
+      - 2.0
+      - 0.0
+      - 0.3
+      at: last
+    correction: fable-03 gave 5.38 MPa without the sign; review-07 corrected it to -5.38 MPa
+- id: euler_column
+  title: Euler column, fixed at one end and free at the other
+  study_type: buckling
+  tier: T0
+  needs_ccx: false
+  source:
+    document: University of Washington ME 354, chapter 10 (buckling of columns)
+    section: fixed-free column, effective length 2 L
+    access: free
+    url: https://courses.washington.edu/me354a/chap10.pdf
+  targets:
+  - name: factor_1
+    quantity: lowest buckling load factor (bending in z, the weak direction)
+    value: 10.363084621143827
+    unit: '1'
+    tolerances:
+    - kind: fail
+      relative: 0.03
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko, S. P., Gere, J. M., Theory of Elastic Stability, 2nd ed. (1961), arts. 2.1-2.4 (end
+        conditions) and art. 2.17 (effect of shear, Engesser)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: euler_column(fixed-free)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: buckling_factor
+      mode: 1
+    formula: pi^2 E I_weak / (2 L)^2 / P_ref
+  - name: factor_2
+    quantity: second buckling load factor (bending in y, the strong direction)
+    value: 23.316940397573603
+    unit: '1'
+    tolerances:
+    - kind: fail
+      relative: 0.03
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko, S. P., Gere, J. M., Theory of Elastic Stability, 2nd ed. (1961), arts. 2.1-2.4 (end
+        conditions) and art. 2.17 (effect of shear, Engesser)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: euler_column(fixed-free)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: buckling_factor
+      mode: 2
+    formula: pi^2 E I_strong / (2 L)^2 / P_ref
+  - name: factor_1_shear
+    quantity: lowest buckling load factor with the shear correction (Engesser)
+    value: 10.360477148966721
+    unit: '1'
+    tolerances:
+    - kind: fail
+      relative: 0.03
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko, S. P., Gere, J. M., Theory of Elastic Stability, 2nd ed. (1961), arts. 2.1-2.4 (end
+        conditions) and art. 2.17 (effect of shear, Engesser)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: euler_column(fixed-free)'
+    confirmation: 're-derived for fixed-free ends: E I psi'''' = -P psi / (1 - P/(kappa G A)) with k L = pi/2 gives
+      this form; the correction is only 0.025 % for this slender bar'
+    extraction:
+      kind: buckling_factor
+      mode: 1
+    formula: P_E / (1 + P_E / (kappa G A)) / P_ref
+- id: plate_buckling_ss
+  title: Simply supported square plate in uniaxial compression (k = 4)
+  study_type: buckling
+  tier: T1
+  needs_ccx: false
+  source:
+    document: PolyU AAE virtual laboratory, buckling of a simply supported plate
+    section: k = 4 for a square plate
+    access: free
+    url: https://www.polyu.edu.hk/aae/AAEVirtualLab/modules/panel-buckling/plates.html
+    note: confirms the coefficient; the closed form itself is Timoshenko and Gere
+  targets:
+  - name: factor_1
+    quantity: lowest buckling load factor (one half-wave in each direction)
+    value: 75.92003385453354
+    unit: '1'
+    tolerances:
+    - kind: fail
+      relative: 0.03
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Timoshenko, S. P., Gere, J. M., Theory of Elastic Stability, 2nd ed. (1961), art. 9.2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: plate_buckling_ss'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: buckling_factor
+      mode: 1
+    formula: 4 pi^2 E / (12 (1 - nu^2)) (t / b)^2 / p_ref
+- id: free_free_block
+  title: 'Free-free block: six rigid-body modes and total mass'
+  study_type: modal
+  tier: T0
+  needs_ccx: false
+  source:
+    document: rigid-body kinematics (6 degrees of freedom of a free rigid body in 3D)
+    access: paid
+    note: 'closed form evaluated by fea.verify.analytic: rigid_body_mode_count(3D)'
+  targets:
+  - name: rigid_modes
+    quantity: number of rigid-body modes (frequency below 1 Hz)
+    value: 6.0
+    unit: '1'
+    tolerances:
+    - kind: fail
+      absolute: 0.5
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: rigid-body kinematics (6 degrees of freedom of a free rigid body in 3D)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: rigid_body_mode_count(3D)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: rigid_mode_count
+      max_frequency: 1.0
+    formula: 3 translations + 3 rotations
+  - name: total_mass
+    quantity: total mass of the block
+    value: 1.8840000000000001
+    unit: kg
+    tolerances:
+    - kind: fail
+      relative: 1.0e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Definition of mass, m = rho V
+      access: free
+      note: closed form evaluated in code
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: total_mass
+    formula: rho lx ly lz
+- id: cantilever_modal
+  title: 'Cantilever bar: first four bending frequencies'
+  study_type: modal
+  tier: T0
+  needs_ccx: false
+  source:
+    document: 'Euler-Bernoulli: Blevins, R. D., Formulas for Natural Frequency and Mode Shape (1979), Table 8-1
+      (lambda_i = beta_i L and mode shapes); Timoshenko: Timoshenko, S. P. (1921) Phil. Mag. 41:744-746, and Han,
+      S. M., Benaroya, H., Wei, T. (1999) ''Dynamics of transversely vibrating beams using four engineering theories'',
+      J. Sound Vib. 225:935-988 (frequency equations for each end condition)'
+    access: paid
+    note: 'closed form evaluated by fea.verify.analytic: beam_frequencies(cantilever, euler-bernoulli)'
+  targets:
+  - name: f1
+    quantity: 'natural frequency 1: bending mode 1 in z'
+    value: 16.71033188888161
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Euler-Bernoulli: Blevins, R. D., Formulas for Natural Frequency and Mode Shape (1979), Table 8-1
+        (lambda_i = beta_i L and mode shapes); Timoshenko: Timoshenko, S. P. (1921) Phil. Mag. 41:744-746, and Han,
+        S. M., Benaroya, H., Wei, T. (1999) ''Dynamics of transversely vibrating beams using four engineering theories'',
+        J. Sound Vib. 225:935-988 (frequency equations for each end condition)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: beam_frequencies(cantilever, euler-bernoulli)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: mode_frequency
+      mode: 1
+      rigid_modes: 0
+      match: index
+    formula: (1.8751)^2 / (2 pi) sqrt(E I_weak / (rho A L^4))
+  - name: f2
+    quantity: 'natural frequency 2: bending mode 1 in y'
+    value: 25.065497833322407
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Euler-Bernoulli: Blevins, R. D., Formulas for Natural Frequency and Mode Shape (1979), Table 8-1
+        (lambda_i = beta_i L and mode shapes); Timoshenko: Timoshenko, S. P. (1921) Phil. Mag. 41:744-746, and Han,
+        S. M., Benaroya, H., Wei, T. (1999) ''Dynamics of transversely vibrating beams using four engineering theories'',
+        J. Sound Vib. 225:935-988 (frequency equations for each end condition)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: beam_frequencies(cantilever, euler-bernoulli)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: mode_frequency
+      mode: 2
+      rigid_modes: 0
+      match: index
+    formula: (1.8751)^2 / (2 pi) sqrt(E I_strong / (rho A L^4))
+  - name: f3
+    quantity: 'natural frequency 3: bending mode 2 in z'
+    value: 104.72186237274532
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Euler-Bernoulli: Blevins, R. D., Formulas for Natural Frequency and Mode Shape (1979), Table 8-1
+        (lambda_i = beta_i L and mode shapes); Timoshenko: Timoshenko, S. P. (1921) Phil. Mag. 41:744-746, and Han,
+        S. M., Benaroya, H., Wei, T. (1999) ''Dynamics of transversely vibrating beams using four engineering theories'',
+        J. Sound Vib. 225:935-988 (frequency equations for each end condition)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: beam_frequencies(cantilever, euler-bernoulli)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: mode_frequency
+      mode: 3
+      rigid_modes: 0
+      match: index
+    formula: (4.6941)^2 / (2 pi) sqrt(E I_weak / (rho A L^4))
+  - name: f4
+    quantity: 'natural frequency 4: bending mode 2 in y'
+    value: 157.08279355911796
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Euler-Bernoulli: Blevins, R. D., Formulas for Natural Frequency and Mode Shape (1979), Table 8-1
+        (lambda_i = beta_i L and mode shapes); Timoshenko: Timoshenko, S. P. (1921) Phil. Mag. 41:744-746, and Han,
+        S. M., Benaroya, H., Wei, T. (1999) ''Dynamics of transversely vibrating beams using four engineering theories'',
+        J. Sound Vib. 225:935-988 (frequency equations for each end condition)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: beam_frequencies(cantilever, euler-bernoulli)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: mode_frequency
+      mode: 4
+      rigid_modes: 0
+      match: index
+    formula: (4.6941)^2 / (2 pi) sqrt(E I_strong / (rho A L^4))
+- id: nafems_fv32
+  title: 'NAFEMS FV32: cantilevered tapered membrane, in-plane modes'
+  study_type: modal
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS R0015, Selected Benchmarks for Natural Frequency Analysis (1987)
+    section: test FV32
+    access: paid
+    url: https://nafems.org/publications/resource_center/r0015
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: f1
+    quantity: in-plane natural frequency 1 (bending mode)
+    value: 44.623
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 1
+      rigid_modes: 0
+      match: index
+  - name: f2
+    quantity: in-plane natural frequency 2 (bending mode)
+    value: 130.03
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 2
+      rigid_modes: 0
+      match: index
+  - name: f3
+    quantity: in-plane natural frequency 3 (axial mode)
+    value: 162.7
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 3
+      rigid_modes: 0
+      match: index
+  - name: f4
+    quantity: in-plane natural frequency 4 (bending mode)
+    value: 246.05
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 4
+      rigid_modes: 0
+      match: index
+  - name: f5
+    quantity: in-plane natural frequency 5 (bending mode)
+    value: 379.9
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 5
+      rigid_modes: 0
+      match: index
+  - name: f6
+    quantity: in-plane natural frequency 6 (axial mode)
+    value: 391.44
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV32 cantilevered tapered membrane
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv32.htm
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; published quadratic
+      plane-stress meshes land within 0.6 %
+    extraction:
+      kind: mode_frequency
+      mode: 6
+      rigid_modes: 0
+      match: index
+- id: nafems_fv52
+  title: 'NAFEMS FV52: simply supported thick square plate (solid)'
+  study_type: modal
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS R0015, Selected Benchmarks for Natural Frequency Analysis (1987)
+    section: test FV52
+    access: paid
+    url: https://nafems.org/publications/resource_center/r0015
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: rigid_modes
+    quantity: number of rigid-body modes (two in-plane translations, one in-plane rotation)
+    value: 3.0
+    unit: '1'
+    tolerances:
+    - kind: fail
+      absolute: 0.5
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: the line supports hold only u_z, so three in-plane rigid motions stay free
+    extraction:
+      kind: rigid_mode_count
+      max_frequency: 1.0
+    formula: 6 - 3 restrained by u_z
+  - name: f1
+    quantity: flexible mode 1 (out-of-plane bending)
+    value: 45.897
+    unit: Hz
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.08
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference; Mindlin plate theory
+      (kappa = 5/6) agrees within 0.2 %
+    extraction:
+      kind: mode_frequency
+      mode: 1
+      rigid_modes: 3
+      match: index
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f2
+    quantity: flexible mode 2 (out-of-plane bending)
+    value: 109.44
+    unit: Hz
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.08
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference; Mindlin plate theory
+      (kappa = 5/6) agrees within 0.2 %
+    extraction:
+      kind: mode_frequency
+      mode: 2
+      rigid_modes: 3
+      match: index
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f3
+    quantity: flexible mode 3 (out-of-plane bending)
+    value: 109.44
+    unit: Hz
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.08
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference; Mindlin plate theory
+      (kappa = 5/6) agrees within 0.2 %
+    extraction:
+      kind: mode_frequency
+      mode: 3
+      rigid_modes: 3
+      match: index
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f4
+    quantity: flexible mode 4 (out-of-plane bending)
+    value: 167.89
+    unit: Hz
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.08
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference; Mindlin plate theory
+      (kappa = 5/6) agrees within 0.2 %
+    extraction:
+      kind: mode_frequency
+      mode: 4
+      rigid_modes: 3
+      match: index
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f5
+    quantity: flexible mode 5 (in-plane)
+    value: 193.59
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference
+    extraction:
+      kind: mode_frequency
+      mode: 5
+      rigid_modes: 3
+      match: nearest
+      search_modes: 10
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f6
+    quantity: flexible mode 6 (in-plane)
+    value: 206.19
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference
+    extraction:
+      kind: mode_frequency
+      mode: 6
+      rigid_modes: 3
+      match: nearest
+      search_modes: 10
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+  - name: f7
+    quantity: flexible mode 7 (in-plane)
+    value: 206.19
+    unit: Hz
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: FV52 simply supported solid square plate
+      access: free
+      url: https://abaqus.uclouvain.be/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm
+    confirmation: read from the free Abaqus and Ansys pages that restate the NAFEMS reference
+    extraction:
+      kind: mode_frequency
+      mode: 7
+      rigid_modes: 3
+      match: nearest
+      search_modes: 10
+    correction: replaces the set starting at 44.092 Hz in the first research report (fable-01), which is not the
+      published reference; corrected by this build's research from the pages cited here
+- id: slab_1d_convection
+  title: Plane wall with a fixed temperature and a convective face
+  study_type: thermal
+  tier: T0
+  needs_ccx: false
+  source:
+    document: One-dimensional steady conduction and extended-surface (fin) theory, e.g. Incropera et al., Fundamentals
+      of Heat and Mass Transfer, chapters 3.1-3.6
+    section: plane wall with convection
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: t_cooled
+    quantity: temperature at the centre of the convective face
+    value: 359.81666666666666
+    unit: K
+    tolerances:
+    - kind: warn
+      absolute: 8.0e-07
+    - kind: fail
+      absolute: 0.008
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.1
+      - 0.025
+      - 0.025
+      at: last
+    formula: T_hot - q x / k, q = (T_hot - T_inf) / (L/k + 1/h)
+  - name: t_mid
+    quantity: temperature at mid-thickness
+    value: 366.48333333333335
+    unit: K
+    tolerances:
+    - kind: warn
+      absolute: 8.0e-07
+    - kind: fail
+      absolute: 0.008
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.025
+      - 0.025
+      at: last
+    formula: T_hot - q x / k, q = (T_hot - T_inf) / (L/k + 1/h)
+  - name: heat_in_hot
+    quantity: heat flow into the body through the hot face
+    value: 16.666666666666668
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - hot
+    formula: q A
+  - name: heat_in_cooled
+    quantity: 'heat flow into the body through the convective face (negative: it leaves)'
+    value: -16.666666666666668
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - cooled
+    formula: -q A
+- id: slab_1d_generation
+  title: Plane wall with uniform heat generation
+  study_type: thermal
+  tier: T0
+  needs_ccx: false
+  source:
+    document: One-dimensional steady conduction and extended-surface (fin) theory, e.g. Incropera et al., Fundamentals
+      of Heat and Mass Transfer, chapters 3.1-3.6
+    section: plane wall with uniform generation
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: t_centre
+    quantity: temperature at the centre of the slab
+    value: 318.15
+    unit: K
+    tolerances:
+    - kind: warn
+      absolute: 2.5e-07
+    - kind: fail
+      absolute: 0.0025
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.025
+      - 0.025
+      at: last
+    formula: T_end + g x (L - x) / (2 k)
+  - name: t_quarter
+    quantity: temperature a quarter of the way through
+    value: 311.9
+    unit: K
+    tolerances:
+    - kind: warn
+      absolute: 2.5e-07
+    - kind: fail
+      absolute: 0.0025
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.025
+      - 0.025
+      - 0.025
+      at: last
+    formula: T_end + g x (L - x) / (2 k)
+  - name: heat_in_x0
+    quantity: 'heat flow into the body through the x = 0 face (negative: it leaves)'
+    value: -125.0
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - end_x0
+    formula: -P / 2
+  - name: heat_in_x1
+    quantity: 'heat flow into the body through the x = L face (negative: it leaves)'
+    value: -125.0
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.1 (plane wall) and sec. 3.5 (plane wall with generation, eq. 3.39)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: slab_conduction'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - end_x1
+    formula: -P / 2
+- id: pin_fin
+  title: Pin fin with convection from its side
+  study_type: thermal
+  tier: T1
+  needs_ccx: false
+  source:
+    document: One-dimensional steady conduction and extended-surface (fin) theory, e.g. Incropera et al., Fundamentals
+      of Heat and Mass Transfer, chapters 3.1-3.6
+    section: fins of uniform cross-section, adiabatic tip
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: t_tip
+    quantity: temperature at the centre of the tip
+    value: 356.61225453971093
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.6.2, Table 3.4 (cases A-D), fin efficiency sec. 3.6.4, effectiveness sec. 3.6.3
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: straight_fin_adiabatic'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.1
+      - 0.0
+      - 0.0
+      at: last
+    formula: T_inf + (T_base - T_inf) cosh(m (L - x)) / cosh(m L), m = sqrt(4 h / (k d))
+  - name: t_mid
+    quantity: temperature on the axis at mid-length
+    value: 360.62013455759495
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.6.2, Table 3.4 (cases A-D), fin efficiency sec. 3.6.4, effectiveness sec. 3.6.3
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: straight_fin_adiabatic'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.0
+      - 0.0
+      at: last
+    formula: T_inf + (T_base - T_inf) cosh(m (L - x)) / cosh(m L), m = sqrt(4 h / (k d))
+  - name: heat_in_base
+    quantity: heat flow into the fin through its base
+    value: 5.41018176911651
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 3.6.2, Table 3.4 (cases A-D), fin efficiency sec. 3.6.4, effectiveness sec. 3.6.3
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: straight_fin_adiabatic'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - base
+    formula: sqrt(h P k A) (T_base - T_inf) tanh(m L)
+- id: free_expansion
+  title: Free thermal expansion of a block
+  study_type: static
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Linear thermoelasticity, uniform temperature change (e.g. Timoshenko and Goodier, ch. 13)
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: von_mises_max
+    quantity: largest von Mises stress anywhere (must vanish)
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      absolute: 2.52
+    - kind: fail
+      absolute: 25200.0
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_free'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: field_extreme
+      field: von_mises
+      statistic: max
+      at: last
+    formula: '0'
+  - name: ux_corner
+    quantity: displacement x of the corner opposite the rollers
+    value: 0.00012000000000000002
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 1.2000000000000001e-12
+    - kind: fail
+      absolute: 1.2000000000000002e-08
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_free'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.05
+      - 0.02
+      at: last
+    formula: alpha dT Lx
+  - name: uy_corner
+    quantity: displacement y of the corner opposite the rollers
+    value: 6.000000000000001e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 6.000000000000001e-13
+    - kind: fail
+      absolute: 6.000000000000001e-09
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_free'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: y
+      point:
+      - 0.1
+      - 0.05
+      - 0.02
+      at: last
+    formula: alpha dT Ly
+  - name: uz_corner
+    quantity: displacement z of the corner opposite the rollers
+    value: 2.4e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 2.4e-13
+    - kind: fail
+      absolute: 2.4e-09
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_free'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.1
+      - 0.05
+      - 0.02
+      at: last
+    formula: alpha dT Lz
+- id: restrained_bar
+  title: Heated bar between rigid walls
+  study_type: thermal_stress
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Linear thermoelasticity, uniform temperature change (e.g. Timoshenko and Goodier, ch. 13)
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: sxx_centre
+    quantity: axial stress xx at the centre
+    value: -252000000.00000003
+    unit: Pa
+    tolerances:
+    - kind: warn
+      absolute: 2.5200000000000005
+    - kind: fail
+      absolute: 25200.000000000004
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_axial'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.1
+      - 0.01
+      - 0.01
+      at: last
+    formula: -E alpha dT
+  - name: uy_free_side
+    quantity: sideways displacement y of the free face at mid-length
+    value: 3.1200000000000006e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 3.120000000000001e-13
+    - kind: fail
+      absolute: 3.120000000000001e-09
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_axial'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: y
+      point:
+      - 0.1
+      - 0.02
+      - 0.01
+      at: last
+    formula: (1 + nu) alpha dT w
+  - name: wall_reaction_x
+    quantity: reaction force x of the wall at x = L on the bar
+    value: -100800.00000000001
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.0010080000000000002
+    - kind: fail
+      absolute: 10.080000000000002
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: isotropic Hooke's law with thermal strain; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill,
+        1970), ch. 13 (thermal stress) (the simplest cases of thermal stress); Boley & Weiner, Theory of Thermal
+        Stresses (1960) ch. 1
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: restrained_thermal_stress_axial'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: reaction_resultant
+      faces:
+      - wall_x1
+      component: x
+      at: last
+    formula: -E alpha dT A
+- id: nafems_le11
+  title: 'NAFEMS LE11: solid cylinder, taper and sphere with a temperature field'
+  study_type: thermal_stress
+  tier: T1
+  needs_ccx: false
+  source:
+    document: NAFEMS, The Standard NAFEMS Benchmarks (TNSB), Rev. 3, 1990 (publication P18)
+    section: test LE11
+    access: paid
+    url: https://nafems.org/publications/resource_center/p18
+    note: the original definition; targets were read from the free restatements cited on each target
+  targets:
+  - name: szz_A
+    quantity: axial stress zz at point A (inner surface, base plane)
+    value: -105000000.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: published
+    citation:
+      document: Abaqus Benchmarks Guide, NAFEMS section (public mirror)
+      section: LE11 solid cylinder/taper/sphere, temperature
+      access: free
+      url: https://ceae-server.colorado.edu/v2016/books/bmk/ch04s02anf11.html
+    confirmation: read from the free Abaqus benchmark page, which restates the NAFEMS reference; the Altair page
+      gives the same reference
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: last
+    correction: the research synthesis gave -105 MPa without a component; review-07 fixed it as the axial (zz) stress.
+      The Altair page turns the axes, so its component has another name
+- id: epp_thick_cylinder
+  title: 'Elastic-perfectly-plastic thick cylinder: limit pressure'
+  study_type: nonlinear_static
+  tier: T1
+  needs_ccx: true
+  source:
+    document: arXiv 2405.04970 (thick cylinder under internal pressure, perfect plasticity)
+    section: section 4.2
+    access: free
+    url: https://arxiv.org/abs/2405.04970
+    note: states the same geometry, material and plane-strain limit pressure
+  targets:
+  - name: limit_pressure
+    quantity: largest internal pressure the cylinder can carry
+    value: 192090581.416471
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.03
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code; the free sources give the same formula for the same radii and yield
+    extraction:
+      kind: limit_load
+      reference: 211299639.55811813
+    formula: (2 / sqrt(3)) sigma_y ln(b / a)
+- id: end_moment_cantilever
+  title: Cantilever bent into a circle by an end moment
+  study_type: nonlinear_static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: code_aster validation manual V6.02.103, test SSNL103 (cantilever under an end moment)
+    access: free
+    note: uses the same closed form; the moment 2 pi E I / L closes the circle
+  targets:
+  - name: ux_half
+    quantity: tip displacement x at 0.5 of the moment (half circle)
+    value: -1.0
+    unit: m
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: code_aster validation manual V6.02.103, test SSNL103 (cantilever under an end moment)
+      access: free
+      note: uses the same closed form; the moment 2 pi E I / L closes the circle
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: 0.5
+    formula: u_x = R sin(L / R) - L, u_z = R (1 - cos(L / R)), R = E I / M
+  - name: uz_half
+    quantity: tip displacement z at 0.5 of the moment (half circle)
+    value: 0.636619772367581
+    unit: m
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: code_aster validation manual V6.02.103, test SSNL103 (cantilever under an end moment)
+      access: free
+      note: uses the same closed form; the moment 2 pi E I / L closes the circle
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: 0.5
+    formula: u_x = R sin(L / R) - L, u_z = R (1 - cos(L / R)), R = E I / M
+  - name: ux_full
+    quantity: tip displacement x at 1 of the moment (full circle)
+    value: -1.0
+    unit: m
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: code_aster validation manual V6.02.103, test SSNL103 (cantilever under an end moment)
+      access: free
+      note: uses the same closed form; the moment 2 pi E I / L closes the circle
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: 1.0
+    formula: u_x = R sin(L / R) - L, u_z = R (1 - cos(L / R)), R = E I / M
+  - name: uz_full
+    quantity: tip displacement z at 1 of the moment (full circle)
+    value: 0.0
+    unit: m
+    tolerances:
+    - kind: fail
+      absolute: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: code_aster validation manual V6.02.103, test SSNL103 (cantilever under an end moment)
+      access: free
+      note: uses the same closed form; the moment 2 pi E I / L closes the circle
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 1.0
+      - 0.0
+      - 0.0
+      at: 1.0
+    formula: u_x = R sin(L / R) - L, u_z = R (1 - cos(L / R)), R = E I / M
+- id: hertz_sphere_flat
+  title: Hertz contact of a steel ball on a steel flat
+  study_type: nonlinear_static
+  tier: T1
+  needs_ccx: true
+  source:
+    document: Wikipedia, Contact mechanics
+    section: contact between a sphere and a half-space
+    access: free
+    url: https://en.wikipedia.org/wiki/Contact_mechanics
+  targets:
+  - name: szz_contact
+    quantity: stress zz at the first point of contact (minus the peak contact pressure)
+    value: -2176134891.5877156
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Johnson, K. L., Contact Mechanics (1985), sec. 4.2-4.3 (Hertz: a, p0, delta for spheres; b, p0
+        for cylinders), eq. 3.45 (stresses on the axis under Hertz pressure), eq. 3.41 (surface stresses)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_sphere'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 0.0
+      - 0.0
+      - 0.0
+      at: last
+    formula: -(3 F) / (2 pi a^2), a = (3 F R / (4 E*))^(1/3), 1/E* = 2 (1 - nu^2) / E
+  - name: block_reaction_z
+    quantity: reaction force z on the bottom of the block (a quarter of the load)
+    value: 2500.0
+    unit: N
+    tolerances:
+    - kind: fail
+      relative: 0.001
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Johnson, K. L., Contact Mechanics (1985), sec. 4.2-4.3 (Hertz: a, p0, delta for spheres; b, p0
+        for cylinders), eq. 3.45 (stresses on the axis under Hertz pressure), eq. 3.41 (surface stresses)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_sphere'
+    confirmation: equilibrium
+    extraction:
+      kind: reaction_resultant
+      faces:
+      - block_bottom
+      component: z
+      at: last
+    formula: F / 4
+- id: impact_bar_wall
+  title: Elastic bar striking a rigid wall
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill, 1970)
+    section: ch. 14, longitudinal impact of bars
+    access: paid
+  targets:
+  - name: stress_xx_middle_loaded
+    quantity: stress xx at the middle of the bar at t = L/c, when the whole bar is compressed and at rest
+    value: -81203448.20264716
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.05
+      - 0.005
+      - 0.005
+      at: 1.933415433396361e-05
+    formula: -rho c v, c = sqrt(E / rho)
+  - name: stress_xx_middle_released
+    quantity: stress xx at the middle of the bar at t = 3 L/c, after the wave has come back and the bar has left
+      the wall
+    value: 0.0
+    unit: Pa
+    tolerances:
+    - kind: warn
+      absolute: 4060172.4101323583
+    - kind: fail
+      absolute: 8120344.820264717
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.05
+      - 0.005
+      - 0.005
+      at: 5.800246300189083e-05
+    formula: 0 (the stress at x lasts from x/c to (2 L - x)/c)
+  - name: free_end_ux_at_transit
+    quantity: displacement x of the free end at t = L/c (the largest shortening of the bar)
+    value: -3.866830866792722e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 7.733661733585444e-07
+    - kind: fail
+      absolute: 1.933415433396361e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.005
+      - 0.005
+      at: 1.933415433396361e-05
+    formula: -v L / c
+  - name: free_end_ux_after_rebound
+    quantity: 'displacement x of the free end at t = 3 L/c: back at the start at 2 L/c, then moving away at the
+      speed it came with'
+    value: 3.866830866792723e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 7.733661733585444e-07
+    - kind: fail
+      absolute: 1.933415433396361e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.005
+      - 0.005
+      at: 5.800246300189083e-05
+    formula: +v L / c (contact ends at 2 L/c and the rebound speed is v)
+  - name: wall_force
+    quantity: 'force x of the wall on the bar while they touch: mean over 10 to 90 % of the contact time'
+    value: 8120.344820264717
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 3.866830866792722e-06
+      until: 3.48014778011345e-05
+    formula: rho c v A (constant)
+  - name: contact_time
+    quantity: time from first touch (t = 0) to the end of the wall force
+    value: 3.866830866792722e-05
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: last_time
+      level: 0.0
+    formula: 2 L / c
+  - name: rebound_speed
+    quantity: mean velocity x of the bar after it has left the wall
+    value: 2.0
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.04
+    - kind: fail
+      absolute: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - bar
+    formula: v (restitution 1, no vibration left)
+  - name: wall_impulse
+    quantity: impulse x of the wall force over the contact
+    value: 0.31400000000000006
+    unit: N s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_wall_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: impulse
+      level: 0.0
+    formula: 2 m v
+- id: impact_two_bars_equal
+  title: Two equal elastic bars meeting end on
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill, 1970)
+    section: ch. 14, longitudinal impact of bars (Saint-Venant's solution)
+    access: paid
+  targets:
+  - name: striker_stress_xx_first_plateau
+    quantity: stress xx at the middle of the striker while the first wave has passed it and its reflection has not
+    value: -81203448.20264716
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - -0.05
+      - 0.005
+      - 0.005
+      at: 1.933415433396361e-05
+    formula: -Z1 Z2 v / ((Z1 + Z2) A), Z = rho c A
+  - name: target_stress_xx_first_plateau
+    quantity: stress xx at the middle of the target on its first plateau
+    value: -81203448.20264716
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.05
+      - 0.005
+      - 0.005
+      at: 1.933415433396361e-05
+    formula: -Z1 Z2 v / ((Z1 + Z2) A)
+  - name: striker_free_end_ux_final
+    quantity: displacement x of the free end of the striker at the end of the run
+    value: 7.733661733585444e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 1.5467323467170887e-06
+    - kind: fail
+      absolute: 3.866830866792722e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - -0.1
+      - 0.005
+      - 0.005
+      at: last
+    formula: time integral of the wave solution's velocity at the free end
+  - name: target_free_end_ux_final
+    quantity: displacement x of the free end of the target at the end of the run
+    value: 0.00023200985200756336
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 1.5467323467170887e-06
+    - kind: fail
+      absolute: 3.866830866792722e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.1
+      - 0.005
+      - 0.005
+      at: last
+    formula: time integral of the wave solution's velocity at the free end
+  - name: striker_final_speed
+    quantity: mean velocity x of the striker after the last contact
+    value: 0.0
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.08
+    - kind: fail
+      absolute: 0.2
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - striker
+    formula: momentum of the striker over its mass
+  - name: target_final_speed
+    quantity: mean velocity x of the target after the last contact
+    value: 4.0
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.08
+    - kind: fail
+      absolute: 0.2
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - target
+    formula: momentum of the target over its mass
+  - name: restitution
+    quantity: separation speed of the two centres of mass over the closing speed
+    value: 1.0
+    unit: '1'
+    tolerances:
+    - kind: warn
+      absolute: 0.02
+    - kind: fail
+      absolute: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: combined
+      of:
+        field: velocity
+        component: x
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - target
+      minus:
+        field: velocity
+        component: x
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - striker
+      over: 4.0
+    formula: (V2 - V1) / v
+  - name: contact_time
+    quantity: time from first touch (t = 0) to the end of the contact force
+    value: 3.866830866792722e-05
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: pair_force
+      component: x
+      reduce: last_time
+      level: 0.0
+    formula: when the returning waves first ask for tension across the contact
+  - name: first_contact_force
+    quantity: 'force x of the target on the striker on its first plateau: mean over 10 to 90 % of it'
+    value: -8120.344820264717
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: pair_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 3.866830866792722e-06
+      until: 3.48014778011345e-05
+    formula: -Z1 Z2 v / (Z1 + Z2)
+  - name: striker_final_energy
+    quantity: kinetic and strain energy of the striker after the last contact
+    value: 0.0
+    unit: J
+    tolerances:
+    - kind: warn
+      absolute: 0.012560000000000002
+    - kind: fail
+      absolute: 0.031400000000000004
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: mechanical
+      of: striker
+      reduce: last
+      level: 0.0
+    formula: m1 V1^2 / 2 plus the energy of the waves left in the striker
+  - name: target_final_energy
+    quantity: kinetic and strain energy of the target after the last contact
+    value: 0.6280000000000001
+    unit: J
+    tolerances:
+    - kind: warn
+      absolute: 0.012560000000000002
+    - kind: fail
+      absolute: 0.031400000000000004
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: mechanical
+      of: target
+      reduce: last
+      level: 0.0
+    formula: m2 V2^2 / 2 plus the energy of the waves left in the target
+- id: impact_two_bars_unequal
+  title: Short steel bar striking a longer aluminium bar end on
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (McGraw-Hill, 1970)
+    section: ch. 14, longitudinal impact of bars (Saint-Venant's solution)
+    access: paid
+  targets:
+  - name: striker_stress_xx_first_plateau
+    quantity: stress xx at the middle of the striker while the first wave has passed it and its reflection has not
+    value: -41080924.273392126
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - -0.025
+      - 0.005
+      - 0.005
+      at: 9.667077166981805e-06
+    formula: -Z1 Z2 v / ((Z1 + Z2) A), Z = rho c A
+  - name: target_stress_xx_first_plateau
+    quantity: stress xx at the middle of the target on its first plateau
+    value: -41080924.27339212
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: xx
+      point:
+      - 0.075
+      - 0.005
+      - 0.005
+      at: 2.416769291745451e-05
+    formula: -Z1 Z2 v / ((Z1 + Z2) A)
+  - name: striker_free_end_ux_final
+    quantity: displacement x of the free end of the striker at the end of the run
+    value: 0.00012867338286459202
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 2.3567532145487176e-06
+    - kind: fail
+      absolute: 5.891883036371795e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - -0.05
+      - 0.005
+      - 0.005
+      at: last
+    formula: time integral of the wave solution's velocity at the free end
+  - name: target_free_end_ux_final
+    quantity: displacement x of the free end of the target at the end of the run
+    value: 0.00034725586728764815
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 2.3567532145487176e-06
+    - kind: fail
+      absolute: 5.891883036371795e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.15
+      - 0.005
+      - 0.005
+      at: last
+    formula: time integral of the wave solution's velocity at the free end
+  - name: striker_final_speed
+    quantity: mean velocity x of the striker after the last contact
+    value: 0.4709350198827793
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.08
+    - kind: fail
+      absolute: 0.2
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - striker
+    formula: momentum of the striker over its mass
+  - name: target_final_speed
+    quantity: mean velocity x of the target after the last contact
+    value: 3.420143221471628
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.08
+    - kind: fail
+      absolute: 0.2
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - target
+    formula: momentum of the target over its mass
+  - name: restitution
+    quantity: separation speed of the two centres of mass over the closing speed
+    value: 0.7373020503972122
+    unit: '1'
+    tolerances:
+    - kind: warn
+      absolute: 0.02
+    - kind: fail
+      absolute: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: combined
+      of:
+        field: velocity
+        component: x
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - target
+      minus:
+        field: velocity
+        component: x
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - striker
+      over: 4.0
+    formula: (V2 - V1) / v
+  - name: contact_time
+    quantity: time from first touch (t = 0) to the end of the contact force
+    value: 5.8918830363717944e-05
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: pair_force
+      component: x
+      reduce: last_time
+      level: 0.0
+    formula: when the returning waves first ask for tension across the contact
+  - name: first_contact_force
+    quantity: 'force x of the target on the striker on its first plateau: mean over 10 to 90 % of it'
+    value: -4108.092427339212
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: pair_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 1.933415433396361e-06
+      until: 1.740073890056725e-05
+    formula: -Z1 Z2 v / (Z1 + Z2)
+  - name: striker_final_energy
+    quantity: kinetic and strain energy of the striker after the last contact
+    value: 0.004405224367802107
+    unit: J
+    tolerances:
+    - kind: warn
+      absolute: 0.006280000000000001
+    - kind: fail
+      absolute: 0.015700000000000002
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: mechanical
+      of: striker
+      reduce: last
+      level: 0.0
+    formula: m1 V1^2 / 2 plus the energy of the waves left in the striker
+  - name: target_final_energy
+    quantity: kinetic and strain energy of the target after the last contact
+    value: 0.30959477563219795
+    unit: J
+    tolerances:
+    - kind: warn
+      absolute: 0.006280000000000001
+    - kind: fail
+      absolute: 0.015700000000000002
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Saint-Venant, B. de (1867) 'Memoire sur le choc longitudinal de deux barres elastiques', J. Math.
+        Pures Appl. (2) 12; Timoshenko & Goodier, Theory of Elasticity, 3rd ed. (1970), ch. 14 (longitudinal impact
+        of bars); Goldsmith, W., Impact (Arnold, 1960), ch. 3; Graff, K. F., Wave Motion in Elastic Solids (1975),
+        ch. 2
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bar_bar_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: mechanical
+      of: target
+      reduce: last
+      level: 0.0
+    formula: m2 V2^2 / 2 plus the energy of the waves left in the target
+- id: impact_hertz_sphere
+  title: Hertz impact of an elastic ball on a rigid plane
+  study_type: dynamic
+  tier: T2
+  needs_ccx: false
+  source:
+    document: Johnson, K. L., Contact Mechanics (Cambridge University Press, 1985)
+    section: sec. 11.4, impact of elastic spheres (section number from memory)
+    access: paid
+  targets:
+  - name: contact_szz_at_peak
+    quantity: stress zz at the first point of contact at half the contact time (minus the peak contact pressure)
+    value: -11797673016.507782
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 0.0
+      - 0.0
+      - 0.0
+      at: 1.8980494732430514e-05
+    formula: -(2 E* / pi) sqrt(d / R), d the peak approach
+  - name: top_uz_after_rebound
+    quantity: displacement z of the top of the ball one contact time after it has left the plane
+    value: 0.00018980494732430514
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 3.796098946486103e-06
+    - kind: fail
+      absolute: 9.490247366215258e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.0
+      - 0.0
+      - 0.02
+      at: 7.592197892972205e-05
+    formula: '+v t_c: back at the touch position at t_c, then moving away at the speed it came with'
+  - name: peak_floor_force
+    quantity: largest force z of the plane on the quarter model
+    value: 3983.562513851964
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: max
+      level: 0.0
+    formula: (1/4) (4/3) E* sqrt(R) d^(3/2)
+  - name: contact_time
+    quantity: time from first touch (t = 0) to the end of the force of the plane
+    value: 3.796098946486103e-05
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: last_time
+      level: 0.0
+    formula: 2.9433 d / v = 2.8683 (m^2 / (R E*^2 v))^(1/5)
+  - name: peak_approach
+    quantity: lowest displacement z of the centre of mass of the ball
+    value: -6.448766609903428e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series:
+        field: displacement
+        component: z
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - ball
+      reduce: min
+      level: 0.0
+    formula: -(15 m v^2 / (16 E* sqrt(R)))^(2/5)
+  - name: rebound_speed
+    quantity: mean velocity z of the ball after it has left the plane
+    value: 5.0
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.1
+    - kind: fail
+      absolute: 0.25
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: z
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - ball
+    formula: 'v: restitution 1 in Hertz''s theory (the energy left as vibration is not counted by it)'
+  - name: floor_impulse
+    quantity: impulse z of the plane on the quarter model over the contact
+    value: 0.08220500776893293
+    unit: N s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: impulse
+      level: 0.0
+    formula: (1/4) 2 m v
+- id: impact_ball_drop
+  title: Elastic ball dropped on a rigid plane
+  study_type: dynamic
+  tier: T2
+  needs_ccx: false
+  source:
+    document: Johnson, K. L., Contact Mechanics (Cambridge University Press, 1985)
+    section: sec. 11.4, impact of elastic spheres (section number from memory); free fall and Newton's law of restitution
+      from any dynamics text
+    access: paid
+  targets:
+  - name: centre_uz_half_fall
+    quantity: displacement z of the centre of the ball at half the fall time
+    value: -0.0012500000000000005
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 1.0e-05
+    - kind: fail
+      absolute: 5.0e-05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.0
+      - 0.0
+      - 0.015
+      at: 0.015966497839052938
+    formula: -g t^2 / 2 = -h / 4
+  - name: centre_uz_at_touch
+    quantity: displacement z of the centre of the ball when its lowest point reaches the plane
+    value: -0.005
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 1.0e-05
+    - kind: fail
+      absolute: 5.0e-05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.0
+      - 0.0
+      - 0.015
+      at: 0.031932995678105876
+    formula: -h at t = sqrt(2 h / g)
+  - name: centre_uz_at_apex
+    quantity: displacement z of the centre of the ball at the top of its first bounce (0 = back at the height it
+      was dropped from)
+    value: -2.1269053809516534e-07
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 0.0001
+    - kind: fail
+      absolute: 0.00025
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.0
+      - 0.0
+      - 0.015
+      at: 0.06486389747115257
+    formula: (e^2 - 1) h with restitution e = 1 from Hertz's theory, read at the output nearest t = 2 sqrt(2 h /
+      g) + t_c
+  - name: first_touch_time
+    quantity: time at which the force of the plane begins
+    value: 0.031932995678105876
+    unit: s
+    tolerances:
+    - kind: warn
+      absolute: 6.386599135621175e-05
+    - kind: fail
+      absolute: 0.00031932995678105876
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: first_time
+      level: 0.0
+    formula: sqrt(2 h / g)
+  - name: impact_speed
+    quantity: mean downward speed of the ball at first touch
+    value: 0.31315571206669696
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.0006263114241333939
+    - kind: fail
+      absolute: 0.0031315571206669696
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: magnitude
+      time: 0.031932995678105876
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - ball
+    formula: sqrt(2 g h)
+  - name: restitution
+    quantity: mean speed of the ball after the contact over that before, at equal times from the middle of the contact
+      (gravity then takes the same from both)
+    value: 1.0
+    unit: '1'
+    tolerances:
+    - kind: warn
+      absolute: 0.02
+    - kind: fail
+      absolute: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: combined
+      of:
+        field: velocity
+        component: magnitude
+        time: 0.03342985485051709
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - ball
+      over:
+        field: velocity
+        component: magnitude
+        time: 0.031225771648081622
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - ball
+    formula: 1 in Hertz's theory on a rigid plane (energy left as vibration is not counted by it)
+  - name: bottom_uz_highest_after_bounce
+    quantity: largest displacement z of the lowest point of the ball after the bounce (0 = back at the height it
+      was dropped from)
+    value: 0.0
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 0.0001
+    - kind: fail
+      absolute: 0.00025
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Newton''s law of restitution with uniform gravity (e.g. Meriam & Kraige, Engineering Mechanics:
+        Dynamics, the article on impact; Goldsmith, W., Impact (1960), ch. 2)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: bouncing_ball'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series:
+        field: displacement
+        component: z
+        kind: value_at_point
+        point:
+        - 0.0
+        - 0.0
+        - 0.005
+      reduce: max
+      level: 0.0
+      since: 0.031932995678105876
+    formula: (e^2 - 1) h with e = 1
+  - name: contact_time
+    quantity: time from first touch to the end of the force of the plane
+    value: 0.0007896351423869598
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: duration
+      level: 0.0
+    formula: 2.9433 d / v, d the peak approach
+  - name: peak_floor_force
+    quantity: largest force z of the plane on the quarter model
+    value: 1.527929687807748
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: max
+      level: 0.0
+    formula: (1/4) (4/3) E* sqrt(R) d^(3/2) (the weight adds less than a percent)
+- id: impact_sliding_block
+  title: Block sliding to rest on a level plane with friction
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: 'Meriam, J. L., Kraige, L. G., Engineering Mechanics: Statics and Dynamics (Wiley)'
+    section: friction of a block on a plane; particle kinetics (any edition)
+    access: paid
+  targets:
+  - name: centre_ux_half_way
+    quantity: displacement x of the centre of the block at half the stopping time
+    value: 0.006883084437601016
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 0.0001835489183360271
+    - kind: fail
+      absolute: 0.00045887229584006776
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.02
+      - 0.01
+      - 0.005
+      at: 0.030591486389337848
+    formula: v t - mu g t^2 / 2 = (3/4) v^2 / (2 mu g)
+  - name: centre_ux_at_rest
+    quantity: displacement x of the centre of the block after it has come to rest (the stopping distance)
+    value: 0.009177445916801355
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 0.0001835489183360271
+    - kind: fail
+      absolute: 0.00045887229584006776
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.02
+      - 0.01
+      - 0.005
+      at: last
+    formula: v^2 / (2 mu g)
+  - name: stopping_time
+    quantity: last time at which the mean speed x of the block is above 0.05 of its start
+    value: 0.05812382413974191
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series:
+        field: velocity
+        component: x
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - block
+      reduce: last_time
+      level: 0.015
+    formula: (1 - 0.05) v / (mu g)
+  - name: friction_force
+    quantity: 'force x of the plane on the sliding block: mean over 10 to 90 % of the stopping time'
+    value: -0.0392266
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.0019613300000000003
+    - kind: fail
+      absolute: 0.0039226600000000006
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 0.00611829727786757
+      until: 0.055064675500808125
+    formula: -mu m g
+  - name: normal_force
+    quantity: 'force z of the plane on the block: mean over 10 to 90 % of the stopping time'
+    value: 0.0784532
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.0039226600000000006
+    - kind: fail
+      absolute: 0.007845320000000001
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: mean
+      level: 0.0
+      since: 0.00611829727786757
+      until: 0.055064675500808125
+    formula: m g
+  - name: friction_work
+    quantity: energy dissipated by friction up to the end of the run
+    value: 0.00036
+    unit: J
+    tolerances:
+    - kind: warn
+      absolute: 7.2000000000000005e-06
+    - kind: fail
+      absolute: 1.8e-05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: contact_friction
+      reduce: last
+      level: 0.0
+    formula: m v^2 / 2
+- id: impact_block_slope_holds
+  title: Block held by friction on a slope below the friction angle
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: 'Meriam, J. L., Kraige, L. G., Engineering Mechanics: Statics and Dynamics (Wiley)'
+    section: friction of a block on a plane; particle kinetics (any edition)
+    access: paid
+  targets:
+  - name: centre_ux_held
+    quantity: displacement x (down the slope) of the centre of the block at the end of the run
+    value: 0.0
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 3.2693743653143857e-06
+    - kind: fail
+      absolute: 1.634687182657193e-05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.02
+      - 0.01
+      - 0.005
+      at: last
+    formula: '0: tan(theta) < mu, so friction holds the block'
+  - name: holding_friction_force
+    quantity: 'force x of the plane on the resting block: mean after the ramp of gravity'
+    value: -0.00862252579863135
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.00043112628993156746
+    - kind: fail
+      absolute: 0.0008622525798631349
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 0.01
+    formula: -m g sin(theta), less than the limit mu m g cos(theta)
+  - name: normal_force
+    quantity: 'force z of the plane on the block: mean after the ramp of gravity'
+    value: 0.07797792404964328
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.003898896202482164
+    - kind: fail
+      absolute: 0.007797792404964328
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: mean
+      level: 0.0
+      since: 0.01
+    formula: m g cos(theta)
+- id: impact_block_slope_slides
+  title: Block sliding down a slope above the friction angle
+  study_type: dynamic
+  tier: T1
+  needs_ccx: false
+  source:
+    document: 'Meriam, J. L., Kraige, L. G., Engineering Mechanics: Statics and Dynamics (Wiley)'
+    section: friction of a block on a plane; particle kinetics (any edition)
+    access: paid
+  targets:
+  - name: centre_ux_half_time
+    quantity: displacement x (down the slope) of the centre of the block at half the run
+    value: 0.0002760169191971852
+    unit: m
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.02
+      - 0.01
+      - 0.005
+      at: 0.03
+    formula: a (t^2 / 2 - t t_r / 2 + t_r^2 / 6), a = g (sin(theta) - mu cos(theta)), t_r the ramp of gravity
+  - name: centre_ux_final
+    quantity: displacement x (down the slope) of the centre of the block at the end of the run
+    value: 0.0013219757708917814
+    unit: m
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.02
+      - 0.01
+      - 0.005
+      at: last
+    formula: a (t^2 / 2 - t t_r / 2 + t_r^2 / 6), a = g (sin(theta) - mu cos(theta)), t_r the ramp of gravity
+  - name: final_speed
+    quantity: mean velocity x of the block at the end of the run
+    value: 0.047939780702669
+    unit: m/s
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: x
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - block
+    formula: g (sin(theta) - mu cos(theta)) (t - t_r / 2)
+  - name: friction_force
+    quantity: 'force x of the plane on the sliding block: mean after the ramp of gravity'
+    value: -0.015059195655213482
+    unit: N
+    tolerances:
+    - kind: warn
+      absolute: 0.0007529597827606741
+    - kind: fail
+      absolute: 0.0015059195655213482
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: 'Coulomb''s law of friction for a particle on an inclined plane (e.g. Meriam & Kraige, Engineering
+        Mechanics: Statics, the chapter on friction, and Dynamics, particle kinetics)'
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: sliding_block'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: x
+      reduce: mean
+      level: 0.0
+      since: 0.01
+    formula: -mu m g cos(theta)
+- id: impact_taylor_bar
+  title: 'Taylor bar: copper rod on a rigid wall'
+  study_type: dynamic
+  tier: T2
+  needs_ccx: false
+  source:
+    document: 'Taylor, G. I. (1948) ''The use of flat-ended projectiles for determining dynamic yield stress I:
+      theoretical considerations'', Proc. R. Soc. Lond. A 194:289-299'
+    access: paid
+  targets:
+  - name: length_change
+    quantity: change of the distance between the centres of the two end faces at the end of the run (minus the shortening);
+      its bands are 2 and 4 % of the final length
+    value: -0.011612581727853715
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 0.00041574836544292567
+    - kind: fail
+      absolute: 0.0008314967308858513
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Taylor, G. I. (1948) 'The use of flat-ended projectiles for determining dynamic yield stress I',
+        Proc. R. Soc. Lond. A 194:289-299; Whiffin, A. C. (1948) part II, same volume 300-322; Wilkins, M. L., Guinan,
+        M. W. (1973) 'Impact of cylinders on a rigid boundary', J. Appl. Phys. 44:1200-1206
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: taylor_bar'
+    confirmation: 'closed form re-derived (SymPy) and checked against a time integration; Taylor''s one-dimensional
+      estimate: 0.7 to 0.8 % shorter than this project''s explicit engine with the same material'
+    extraction:
+      kind: combined
+      of:
+        field: displacement
+        component: z
+        kind: value_at_point
+        point:
+        - 0.0
+        - 0.0
+        - 0.0324
+      minus:
+        field: displacement
+        component: z
+        kind: value_at_point
+        point:
+        - 0.0
+        - 0.0
+        - 0.0
+    formula: L1 - L0, L1 = X + integral of x(e) (2 - e) / (2 (1 - e)) de over 0..e0, e0^2 / (1 - e0) = rho U^2 /
+      Y

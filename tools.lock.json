@@ -1,0 +1,18 @@
+{
+  "_note": "Binaries fetched outside uv and pixi. Verify the hash before unpacking.",
+  "pixi": {
+    "version": "0.87.0",
+    "url": "https://github.com/prefix-dev/pixi/releases/download/v0.87.0/pixi-x86_64-pc-windows-msvc.zip",
+    "sha256": "1228849939ff63824c5747942f3b18afa6d8daca3803eab22e34f7e9a0587420",
+    "installed_to": "C:/Users/hello/.local/bin/pixi.exe"
+  },
+  "ccx_multisolver": {
+    "version": "v2.24-multisolver-0.2",
+    "url": "https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver/releases/download/v2.24-multisolver-0.2/ccx-windows-x86_64.zip",
+    "bytes": 18375402,
+    "sha256": "1BE03CF67FDAA56C4ABF992718F95512B7E9CFB783FCE9BB3717127251BB1750",
+    "unpacked_to": "tools/ccx-2.24-ms0.2"
+  },
+  "uv": {"version": "0.14.0", "source": "winget astral-sh.uv"},
+  "python": {"version": "3.14.11", "source": "uv python install", "dir": "C:/Users/hello/.local/uv/python"}
+}

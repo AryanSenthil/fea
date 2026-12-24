@@ -1,0 +1,21 @@
+<section id="ui">
+<div class="head">
+<p class="eyebrow">USER INTERFACE · LAYOUT SUGGESTED</p>
+<h2>The app is a live window onto Claude’s work</h2>
+</div>
+<div style="display:grid; grid-template-columns:980px 1fr; gap:64px">
+<div style="box-sizing:border-box; height:600px; background:#0C1526; border-radius:12px; padding:20px; display:grid; grid-template-columns:200px 1fr 230px; grid-template-rows:1fr 150px; gap:16px">
+<div style="background:#14203A; border-radius:8px; padding:18px; box-sizing:border-box"><p style="font-size:24px; color:#F3F5F8; font-weight:600">Study tree</p><p style="font-size:24px; color:#B6C2D4">studies, runs, results</p></div>
+<div style="background:#1B2A47; border-radius:8px; padding:18px; box-sizing:border-box; display:flex; flex-direction:column; justify-content:flex-end"><p style="font-size:24px; color:#F3F5F8; font-weight:600">3D viewport</p><p style="font-size:24px; color:#B6C2D4">stress colormap, deformation, clipping, probes at full precision</p></div>
+<div style="background:#14203A; border-radius:8px; padding:18px; box-sizing:border-box; border-left:4px solid #F2A541"><p style="font-size:24px; color:#F3F5F8; font-weight:600">Activity</p><p style="font-size:24px; color:#B6C2D4">“Claude set 500 N on face F12 (was 400 N)”</p></div>
+<div style="grid-column:1 / 4; background:#14203A; border-radius:8px; padding:18px; box-sizing:border-box"><p style="font-size:24px; color:#F3F5F8; font-weight:600">Comparison matrix and charts</p><p style="font-size:24px; color:#B6C2D4">one small view per option, pass, warn or fail chips, results against the parameter</p></div>
+</div>
+<div style="display:flex; flex-direction:column; gap:28px">
+<div><h3>A suggestion</h3><p>The look is undecided; this layout is a suggestion.</p></div>
+<div><h3>Live</h3><p>You see each change Claude makes as it happens, with a diff and undo per event.</p></div>
+<div><h3>Shared view</h3><p>get_ui_state tells Claude what you are looking at and what you selected.</p></div>
+<div><h3>Chat in Claude Code</h3><p>For now. A chat panel inside the app can come later.</p></div>
+</div>
+</div>
+<div class="footer"><p>Display: Tauri + React + three.js · post-processing: VTK/PyVista · fallback: PySide6 + VTK</p><p class="page"></p></div>
+</section>

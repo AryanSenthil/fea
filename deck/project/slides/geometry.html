@@ -1,0 +1,21 @@
+<section id="geometry">
+<div class="head">
+<p class="eyebrow">GEOMETRY, MESHING AND SETUP</p>
+<h2>From a STEP file to a checked mesh</h2>
+</div>
+<div class="flowrow">
+<div class="step"><p class="label">1 · STEP IN</p><p class="t">Read the file</p><p>From SolidCraft; face names optional (D6). Test parts built by Claude in build123d.</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">2 · GEOMETRY GATE</p><p class="t">Check first</p><p><b>Agreed:</b> a broken model is never meshed or solved. Raw read, healing off; checks suggested.</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">3 · HEALING</p><p class="t">Heal, then select</p><p>Explicit healing, each change recorded; big ones need your OK. Faces by name, then rules.</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">4 · GMSH 5.0</p><p class="t">Mesh and refine</p><p>Quadratic tets. Suggested: 2 through bending walls; refine until results move under 2–5%.</p></div>
+</div>
+<div class="grid3">
+<div class="card"><p class="label">MATERIALS (SUGGESTED)</p><p>Own schema with units and sources; about 50 seeded from MIL-HDBK-5J and NIST. No MatWeb.</p></div>
+<div class="card"><p class="label">LOADS AND SUPPORTS</p><p>6 support and 12 load types, each mapped to CalculiX. Never applied without you.</p></div>
+<div class="card"><p class="label">CONTACT</p><p>Build step 4, after plasticity and large deformation: bonded, tied, then frictional.</p></div>
+</div>
+<div class="footer"><p>Thresholds and specific checks are suggested · sources: build-plan.md, review-03, review-04</p><p class="page"></p></div>
+</section>

@@ -1,0 +1,14 @@
+[workspace]
+name = "fea-oracle"
+description = "Reference solvers from conda-forge: CalculiX (SPOOLES build) and in-process MUMPS"
+channels = ["conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+python = "3.14.*"
+calculix = "2.24.*"
+mumps-seq = "5.8.*"
+python-mumps = "*"
+scikit-sparse = "*"
+numpy = "*"
+scipy = "*"

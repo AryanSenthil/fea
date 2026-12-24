@@ -1,0 +1,51 @@
+{
+ "gmsh": "5.0.0",
+ "meshes": {
+  "plate_default": {
+   "part": "plate",
+   "recipe": {
+    "fidelity": "quick"
+   },
+   "mesh_id": "mesh_429eec225736",
+   "arrays": "d01cdde45de2d22ccd9fbfeb0ad95a747bf28a2134aea687a2b48e989c544268",
+   "resolved": "440d2c535bb0942fd37132d6e8b8a88986fbbde679f98a18b36dd236053cc3d8",
+   "n_tets": 3476
+  },
+  "tube_sized": {
+   "part": "tube",
+   "recipe": {
+    "size": 0.005
+   },
+   "mesh_id": "mesh_25f37b04d863",
+   "arrays": "852d9926c55a2e570bff185fe09d16dc05baeebcc96ed43abdd9ff46b31d9768",
+   "resolved": "e77c415ae8f89c1ce39e39855135a14b7ef92315a1b8c49bd9ea8007fd3fcf5f",
+   "n_tets": 3106
+  },
+  "l_refined": {
+   "part": "l",
+   "recipe": {
+    "size": 0.006,
+    "refinements": [
+     {
+      "faces": {
+       "by": "id",
+       "ids": [
+        1
+       ]
+      },
+      "size": 0.002
+     }
+    ]
+   },
+   "mesh_id": "mesh_65f0d4e5df75",
+   "arrays": "00c8703b419a0cd2b693c7d2cfa9356a20b9e373f72226642fca9e98dddace11",
+   "resolved": "a18ad9aa523ce252d619aad686f0059cf4d26bdeeda5ebba206f3a030982c354",
+   "n_tets": 5389
+  }
+ },
+ "pytetwild": "0.4.2",
+ "tetwild": {
+  "default": "mesh_b72a26e3cb51",
+  "envelope": "mesh_c806073469c0"
+ }
+}

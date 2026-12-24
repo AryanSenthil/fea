@@ -1,0 +1,20 @@
+<section id="hero">
+<div class="head">
+<p class="eyebrow">EXAMPLE USE CASE · A SUGGESTION, NOT A SPEC</p>
+<h2>Use case: compare options</h2>
+</div>
+<div class="flowrow">
+<div class="step"><p class="label">1 · YOU</p><p class="t">Ask</p><p class="lg">“Here are five wall thicknesses for this bracket. Which is best?”</p><div class="spacer"></div><p class="time">—</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">2 · CLAUDE</p><p class="t">Set up</p><p class="lg">Reads the five STEP files, proposes supports, loads and material; you confirm the assumptions.</p><div class="spacer"></div><p class="time">seconds + you</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">3 · ENGINE</p><p class="t">Quick runs</p><p class="lg">Quick mode on all five: coarser meshes give the ranking and rough margins, with an error band.</p><div class="spacer"></div><p class="time">~0.1–0.3× (E)</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">4 · ENGINE</p><p class="t">Accurate run</p><p class="lg">Accurate mode on the winner, and the runner-up if it falls within the band: every gate.</p><div class="spacer"></div><p class="time">1× (E)</p></div>
+<x-connector style="width:32px; align-self:center"></x-connector>
+<div class="step"><p class="label">5 · CLAUDE</p><p class="t">Answer</p><p class="lg">Ranks the options and gives the margins, each with the error band it ran at.</p><div class="spacer"></div><p class="time">—</p></div>
+</div>
+<div class="spacer"></div>
+<p class="sub body">All five in about 1.1–1.3× the time of one accurate run (E), not 5×. You set the dial; the engine never lowers fidelity on its own.</p>
+<div class="footer"><p>Times are estimates relative to one accurate run, from opus-11 and opus-12 · the prompt is illustrative</p><p class="page"></p></div>
+</section>

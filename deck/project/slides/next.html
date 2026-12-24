@@ -1,0 +1,20 @@
+<section id="next" class="dark" style="gap:36px">
+<div class="head">
+<p class="eyebrow">DAY 1 ON MACHINE A</p>
+<h2>The checklist, phase by phase</h2>
+</div>
+<div style="display:grid; grid-template-columns:1fr 1fr 1fr; column-gap:48px; row-gap:28px">
+<div class="xp"><p class="n">0</p><div><p class="t">Baseline</p><p class="d">Read-only: GPUs, driver, TDR, volumes, saved to a file.</p></div></div>
+<div class="xp"><p class="n">3</p><div><p class="t">GPU baseline</p><p class="d">Smoke tests on 597.06: Warp, CuPy, cuDSS FP32 + our FP64 loop.</p></div></div>
+<div class="xp"><p class="n">6</p><div><p class="t">Layer smoke tests</p><p class="d">Geometry, mesh, solvers, engine, Claude tasks, viz, V&amp;V; ParaView needs your OK.</p></div></div>
+<div class="xp"><p class="n">1</p><div><p class="t">Backup first <span class="warn">· your OK</span></p><p class="d">Git and gh; you sign in; push to a private repo (D11).</p></div></div>
+<div class="xp"><p class="n">4</p><div><p class="t">Driver <span class="warn">· your OK</span></p><p class="d">Newest R620, clean install; rerun smoke tests; open Fusion once (D8).</p></div></div>
+<div class="xp"><p class="n">7</p><div><p class="t">Compilers <span class="warn">· your OK</span></p><p class="d">When first needed: VS Build Tools, CUDA toolkit, Rust + Tauri, Nsight (D3).</p></div></div>
+<div class="xp"><p class="n">2</p><div><p class="t">Python <span class="warn">· your OK</span></p><p class="d">Install uv; Python 3.14.11; lock the environment; hooks (D12).</p></div></div>
+<div class="xp"><p class="n">5</p><div><p class="t">Binaries <span class="warn">· your OK</span></p><p class="d">Hash-checked CalculiX and Gmsh zips; pixi for the oracle environment.</p></div></div>
+<div class="xp"><p class="n">8</p><div><p class="t">OS tuning <span class="warn">· your OK</span></p><p class="d">Optional: power plan; Dev Drive only after measuring (D9).</p></div></div>
+</div>
+<div class="spacer"></div>
+<p class="sub body" style="width:1600px">No installer: locked uv and pixi environments instead. Machine B repeats it, phase 0 first.</p>
+<div class="footer"><p>Full checklist: build-plan.md section 5 · no step formats or erases a volume</p><p class="page"></p></div>
+</section>

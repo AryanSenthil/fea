@@ -1,0 +1,48 @@
+<section id="architecture" style="gap:32px">
+<div class="head">
+<p class="eyebrow">ARCHITECTURE</p>
+<h2>One engine, one command layer, three front doors</h2>
+</div>
+<div class="host" style="height:640px">
+<!-- nodes: You 0,0,360,100 | Claude 712,0,504,100
+     row 1 top 136 h100: App 0..360 | HTTP API 448..688 (c568) | MCP 712..952 (c832) | CLI 976..1216 (c1096)
+     row 2 top 272 h134: Engine 448..1216 (c832, mid y 339) | Storage 1344..1664
+     workers top 456 h178 w264 at left 0, 280, 560, 840, 1120, 1400 (centres 132, 412, 692, 972, 1252, 1532); bus y=430 -->
+<div class="node" style="left:0; top:0; width:360px; height:100px"><p class="t">You</p><p>review, approve, ask</p></div>
+<div class="node agent" style="left:712px; top:0; width:504px; height:100px"><p class="t">Claude Code</p><p>skills, hooks, CLAUDE.md</p></div>
+<div class="node" style="left:0; top:136px; width:360px; height:100px"><p class="t">Desktop app</p><p>Tauri, three.js display</p></div>
+<div class="node" style="left:448px; top:136px; width:240px; height:100px"><p class="t">HTTP API</p><p>local port, token</p></div>
+<div class="node" style="left:712px; top:136px; width:240px; height:100px"><p class="t">MCP</p><p>tools and tasks</p></div>
+<div class="node" style="left:976px; top:136px; width:240px; height:100px"><p class="t mono">fea CLI</p><p>JSON output</p></div>
+<div class="node core" style="left:448px; top:272px; width:768px; height:134px"><p class="t">Engine daemon (Python 3.14)</p><p>One command registry behind all three interfaces · durable SQLite jobs · scheduler · verification gates</p></div>
+<div class="node" style="left:1344px; top:272px; width:320px; height:134px"><p class="t">Project storage</p><p>SQLite, VTKHDF fields, decision ledger</p></div>
+<div class="node" style="left:0; top:456px; width:264px; height:178px"><p class="t">STEP in</p><p>SolidCraft; test parts by Claude in build123d</p></div>
+<div class="node gpl" style="left:280px; top:456px; width:264px; height:178px"><p class="t">Geometry</p><p>OpenCascade 8: raw-STEP gate, face rules</p></div>
+<div class="node gpl" style="left:560px; top:456px; width:264px; height:178px"><p class="t">Mesher</p><p>Gmsh 5.0, quadratic tets</p></div>
+<div class="node gpl" style="left:840px; top:456px; width:264px; height:178px"><p class="t">GPU solver</p><p>cuDSS FP32 factor, our FP64 CG/GMRES</p></div>
+<div class="node gpl" style="left:1120px; top:456px; width:264px; height:178px"><p class="t">CalculiX 2.24</p><p>reference and fallback, every study type</p></div>
+<div class="node gpl" style="left:1400px; top:456px; width:264px; height:178px"><p class="t">Post-processing</p><p>VTK/PyVista in Python; PNG views for Claude</p></div>
+<x-connector x1="360" y1="50" x2="712" y2="50" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="180" y1="100" x2="180" y2="136" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="360" y1="186" x2="448" y2="186" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="832" y1="100" x2="832" y2="136" head="both" style="color:#C77A12; border-width:3px"></x-connector>
+<x-connector x1="1096" y1="100" x2="1096" y2="136" head="both" style="color:#C77A12; border-width:3px"></x-connector>
+<x-connector x1="568" y1="236" x2="568" y2="272" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="832" y1="236" x2="832" y2="272" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="1096" y1="236" x2="1096" y2="272" head="both" style="color:#5F6673"></x-connector>
+<x-connector x1="1216" y1="339" x2="1344" y2="339" style="color:#5F6673"></x-connector>
+<x-connector x1="832" y1="406" x2="832" y2="430" head="none" style="color:#5F6673"></x-connector>
+<x-connector x1="132" y1="430" x2="1532" y2="430" head="none" style="color:#5F6673"></x-connector>
+<x-connector x1="132" y1="430" x2="132" y2="456" style="color:#5F6673"></x-connector>
+<x-connector x1="412" y1="430" x2="412" y2="456" style="color:#5F6673"></x-connector>
+<x-connector x1="692" y1="430" x2="692" y2="456" style="color:#5F6673"></x-connector>
+<x-connector x1="972" y1="430" x2="972" y2="456" style="color:#5F6673"></x-connector>
+<x-connector x1="1252" y1="430" x2="1252" y2="456" style="color:#5F6673"></x-connector>
+<x-connector x1="1532" y1="430" x2="1532" y2="456" style="color:#5F6673"></x-connector>
+<p class="lbl" style="left:400px; top:8px; width:280px">you ask in chat</p>
+<p class="lbl" style="left:0; top:290px; width:400px; white-space:normal">The app and Claude see the same studies and state</p>
+<p class="lbl" style="left:1290px; top:20px; width:374px; white-space:normal">Dashed: separate processes for crash isolation</p>
+<p class="lbl" style="left:1290px; top:150px; width:374px; white-space:normal">Research picks, standing until you change them (D15)</p>
+</div>
+<div class="footer"><p>Python 3.14 · FastMCP 4.2.10 · Tauri 2.13.1 · three.js r187 · Warp 1.20.1 · cuDSS 1.0 · VTK 9.7.2</p><p class="page"></p></div>
+</section>
