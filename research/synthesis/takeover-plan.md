@@ -46,8 +46,8 @@ core 2,879; cooling 2,719.
 ## 3. How much is left
 
 The survey listed 337 unfinished items (many appear twice, seen from two folders; about 230 are distinct). A second
-reader checked 207 of them against the code: 151 held as stated, 55 held with a correction, 1 was wrong. The other
-130 are not checked yet.
+reader checked every one against the code: 231 held as stated, 105 held with a correction, 1 was wrong. The second
+readers found 84 more while checking, nearly all small; they are not in the counts below.
 
 | Size | Meaning | Items (raw) |
 |---|---|---|
@@ -94,7 +94,8 @@ contact (the Hertz ball did not finish its finest mesh in 35 minutes) and refuse
 First week (small, no decision needed):
 - Show the perturbed-pivot count on the result (it is counted, never shown). Fix the `nonlinear` package docstring.
   Remove `AutoSolve`, which nothing uses. Take the CPU kernel's thread count from the machine settings.
-- CalculiX route: pass a time limit from `run_study`; make the answer before a run agree with the refusals inside
+- CalculiX route, which is the only way to run static contact until item 3 below is done: pass a time limit from
+  `run_study`; make the answer before a run agree with the refusals inside
   the run; correct the hint that points at a route the same route refuses; guard or remove the `mortar` option that
   is known to crash; read the contact results and the stress error block that CalculiX already writes.
 - Connect restart from a stopped run above the driver. Say so when arc length cannot check for a bifurcation.
@@ -128,14 +129,14 @@ First week:
   pass one heated wall where only one wall is heated; add a cooling verification case and a GPU-sized test.
 - Add a transient-heat benchmark case (the closed form `lumped_cooling` exists and no case calls it).
 
-Main work, in this order:
-1. Contact method "points": solve its friction fault (it slides 3.4 times too fast near the friction angle) and the
-   Taylor bar miss, so that it can become the default and the stress at a contact converges.
+Main work, in this order (heat first: the owner ranks thermal and thermal stress above events):
+1. Heat: transient thermal stress in-house (CalculiX only today, and only when it is named), a time step that
+   adapts, heat matrices assembled on the GPU.
 2. Refusals that stop ordinary studies at default settings: a pressure load in an event (follower pressure is not
    built), a moment with large deformation, thermal strain and temperature fields, stiffness damping, a frictionless
    support on an inclined face.
-3. Heat: transient thermal stress in-house (CalculiX only today), a time step that adapts, heat matrices assembled
-   on the GPU.
+3. Contact method "points": solve its friction fault (it slides 3.4 times too fast near the friction angle) and the
+   Taylor bar miss, so that it can become the default and the stress at a contact converges.
 4. Cooling: transient cooling, heat across a contact that is not bonded, closed cavities, fins that are not flat and
    square to the axes, commands for the heat sink estimate and the fan operating point.
 5. Later: edge-against-edge contact, bonded pairs between separate meshes in events.
