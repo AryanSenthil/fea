@@ -481,29 +481,33 @@ def test_the_reason_of_a_backend_that_runs_a_study_is_a_sentence_about_the_engin
 
 
 def test_an_explicit_engine_passed_over_for_a_following_pressure_alone_names_the_setting(monkeypatch, mesh):
-    """With large deformation a pressure follows the surface, which the explicit engine does not do; nonlinear.pressure = 'dead'
-    is the one setting that lets it run, and the automatic choice keeps only the reason of an engine it passed over."""
+    """With large deformation a pressure follows the surface, and the explicit engine does that (it used to refuse it). What it
+    refuses is a pressure asked to follow while large deformation is off; nonlinear.pressure = 'dead' is the one setting that
+    lets it run, and the automatic choice keeps only the reason of an engine it passed over."""
     pytest.importorskip("fea.explicit.study")
     Stand(monkeypatch, explicit_supported=run_module._join("explicit_supported"))  # the real adapter's verdict
     pushed = explicit("dynamic", loads=[PressureLoad(faces=faces("x1"), magnitude=1.0e6)])
-    cell = supported(pushed, mesh, MATERIALS)["dynamic"]["inhouse"]
+    for choice in ("auto", "follower", "dead"):  # at default settings, and with either word, the event stays in-house
+        study = pushed.model_copy(update={"nonlinear": NonlinearOptions(pressure=choice)})
+        assert supported(study, mesh, MATERIALS)["dynamic"]["inhouse"].status == "yes"
+        assert run_study(mesh, study, MATERIALS).provenance.backend == "stand-in-explicit"
+    small = pushed.model_copy(update={"nonlinear": NonlinearOptions(large_deformation=False, plasticity=False, pressure="follower")})
+    cell = supported(small, mesh, MATERIALS)["dynamic"]["inhouse"]
     assert (cell.status, cell.code) == ("no", "explicit_study_not_supported")
-    assert cell.reason.endswith("a pressure follows the deformed surface, and the explicit engine applies loads to the undeformed surface "
-                                "only; that is all this engine refuses here: with nonlinear.pressure = 'dead' (the pressure keeps its "
-                                "first direction and area) it runs the study")
-    result = run_study(mesh, pushed, MATERIALS)  # 'auto' goes on to CalculiX, and its note says what would keep the event in-house
+    assert cell.reason.endswith("asks for a pressure that follows the deformed surface, and large deformation is off: without it the "
+                                "engine keeps the undeformed shape, on which a pressure cannot turn; that is all this engine refuses "
+                                "here: with nonlinear.pressure = 'dead' (the pressure keeps its first direction and area) it runs the study")
+    result = run_study(mesh, small, MATERIALS)  # 'auto' goes on to CalculiX, and its note says what would keep the event in-house
     assert result.provenance.backend == "stand-in-ccx"
     assert result.provenance.notes[1] == f"backend 'auto' passed over 'inhouse': {cell.reason}"
     # the setting does what the reason says
-    dead = pushed.model_copy(update={"nonlinear": NonlinearOptions(pressure="dead")})
+    dead = small.model_copy(update={"nonlinear": NonlinearOptions(large_deformation=False, plasticity=False, pressure="dead")})
     assert supported(dead, mesh, MATERIALS)["dynamic"]["inhouse"].status == "yes"
     assert run_study(mesh, dead, MATERIALS).provenance.backend == "stand-in-explicit"
-    # asked for by name, the same; with something else in the way as well, the setting alone is not offered as the way
-    asked = pushed.model_copy(update={"nonlinear": NonlinearOptions(pressure="follower")})
-    assert "nonlinear.pressure = 'dead'" in supported(asked, mesh, MATERIALS)["dynamic"]["inhouse"].reason
-    heated = pushed.model_copy(update={"loads": [*pushed.loads, TemperatureChange(bodies=BodiesById(ids=[1]), delta=10.0)]})
+    # with something else in the way as well, the setting alone is not offered as the way
+    heated = small.model_copy(update={"loads": [*small.loads, TemperatureChange(bodies=BodiesById(ids=[1]), delta=10.0)]})
     cell = supported(heated, mesh, MATERIALS)["dynamic"]["inhouse"]
-    assert cell.status == "no" and "follows the deformed surface" in cell.reason and "that is all this engine refuses" not in cell.reason
+    assert cell.status == "no" and "large deformation is off" in cell.reason and "that is all this engine refuses" not in cell.reason
     assert "set nonlinear.pressure to 'dead'" in cell.hint  # the hint lists the way for each input, as before
 
 

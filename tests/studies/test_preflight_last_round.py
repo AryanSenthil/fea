@@ -27,6 +27,7 @@ from fea.core.study import (
     PressureLoad,
     SolverOptions,
     StudySpec,
+    TemperatureChange,
 )
 from fea.core.testing import box_mesh
 from fea.core.units import to_si
@@ -247,13 +248,19 @@ def slow_run(study) -> list:
 
 def test_an_explicit_event_with_a_contact_on_calculix_is_named_with_its_time_and_the_way_round():
     """The check said YES with no word on time; CalculiX then chose a step of 4 ns and did 353 increments in 11.5 minutes of about
-    100,000. With nonlinear.pressure = 'dead' the in-house engine ran the event in 18 s."""
-    c, = slow_run(slide())
+    100,000. With nonlinear.pressure = 'dead' the in-house engine ran the event in 18 s.
+
+    That study had large deformation on, and the explicit engine refused its pressure. It takes it now (the pressure follows the
+    surface), so the study of the finding stays in-house and needs no way round. An event still reaches CalculiX for what the
+    explicit engine refuses and CalculiX takes: a temperature change here."""
+    assert not slow_run(slide())  # at default settings the in-house engine takes the event
+    heated = slide().model_copy(update={"loads": [*slide().loads, TemperatureChange(bodies=BodiesById(ids=[1, 2]), delta=10.0)]})
+    c, = slow_run(heated)
     assert c.status == "warn" and "would run on CalculiX (solver.backend is 'auto')" in c.message
     assert "may take about 43 minutes" in c.message and "2.4e+04 time increments" in c.message and "smallest element height 1.8 mm" in c.message
-    assert c.hint.startswith("Set nonlinear.pressure to 'dead'") and "in-house explicit engine then runs the study on the GPU" in c.hint
+    assert c.hint.startswith("The in-house explicit engine, which steps on the GPU, was passed over:") and "the explicit engine has no thermal strain" in c.hint
+    assert c.hint.endswith("Or shorten the event, or coarsen the smallest elements.")
     assert c.value == pytest.approx(2578, rel=0.01) and c.limit == 1800.0 and c.subject == "transient"
-    assert not slow_run(slide(nonlinear={"pressure": "dead"}))  # the way named is a way: the in-house engine takes it
 
 
 def test_the_way_round_is_the_backend_when_calculix_was_asked_for():
