@@ -11,6 +11,7 @@ import math
 import numpy as np
 import pytest
 import scipy.linalg
+from contact_fake import FakeContact
 from explicit_cases import dofs, face_traction, material, rotation, skfem_matrices
 from test_contact_support import Particles
 
@@ -36,7 +37,6 @@ from fea.explicit import (
     supported,
 )
 from fea.explicit.contact import ContactOptions, RigidWall
-from fea.explicit.contact_fake import FakeContact
 
 pytestmark = pytest.mark.gpu
 
