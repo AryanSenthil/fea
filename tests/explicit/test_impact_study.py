@@ -114,7 +114,8 @@ def test_the_flush_edge_warning_belongs_to_contact_at_nodes_only():
 
 
 def test_friction_with_contact_at_points_is_warned_about():
-    """Near the friction angle that scheme slides too fast (scratch/explicit_contact/REPORT.md, section 12): the result says so."""
+    """Just above the friction angle that scheme slides further than contact at nodes (``test_contact_figures`` holds how far, on one
+    block; the builders' own figures were in a report that is not in the repository): the result says so."""
     def names(**options):
         result = run(cube(1e-7), event(duration=2e-5, initial_velocity=[0.0, 0.0, -1.0], **options))
         assert result.summary["contact_history"] is not None

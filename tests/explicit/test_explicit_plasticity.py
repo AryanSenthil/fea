@@ -23,7 +23,8 @@ PULL_WORK_TOL = 0.005
 # Taylor bar: copper rod against a rigid frictionless wall (the usual benchmark set-up with linear hardening).
 ROD_RADIUS, ROD_LENGTH, ROD_SPEED, ROD_TIME = 3.2e-3, 32.4e-3, 227.0, 80e-6
 #: Range of final lengths [m] and foot radii [m] accepted. Published results of other codes for this case
-#: lie at about 21.47-21.66 mm and 7.02-7.24 mm (values recalled from the literature, not re-read: see the report).
+#: lie at about 21.47-21.66 mm and 7.02-7.24 mm (values the builders recalled from the literature and did not re-read; the report
+#: this pointed at is not in the repository, and they were not looked up again. The sourced values are those of the benchmark below).
 ROD_LENGTH_RANGE = (21.3e-3, 21.8e-3)
 ROD_RADIUS_RANGE = (6.9e-3, 7.4e-3)
 

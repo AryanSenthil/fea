@@ -29,7 +29,8 @@ SAG_FACTOR = 1.5
 
 #: Contact points of a six-node triangle: three on each of its four flat facets, all with the same share of its area. They
 #: integrate a uniform pressure exactly on their own side, and closely enough where the borders of the elements of the other
-#: side cut through (a flat contact between meshes that do not match: stress right to 1 %; REPORT.md, section 12).
+#: side cut through (a flat contact between meshes that do not match: the stress is right to 0.7 %, 0.24 % and 0.11 % on the three
+#: meshes of tests/explicit/test_contact_points.py, which holds 1.5 %).
 POINTS_PER_FACET = 3
 POINTS = 4 * POINTS_PER_FACET
 

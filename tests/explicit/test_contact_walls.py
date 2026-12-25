@@ -171,7 +171,9 @@ def test_below_the_friction_angle_it_holds_and_above_it_slides(friction_stiffnes
         stretch = mu * depth / friction_stiffness
         assert stretch < 2e-6 * SIDE
         if slides:
-            # once it slides, the acceleration is the closed form; the start costs a little speed (see the report)
+            # once it slides, the acceleration is the closed form; the start (the stick spring stretches first) leaves it a little
+            # ahead. Measured: the speed 0.10 % and 0.21 % above the closed form with the two stick stiffnesses, the way 0.21 % and
+            # 0.41 %
             t1, v1 = p.time, p.velocities()[bottom, 0]
             p.run(dt, 3000)
             np.testing.assert_allclose((p.velocities()[bottom, 0] - v1) / (p.time - t1), ref["acceleration"], rtol=1e-6)

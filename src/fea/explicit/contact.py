@@ -59,12 +59,19 @@ log = logging.getLogger(__name__)
 #: Where contact is evaluated: "nodes" (each surface node against the flat facets of the other side) or "points"
 #: (integration points of the six-node triangles against the curved triangles of the other side). "points" gives the stress at a
 #: contact, which "nodes" does not, and keeps energy better. "nodes" is the default because it costs less, holds the border of a
-#: contact closer to the surface (a Taylor bar's foot) and is more exact in friction near the friction angle. REPORT.md, section 12.
+#: contact closer to the surface (a Taylor bar's foot) and is more exact in friction near the friction angle. These reasons are the
+#: builders', from a report that is not in the repository. Two were measured again and are held by tests/explicit/test_contact_figures.py:
+#: after 20 microseconds the deepest node of the foot of a Taylor bar of 3.2 mm radius is 35 micrometres behind the wall with "nodes"
+#: and 74 with "points"; a block let go at 1.05 times the friction angle slides 1.46 times the distance of the closed form with
+#: "nodes" and 1.87 times with "points" (with a start speed "points" is the closer one, 0.08 % against 0.2 %). The cost was timed on
+#: two small models on a shared card and is not settled: the same time per step within the scatter on one, 6 % more for "points" on
+#: the other.
 SCHEMES = ("nodes", "points")
 DEFAULT_SCHEME = default_of("explicit_contact_scheme")
 
 #: Contact frequency squared of one contact as a fraction of the highest element frequency squared.
-#: 0.05 means: a node on a wall lowers the stable step by 2.4 %; see REPORT.md for what it costs and buys.
+#: 0.05 means: a node on a wall lowers the stable step by 2.4 % (held by tests/explicit/test_contact_figures.py). What a softer or a
+#: stiffer one costs and buys: tests/explicit/test_contact_accuracy.py (depth and peak force of a ball on a plane at 0.01, 0.05, 0.2).
 DEFAULT_PENALTY = default_of("explicit_contact_penalty")
 
 #: Stiffness of the stick spring of friction as a multiple of the normal penalty stiffness.
@@ -98,10 +105,14 @@ FAST_SPEED_FACTOR = 2.0
 DEFAULT_MAX_CANDIDATES = default_of("explicit_contact_max_candidates")
 
 #: The contact frequency squared the step allows for before anything touches, as a multiple of the penalty: 1 for a
-#: node on a wall, this value for a two-pass surface pair. The true value is 1.9 to 2.0 between like meshes, 2.0 for
-#: a node on its own two-pass partner, 0.6 to 1 for an edge or a corner on a face, and up to 5 when flat, wide
-#: elements meet fine ones. From the first touch on the device takes the row-sum bound of what is in contact,
-#: which was above the true value in all but a few of thousands of random cases (REPORT.md); this number only
+#: node on a wall, this value for a two-pass surface pair. The true value at the first touch, measured for one density and no
+#: friction and held by tests/explicit/test_contact_figures.py: 2.0 for a node on its own two-pass partner, 1.4 to 2.3 for a face
+#: on a face (1.9 to 2.0 with elements of one size, three a side), 0.4 to 1.0 for an edge or a corner on a face, and 3.85 where one
+#: layer of flat, wide elements met fine ones (the builders' report, which is not in the repository, had up to 5). In a sweep of
+#: 3000 random scenes, which no test repeats, it reached 3.0 at the first touch with densities of 1000 and 7800 kg/m^3, and 6.9 at
+#: 85 % of the cut-off depth: the factor is no bound. From the first touch on the device takes the row-sum bound of what is in
+#: contact, which was above the true value in all 5300 random scenes of three sweeps (at most 0.93 of it;
+#: tests/explicit/test_contact_limits.py has 60 scenes of the kind and says what the builders found); this number only
 #: keeps the step from falling, and the chunk from being repeated, at that moment.
 PAIR_FREQUENCY_FACTOR = 3.0
 
@@ -515,7 +526,8 @@ class ExplicitContact:
 
             # Stiffness per area, N/m^3: the penalty's share of omega^2 times the mass per area the surfaces act with. One value for
             # the whole pair or wall, from its weakest triangle: where it changes, a uniform pressure needs an uneven gap, and the
-            # stress next to the surface is wrong by an amount that no finer mesh removes (REPORT.md, section 12).
+            # stress next to the surface is wrong by an amount that no finer mesh removes (the builders' finding: their report is not in
+            # the repository, and it was not measured again).
             kappa = [pen * omega2 * FLAT_RATE * 2.0 / (a + b) for pen, a, b in zip(pair_pen, rate_a, rate_b, strict=True)]
             wall_kappa = [pen * omega2 * FLAT_RATE / rate for pen, rate in zip(wall_pen, wall_rate, strict=True)]
             self.ne, self.nwf = sum(len(item[0].tri) for item in tested_by), sum(len(faces.tri) for faces in wall_faces)

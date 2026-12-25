@@ -247,8 +247,11 @@ def kernels(dtype: str) -> SimpleNamespace:
             force = fn * nrm
             energy = f64(S(0.5) * k * de * de)
             # Row sum of this contact's stiffness, 2 k |share|, raised by e + e^2 with e = depth / facet height: at a depth
-            # near the facet size the turning of the facet and the sliding of the closest point add to it (measured, see
-            # the report).
+            # near the facet size the turning of the facet and the sliding of the closest point add to it. The builders measured
+            # it; their report is not in the repository. Measured again on 800 random scenes of the kind of
+            # tests/explicit/test_contact_limits.py, down to 97 % of the cut-off depth: without the raise the true value was above
+            # the bound in 32 (by up to 2.4 times, all at 70 % of the cut-off depth or deeper), with it in none. No test repeats
+            # the half without the raise.
             xa = xref[nd[0]] + u[nd_g[0]]
             ab = to_s(xref[nd[1]] + u[nd_g[1]] - xa)
             ac = to_s(xref[nd[2]] + u[nd_g[2]] - xa)
