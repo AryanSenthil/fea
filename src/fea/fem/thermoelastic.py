@@ -5,9 +5,10 @@ deformation does not change the temperatures. ``T_ref`` is ``StudySpec.reference
 stress-free temperature. ``Material.reference_temperature`` plays no part: with a constant expansion
 coefficient it cancels out (CalculiX, which gets it as ``*EXPANSION, ZERO=``, behaves the same).
 
-In time (``solve_transient_thermal_stress``) the temperatures are integrated with backward Euler and every stored
-time gets the static response to its own temperatures: the part is taken to be in equilibrium at every instant,
-which holds while the temperatures change slowly against its vibration periods. No mass enters.
+In time (``solve_transient_thermal_stress``) the temperatures are integrated with backward Euler, or with BDF2 when
+that scheme is asked for, and every stored time gets the static response to its own temperatures: the part is
+taken to be in equilibrium at every instant, which holds while the temperatures change slowly against its
+vibration periods. No mass enters.
 
 The stiffness, the thermal load and the stress recovery all use the same points per element (4 by default,
 ``rule_points`` to change all three together). They have to: with a more exact rule for the load alone, a free
@@ -35,6 +36,7 @@ from fea.fem.loads import THERMAL_QUAD_DEGREE, assemble_loads, uniform_temperatu
 from fea.fem.recovery import element_property, extrapolate_to_nodes, strain_stress_ip
 from fea.fem.shape import CONDUCTIVITY_RULE_POINTS, STIFFNESS_RULE_POINTS
 from fea.fem.thermal import (
+    BACKWARD_EULER,
     CAPACITY_RULE_POINTS,
     RESIDUAL_WARN,
     Solve,
@@ -42,6 +44,7 @@ from fea.fem.thermal import (
     TransientResult,
     assemble_capacity,
     assemble_thermal,
+    check_time_scheme,
     default_solve,
     heat_balance,
     heat_flux_nodal,
@@ -99,7 +102,7 @@ class ThermalStressSolution:
 
 @dataclass(eq=False)
 class TransientThermalStress:
-    """Temperatures of a backward-Euler run and the stress they cause, at the stored times."""
+    """Temperatures of a run in time and the stress they cause, at the stored times."""
 
     times: np.ndarray  # (n_out,) s, the first is the start
     states: list[ThermalStressSolution]  # one per stored time; each carries its time in ``stats["time"]``
@@ -301,6 +304,7 @@ def solve_transient_thermal_stress(
     output_every: int = 1,
     keep_all_temperatures: bool = True,
     time_tolerance: float | None = None,
+    time_scheme: str = BACKWARD_EULER,
     max_stored_values: int | None = None,
     rule_points: int = STIFFNESS_RULE_POINTS,
     conductivity_points: int = CONDUCTIVITY_RULE_POINTS,
@@ -312,18 +316,23 @@ def solve_transient_thermal_stress(
     """Temperatures of a resolved study in time, and at every stored time the displacements and stresses they cause.
 
     The temperatures run from ``thermal_options.initial_temperature`` over ``transient.duration`` in steps of
-    ``transient.initial_increment`` (backward Euler, ``fea.fem.thermal.solve_transient``). Every ``output_every``-th
-    step, the start and the end are stored, and each stored time gets one static solve with the temperatures, the
-    loads and the prescribed displacements of that time: an amplitude is read at the time, a load without one acts
-    in full throughout. The stress-free temperature is ``study.reference_temperature``; it need not be the initial
-    one. ``TemperatureChange`` loads add to the field as in ``solve_thermal_stress``. The temperatures of every step
-    are kept in ``thermal`` (one value per node and step), which the heat balance of the last step needs; with
-    ``keep_all_temperatures`` False only those of the stored times are.
+    ``transient.initial_increment`` (``fea.fem.thermal.solve_transient``, backward Euler unless ``time_scheme`` names
+    another). Every ``output_every``-th step, the start and the end are stored, and each stored time gets one static
+    solve with the temperatures, the loads and the prescribed displacements of that time: an amplitude is read at
+    the time, a load without one acts in full throughout. The stress-free temperature is
+    ``study.reference_temperature``; it need not be the initial one. ``TemperatureChange`` loads add to the field as
+    in ``solve_thermal_stress``. The temperatures of every step are kept in ``thermal`` (one value per node and
+    step); with ``keep_all_temperatures`` False only those of the stored times are. The heat balance of the last
+    step needs neither: ``thermal.final_rate`` is the rate of that step.
 
     With ``time_tolerance`` the time step adapts (``fea.fem.thermal.solve_transient_adaptive``, that tolerance):
     ``transient.initial_increment`` is the first step, and the stored times are the multiples of
     ``transient.output_interval``, or every step without one. ``output_every`` and ``keep_all_temperatures`` are
     not used then, and ``max_stored_values`` stops a run that would store more temperatures than that.
+
+    ``time_scheme`` is the scheme of the temperatures: "backward_euler" (first order) or "bdf2" (second order), with
+    equal steps or steps that adapt, as ``fea.fem.thermal.solve_transient`` describes them. The static solves do not
+    change with it. A scheme that is not built is refused by name before anything is assembled.
 
     The response is static: no mass and no damping enter, so it is right while the temperatures change slowly
     against the periods of the part. (CalculiX integrates the mechanical part of its coupled step as dynamics and
@@ -342,8 +351,9 @@ def solve_transient_thermal_stress(
         raise InputError("the study does not ask for a transient thermal run with time options", code="missing_transient",
                          hint="set thermal_options.transient and transient=TransientOptions(duration=..., initial_increment=...)")
     if options.scheme != "implicit":
-        raise NotSupportedError("transient heat conduction is integrated with backward Euler (implicit) only",
+        raise NotSupportedError("transient heat conduction is integrated with an implicit scheme only (backward Euler or BDF2)",
                                 code="explicit_thermal", hint="set transient.scheme to 'implicit'")
+    check_time_scheme(time_scheme)
     if study.temperature_from is not None:
         raise InputError(f"the study takes its temperatures from result '{study.temperature_from}' and also asks for a transient",
                          code="temperature_given_twice", hint="leave temperature_from empty, or solve one time with solve_thermal_stress")
@@ -359,12 +369,13 @@ def solve_transient_thermal_stress(
     every = max(1, int(output_every))
     if time_tolerance is None:
         run = solve_transient(system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
-                              dt=options.initial_increment, output_every=1 if keep_all_temperatures else every, solve=solve)
+                              dt=options.initial_increment, output_every=1 if keep_all_temperatures else every, solve=solve,
+                              scheme=time_scheme)
     else:
         run = solve_transient_adaptive(
             system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
             first_step=options.initial_increment, output_interval=options.output_interval, tolerance=time_tolerance,
-            solve=solve, max_stored_values=max_stored_values)
+            solve=solve, max_stored_values=max_stored_values, scheme=time_scheme)
     last = len(run.times) - 1
     everything = time_tolerance is not None or not keep_all_temperatures
     kept = list(range(last + 1)) if everything else [k for k in range(last + 1) if k % every == 0 or k == last]
@@ -387,7 +398,7 @@ def solve_transient_thermal_stress(
             reaction_heat=run.reaction_heat(k), heat_flux=heat_flux_nodal(mesh, materials, T, rule_points=conductivity_points),
             thermal_system=now))
     worst = max(state.stats["structural_residual"] for state in states)
-    stats = {"scheme": "backward_euler", "response": "static", "time_step": float(run.dt), "n_steps": int(run.n_steps),
+    stats = {"scheme": str(run.stats["scheme"]), "response": "static", "time_step": float(run.dt), "n_steps": int(run.n_steps),
              "n_stored": len(states), "thermal_residual": float(run.stats["max_residual"]), "structural_residual": float(worst),
              "adaptive_time_step": time_tolerance is not None,
              **{key: value for key, value in run.stats.items() if key in ("newton_iterations", "heat_input")}}

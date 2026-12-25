@@ -577,6 +577,83 @@ def test_with_a_step_that_adapts_the_stored_times_are_those_of_the_output_interv
     assert err.value.code == "too_many_stored_times"
 
 
+def test_with_bdf2_the_chain_in_time_meets_the_same_chain_with_a_very_fine_step():
+    """The blocked bar with one end held hot, temperatures by BDF2 (``time_scheme="bdf2"``), against steps of 0.25 s.
+
+    The static solves are the same, so the stress at the stored times is off by the time error of the temperatures
+    alone. Backward Euler halves it when the step is halved. BDF2 divides it by four, and by nearly five while the
+    steps are still long for the first stored time, which is 60 s after the sudden start.
+    """
+    L, hot, duration = 0.1, 400.0, 240.0
+    mesh = box_mesh((L, 0.02, 0.02), (16, 1, 1))
+    scale = E * ALPHA * (hot - T_START) / (1 - 2 * NU)
+
+    def chain(dt, scheme):
+        spec = timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, hot)], duration=duration, dt=dt)
+        run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, output_every=int(round(60.0 / dt)), time_scheme=scheme)
+        assert np.allclose(run.times, [0.0, 60.0, 120.0, 180.0, 240.0]) and run.stats["scheme"] == scheme
+        return run
+
+    fine = chain(0.25, "bdf2")
+    STEPS = (20.0, 10.0, 5.0, 2.5)
+    errors = {}
+    for scheme in ("backward_euler", "bdf2"):
+        for dt in STEPS:
+            run = chain(dt, scheme)
+            stress = max(np.abs(a.stress_ip - b.stress_ip).max() for a, b in zip(run.states[1:], fine.states[1:], strict=True)) / scale
+            heat = max(np.abs(a.temperature - b.temperature).max() for a, b in zip(run.states[1:], fine.states[1:], strict=True))
+            errors[scheme, dt] = (float(stress), float(heat) / (hot - T_START))
+    other = chain(0.25, "backward_euler")
+    apart = max(np.abs(a.stress_ip - b.stress_ip).max() for a, b in zip(other.states[1:], fine.states[1:], strict=True)) / scale
+    print(f"[measured] stress and temperature against steps of 0.25 s, over E alpha dT / (1 - 2 nu) and dT: "
+          f"{ {key: (f'{s:.2e}', f'{t:.2e}') for key, (s, t) in errors.items()} }; backward Euler with 0.25 s is {apart:.2e} away")
+    # measured, stress: backward Euler 3.13e-2, 1.58e-2, 7.95e-3, 3.98e-3 (falls by 1.97, 1.99, 2.00); BDF2 2.20e-2, 4.50e-3,
+    # 9.08e-4, 2.15e-4 (falls by 4.89, 4.95, 4.22). Temperature: backward Euler falls by 1.97, 1.99, 2.00; BDF2 by 4.84, 5.10,
+    # 4.27. Backward Euler with steps of 0.25 s is 3.96e-4 from the reference.
+    for which in (0, 1):
+        be = np.array([errors["backward_euler", dt][which] for dt in STEPS])
+        second = np.array([errors["bdf2", dt][which] for dt in STEPS])
+        print(f"[measured] {('stress', 'temperature')[which]}: backward Euler falls by {be[:-1] / be[1:]}, BDF2 by {second[:-1] / second[1:]}")
+        assert np.all(be[:-1] / be[1:] > 1.9) and np.all(be[:-1] / be[1:] < 2.1)
+        assert np.all(second[:-1] / second[1:] > 3.8) and np.all(second[:-1] / second[1:] < 5.2)
+        assert second[-1] < be[-1] / 10
+    assert errors["bdf2", 2.5][0] < 2e-3 and apart < 4e-3
+
+
+def test_bdf2_in_the_chain_in_time_is_named_and_a_scheme_that_is_not_built_is_refused_by_name():
+    seen = []
+
+    def spy(A, b):
+        if not any(A is known for known in seen):
+            seen.append(A)
+        return th.default_solve(A, b)
+
+    mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
+    spec = timed([rollers(1, 3, 5), held(2, ux=1.0e-5)], [fixed_temperature(1, 350.0)], duration=30.0, dt=5.0)
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, solve=spy, time_scheme="bdf2")
+    assert run.stats["scheme"] == "bdf2" and run.thermal.stats["start_steps"] == 2 and len(run.states) == 7
+    # two thermal matrices, of the backward-Euler steps of the start and of BDF2, and one for all the static solves
+    n_heat = mesh.n_nodes - mesh.face_nodes(1).size
+    assert [A.shape[0] for A in seen] == [n_heat, n_heat, run.states[0].constraints.n_free]
+    heat = th.solve_transient(th.assemble_thermal(mesh, spec, {1: METAL}), th.assemble_capacity(mesh, {1: METAL}),
+                              initial=T_START, duration=30.0, dt=5.0, scheme="bdf2")
+    assert all(np.array_equal(state.temperature, T) for state, T in zip(run.states, heat.temperatures, strict=True))
+    assert np.array_equal(run.thermal.final_rate, heat.final_rate)
+
+    spec = spec.model_copy(update={"transient": spec.transient.model_copy(update={"output_interval": 10.0})})
+    steps = {scheme: solve_transient_thermal_stress(mesh, spec, {1: METAL}, time_tolerance=1e-3, time_scheme=scheme)
+             for scheme in ("backward_euler", "bdf2")}
+    assert steps["bdf2"].stats["scheme"] == "bdf2" and steps["bdf2"].stats["adaptive_time_step"]
+    print(f"[measured] steps that adapt in the chain: {steps['backward_euler'].thermal.n_steps} with backward Euler, "
+          f"{steps['bdf2'].thermal.n_steps} with BDF2")
+    assert steps["bdf2"].thermal.n_steps < steps["backward_euler"].thermal.n_steps
+
+    seen.clear()
+    with pytest.raises(NotSupportedError) as err:
+        solve_transient_thermal_stress(mesh, spec, {1: METAL}, solve=spy, time_scheme="crank_nicolson")
+    assert err.value.code == "heat_time_scheme" and "'crank_nicolson'" in err.value.message and not seen
+
+
 def test_what_the_chain_in_time_refuses():
     mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
     supports, thermal = [rollers(1, 2, 3, 5)], [fixed_temperature(1, 350.0)]
@@ -591,6 +668,8 @@ def test_what_the_chain_in_time_refuses():
         with pytest.raises((InputError, NotSupportedError)) as err:
             solve_transient_thermal_stress(mesh, spec, {1: METAL})
         assert err.value.code == code, (code, err.value.code)
+        if code == "explicit_thermal":  # the words are true of what is built
+            assert err.value.message == "transient heat conduction is integrated with an implicit scheme only (backward Euler or BDF2)"
     with pytest.raises(InputError) as err:  # the capacity needs a specific heat
         solve_transient_thermal_stress(mesh, timed(supports, thermal, duration=10.0, dt=1.0), {1: STEEL})
     assert "specific heat" in str(err.value) or "specific_heat" in str(err.value)
