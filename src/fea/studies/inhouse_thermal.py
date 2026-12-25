@@ -2,11 +2,15 @@
 
 Both go through ``fea.fem.thermal``. The runner takes a ``fea.studies.inhouse.Run`` and returns an ``Output``
 with temperature, nodal heat flux and the heat the fixed temperatures put in, plus the heat balance check.
+
+``run_transient_thermal_stress`` is the thermal stress study in time: the same temperatures, and at every kept
+time the stress they cause (``fea.fem.thermoelastic.solve_transient_thermal_stress``).
 """
 
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -15,11 +19,16 @@ from fea.core.errors import InputError, NotSupportedError
 from fea.core.results import Check, ResultStep
 from fea.studies.inhouse import (
     CHECK_HEAT_BALANCE,
+    PEAKS_WITHHELD,
     Output,
     Run,
     StudySolver,
+    equilibrium_check,
     heat_balance_check,
+    load_vector,
+    note_support_facts,
     put_peak,
+    restraint_check,
     solver_check,
     used_nodes,
 )
@@ -189,3 +198,119 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
     put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
     put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
     return steps, [check], summary
+
+
+# ---------------------------------------------------------------------------------------------------
+# Thermal stress in time
+# ---------------------------------------------------------------------------------------------------
+
+#: Headline peaks of a thermal stress run in time, each with the entry that says where it sits.
+_PEAKS = {"max_displacement": "max_displacement_node", "max_von_mises": "max_von_mises_node",
+          "max_von_mises_ip": "max_von_mises_ip_element"}
+
+
+def _peaks_over_time(per_time: list[dict[str, Any]], times: list[float]) -> dict[str, Any]:
+    """The largest of each headline peak over the kept times, where it sits and when (``<name>_time``).
+
+    A peak that was withheld at one of the times (a field with NaN in it) is withheld here too, with that reason.
+    """
+    out: dict[str, Any] = {}
+    for name, where in _PEAKS.items():
+        values = [one.get(name) for one in per_time]
+        holes = [k for k, value in enumerate(values) if value is None]
+        k = holes[0] if holes else int(np.argmax(values))
+        out[name], out[where], out[f"{name}_time"] = values[k], per_time[k].get(where), times[k]
+        if holes:
+            reason = (per_time[k].get(PEAKS_WITHHELD) or {}).get(name)
+            if reason is not None:
+                out.setdefault(PEAKS_WITHHELD, {})[name] = reason
+    return out
+
+
+def run_transient_thermal_stress(run: Run) -> Output:
+    """Temperatures in time (backward Euler) and, at every kept time, the static stress they and the loads cause.
+
+    Each kept time is a ``time`` step with the fields of a thermal stress result. The response is static: no mass
+    enters, which holds while the temperatures change slowly against the periods of the part. The stress error is
+    estimated for the last time; the headline peaks are the largest over the kept times.
+    """
+    from fea.fem import thermal
+    from fea.fem.thermoelastic import solve_transient_thermal_stress
+    from fea.studies.inhouse_structural import _reaction_summary, _stress_error, _stress_summary
+
+    mesh, study = run.mesh, run.study
+    _check_transient(study)
+    options = study.transient
+    points, conductivity, capacity = run.rule["stiffness"], run.rule["conductivity"], run.rule["capacity"]
+    run.info["integration_points"] = {"stiffness": points, "conductivity": conductivity, "capacity": capacity,
+                                      "thermal_load": points}
+    dt, n_steps = thermal.transient_steps(options.duration, options.initial_increment)
+    every = 1 if options.output_interval is None else max(1, int(round(options.output_interval / dt)))
+    keep_all = (n_steps + 1) * mesh.n_nodes <= TRANSIENT_HISTORY_VALUES
+    run.stage(0.0, f"time stepping: {n_steps} steps of {dt:.6g} s, then the stress of every kept time")
+    solver = StudySolver(run)
+    try:
+        with run.timed("chain"):
+            solution = solve_transient_thermal_stress(
+                mesh, study, run.materials, solve=solver.solve, output_every=every, keep_all_temperatures=keep_all,
+                rule_points=points, conductivity_points=conductivity, capacity_points=capacity,
+                surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run))
+    finally:
+        solver.close()
+    linear = sum(r["factor_seconds"] + r["solve_seconds"] for r in solver.records)
+    run.timings["solve"] = linear
+    run.timings["assemble_constrain_recover"] = max(run.timings.pop("chain") - linear, 0.0)
+    run.note("thermal stress in time: the engine runs assembly, supports and recovery as one stage, so they are timed together")
+    for text in solution.notes:
+        run.note(f"thermal stress in time: {text}")
+
+    states, heat = solution.states, solution.thermal
+    times = [float(t) for t in solution.times]
+    last = states[-1]
+    run.stage(0.85, "estimating the stress error of the last time")
+    with run.timed("recover"):
+        error, relative_error, stress_checks, _ = _stress_error(run, last.stress_ip)
+    steps = solution.result_steps()
+    for step, state in zip(steps, states, strict=True):
+        step.elem_fields["strain_ip"] = state.strain_ip
+    if error is not None:
+        steps[-1].elem_fields["stress_error"] = error
+    steps[-1].meta["stress_error_relative"] = relative_error
+
+    note_support_facts(run, last.constraints)
+    balances = [equilibrium_check(mesh, state.load, state.reaction_force) for state in states]
+    worst = int(np.argmax([c.value if c.value is not None else 0.0 for c in balances]))
+    balance_check = balances[worst]
+    balance_check.message = f"{balance_check.message} Worst of the {len(states)} kept times, at {times[worst]:.6g} s."
+    checks = [restraint_check(last.constraints), solver_check(solver), balance_check, *stress_checks]
+    summary: dict[str, Any] = {
+        **_peaks_over_time([_stress_summary(mesh, s.displacement, s.stress, s.stress_ip) for s in states], times),
+        **_reaction_summary(run, last.load, last.reaction_force, last.constraints),
+        "temperature_source": "solved", "stress_error_relative": relative_error, "n_free": last.constraints.n_free,
+        "transient": True, "response": "static", "time_step": float(solution.dt), "n_steps": int(solution.n_steps),
+        "times": times, "end_time": times[-1],
+    }
+    used = used_nodes(mesh)
+    put_peak(summary, "min_temperature", last.temperature, used=used, what="the temperature", lowest=True)
+    put_peak(summary, "max_temperature", last.temperature, used=used, what="the temperature")
+    temperatures = np.stack([s.temperature for s in states])[:, used]
+    put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
+    put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
+    if keep_all and len(heat.times) >= 2:
+        rate = (heat.temperatures[-1] - heat.temperatures[-2]) / heat.dt
+        balance = thermal.heat_balance(solution.thermal_system, last.temperature, capacity=solution.capacity, rate=rate,
+                                       time=times[-1])
+        checks.append(heat_balance_check(solution.thermal_system, last.temperature, balance))
+        summary.update(_balance_summary(balance))
+    else:
+        checks.append(Check(
+            name=CHECK_HEAT_BALANCE, status="info",
+            message="The heat balance of the last time step was not made: the step before it was not kept "
+                    f"(more than {TRANSIENT_HISTORY_VALUES} stored values).",
+        ))
+    run.info["transient"] = {
+        "scheme": "backward_euler", "response": "static", "time_step": float(solution.dt),
+        "n_steps": int(solution.n_steps), "output_every": every,
+        **{k: v for k, v in heat.stats.items() if isinstance(v, (bool, int, float))},
+    }
+    return Output(steps, checks, summary, solver, mesh.n_dof)
