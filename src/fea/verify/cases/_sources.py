@@ -63,6 +63,20 @@ TRANSIENT_CONDUCTION = Citation(
     access="paid",
     note="closed form evaluated in code",
 )
+FREE_CONVECTION = Citation(
+    document="Free convection on a vertical plate with radiation to large surroundings, e.g. Incropera et al., "
+    "Fundamentals of Heat and Mass Transfer, 6th ed. (2007)",
+    section="eq. 9.26 (Churchill and Chu), example 9.2, Table A.4 (air)",
+    access="paid",
+    note="correlation and energy balance evaluated in code with the air properties of the table",
+)
+FORCED_CONVECTION = Citation(
+    document="Laminar flow along a flat plate, e.g. Incropera et al., Fundamentals of Heat and Mass Transfer, "
+    "6th ed. (2007)",
+    section="eq. 7.30 (average Nusselt number), Table A.4 (air)",
+    access="paid",
+    note="correlation evaluated in code with the air properties of the table",
+)
 THERMOELASTICITY = Citation(
     document="Linear thermoelasticity, uniform temperature change (e.g. Timoshenko and Goodier, ch. 13)",
     access="paid",

@@ -189,9 +189,15 @@ def _conditions(built: Built) -> dict[str, object]:
             put("temperature", each(t.faces.names), t.temperature)
         elif t.kind == "convection":
             put("film", each(t.faces.names), (t.coefficient, t.ambient_temperature))
+        elif t.kind == "heat_flow":
+            put("heat in", each(t.faces.names), t.power)
         else:
             assert t.kind == "internal_heat"
             out["heat"] = t.power
+    if study.environment is not None:  # a cooling study: the faces the air cools and its temperature [K], then the air itself
+        air = study.environment
+        put("cooled", each(air.faces.names), air.air_temperature)
+        out["air"] = (air.velocity, air.gravity, air.emissivity)
     if study.thermal_options.transient:  # a transient: the start temperature [K] and how long it is followed [s]
         out["starts at"] = (study.thermal_options.initial_temperature, round(study.transient.duration, 6))
     for c in study.contacts:
@@ -230,6 +236,9 @@ CONDITIONS = {
     "lumped_block_cooling": {"film": {f"{sign}{axis}@{at}": (20, 293.15) for axis in "xyz" for sign, at in (("-", 0), ("+", 20))},
                              "starts at": (373.15, 810.0)},
     "free_expansion": {"held": OCTANT, "heated by": 100},
+    # still air and gravity down the plate, which also radiates; then a fan along +x and no gravity
+    "plate_in_still_air": {"heat": 12, "cooled": {"-y@0": 293.15, "+y@4": 293.15}, "air": (None, (0, 0, -9.80665), 0.85)},
+    "wall_in_air_stream": {"heat in": {"-z@0": 8}, "cooled": {"+z@20": 303.15}, "air": ((3, 0, 0), (0, 0, 0), None)},
     "restrained_bar": {"held": {**OCTANT, "+x@200": "x"}, "temperature": {"-x@0": 393.15, "+x@200": 393.15}},
     "nafems_le11": {"held": {**OCTANT, "+z@1790": "z"}},
     "epp_thick_cylinder": {"held": {**OCTANT, "+z@10": "z"}, "pressure": {"curved@100": 211299640}},  # 1.1 p_limit
@@ -330,16 +339,19 @@ def test_selectors_resolve_to_the_intended_faces(built):
         resolved = resolve_study(study, faces, bodies)
         assert is_resolved(resolved)
     pairs = SimpleNamespace(count=0)
-    for group in ("supports", "loads", "thermal", "contacts"):
-        for raw, done in zip(getattr(study, group), getattr(resolved, group), strict=True):
-            for attr in ("faces", "faces_a", "faces_b"):
-                if not hasattr(raw, attr):
-                    continue
-                names, ids = getattr(raw, attr).names, getattr(done, attr).ids
-                area = sum(built.faces[i - 1].area for i in ids) * MM2
-                assert area == pytest.approx(sum(by_name[n].area for n in names), rel=1e-9)
-                assert {built.faces[i - 1].name for i in ids} == set(names)
-                pairs.count += 1
+    placed = [(raw, done) for group in ("supports", "loads", "thermal", "contacts")
+              for raw, done in zip(getattr(study, group), getattr(resolved, group), strict=True)]
+    if study.environment is not None:  # the faces a cooling study cools
+        placed.append((study.environment, resolved.environment))
+    for raw, done in placed:
+        for attr in ("faces", "faces_a", "faces_b"):
+            if not hasattr(raw, attr):
+                continue
+            names, ids = getattr(raw, attr).names, getattr(done, attr).ids
+            area = sum(built.faces[i - 1].area for i in ids) * MM2
+            assert area == pytest.approx(sum(by_name[n].area for n in names), rel=1e-9)
+            assert {built.faces[i - 1].name for i in ids} == set(names)
+            pairs.count += 1
     on_faces = [x for x in (*study.supports, *study.loads, *study.thermal) if x.kind != "gravity"]
     assert pairs.count or not on_faces
     assert sorted(i for m in resolved.materials for i in m.bodies.ids) == [b.id for b in built.bodies]
