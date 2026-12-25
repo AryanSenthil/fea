@@ -541,7 +541,7 @@ class Pieces(Args):
     rigid_walls: list[RigidWall] | None = Field(None, description=(
         "Fixed or moving planes that explicit events can hit: {'point': [0, 0, '-1 mm'], 'normal': [0, 0, 1]}; the normal points to the side the part is on."))
     general_contact: GeneralContact | None = Field(None, description=(
-        "Explicit events: every outer face can touch every other one: {'friction': 0.2}, with 'bodies': rule for some bodies. A study has one; given again it takes the place of the first."))
+        "Explicit events: every outer face can touch every other one: {'friction': 0.2}, with 'bodies': rule for some bodies. A face named in 'contacts' is left to its contact. A study has one; given again it takes the place of the first."))
 
 
 class UpdateArgs(StudyArgs):

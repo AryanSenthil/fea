@@ -386,7 +386,8 @@ class RigidWall(_Model):
 
 
 class GeneralContact(_Model):
-    """Every outside surface of the selected bodies can touch every other one, with one friction coefficient."""
+    """Every outside surface of the selected bodies can touch every other one, with one friction coefficient. A face that a
+    contact of the study names is left to that contact: it keeps the contact's friction and touches nothing else."""
 
     friction: float = Field(default=0.0, ge=0.0, description="Coulomb coefficient for every pair of surfaces. Default: 0, they slide freely.")
     bodies: BodySelector = Field(default_factory=BodiesAll, description="Bodies whose outside can touch, itself included; fewer bodies make a run faster. Default: all.")
