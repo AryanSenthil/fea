@@ -86,6 +86,8 @@ class Gap:
     view_factor: float  # share of the walls' view that leaves through the open sides
     lean: float = 0.0  # degrees between the two walls; 0 = parallel
     variation: float = 0.0  # largest departure of the distance between the walls from ``width``, as a share of it
+    #: Walls that give off heat. ``find_gaps`` sees shapes only and says 2; whoever knows that one wall gets no heat sets 1.
+    heated_walls: Literal[1, 2] = 2
 
 
 @dataclass(frozen=True)

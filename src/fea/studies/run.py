@@ -104,8 +104,6 @@ COOLING_REFUSED = "cooling_study_not_supported"
 CHECK_CARD = "confidence_card"
 #: Name of the check, and of the provenance field, that list the settings a run did not use; ``fea.ccx.solve`` writes the same names.
 CHECK_UNUSED = "settings_not_used"
-#: Code of the in-house refusal of a thermal stress study that asks for a transient (CalculiX runs it).
-TRANSIENT_THERMAL_STRESS = "transient_thermal_stress"
 #: Written into every modal result of a supported body, so that anyone who sets the two backends side by side
 #: reads why their participation factors differ (measured: 9e-5 to 8e-4 on the bending modes of a clamped beam;
 #: with the supported nodes left out of the in-house unit motion too, the two agree to 1.2e-7).
@@ -210,12 +208,6 @@ def _inhouse_cell(study_type: StudyType, study: StudySpec | None, mesh: Mesh | N
         if study_type is StudyType.THERMAL_STRESS and _join("thermal_stress") is None:
             return Support("pending", f"the thermal stress engine {_expected('thermal_stress')} is not present",
                            "thermal_stress_missing", "use backend 'ccx' for thermal stress")
-        if (study_type is StudyType.THERMAL_STRESS and study is not None and study.thermal_options.transient
-                and not given_temperature):
-            return Support("no", "the in-house thermal stress chain solves the steady temperatures, and the study "
-                                 "asks for a transient", TRANSIENT_THERMAL_STRESS,
-                           "use backend 'ccx', or run the transient as a thermal study and pass the temperatures of "
-                           "the time you want as temperature=")
         if study is not None and study.contacts:
             problem = _contact_problem(study, mesh)
             if problem is not None:

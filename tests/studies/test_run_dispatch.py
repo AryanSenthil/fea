@@ -191,11 +191,6 @@ def test_documented_refusals(monkeypatch, mesh):
     assert refused(mesh, minimal("quasi_static"), backend="inhouse").code == "implicit_scheme_not_supported"
     assert refused(mesh, minimal("dynamic"), backend="inhouse").code == "implicit_scheme_not_supported"
     assert refused(mesh, minimal("electronics_cooling"), backend="ccx").code == "study_type_not_supported"
-    # a thermal stress study that asks for a transient: CalculiX runs it, the in-house chain is steady
-    timed = {"thermal_options": ThermalOptions(transient=True), "transient": TransientOptions(duration=1.0)}
-    error = refused(mesh, minimal("thermal_stress", **timed), backend="inhouse")
-    assert error.code == "transient_thermal_stress" and "backend 'ccx'" in error.hint and "temperature=" in error.hint
-    assert refused(mesh, minimal("thermal_stress", **timed)).code == "transient_thermal_stress"  # "auto" stays in-house
     # temperature= is read by the in-house thermal stress run only: CalculiX must not drop it without a word
     with pytest.raises(InputError) as caught:
         run_study(mesh, minimal("thermal_stress"), MATERIALS, backend="ccx", temperature=350.0)
@@ -211,8 +206,8 @@ def test_documented_refusals(monkeypatch, mesh):
 
 
 def test_transient_heat_is_routed_to_both_backends(monkeypatch, mesh):
-    """Transient thermal runs on both backends; transient thermal stress on CalculiX, and in-house with the
-    temperatures of one time given."""
+    """Transient thermal and transient thermal stress run on both backends; in-house a thermal stress study also
+    takes the temperatures of one time, given."""
     stand = Stand(monkeypatch)
     timed = {"thermal_options": ThermalOptions(transient=True, initial_temperature=300.0),
              "transient": TransientOptions(duration=10.0, initial_increment=5.0)}
@@ -220,8 +215,7 @@ def test_transient_heat_is_routed_to_both_backends(monkeypatch, mesh):
     table = supported(heat)["thermal"]
     assert {b: c.status for b, c in table.items()} == {"inhouse": "yes", "ccx": "yes"}
     table = supported(stress)["thermal_stress"]
-    assert {b: c.status for b, c in table.items()} == {"inhouse": "no", "ccx": "yes"}
-    assert table["inhouse"].code == "transient_thermal_stress"
+    assert {b: c.status for b, c in table.items()} == {"inhouse": "yes", "ccx": "yes"}
 
     for study in (heat, stress):
         result = run_study(mesh, study, MATERIALS, backend="ccx")
@@ -231,6 +225,11 @@ def test_transient_heat_is_routed_to_both_backends(monkeypatch, mesh):
     assert own.provenance.notes[0] == "backend 'auto' chose 'inhouse' for a thermal study"
     given = run_study(mesh, stress, MATERIALS, temperature=350.0, confidence=False)  # one time of a transient, given
     assert given.provenance.backend == "inhouse-cpu" and len(given.steps) == 1 and given.summary["temperature_source"] == "given"
+    in_time = run_study(mesh, stress, MATERIALS, confidence=False)  # "auto": in-house, the stress of every kept time
+    assert in_time.provenance.backend == "inhouse-cpu" and in_time.summary["temperature_source"] == "solved"
+    assert in_time.provenance.notes[0] == "backend 'auto' chose 'inhouse' for a thermal_stress study"
+    assert [(s.kind, s.value) for s in in_time.steps] == [("time", 0.0), ("time", 5.0), ("time", 10.0)]
+    assert in_time.summary["transient"] and in_time.summary["response"] == "static" and in_time.summary["time_step"] == 5.0
 
 
 def test_auto_takes_the_first_backend_that_can_run(monkeypatch, mesh):

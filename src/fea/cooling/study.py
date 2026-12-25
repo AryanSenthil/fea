@@ -16,6 +16,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -31,7 +32,7 @@ from fea.cooling.coupling import (
 from fea.cooling.exposure import Exposure, classify_surface
 from fea.cooling.extras import EXTRA_OPTIONS
 from fea.cooling.fluids import fluid_state
-from fea.cooling.gaps import find_gaps
+from fea.cooling.gaps import Gaps, find_gaps
 from fea.cooling.model import CoolingConditions, Environment
 from fea.core.errors import InputError, NotSupportedError, SelectionError
 from fea.core.geometry import GeometryModel
@@ -58,6 +59,11 @@ GEOMETRY_TOLERANCE = 0.01
 MIN_EXPOSED_SHARE = 1e-3
 #: Face ids written out in a sentence before the rest is only counted.
 MAX_IDS_IN_TEXT = 12
+#: What ``film_holes`` can be: the ``holes`` of ``fea.cooling.model.conditions_for_faces``.
+HOLE_CHOICES = ("skip", "external")
+#: With the films at the low end of their uncertainty each keeps at least this share of its value. A film that is
+#: given with 100 % would otherwise vanish, and a part cooled through such faces alone would have no temperature.
+BAND_LOW_FLOOR = 0.1
 
 
 # ------------------------------------------------------------------ what can run
@@ -155,6 +161,8 @@ def _options(study: StudySpec) -> dict[str, Any]:
     for name, value in out.items():
         if name == "film_band":
             ok = isinstance(value, bool)
+        elif name == "film_holes":
+            ok = value in HOLE_CHOICES
         elif value is None:
             ok = name == "critical_reynolds"
         else:
@@ -162,7 +170,7 @@ def _options(study: StudySpec) -> dict[str, Any]:
             ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 and whole
         if not ok:
             raise InputError(f"solver.extra['{name}'] has the unusable value {value!r}", code="bad_option",
-                             hint="film_band is true or false; the other film options are positive numbers")
+                             hint="film_band is true or false and film_holes is 'skip' or 'external'; the other film options are positive numbers")
     return out
 
 
@@ -229,6 +237,34 @@ def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[lis
     return cooled, exposed, notes
 
 
+def _bodies_without_heat(study: StudySpec, geometry: GeometryModel, exposure: Exposure) -> set[int]:
+    """Bodies that stay at the temperature of the fluid, because nothing heats them.
+
+    A part of the mesh that shares no node with the rest gets no heat when none of its faces carries a thermal condition
+    of the study and no heat is generated inside it. Surroundings warmer than the fluid would warm it by radiation, so
+    then no body counts.
+    """
+    env = study.environment
+    if env.emissivity is not None and env.surroundings_temperature is not None and env.surroundings_temperature > env.air_temperature:
+        return set()
+    body_of = {f.id: f.body for f in geometry.faces}
+    touched = {body_of[i] for c in study.thermal if hasattr(c, "faces") for i in c.faces.ids}
+    touched |= {int(b) for c in study.thermal if hasattr(c, "bodies") for b in c.bodies.ids}
+    return {b for group in exposure.separate_groups if not touched & set(group) for b in group}
+
+
+def _gaps_by_heated_walls(geometry: GeometryModel, mesh: Mesh, cold: set[int]) -> Gaps:
+    """The gaps of the geometry, found on the mesh; one whose walls belong to a heated body and to one of ``cold`` has one
+    heated wall."""
+    gaps = find_gaps(geometry, mesh)
+    if cold:
+        body_of = {f.id: f.body for f in geometry.faces}
+        for i, gap in list(gaps.items()):
+            if (body_of[gap.wall] in cold) != (body_of[gap.across] in cold):
+                gaps[i] = replace(gap, heated_walls=1)  # in place: the answer keeps what the search knew and left open
+    return gaps
+
+
 def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
     """Bonded contacts need shared nodes: there is no tie between separate meshes here."""
     for k, c in enumerate(study.contacts):
@@ -267,7 +303,8 @@ def _face_records(geometry: GeometryModel, cooling: CoolingConditions, solved: d
             "correlations": [_correlation_record(c, film.forced_length if c is film.forced else film.natural_length) for c in film.correlations],
             "flags": list(film.flags), "applied_emissivity": emissivity.get(i),
             "convection": leaving[i][0], "radiation": leaving[i][1],  # W, positive out of the part
-            "gap": None if gap is None else {"width": gap.width, "across": gap.across, "wall": gap.wall, "view_factor": gap.view_factor},
+            "gap": None if gap is None else {"width": gap.width, "across": gap.across, "wall": gap.wall, "view_factor": gap.view_factor,
+                                             "heated_walls": gap.heated_walls},
         })
     return rows
 
@@ -334,8 +371,8 @@ def _film_check(cooling: CoolingConditions, environment: Environment) -> Check:
 
 
 def _scaled(cooling: CoolingConditions, side: float) -> list[Convection | Radiation]:
-    """The conditions with every film moved to one end of its uncertainty (side -1 or +1)."""
-    return [c.model_copy(update={"coefficient": c.coefficient * (1.0 + side * cooling.films[c.faces.ids[0]].uncertainty)})
+    """The conditions with every film moved to one end of its uncertainty (side -1 or +1); the low end keeps ``BAND_LOW_FLOOR``."""
+    return [c.model_copy(update={"coefficient": c.coefficient * max(BAND_LOW_FLOOR, 1.0 + side * cooling.films[c.faces.ids[0]].uncertainty)})
             if isinstance(c, Convection) else c for c in cooling.conditions]
 
 
@@ -471,7 +508,7 @@ def run_cooling_study(
     is written. Each step has ``temperature`` [K], ``heat_flux`` [W/m^2] and ``reaction_heat`` [W]; a run in time has
     one step per stored time.
     """
-    from fea.studies.inhouse import Run, StudySolver, peak, solver_check
+    from fea.studies.inhouse import Run, StudySolver, assemble, peak, solver_check
 
     _refuse(_refusal(study))
     if geometry is None:
@@ -498,11 +535,13 @@ def run_cooling_study(
         environment = Environment.from_contract(study.environment, **extra)
         exposure = classify_surface(mesh)
         faces, exposed, notes = _cooled_faces(mesh, study, exposure)
-        films = film_reevaluator(geometry, faces, environment, gaps=find_gaps(geometry, mesh))
+        gaps = _gaps_by_heated_walls(geometry, mesh, _bodies_without_heat(study, geometry, exposure))
+        films = film_reevaluator(geometry, faces, environment, holes=options["film_holes"], gaps=gaps)
         first = films(dict.fromkeys(faces, environment.air_temperature + STARTING_RISE_K))
         if not first.films:
             raise SelectionError("none of the faces can be cooled: they are all insides of holes",
-                                 hint="no formula covers the air inside a hole; give those faces a convection condition instead")
+                                 hint="no formula covers the air inside a hole; give those faces a convection condition instead, or set "
+                                      "solver.extra film_holes to 'external' for a ceiling")
     if study.supports or study.loads:
         run.note("supports and mechanical loads play no part in a cooling study")
 
@@ -510,13 +549,17 @@ def run_cooling_study(
     try:
         run.stage(0.1, "assembling the conduction system")
         with run.timed("assemble"):
+            conductivity = assemble(run, "conductivity")
+            capacity = assemble(run, "capacity") if study.thermal_options.transient else None
+            run.release_gpu()  # the solve may need the card
             solve = StudyThermalSolve(mesh, study, materials, first.films, exposed=exposed, solve=solver.solve,
-                                      rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"])
+                                      rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"],
+                                      conductivity=conductivity)
         with run.timed("solve"):
             if study.thermal_options.transient:
                 from fea.cooling.transient import solve_in_time
 
-                solved = solve_in_time(run, solve, films, options, environment, geometry)
+                solved = solve_in_time(run, solve, films, options, environment, geometry, capacity)
             else:
                 solved = _solve_steady(run, solve, first, films, options, environment, geometry)
     finally:
@@ -532,7 +575,9 @@ def run_cooling_study(
                             details={"bodies": exposure.separate_groups}))
 
     main = solver.main
-    device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
+    solve_device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
+    assembly_device = run.assembly_device_used
+    device = next((d for d in (solve_device, assembly_device) if d != "cpu"), "cpu")
     for record in solver.records:
         for text in record["notes"]:
             run.note(f"linear solver: {text}")
@@ -547,7 +592,7 @@ def run_cooling_study(
 
     provenance = Provenance(
         backend="inhouse-cpu" if device == "cpu" else "inhouse-gpu", linear_solver=main["backend"] if main else None,
-        precision=main["precision"] if main else None, device=device,
+        precision=main["precision"] if main else None, device=device, assembly_device=assembly_device, solve_device=solve_device,
         iterations=sum(int(r["iterations"]) for r in solver.records), residual=max((r["residual"] for r in solver.records), default=None),
         n_nodes=mesh.n_nodes, n_elements=mesh.n_tets, n_dof=mesh.n_nodes,
         timings={**{k: float(v) for k, v in run.timings.items()}, "total": time.perf_counter() - t0},
