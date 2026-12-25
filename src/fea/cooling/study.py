@@ -4,6 +4,9 @@ The air flow is not solved. Each cooled face gets a film coefficient from publis
 temperature; conduction is solved; the films are evaluated again at the new temperatures until nothing changes.
 Everything a reader needs to judge the films is in the step's ``meta``: per face the coefficient, the
 correlation with its valid range and stated uncertainty, and the heat that left.
+
+With ``thermal_options.transient`` the same model is followed in time from a uniform start temperature
+(``fea.cooling.transient``): the films are settled in the same way inside every time step.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -58,7 +61,9 @@ MAX_IDS_IN_TEXT = 12
 
 # ------------------------------------------------------------------ what can run
 #: Refusals that are a mistake in the study, not a limit of this adapter.
-SETUP_ERRORS = frozenset({"missing_environment", "radiation_given_twice"})
+SETUP_ERRORS = frozenset({"missing_environment", "radiation_given_twice", "missing_transient"})
+#: Key of ``solver.extra`` that asks the heat solver for time steps that adapt. A cooling study in time takes equal steps.
+ADAPTIVE_STEP_OPTION = "adaptive_time_step"
 #: Keys of ``solver.extra`` that belong to this adapter alone; a misspelt one is refused.
 OPTION_PREFIX = "film_"
 
@@ -71,9 +76,8 @@ def _refusal(study: StudySpec) -> tuple[str, str, str] | None:
     if study.environment is None:
         return ("missing_environment", "the study has no cooling environment, so nothing says how warm the air is or whether it moves",
                 "give study.environment: at least air_temperature, and velocity if there is a fan")
-    if study.thermal_options.transient:
-        return ("transient_not_supported", "film coefficients are found for the steady state only",
-                "set thermal_options.transient to false, or run a transient thermal study with the film coefficients of a steady cooling run")
+    if study.thermal_options.transient and (late := _time_refusal(study)) is not None:
+        return late
     if study.solver.backend == "ccx":
         return "backend_not_supported", "CalculiX has no film correlations", "use solver.backend 'auto' or 'inhouse'"
     loose = next((c for c in study.contacts if c.kind != "bonded"), None)
@@ -81,6 +85,22 @@ def _refusal(study: StudySpec) -> tuple[str, str, str] | None:
         return ("contact_not_supported", f"a {loose.kind} contact has no heat transfer model here",
                 "make the contact bonded, or leave it out if the parts do not touch")
     return _radiating_twice(study)
+
+
+def _time_refusal(study: StudySpec) -> tuple[str, str, str] | None:
+    """Why a cooling study in time cannot run as asked, as (code, reason, hint), or None."""
+    time_options = study.transient
+    if time_options is None:
+        return ("missing_transient", "the study asks for a run in time and gives no time options, so nothing says how long it lasts",
+                "set transient with at least a duration (and initial_increment for the time step), or set thermal_options.transient to false")
+    if time_options.scheme != "implicit":
+        return ("explicit_thermal", "heat conduction is integrated in time with backward Euler (implicit) only",
+                "set transient.scheme to 'implicit'")
+    if study.solver.extra.get(ADAPTIVE_STEP_OPTION):
+        return ("adaptive_time_step_not_supported", "a cooling study in time takes equal time steps: its film coefficients are settled "
+                "inside every step, which the step control of the heat solver does not do",
+                f"leave solver.extra['{ADAPTIVE_STEP_OPTION}'] out and set transient.initial_increment to the time step you want")
+    return None
 
 
 def _ids(selector: Any) -> set[int]:
@@ -251,39 +271,44 @@ def _face_records(geometry: GeometryModel, cooling: CoolingConditions, solved: d
     return rows
 
 
-def _film_statements(cooling: CoolingConditions, still_without_gravity: str = "") -> list[Assumption]:
+def _film_statements(states: Iterable[CoolingConditions], still_without_gravity: str = "", over_time: bool = False) -> list[Assumption]:
     """What was assumed about the films, one line per correlation instead of one per face.
 
+    ``states`` are the films that were used: those of the steady state, or with ``over_time`` those of every stored time
+    of a run in time, and each line then gives the range its correlation covered over the run.
     ``still_without_gravity``: the fluid, when gravity is zero. Nothing then drives natural convection, and what its formula
     leaves is conduction into the still fluid; the line says that and not "natural convection"."""
-    groups: dict[tuple[Any, ...], list[int]] = defaultdict(list)
-    for i, film in cooling.films.items():
-        groups[(film.regime, *((c.name, c.source) for c in film.correlations))].append(i)
+    groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = defaultdict(list)
+    for cooling in states:
+        for i, film in cooling.films.items():
+            groups[(film.regime, *((c.name, c.source) for c in film.correlations))].append((i, film))
     out = []
-    for (regime, *used), ids in groups.items():
-        h = [cooling.films[i].coefficient for i in ids]
-        u = max(cooling.films[i].uncertainty for i in ids)
+    for (regime, *used), members in groups.items():
+        ids = {i for i, _ in members}
+        h = [film.coefficient for _, film in members]
+        u = max(film.uncertainty for _, film in members)
         span = f"{min(h):.3g}" if max(h) - min(h) < 0.005 * max(h) else f"{min(h):.3g} to {max(h):.3g}"
         text = " with ".join(f"{name} ({source})" for name, source in used)
         what = f"{regime} convection"
         if still_without_gravity and regime == "natural":
             what, text = f"no convection without gravity, only conduction into the still {still_without_gravity}", f"{text} at zero buoyancy"
-        out.append(Assumption(text=f"{_names(ids).capitalize()}: {what}, {span} W/(m^2 K), from {text}; within about "
+        out.append(Assumption(text=f"{_names(ids).capitalize()}: {what}, {span} W/(m^2 K){' over the run' if over_time else ''}, from {text}; within about "
                                    f"{100 * u:.0f} %.", source="engine", topic="physics"))
     return out
 
 
 def _assumptions(study: StudySpec, mesh: Mesh, geometry: GeometryModel, materials: dict[int, Material],
-                 cooling: CoolingConditions, notes: list[str], provenance: Provenance) -> list[Assumption]:
+                 solved: Solved, notes: list[str], provenance: Provenance) -> list[Assumption]:
     """The study's own list, with its general remarks on cooling replaced by what this run really did."""
     from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
 
     general = {e.text for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_")}
     listed = collect_assumptions(study, mesh=mesh, geometry=geometry, materials=materials, provenance=provenance)
     rows = [a for a in listed if a.text not in general]
-    rows += [a for a in cooling.general_assumptions if a.source != "default"]  # the study's list already states the defaults
+    rows += [a for a in solved.cooling.general_assumptions if a.source != "default"]  # the study's list already states the defaults
     env = study.environment
-    rows += _film_statements(cooling, env.fluid if env is not None and not any(env.gravity) else "")
+    rows += _film_statements(solved.states, env.fluid if env is not None and not any(env.gravity) else "", bool(solved.summary.get("transient")))
+    rows += solved.statements
     rows += [Assumption(text=f"{n[0].upper()}{n[1:]}.", source="engine", topic="load") for n in notes]
     return rows
 
@@ -334,20 +359,118 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+class Solved(NamedTuple):
+    """What a solve hands to the result: the steady state, or the last state of a run in time with its steps."""
+
+    cooling: CoolingConditions  # the films of the state
+    system: Any  # its equations (``fea.fem.thermal.ThermalSystem``)
+    temperature: np.ndarray  # K
+    flux: np.ndarray  # W/m^2
+    steps: list[ResultStep]
+    checks: list[Check]  # heat balance, film iteration, film correlations and, when it was made, the film band
+    heat: dict[str, Any]  # heat balance of the state, as the step's ``meta`` holds it
+    given_off: dict[str, float]  # W that left through the films, by convection and by radiation
+    own_off: dict[str, float]  # W that left through the study's own conditions, the same two
+    film_solves: int  # thermal solves the films took
+    summary: dict[str, Any]  # what the summary says beyond temperatures and heat: the band, and the time steps of a run in time
+    states: tuple[CoolingConditions, ...]  # the films that were used, for the statements: ``cooling``, or those of every stored time
+    statements: tuple[Assumption, ...] = ()  # what the solve itself assumed
+
+
+class Apart:
+    """Times a block that lies inside the solve stage under its own name, and takes its time out of the solve stage."""
+
+    def __init__(self, run: Any, name: str):
+        self._run, self._name = run, name
+
+    def __enter__(self) -> None:
+        self._began = time.perf_counter()
+
+    def __exit__(self, *exc: object) -> None:
+        spent, timings = time.perf_counter() - self._began, self._run.timings
+        timings["solve"] = timings.get("solve", 0.0) - spent  # first, so that the stages stay listed in their order
+        timings[self._name] = timings.get(self._name, 0.0) + spent
+
+
+def heat_record(study: StudySpec, balance: Any, leaving: dict[int, tuple[float, float]]) -> tuple[dict[str, Any], dict[str, float], dict[str, float]]:
+    """A heat balance as a step's ``meta`` holds it, and the heat (W) that left by convection and by radiation: through
+    the films, and through the study's own conditions."""
+    own_terms = len(study.thermal)
+    by_condition = [{"source": "study" if e["index"] < own_terms else "environment", "kind": e["kind"],
+                     "index": int(e["index"]) if e["index"] < own_terms else None, "ids": [int(i) for i in e["ids"]],
+                     "power": float(e["power"])} for e in balance.by_condition]
+    given_off = {kind: sum(part) for kind, part in zip(("convection", "radiation"), zip(*leaving.values(), strict=True), strict=True)}
+    own_off = {kind: sum((-e["power"] for e in by_condition if e["source"] == "study" and e["kind"] == kind), 0.0) for kind in given_off}
+    heat = {"heat_in": float(balance.power_in), "heat_out": float(balance.power_out), "imbalance": float(balance.imbalance),
+            "relative": float(balance.relative), "by_condition": by_condition}
+    return heat, given_off, own_off
+
+
+def environment_record(environment: Environment, cooling: CoolingConditions) -> dict[str, Any]:
+    """The air side as a step's ``meta`` holds it, with the faces it cooled."""
+    return {**environment.model_dump(mode="json"), "critical_reynolds": environment.critical_reynolds, "faces": sorted(cooling.films)}
+
+
+def _solve_steady(run: Any, solve: StudyThermalSolve, first: CoolingConditions, films: Callable[..., CoolingConditions],
+                  options: dict[str, Any], environment: Environment, geometry: GeometryModel) -> Solved:
+    """The steady state: conduction and films repeated until they agree, then the heat balance and the film band.
+    It is called inside the solve stage of ``run_cooling_study``."""
+    from fea.fem import thermal
+    from fea.studies.gates import thermal_balance_gate
+    from fea.studies.inhouse import heat_round_off, peak
+
+    mesh, study, materials = run.mesh, run.study, run.materials
+    settled: FilmIteration = iterate_film(
+        solve, first, films, tolerance=options["film_tolerance"], max_iterations=options["film_max_iterations"],
+        relaxation=options["film_relaxation"],
+        on_iteration=lambda k, change: run.stage(min(0.7, 0.1 + 0.1 * k), f"film update {k}: temperatures moved {change:.2g} K"))
+    surface = solve.finish()
+    cooling, system, temperature = settled.cooling, solve.system, solve.temperature
+    run.stage(0.75, "recovering heat flux and heat balance")
+    with Apart(run, "recover"):
+        flux = thermal.heat_flux_nodal(mesh, materials, temperature, rule_points=run.rule["conductivity"])
+        reaction = thermal.reaction_heat(system, temperature)
+        balance = thermal.heat_balance(system, temperature)
+        leaving = solve.heat_leaving()
+    band: dict[str, float] = {}
+    band_checks: list[Check] = []
+    if options["film_band"]:
+        run.stage(0.8, "solving with the films at the ends of their uncertainty")
+        with Apart(run, "film_band"):
+            band, band_check = _film_band(solve, cooling, peak(temperature)[0], environment.air_temperature)
+        band_checks = [band_check]
+    heat, given_off, own_off = heat_record(study, balance, leaving)
+    step = ResultStep(
+        index=0, kind="thermal", value=1.0, label="steady heat transfer",
+        node_fields={"temperature": temperature, "heat_flux": flux, "reaction_heat": reaction},
+        meta={
+            "environment": environment_record(environment, cooling),
+            "films": _face_records(geometry, cooling, surface, solve, leaving),
+            "film_iterations": settled.iterations, "film_history": [float(x) for x in settled.history],
+            "film_tolerance": float(options["film_tolerance"]), "not_cooled": sorted(cooling.skipped),
+            "heat_balance": heat, **band,
+        })
+    checks = [thermal_balance_gate(balance.power_in, balance.power_out, round_off=heat_round_off(system, temperature)), settled.check,
+              _film_check(cooling, environment), *band_checks]
+    return Solved(cooling, system, temperature, flux, [step], checks, heat, given_off, own_off, settled.iterations,
+                  {"transient": False, **band}, states=(cooling,))
+
+
 def run_cooling_study(
     mesh: Mesh, study: StudySpec, materials: dict[int, Material], geometry: GeometryModel, *, workdir: Any = None,
     progress: Callable[[float, str], None] | None = None, cancel: Any = None,
 ) -> ResultSet:
-    """Steady temperatures of parts cooled by still or moving air (or water), with the evidence for every film.
+    """Temperatures of parts cooled by still or moving air (or water), with the evidence for every film.
 
-    ``geometry`` is the model the mesh was made from: face sizes and directions come from it. Without
-    ``environment.faces`` every outer face that has no thermal condition of its own is cooled. ``progress`` and
-    ``cancel`` work as in ``fea.studies.run.run_study``. ``workdir`` is accepted for the common signature; nothing
-    is written. The step has ``temperature`` [K], ``heat_flux`` [W/m^2] and ``reaction_heat`` [W].
+    The steady state, or with ``thermal_options.transient`` the history from ``thermal_options.initial_temperature``
+    over the study's time options, in equal backward-Euler steps whose films follow the surface temperatures
+    (``fea.cooling.transient``). ``geometry`` is the model the mesh was made from: face sizes and directions come from
+    it. Without ``environment.faces`` every outer face that has no thermal condition of its own is cooled. ``progress``
+    and ``cancel`` work as in ``fea.studies.run.run_study``. ``workdir`` is accepted for the common signature; nothing
+    is written. Each step has ``temperature`` [K], ``heat_flux`` [W/m^2] and ``reaction_heat`` [W]; a run in time has
+    one step per stored time.
     """
-    from fea.fem import thermal
-    from fea.studies.gates import thermal_balance_gate
-    from fea.studies.inhouse import Run, StudySolver, heat_round_off, peak, solver_check
+    from fea.studies.inhouse import Run, StudySolver, peak, solver_check
 
     _refuse(_refusal(study))
     if geometry is None:
@@ -389,50 +512,18 @@ def run_cooling_study(
             solve = StudyThermalSolve(mesh, study, materials, first.films, exposed=exposed, solve=solver.solve,
                                       rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"])
         with run.timed("solve"):
-            settled: FilmIteration = iterate_film(
-                solve, first, films, tolerance=options["film_tolerance"], max_iterations=options["film_max_iterations"],
-                relaxation=options["film_relaxation"],
-                on_iteration=lambda k, change: run.stage(min(0.7, 0.1 + 0.1 * k), f"film update {k}: temperatures moved {change:.2g} K"))
-            surface = solve.finish()
-        cooling, system, temperature = settled.cooling, solve.system, solve.temperature
-        run.stage(0.75, "recovering heat flux and heat balance")
-        with run.timed("recover"):
-            flux = thermal.heat_flux_nodal(mesh, materials, temperature, rule_points=run.rule["conductivity"])
-            reaction = thermal.reaction_heat(system, temperature)
-            balance = thermal.heat_balance(system, temperature)
-            leaving = solve.heat_leaving()
-        hottest, hottest_node = peak(temperature)
-        band: dict[str, float] = {}
-        band_checks: list[Check] = []
-        if options["film_band"]:
-            run.stage(0.8, "solving with the films at the ends of their uncertainty")
-            with run.timed("film_band"):
-                band, band_check = _film_band(solve, cooling, hottest, environment.air_temperature)
-            band_checks = [band_check]
+            if study.thermal_options.transient:
+                from fea.cooling.transient import solve_in_time
+
+                solved = solve_in_time(run, solve, films, options, environment, geometry)
+            else:
+                solved = _solve_steady(run, solve, first, films, options, environment, geometry)
     finally:
         solver.close()
         run.release_gpu()
+    system, temperature, flux, heat, given_off, own_off = solved.system, solved.temperature, solved.flux, solved.heat, solved.given_off, solved.own_off
 
-    own_terms = len(study.thermal)
-    by_condition = [{"source": "study" if e["index"] < own_terms else "environment", "kind": e["kind"],
-                     "index": int(e["index"]) if e["index"] < own_terms else None, "ids": [int(i) for i in e["ids"]],
-                     "power": float(e["power"])} for e in balance.by_condition]
-    given_off = {kind: sum(part) for kind, part in zip(("convection", "radiation"), zip(*leaving.values(), strict=True), strict=True)}
-    own_off = {kind: sum((-e["power"] for e in by_condition if e["source"] == "study" and e["kind"] == kind), 0.0) for kind in given_off}
-    heat = {"heat_in": float(balance.power_in), "heat_out": float(balance.power_out), "imbalance": float(balance.imbalance),
-            "relative": float(balance.relative), "by_condition": by_condition}
-    step = ResultStep(
-        index=0, kind="thermal", value=1.0, label="steady heat transfer",
-        node_fields={"temperature": temperature, "heat_flux": flux, "reaction_heat": reaction},
-        meta={
-            "environment": {**environment.model_dump(mode="json"), "critical_reynolds": environment.critical_reynolds, "faces": sorted(cooling.films)},
-            "films": _face_records(geometry, cooling, surface, solve, leaving),
-            "film_iterations": settled.iterations, "film_history": [float(x) for x in settled.history],
-            "film_tolerance": float(options["film_tolerance"]), "not_cooled": sorted(cooling.skipped),
-            "heat_balance": heat, **band,
-        })
-    checks = [solver_check(solver), thermal_balance_gate(balance.power_in, balance.power_out, round_off=heat_round_off(system, temperature)), settled.check,
-              _film_check(cooling, environment), *band_checks]
+    checks = [solver_check(solver), *solved.checks]
     if len(exposure.separate_groups) > 1:
         checks.append(Check(name="separate_parts", kind="note", status="warn",
                             message=f"The mesh is in {len(exposure.separate_groups)} parts that share no nodes: no heat passes between them, "
@@ -461,8 +552,9 @@ def run_cooling_study(
         timings={**{k: float(v) for k, v in run.timings.items()}, "total": time.perf_counter() - t0},
         versions={"fea": fea.__version__, "numpy": np.__version__, "scipy": scipy.__version__},
         started=started, finished=_now(), notes=run.notes, study_type=StudyType.ELECTRONICS_COOLING.value,
-        options=run.options_used, film_iterations=settled.iterations, linear_solves=sum(int(r["n_solves"]) for r in solver.records))
+        options=run.options_used, film_iterations=solved.film_solves, linear_solves=sum(int(r["n_solves"]) for r in solver.records))
     q, q_node = peak(np.linalg.norm(flux, axis=1))
+    hottest, hottest_node = peak(temperature)
     summary = {
         "study_type": StudyType.ELECTRONICS_COOLING.value, "backend": provenance.backend, "n_nodes": mesh.n_nodes,
         "n_elements": mesh.n_tets, "n_dof": mesh.n_nodes, "max_temperature": hottest, "max_temperature_node": hottest_node,
@@ -471,7 +563,7 @@ def run_cooling_study(
         "heat_imbalance_relative": heat["relative"], "heat_by_convection": given_off["convection"] + own_off["convection"],
         "heat_by_radiation": given_off["radiation"] + own_off["radiation"],
         # the share of these two that the study's own conditions carry, not the environment
-        "heat_by_own_conditions": own_off, "film_iterations": settled.iterations, "transient": False, **band,
+        "heat_by_own_conditions": own_off, "film_iterations": solved.film_solves, **solved.summary,
     }
-    return ResultSet(study=study.model_dump(mode="json"), steps=[step], provenance=provenance, summary=summary, checks=checks,
-                     assumptions=_assumptions(study, mesh, geometry, materials, cooling, notes, provenance))
+    return ResultSet(study=study.model_dump(mode="json"), steps=solved.steps, provenance=provenance, summary=summary, checks=checks,
+                     assumptions=_assumptions(study, mesh, geometry, materials, solved, notes, provenance))

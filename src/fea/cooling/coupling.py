@@ -1,4 +1,7 @@
-"""Couple film coefficients to a thermal solve: solve, re-evaluate the films at the new temperatures, repeat."""
+"""Couple film coefficients to a thermal solve: solve, re-evaluate the films at the new temperatures, repeat.
+
+In time the same is done inside every time step (``march_film``), so the films are those of the end of the step.
+"""
 
 from __future__ import annotations
 
@@ -138,6 +141,16 @@ class StudyThermalSolve:
         return dict(zip(self._ids.tolist(), self._area.tolist(), strict=True))
 
     def __call__(self, conditions: list[Convection | Radiation]) -> dict[int, float]:
+        start = self.apply(conditions)
+        close = self._thermal.NEWTON_TOLERANCE if self._tolerance is None else self._tolerance / float(start.max())
+        self.temperature = self._thermal.solve_steady(self.system, solve=self._solve, initial=start, tolerance=close)
+        return self._means()
+
+    def apply(self, conditions: list[Convection | Radiation]) -> np.ndarray:
+        """Put these films and this radiation on the cooled faces: ``system`` then holds them, and nothing is solved.
+
+        Returns the temperatures radiation is linearised at: the last field, or the warmest ambient before any.
+        """
         thermal, n = self._thermal, self._mesh.n_nodes
         film, source = np.zeros(self._ids.size), np.zeros(self._ids.size)
         radiating: dict[float, np.ndarray] = {}
@@ -168,9 +181,7 @@ class StudyThermalSolve:
             self._own, K=K, f=load, K_linear=K, f_linear=load, nonlinear=self._own.nonlinear or bool(radiating), terms=terms,
             floating_bodies=self._floating, temperature=start, notes=list(self._own.notes), stats={},
         )
-        close = thermal.NEWTON_TOLERANCE if self._tolerance is None else self._tolerance / float(start.max())
-        self.temperature = thermal.solve_steady(self.system, solve=self._solve, initial=start, tolerance=close)
-        return self._means()
+        return start
 
     def finish(self) -> dict[int, float]:
         """Solve the last system to round-off, so that its heat balance closes."""
@@ -193,3 +204,177 @@ class StudyThermalSolve:
         for ambient, emissivity in self._radiating.items():
             radiation += self._per_face(emissivity[self._owner][:, None] * STEFAN_BOLTZMANN * (T**4 - ambient**4) * self._weight)
         return {int(i): (float(c), float(r)) for i, c, r in zip(self._ids, convection, radiation, strict=True)}
+
+
+# ------------------------------------------------------------------ in time
+@dataclass(frozen=True)
+class FilmMarch:
+    """How the films were settled over the time steps of a run in time."""
+
+    dt: float  # the time step, s
+    n_steps: int
+    solves: list[int]  # thermal solves of each time step
+    changes: list[float]  # last change of the face temperatures in each time step, K
+    check: Check
+
+
+class StudyThermalStep:
+    """``solve_thermal`` for ``iterate_film`` over one backward-Euler time step of the model of a ``StudyThermalSolve``.
+
+    ``capacity`` is the heat capacity matrix [J/K] and ``initial`` the temperatures at ``time`` [K], one number or one
+    per node. Fixed temperatures hold from the start, as in ``fea.fem.thermal.solve_transient``, which takes every
+    step here. ``open(dt)`` begins a step from the temperatures reached so far. Each call then solves that one step
+    with the conditions it is given, always from the same start, so the films can be settled inside the step. After
+    a call ``temperature`` is the field at the end of the step, ``previous`` the one it started from, ``time`` its
+    end and ``system`` its equations, with every power that follows a load history at its value at the end.
+    One march at a time can use a ``StudyThermalSolve``: the temperatures reached are kept in it.
+    """
+
+    def __init__(self, steady: StudyThermalSolve, capacity: Any, initial: np.ndarray | float, *, time: float = 0.0):
+        own = steady._own
+        if capacity.shape != (own.n, own.n):
+            raise InputError(f"capacity matrix must be ({own.n}, {own.n}), got {capacity.shape}", code="bad_shape")
+        start = np.broadcast_to(np.asarray(initial, dtype=np.float64), (own.n,)).copy()
+        if not (np.isfinite(start).all() and (start > 0.0).all()):
+            raise InputError("the temperatures a run in time starts from must be positive kelvin", code="bad_value")
+        start[own.fixed] = own.fixed_values
+        self.steady, self.capacity = steady, capacity
+        steady.temperature = self.previous = start
+        self.time, self.dt, self._from = float(time), 0.0, float(time)
+        self.system: Any = None
+        #: Largest relative residual of a step's equations so far, and the radiation iterations of all solves.
+        self.stats: dict[str, Any] = {"max_residual": 0.0, "newton_iterations": 0}
+
+    @property
+    def temperature(self) -> np.ndarray:
+        """The nodal temperatures reached, K: of the last solve, or of the start before any."""
+        return self.steady.temperature
+
+    def face_temperatures(self) -> dict[int, float]:
+        """Mean temperature of every cooled face in ``temperature``, K."""
+        return self.steady._means()
+
+    def open(self, dt: float, *, end: float | None = None) -> None:
+        """Begin a step of ``dt`` seconds from the temperatures reached so far. ``end`` is the time it ends at, for a
+        caller that counts the steps itself and wants no rounding to add up; default: the time reached plus ``dt``."""
+        if not (math.isfinite(dt) and dt > 0.0):
+            raise InputError(f"time step must be positive, got {dt}", code="invalid_input")
+        self.previous, self._from, self.dt = self.steady.temperature, self.time, float(dt)
+        self.time = self._from + self.dt if end is None else float(end)
+
+    def __call__(self, conditions: list[Convection | Radiation]) -> dict[int, float]:
+        steady = self.steady
+        steady.temperature, self.system = self._end(conditions, self.previous)
+        return steady._means()
+
+    def _end(self, conditions: list[Convection | Radiation], start: np.ndarray) -> tuple[np.ndarray, Any]:
+        """The temperatures at the end of the open step from ``start`` with these conditions, and the equations they solve."""
+        from fea.fem import thermal
+
+        if not self.dt > 0.0:
+            raise InputError("open a time step before solving it", code="missing_value")
+        steady = self.steady
+        steady.apply(conditions)
+        now = steady.system.at_time(self.time)
+        if now.time_dependent:  # the powers are now those of the end of the step, where backward Euler wants them
+            now = replace(now, terms=[replace(t, history=None) for t in now.terms])
+        result = thermal.solve_transient(now, self.capacity, initial=start, duration=self.dt, dt=self.dt,
+                                         solve=steady._solve, start_time=self._from)
+        steady.system = now
+        self.stats["max_residual"] = max(self.stats["max_residual"], float(result.stats["max_residual"]))
+        self.stats["newton_iterations"] += int(result.stats.get("newton_iterations", 0))
+        return result.temperatures[-1].copy(), now
+
+    def beside(self, conditions: list[Convection | Radiation], start: np.ndarray) -> np.ndarray:
+        """Where the open step ends from other temperatures ``start`` with other ``conditions``.
+
+        This follows a second history beside the one of the march, for example the same part with every film at one
+        end of its uncertainty. The march is left as it is: its temperatures, its equations and the heat its faces give off.
+        """
+        steady = self.steady
+        kept = steady._film, steady._film_source, steady._radiating, steady.system
+        try:
+            return self._end(conditions, start)[0]
+        finally:
+            steady._film, steady._film_source, steady._radiating, steady.system = kept
+
+    def histories(self) -> list[Any]:
+        """The study's own heat sources that follow a load history, with the history (``fea.fem.thermal.ThermalTerm``).
+        ``system`` holds them at their value at the end of the step, without it."""
+        return [t for t in self.steady._own.terms if t.history is not None]
+
+    def rate(self) -> np.ndarray:
+        """Rate of change of the temperatures over the step, K/s, as backward Euler takes it."""
+        return (self.steady.temperature - self.previous) / self.dt
+
+    def heat_balance(self) -> Any:
+        """The heat balance of the step just solved, stored heat included (``fea.fem.thermal.HeatBalance``)."""
+        from fea.fem import thermal
+
+        return thermal.heat_balance(self.system, self.steady.temperature, capacity=self.capacity, rate=self.rate())
+
+    def reaction_heat(self) -> np.ndarray:
+        """Heat (W) the fixed temperatures put in at each node over the step just solved; zero elsewhere."""
+        from fea.fem import thermal
+
+        return thermal.reaction_heat(self.system, self.steady.temperature, capacity=self.capacity, rate=self.rate())
+
+    def heat_leaving(self, conditions: list[Convection | Radiation] | None = None) -> dict[int, tuple[float, float]]:
+        """Heat each face gives off at ``temperature``, W: by convection and by radiation.
+
+        Without ``conditions`` it is that of the step just solved. With them nothing is solved: they are put on the
+        faces and the heat they carry at the temperatures reached so far is returned, as at the start of a run.
+        """
+        if conditions is not None:
+            self.steady.apply(conditions)
+        return self.steady.heat_leaving()
+
+
+def march_film(
+    step: StudyThermalStep, reevaluate: Reevaluate, *, duration: float, dt: float | None = None,
+    tolerance: float = FILM_TOLERANCE_K, max_iterations: int = FILM_MAX_ITERATIONS, relaxation: float = FILM_RELAXATION,
+    on_step: Callable[[int, FilmIteration], None] | None = None,
+) -> FilmMarch:
+    """Take equal backward-Euler steps over ``duration`` with films that follow the surface temperatures.
+
+    The films are settled inside every step with ``iterate_film``: the step is solved, every film is evaluated again
+    at the mean temperature its face has at the end of the step, and the step is solved again from the same start
+    until no face moved by more than ``tolerance`` [K]. So conduction and films are both taken at the end of the
+    step, which is backward Euler for the two together: first order in the time step, and stable for any step. Films
+    left at the temperatures of the step before would be first order too, with no way to tell a step that is too
+    long; here the count of solves per step shows it. The first guess of a step continues the face temperatures of
+    the last two steps in a straight line, so a smooth history takes one solve per step.
+
+    The steps follow ``fea.fem.thermal.transient_steps``. ``on_step(number, settled)`` is called after each step,
+    with ``step`` still holding its temperatures. Raises ``ConvergenceError`` when the films of a step do not settle.
+    """
+    from fea.fem.thermal import transient_steps
+
+    size, n_steps = transient_steps(duration, dt)
+    start = step.time
+    before = now = step.face_temperatures()
+    solves: list[int] = []
+    changes: list[float] = []
+    for k in range(1, n_steps + 1):
+        ahead = {i: 2.0 * now[i] - before[i] for i in now}
+        guess = {i: ahead[i] if ahead[i] > 0.0 else now[i] for i in now}  # never below absolute zero
+        step.open(size, end=start + k * size)
+        try:
+            settled = iterate_film(step, reevaluate(guess), reevaluate, tolerance=tolerance, max_iterations=max_iterations,
+                                   relaxation=relaxation)
+        except ConvergenceError as exc:
+            raise ConvergenceError(
+                f"{exc.message} in time step {k} of {n_steps} (t = {step.time:.6g} s)",
+                hint="shorten the time step, lower the relaxation, or loosen the tolerance",
+                details={**exc.details, "step": k, "time": step.time},
+            ) from exc
+        before, now = now, settled.surface_temperatures
+        solves.append(settled.iterations)
+        changes.append(settled.history[-1])
+        if on_step is not None:
+            on_step(k, settled)
+    check = Check(name="film_iteration", status="pass", value=max(changes), limit=tolerance,
+                  message=f"film coefficients settled in each of the {n_steps} time steps: {sum(solves)} thermal solves in all, at most "
+                          f"{max(solves)} in a step (largest last change {max(changes):.2g} K)",
+                  details={"time_steps": n_steps, "thermal_solves": sum(solves), "most_in_a_step": max(solves)})
+    return FilmMarch(size, n_steps, solves, changes, check)

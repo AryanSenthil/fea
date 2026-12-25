@@ -357,7 +357,7 @@ def test_standing_fins_run_cooler_than_lying_fins():
 # ------------------------------------------------------------------ refusals
 @pytest.mark.parametrize("change, code, words", [
     ({"environment": None}, "missing_environment", "no cooling environment"),
-    ({"thermal_options": ThermalOptions(transient=True)}, "transient_not_supported", "steady state only"),
+    ({"thermal_options": ThermalOptions(transient=True)}, "missing_transient", "no time options"),
     ({"type": "static"}, "study_type_not_supported", "static"),
     ({"solver": SolverOptions(backend="ccx")}, "backend_not_supported", "CalculiX"),
     ({"contacts": [Contact(kind="frictionless", faces_a=faces(1), faces_b=faces(2))]}, "contact_not_supported", "frictionless"),

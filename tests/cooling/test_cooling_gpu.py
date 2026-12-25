@@ -16,7 +16,15 @@ from fea.cooling import air
 from fea.cooling.study import run_cooling_study
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.materials import get_material
-from fea.core.study import CoolingEnvironment, HeatFlow, MaterialAssignment, SolverOptions, StudySpec
+from fea.core.study import (
+    CoolingEnvironment,
+    HeatFlow,
+    MaterialAssignment,
+    SolverOptions,
+    StudySpec,
+    ThermalOptions,
+    TransientOptions,
+)
 from fea.core.testing import box_mesh
 
 pytest.importorskip("fea.fem.thermal")
@@ -39,12 +47,14 @@ def mesh():
     return box_mesh(SIZE, CELLS)
 
 
-def _run(mesh, device: str, **extra):
+def _run(mesh, device: str, *, in_time: TransientOptions | None = None, **extra):
+    """The wall in its steady state, or with ``in_time`` its history after the power is switched on at the air temperature."""
+    more = {} if in_time is None else {"thermal_options": ThermalOptions(transient=True, initial_temperature=T_AIR), "transient": in_time}
     study = StudySpec(
         type="electronics_cooling", name="wall", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material="aluminum_6061_t6")],
         thermal=[HeatFlow(faces=FacesById(ids=[5]), power=POWER)],
         environment=CoolingEnvironment(air_temperature=T_AIR, velocity=(SPEED, 0.0, 0.0), gravity=(0.0, 0.0, 0.0), faces=FacesById(ids=[6])),
-        solver=SolverOptions(device=device, extra={"film_tolerance": FILM_TOLERANCE, **extra}))
+        solver=SolverOptions(device=device, extra={"film_tolerance": FILM_TOLERANCE, **extra}), **more)
     return run_cooling_study(mesh, study, {1: ALUMINIUM}, box_model(*SIZE))
 
 
@@ -99,3 +109,28 @@ def test_the_answer_on_the_gpu_is_the_closed_form(mesh, on_gpu):
     assert temperature[z == thickness] == pytest.approx(cooled, abs=FILM_TOLERANCE)
     assert temperature[z == 0.0] == pytest.approx(cooled + flux * thickness / ALUMINIUM.conductivity, abs=FILM_TOLERANCE)
     assert on_gpu.summary["heat_by_convection"] == pytest.approx(POWER, rel=1e-8)
+
+
+def test_a_run_in_time_on_the_gpu_gives_the_history_of_the_cpu(mesh):
+    """Two time steps of 150 s after power-on. Every solve of a time step runs on the card: those that settle its films,
+    and the two beside it with the films at the ends of their uncertainty.
+
+    Measured: the temperatures of the three stored times differ by 2.3e-11 K between the two solvers and the band by
+    7e-12 K; on the card the heat put in, 2400 J, is the heat stored and given off to 2.5e-10. 11 conduction solves settle
+    the films of the two steps, and 15 linear systems are solved with the band (9 s on the card, 21 s on the CPU).
+    """
+    stepping = TransientOptions(duration=300.0, initial_increment=150.0)
+    gpu, cpu = (_run(mesh, device, in_time=stepping) for device in ("auto", "cpu"))
+    assert gpu.provenance.backend == "inhouse-gpu" and gpu.provenance.device.startswith("cuda") and gpu.provenance.linear_solver == "cudss"
+    assert cpu.provenance.backend == "inhouse-cpu" and cpu.provenance.device == "cpu"
+    assert [s.value for s in gpu.steps] == [s.value for s in cpu.steps] == [0.0, 150.0, 300.0]
+    for a, b in zip(gpu.steps, cpu.steps, strict=True):
+        np.testing.assert_allclose(a.node_fields["temperature"], b.node_fields["temperature"], rtol=0.0, atol=SAME_ANSWER)
+        for end in ("max_temperature_low", "max_temperature_high"):
+            assert a.meta[end] == pytest.approx(b.meta[end], abs=SAME_ANSWER)
+    assert gpu.summary["film_iterations"] == cpu.summary["film_iterations"] and gpu.provenance.linear_solves == cpu.provenance.linear_solves
+    assert {c.name: c.status for c in gpu.checks} == {
+        "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
+        "film_uncertainty": "pass"}
+    assert gpu.summary["energy_in"] == pytest.approx(POWER * 300.0, rel=1e-9) and gpu.summary["energy_imbalance_relative"] < 1e-8
+    assert gpu.summary["max_temperature_low"] < gpu.summary["max_temperature"] < gpu.summary["max_temperature_high"]
