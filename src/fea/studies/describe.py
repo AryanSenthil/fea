@@ -805,7 +805,8 @@ def item_text(item, facts: StudyFacts | None = None) -> str:
                 "frictional": f"Frictional contact (friction coefficient {_num(item.friction, 3)})"}[item.kind]
         side_a = faces_text(a_ids if a_ids is not None else _ids(item.faces_a), facts, item.faces_a)
         side_b = faces_text(b_ids if b_ids is not None else _ids(item.faces_b), facts, item.faces_b)
-        return f"{kind}: {side_a} against {side_b}"
+        heat = "" if item.conductance is None else f", passing heat with a contact conductance of {format_quantity(item.conductance, 'film')}"
+        return f"{kind}: {side_a} against {side_b}{heat}"
     if isinstance(item, InitialVelocity):
         text = f"Start velocity: {format_vector(item.velocity, 'velocity')} for {bodies_text(item.bodies, facts)}"
         if item.angular_velocity is not None:

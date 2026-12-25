@@ -533,7 +533,10 @@ class Pieces(Args):
         "{'kind': 'fixed_temperature', 'faces': rule, 'temperature': '20 degC'}; {'kind': 'heat_flow', 'faces': rule, 'power': '15 W'}; "
         "{'kind': 'heat_flux', 'faces': rule, 'flux': '500 W/m^2'}; {'kind': 'convection', 'faces': rule, 'coefficient': '25 W/(m^2*K)', "
         "'ambient_temperature': '20 degC'}; {'kind': 'radiation', ...}; {'kind': 'internal_heat', 'power': '3 W'}."))
-    contacts: list[Contact] | None = Field(None, description="{'kind': 'bonded' | 'frictionless' | 'frictional', 'faces_a': rule, 'faces_b': rule, 'friction': 0.2}.")
+    contacts: list[Contact] | None = Field(None, description=(
+        "{'kind': 'bonded' | 'frictionless' | 'frictional', 'faces_a': rule, 'faces_b': rule, 'friction': 0.2}. In a thermal or "
+        "electronics_cooling study 'conductance': '5000 W/(m^2*K)' is the heat the joint passes per area and per kelvin; without it a "
+        "bonded contact is perfect thermal contact."))
     amplitudes: list[Amplitude] | None = Field(None, description="Histories that scale a load in time: {'name': 'ramp', 'points': [[0, 0], ['5 ms', 1]]}.")
     assumptions: list[str] | None = Field(None, description="What the owner states as true for this study, in the owner's words; shown with every result.")
     initial_velocity: list[InitialVelocity] | None = Field(None, description=(
