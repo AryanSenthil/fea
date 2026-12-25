@@ -35,6 +35,7 @@ from fea.core.study import (
     StudySpec,
     StudyType,
     TemperatureChange,
+    TemperatureFromResult,
     ThermalOptions,
     TransientOptions,
 )
@@ -283,6 +284,26 @@ def test_events_in_time_are_routed_by_scheme(monkeypatch, mesh):
     assert stand.calls[-1] == ("explicit", (), {"progress": None, "cancel": None})
     assert refused(mesh, explicit("quasi_static"), backend="ccx").code == "ccx_scheme_not_supported"
     assert run_study(mesh, explicit("dynamic"), MATERIALS, backend="ccx").provenance.backend == "stand-in-ccx"
+
+
+def test_an_explicit_event_is_handed_the_stored_temperatures_its_loads_name(monkeypatch, mesh):
+    """A load of kind temperature_result in an explicit event: the in-house explicit engine strains the bodies by those
+    temperatures, so the runner must get them, as the nonlinear one does. Without such a load nothing is handed over."""
+    pytest.importorskip("fea.explicit.study")
+    stand = Stand(monkeypatch, explicit_supported=run_module._join("explicit_supported"))  # the real adapter's verdict
+    nodal = np.full(mesh.n_nodes, 350.0)
+    heated = explicit("dynamic", loads=[TemperatureFromResult(result_id="res_1", bodies=BodiesById(ids=[1]))])
+    assert supported(heated, mesh, MATERIALS)["dynamic"]["inhouse"].status == "yes"
+    result = run_study(mesh, heated, MATERIALS, temperatures={"res_1": nodal})
+    assert result.provenance.backend == "stand-in-explicit"
+    name, args, kw = stand.calls[-1]
+    assert (name, args, sorted(kw)) == ("explicit", (), ["cancel", "progress", "temperatures"])
+    assert list(kw["temperatures"]) == ["res_1"] and kw["temperatures"]["res_1"] is nodal
+    with pytest.raises(InputError) as caught:  # the dispatcher still asks for what the study names
+        run_study(mesh, heated, MATERIALS)
+    assert caught.value.code == "temperature_missing"
+    run_study(mesh, explicit("dynamic"), MATERIALS)
+    assert stand.calls[-1] == ("explicit", (), {"progress": None, "cancel": None})
 
 
 def test_explicit_adapter_refusal_is_passed_through(monkeypatch, mesh):

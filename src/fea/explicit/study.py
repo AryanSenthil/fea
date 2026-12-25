@@ -14,9 +14,9 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
   deformed faces at every step, as ``fea.nonlinear.moment`` does. All are scaled in time by
   ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
   time zero in a dynamic event and grows linearly over a quasi-static one (the platform's rule for both).
-  A temperature change and a linear temperature field strain the bodies by their expansion coefficient times the
-  change from the stress-free temperature, with the same histories; the temperatures are given, no heat flows during
-  the event, and temperatures of a stored result are refused (the runner is not handed stored results);
+  A temperature change, a linear temperature field and the temperatures of a stored result strain the bodies by their
+  expansion coefficient times the change from the stress-free temperature, with the same histories; the temperatures
+  are given and no heat flows during the event;
   Gravity is an acceleration of the lumped nodal masses, not the consistent load vector: with a lumped mass
   only that lets a free body fall without straining;
 * supports: fixed faces, prescribed displacements of faces and edges with their history, frictionless supports
@@ -561,11 +561,14 @@ def run_explicit_study(
     *,
     progress: ProgressFn | None = None,
     cancel: Any = None,
+    temperatures: Mapping[str, np.ndarray] | None = None,
 ) -> ResultSet:
     """Run a resolved ``dynamic`` or ``quasi_static`` study on the explicit engine and return its ``ResultSet``.
 
     ``materials`` maps body id to ``Material``. ``progress(fraction, message)`` is called a few times a second;
     ``cancel`` is a callable that returns true or raises ``JobCancelled``, or an event with ``is_set()``.
+    ``temperatures`` holds, by result id, the nodal temperatures in K (one per node of this mesh) of the stored results
+    that loads of kind ``temperature_result`` name.
     Raises ``NotSupportedError`` for a study this engine cannot run and ``InputError`` for one that is wrong on
     any engine (see ``supported``); ``SolverError`` with ``partial`` (the ``ResultSet`` so far) when the run stops
     before the end of the event; ``JobCancelled``, with ``partial`` too, when it is cancelled.
@@ -610,7 +613,7 @@ def run_explicit_study(
             initial_velocity=plan.initial_velocity, output_interval=plan.output_interval, device=plan.device, dtype=plan.dtype,
             options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options),
             pressure=face_pressures(study, plan) or None, moment=face_moments(study, plan) or None,
-            thermal=thermal_strains(mesh, study, materials, plan) or None)
+            thermal=thermal_strains(mesh, study, materials, plan, temperatures) or None)
     except InputError as exc:
         if exc.code == "initial_penetration":
             raise explain_start_penetration(exc, mesh, study, plan.options) from exc

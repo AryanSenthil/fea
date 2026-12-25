@@ -26,7 +26,6 @@ from fea.core.study import (
     PressureLoad,
     SolverOptions,
     StudySpec,
-    TemperatureFromResult,
     TransientOptions,
 )
 from fea.core.testing import BOX_FACES, box_mesh
@@ -121,8 +120,6 @@ REFUSED = {
                                                              "follower_pressure_not_supported", "large deformation is off", NotSupportedError),
     "the same by the field of the study": (lambda: event(loads=[PUSH]).model_copy(update={"nonlinear": NonlinearOptions(large_deformation=False, pressure="follower")}),
                                            "follower_pressure_not_supported", "nonlinear.pressure = 'follower'", NotSupportedError),
-    "temperatures of a stored result": (lambda: event(loads=[TemperatureFromResult(result_id="heat", bodies=BodiesById(ids=[1]))]), "stored_temperature_not_supported",
-                                        "is not handed stored results", NotSupportedError),
     "heat conditions": (lambda: event(thermal=[FixedTemperature(faces=faces(X0), temperature=300.0)]), "thermal_not_supported", "heat conditions",
                         NotSupportedError),
     "temperatures of another result": (lambda: event(temperature_from="some_result"), "thermal_not_supported", "temperature_from", NotSupportedError),

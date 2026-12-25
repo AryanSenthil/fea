@@ -24,6 +24,7 @@ from fea.core.study import (
     SolverOptions,
     StudySpec,
     TemperatureChange,
+    TemperatureFromResult,
     TransientOptions,
 )
 from fea.core.testing import BOX_FACES, box_mesh
@@ -258,6 +259,40 @@ def test_a_study_gives_its_temperature_loads_to_the_engine_one_record_per_histor
     nothing = event(mats=tuple(mats.items()), loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=0.0)])
     assert thermal_strains(mesh, nothing, mats, plan_study(nothing, mesh, mats)) == []
     assert plan_study(event(mats=tuple(mats.items())), mesh, mats).temperature_loads == ()
+
+
+def test_the_temperatures_of_a_stored_result_strain_like_the_same_field_given_as_a_load():
+    """A load that names a stored result gets its nodal temperatures from the caller. Here they are those of a linear
+    field, so the load must do what the linear temperature load of that field does."""
+    mesh = box_mesh((0.1, 0.02, 0.01), (5, 1, 1))
+    reference, at_origin, gradient = 293.15, 320.0, np.array([150.0, -400.0, 2000.0])
+    nodal = at_origin + mesh.nodes @ gradient
+    warm = Amplitude(name="warm", points=[(0.0, 0.0), (5.0e-5, 1.0)])
+    common = dict(duration=1.0e-4, output_interval=1.0e-4, reference_temperature=reference, amplitudes=[warm])
+    stored = event(loads=[TemperatureFromResult(result_id="heat", bodies=BodiesById(ids=[1]), amplitude="warm")], **common)
+    linear = event(loads=[LinearTemperature(bodies=BodiesById(ids=[1]), temperature=at_origin, gradient=tuple(gradient), amplitude="warm")], **common)
+    assert supported(stored, mesh=mesh, materials={1: STEEL}) == (True, "")
+    plan = plan_study(stored, mesh, {1: STEEL})
+    assert plan.temperature_loads == (0,) and not plan.problems
+    (from_result,) = thermal_strains(mesh, stored, {1: STEEL}, plan, {"heat": nodal})
+    (from_load,) = thermal_strains(mesh, linear, {1: STEEL}, plan_study(linear, mesh, {1: STEEL}))
+    assert np.allclose(from_result.expansion, from_load.expansion, rtol=1e-12, atol=0.0)
+    assert [from_result.amplitude(t) for t in (0.0, 2.5e-5, 1.0e-4)] == [0.0, 0.5, 1.0]
+    ran = run_explicit_study(mesh, stored, {1: STEEL}, temperatures={"heat": nodal})
+    same = run_explicit_study(mesh, linear, {1: STEEL})
+    moved, expected = ran.steps[-1].node_fields["displacement"], same.steps[-1].node_fields["displacement"]
+    assert ran.summary["thermal_strain"] is True and np.abs(expected).max() > 0.0
+    assert np.abs(moved - expected).max() < 1e-6 * np.abs(expected).max(), np.abs(moved - expected).max() / np.abs(expected).max()
+    # without the temperatures the run says which load wants them, by its place in the study
+    pushed = event(loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=5.0), *stored.loads], **common)
+    for given in (None, {}, {"other": nodal}):
+        with pytest.raises(InputError) as info:
+            run_explicit_study(mesh, pushed, {1: STEEL}, temperatures=given)
+        assert info.value.code == "temperature_missing" and "load 1 takes its temperatures from result 'heat', which was not given" in info.value.message
+    # and temperatures of the wrong size are refused by the shared load function
+    with pytest.raises(InputError) as info:
+        run_explicit_study(mesh, stored, {1: STEEL}, temperatures={"heat": nodal[:-1]})
+    assert info.value.code == "bad_field" and "the temperature of result 'heat'" in info.value.message
 
 
 def test_a_heated_body_needs_an_expansion_coefficient():

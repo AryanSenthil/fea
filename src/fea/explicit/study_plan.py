@@ -114,9 +114,9 @@ OPTION_PREFIX = "explicit_"
 AUTO = "auto"
 PRESSURE_DEAD = "dead"
 PRESSURE_FOLLOWER = "follower"
-#: Loads that give temperatures, which the engine turns into thermal strain. (Temperatures of a stored result are not
-#: among them: the runner is not handed stored results.)
-TEMPERATURE_LOADS = (TemperatureChange, LinearTemperature)
+#: Loads that give temperatures, which the engine turns into thermal strain. Those of a stored result come to the
+#: runner as nodal temperatures by result id (``run_explicit_study(..., temperatures=...)``).
+TEMPERATURE_LOADS = (TemperatureChange, LinearTemperature, TemperatureFromResult)
 #: Study types the engine runs.
 EVENT_TYPES = (StudyType.DYNAMIC, StudyType.QUASI_STATIC)
 #: Output steps over the event when the study gives no output interval (the step at time zero comes on top).
@@ -381,11 +381,7 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
             out.append(Problem("empty_support", f"support {index} (displacement) prescribes no component", "give at least one of ux, uy, uz", True))
     has_pressure = False
     for index, load in enumerate(study.loads):
-        if isinstance(load, TemperatureFromResult):
-            out.append(Problem("stored_temperature_not_supported",
-                               f"load {index} takes its temperatures from a stored result, and the explicit engine is not handed stored results",
-                               "give the temperatures as a temperature_change or a temperature_linear load, or use backend 'ccx'"))
-        elif isinstance(load, PressureLoad):
+        if isinstance(load, PressureLoad):
             has_pressure = True
         elif not isinstance(load, (*SURFACE_LOADS, *TEMPERATURE_LOADS, Gravity)):
             out.append(Problem("load_not_supported", f"load {index} of kind '{getattr(load, 'kind', type(load).__name__)}' is not available"))
@@ -693,15 +689,16 @@ def _deformed_moments(mesh: Mesh, study: StudySpec, plan: Plan) -> tuple[int, ..
     return tuple(out)
 
 
-def _temperature_changes(mesh: Mesh, study: StudySpec) -> np.ndarray | None:
+def _temperature_changes(mesh: Mesh, study: StudySpec, stored: Mapping[str, np.ndarray] | None = None) -> np.ndarray | None:
     """Change from the stress-free temperature (n_tets, 4) in K at the engine's integration points, of the study's
     temperature loads in full (no history applied); None without one. A uniform change is kept per element, because
-    bodies that share nodes may change by different amounts; a field is interpolated with the shape functions."""
+    bodies that share nodes may change by different amounts; a field is interpolated with the shape functions.
+    ``stored``: the nodal temperatures in K of the results that loads name, by result id."""
     change = None
     delta = uniform_temperature_change(mesh, study)
     if delta is not None:
         change = np.repeat(delta[:, None], 4, axis=1)
-    nodal = temperature_change_field(mesh, study)
+    nodal = temperature_change_field(mesh, study, stored=stored)
     if nodal is not None:
         at_points = nodal[mesh.tets] @ tet10_shape(tet_rule(4)[0]).T
         change = at_points if change is None else change + at_points
@@ -727,7 +724,8 @@ def _expansions(mesh: Mesh, materials: Mapping[int, Material], change: np.ndarra
 def _temperature_problems(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material] | None, plan: Plan) -> list[Problem]:
     """What is wrong with the temperature loads on this mesh: the shared load functions say it with the study's own load
     numbers (a selection of no body, a temperature below absolute zero, two temperatures at one node), and a heated body
-    needs an expansion coefficient."""
+    needs an expansion coefficient. With temperatures of a stored result the plan cannot tell: it has not got them, and
+    the run says the same things when it has."""
     if not plan.temperature_loads or any(isinstance(load, TemperatureFromResult) for load in study.loads):
         return []
     change = _temperature_changes(mesh, study)
@@ -754,17 +752,25 @@ def nodal_loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material],
     return out
 
 
-def thermal_strains(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan) -> list[ThermalStrain]:
+def thermal_strains(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan,
+                    stored: Mapping[str, np.ndarray] | None = None) -> list[ThermalStrain]:
     """The study's temperature loads as thermal strains, one record per load history: the expansion coefficient of each
     body times its change from the stress-free temperature, at the integration points. The temperatures are given by the
-    loads; no heat flows during the event."""
+    loads; no heat flows during the event. ``stored``: the nodal temperatures in K of the results that
+    ``temperature_result`` loads name, by result id."""
     ramp = plan.duration if plan.quasi_static else None
     groups: dict[str | None, list] = {}
     for index in plan.temperature_loads:
-        groups.setdefault(study.loads[index].amplitude, []).append(study.loads[index])
+        load = study.loads[index]
+        if isinstance(load, TemperatureFromResult) and load.result_id not in (stored or {}):
+            raise InputError(f"load {index} takes its temperatures from result '{load.result_id}', which was not given",
+                             code="temperature_missing", hint="pass temperatures={result id: nodal temperatures in K}")
+        groups.setdefault(load.amplitude, []).append(load)
+    if stored and plan.temperature_loads:
+        _temperature_changes(mesh, study, stored)  # all of them at once: what is wrong is said with the study's own load numbers
     out = []
     for name, loads in groups.items():
-        change = _temperature_changes(mesh, study.model_copy(update={"loads": loads}))  # in full: no time given
+        change = _temperature_changes(mesh, study.model_copy(update={"loads": loads}), stored)  # in full: no time given
         if change is not None and change.any():
             out.append(ThermalStrain(_expansions(mesh, materials, change), _history(study, name, ramp)))
     return out

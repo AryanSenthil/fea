@@ -903,7 +903,8 @@ def run_study(
         elif study_type is StudyType.ELECTRONICS_COOLING:
             result = _run_cooling(mesh, study, materials, geometry, workdir=workdir, progress=progress, cancel=cancel)
         elif study_type in EXPLICIT_TYPES:
-            result = _join("explicit")(mesh, _as_inhouse(study), materials, progress=progress, cancel=cancel)
+            more = {} if temperatures is None else {"temperatures": temperatures}
+            result = _join("explicit")(mesh, _as_inhouse(study), materials, progress=progress, cancel=cancel, **more)
         else:
             result = _run_inhouse(mesh, study, materials, progress=progress, cancel=cancel, temperature=temperature,
                                   temperatures=temperatures, notes=notes, carry=carry)
