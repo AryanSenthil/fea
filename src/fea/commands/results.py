@@ -234,7 +234,7 @@ class InfoOutput(RunFacts):
     materials: dict[str, str] = Field(description="Body id -> material name, from the stored study.")
     numbers: dict[str, Any] = Field(description=(
         "Numbers of the run that are in no field, as in results.summary: critical_load of a buckling result; heat_by_convection, heat_by_radiation and "
-        "heat_by_own_conditions of a cooling result; max_von_mises_over_time of an explicit run. Empty for most results."))
+        "heat_by_own_conditions of a cooling result; max_von_mises_over_time and max_von_mises_all_steps of an explicit run. Empty for most results."))
     provenance: dict[str, Any] = Field(description="Solver, precision, residual, timings (s) and versions. A null number was not finite.")
     check_counts: dict[str, int] = Field(description="Stored checks by status; results.confidence lists them.")
     has_confidence_card: bool
@@ -321,7 +321,8 @@ class SummaryOutput(RunFacts):
         "strain_energy, frequencies (Hz), load_factors, critical_load (a buckling result: the applied load times the lowest positive "
         "factor, in words and per load), heat_by_convection, heat_by_radiation and heat_by_own_conditions (a cooling result: what leaves "
         "the part each way, and the share of it that the study's own conditions carry), max_von_mises_over_time (an explicit run: the highest stress at its "
-        "stored times), energy_history (first, last and extreme value of each energy of a dynamic run), "
+        "stored times), max_von_mises_all_steps (an explicit run: the highest stress at the integration points over every time step, with "
+        "'at_stored_times' for what the stored times alone hold there), energy_history (first, last and extreme value of each energy of a dynamic run), "
         "and 'steps' with one row per step. 'step' and 'index' are step numbers counted from 0; peaks on time steps also carry "
         "'time' (s). null means the number is not defined."))
     notes: list[str] = Field(description="Warnings and what was left out. Read these before quoting a number.")
