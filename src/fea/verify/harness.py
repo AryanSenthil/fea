@@ -95,6 +95,8 @@ MATRICES_BY_STUDY = {
     "thermal_stress": ("stiffness", "conductivity"),
     "nonlinear_static": ("stiffness", "geometric"),
 }
+#: The one integration preset the explicit engine takes: ``fea.explicit.study_plan`` refuses the others by name.
+EXPLICIT_PRESET = "standard"
 #: Study types whose loads the in-house engine integrates the same way under every preset.
 ONE_LOAD_RULE = ("modal",)
 #: Which convergence rate a target is expected to show on smooth problems (keys of TET10_EXPECTED_ORDER).
@@ -692,6 +694,26 @@ def _convergence(report: CaseReport, targets: Sequence[Any], variants: Sequence[
 
 
 # ------------------------------------------------------------------------------------------ run_case
+def _not_applicable(case: Any, variant: _Variant, opts: _Options) -> str | None:
+    """Why ``variant`` cannot apply to this kind of study on any mesh, or None.
+
+    Such a variant is left out of the case. Running it would end in the same refusal at every level, and counting
+    those as 'not run' hides the solves that really did not happen. A runner the caller supplied is always run.
+    """
+    if variant.backend in opts.custom:
+        return None
+    from fea.studies.run import CCX_TYPES, EXPLICIT_TYPES
+
+    study = case.study
+    if variant.backend == "ccx" and study.type not in CCX_TYPES:
+        return f"CalculiX has no {study.type.value} study"
+    explicit = study.type in EXPLICIT_TYPES and study.transient is not None and study.transient.scheme == "explicit"
+    if variant.backend == "inhouse" and explicit and variant.integration != EXPLICIT_PRESET:
+        return (f"the explicit engine has one integration rule, that of preset '{EXPLICIT_PRESET}', and refuses "
+                f"'{variant.integration}' by name")
+    return None
+
+
 def _header(case: Any, opts: _Options) -> tuple[CaseReport, list[Any]]:
     targets, source, notes = _targets(case, opts)
     report = CaseReport(
@@ -780,7 +802,21 @@ def _run_case(case: Any, opts: _Options) -> CaseReport:
     started = time.perf_counter()
     report, targets = _header(case, opts)
     report.harness_notes += _preset_notes(case, opts)
-    variants = opts.variants()
+    variants = []
+    for variant in opts.variants():
+        why = _not_applicable(case, variant, opts)
+        if why is None:
+            variants.append(variant)
+        else:
+            report.not_applicable[variant.name] = why
+            report.harness_notes.append(f"{variant.name} was left out: {why}.")
+    if not variants:
+        report.status = "not_run"
+        report.reason = _short("no variant that was asked for applies to this case: " + " | ".join(
+            f"{name}: {why}" for name, why in report.not_applicable.items()))
+        report.seconds = time.perf_counter() - started
+        summarize([report], [v.name for v in opts.variants()], list(LEVELS))
+        return report
     try:
         geo = _geometry(case, opts)
     except JobCancelled:

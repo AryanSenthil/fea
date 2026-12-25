@@ -363,6 +363,27 @@ def test_summary_counts_at_the_finest_level_that_was_solved():
     assert worst[1].band_ratio == pytest.approx(50.0)
 
 
+def test_a_variant_that_cannot_apply_is_counted_nowhere():
+    """Left out on purpose is not 'not run': no targets under that variant, nothing waiting, and the page says why."""
+    report = small_report()
+    case = report.cases[0]
+    case.runs = [r for r in case.runs if r.variant != "ccx"]
+    case.results = [r for r in case.results if r.variant != "ccx"]
+    case.not_applicable = {"ccx": "CalculiX has no demo study"}
+    report.summary = s = summarize([case], report.variants, ["coarse", "medium", "fine"])
+    theirs = s.per_variant["ccx"]
+    assert (theirs.total, theirs.passed, theirs.missed, theirs.not_run) == (0, 0, 0, 0)
+    assert s.cases[0].per_variant == {"inhouse:standard": "0/2/0 @ coarse", "ccx": "n/a"}
+    assert not s.not_run and "ccx" not in case.headline and "ccx" not in s.by_level.get("ccx", {}).get("coarse", {})
+    assert all(c.total == 0 for c in s.by_level["ccx"].values())
+    mine = s.per_variant["inhouse:standard"]
+    assert (mine.total, mine.missed) == (2, 2), "the variant that ran is counted as before"
+    page = markdown(report)
+    assert "## Left out" in page and "| ccx | 1: demo | CalculiX has no demo study |" in page
+    assert "or 'n/a' where it was left out" in page and "## Not run" not in page
+    assert "## Left out" not in markdown(small_report())
+
+
 def test_a_coarse_miss_stays_visible_beside_a_fine_pass():
     def result(level, value, verdict):
         return TargetResult(target="a", level=level, variant="inhouse:standard", value=value, reference=100.0,

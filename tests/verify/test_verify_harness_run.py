@@ -329,6 +329,54 @@ def test_two_zero_fields_give_no_ratio_and_no_order(workdir):
     assert all(r.verdict == "pass" for r in case.results)
 
 
+def test_variants_that_cannot_apply_to_a_kind_of_study_are_named():
+    """The explicit engine has one integration rule, and CalculiX has no cooling study: both refuse on every mesh."""
+    from types import SimpleNamespace
+
+    from fea.core.study import StudyType
+    from fea.verify.harness import _not_applicable, _Variant
+
+    ours, same_rules, theirs = (_Variant("inhouse:standard", "inhouse", "standard"), _Variant("inhouse:calculix", "inhouse", "calculix"),
+                                _Variant("ccx", "ccx", None))
+    usual, own = SimpleNamespace(custom=frozenset()), SimpleNamespace(custom=frozenset({"inhouse", "ccx"}))
+    impact, static = get_case("impact_bar_wall"), get_case("patch_uniaxial")
+    assert impact.study.transient.scheme == "explicit"
+    why = _not_applicable(impact, same_rules, usual)
+    assert why == "the explicit engine has one integration rule, that of preset 'standard', and refuses 'calculix' by name"
+    assert _not_applicable(impact, ours, usual) is None
+    assert _not_applicable(impact, theirs, usual) is None, "CalculiX has dynamic studies; what it refuses there is per case"
+    assert [_not_applicable(static, v, usual) for v in (ours, same_rules, theirs)] == [None, None, None]
+    cooling = SimpleNamespace(study=static.study.model_copy(update={"type": StudyType.ELECTRONICS_COOLING}))
+    assert _not_applicable(cooling, theirs, usual) == "CalculiX has no electronics_cooling study"
+    assert _not_applicable(cooling, ours, usual) is None
+    # a runner the caller supplied is always run: the harness cannot know what it takes
+    assert _not_applicable(impact, same_rules, own) is None and _not_applicable(cooling, theirs, own) is None
+
+
+def test_a_case_with_no_variant_that_applies_waits_and_says_why(tmp_path):
+    """Asked for the one preset the explicit engine refuses: nothing is built or meshed, and the reason is on the case."""
+    case = run_case("impact_bar_wall", backends=("inhouse",), integration="calculix", levels=("coarse",), workdir=tmp_path)
+    assert case.status == "not_run" and not case.meshes and not case.runs and not case.results
+    assert case.reason.startswith("no variant that was asked for applies to this case: inhouse:calculix: the explicit engine")
+    assert list(case.not_applicable) == ["inhouse:calculix"]
+
+
+@pytest.mark.gpu
+def test_a_preset_the_explicit_engine_refuses_is_left_out_of_an_impact_case(tmp_path):
+    """With the default presets an impact case used to carry one refused run and a 'not run' for every target on every
+    mesh. The preset is now left out and named; the other one runs as before (two outputs of the event are enough)."""
+    case = get_case("impact_bar_wall")
+    short = case.study.transient.model_copy(update={"duration": 2 * case.study.transient.output_interval})
+    report = run_case(case.model_copy(update={"study": case.study.model_copy(update={"transient": short})}),
+                      backends=("inhouse",), levels=("coarse",), workdir=tmp_path)
+    assert list(report.not_applicable) == ["inhouse:calculix"]
+    assert [(r.variant, r.status) for r in report.runs] == [("inhouse:standard", "ran")], report.runs[0].reason
+    assert {r.variant for r in report.results} == {"inhouse:standard"}
+    assert any(note.startswith("inhouse:calculix was left out: the explicit engine has one integration rule")
+               for note in report.harness_notes)
+    assert "inhouse:calculix" not in report.headline and report.headline["inhouse:standard"].total == len(case.targets)
+
+
 def test_unknown_names_are_refused_before_anything_runs(tmp_path):
     from fea.core.errors import InputError, NotFoundError
 
