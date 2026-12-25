@@ -202,6 +202,7 @@ def solve_thermal_stress(
     conductivity_points: int = CONDUCTIVITY_RULE_POINTS,
     surface_degree: int | None = None,
     loads: Callable[..., np.ndarray] | None = None,
+    matrices: Callable[[str], Any] | None = None,
 ) -> ThermalStressSolution:
     """Steady temperatures of a resolved study, then the displacements and stresses they cause.
 
@@ -221,6 +222,8 @@ def solve_thermal_stress(
     ``surface_degree`` the face rule of film, radiation and heat flux (default: the thermal engine's own).
     ``loads`` stands in for ``fea.fem.loads.assemble_loads`` and is called the same way; it lets a caller
     choose the rules of the mechanical loads (a same-mesh comparison with another solver needs that solver's).
+    ``matrices`` stands in for the assembly of the element matrices: it is called with "conductivity" and
+    "stiffness" and returns that matrix of the mesh, by the rule the caller answers for (a GPU assembly).
     """
     if rule_points not in THERMAL_DEGREE_FOR_POINTS:
         raise InputError(f"no stiffness rule with {rule_points} points for a thermal stress solve", code="bad_rule",
@@ -239,7 +242,8 @@ def solve_thermal_stress(
             notes.append("a temperature field was given, so the study's thermal conditions were not used")
     else:
         face_rule = {} if surface_degree is None else {"surface_degree": surface_degree}
-        system = assemble_thermal(mesh, study, materials, time=time, rule_points=conductivity_points, **face_rule)
+        system = assemble_thermal(mesh, study, materials, time=time, rule_points=conductivity_points, **face_rule,
+                                  conductivity=None if matrices is None else matrices("conductivity"))
         T = solve_steady(system, solve=solve)
         q_fixed = reaction_heat(system, T)
         flux = heat_flux_nodal(mesh, materials, T, rule_points=conductivity_points)
@@ -248,7 +252,7 @@ def solve_thermal_stress(
                      heat_in=balance.power_in, heat_imbalance=balance.relative)
         notes += system.notes
 
-    K = assemble_stiffness(mesh, materials, rule_points=rule_points)
+    K = assemble_stiffness(mesh, materials, rule_points=rule_points) if matrices is None else matrices("stiffness")
     stats["conductivity_points"] = int(conductivity_points)
     return _response(mesh, study, materials, K, constraints, T, time=time, rule_points=rule_points, loads=loads, solve=solve,
                      stats=stats, notes=notes, reaction_heat=q_fixed, heat_flux=flux, thermal_system=system)
@@ -303,6 +307,7 @@ def solve_transient_thermal_stress(
     capacity_points: int = CAPACITY_RULE_POINTS,
     surface_degree: int | None = None,
     loads: Callable[..., np.ndarray] | None = None,
+    matrices: Callable[[str], Any] | None = None,
 ) -> TransientThermalStress:
     """Temperatures of a resolved study in time, and at every stored time the displacements and stresses they cause.
 
@@ -327,6 +332,7 @@ def solve_transient_thermal_stress(
     ``solve(A, b)`` solves every linear system. All thermal steps come first and all static solves after them, each
     group with one matrix object, so a solver that keeps the factorization of the matrix it last saw factors twice.
     The rules are those of ``solve_thermal_stress``; ``capacity_points`` is the rule of the heat capacity matrix.
+    ``matrices`` is called with "conductivity", "capacity" and "stiffness", as there.
     """
     if rule_points not in THERMAL_DEGREE_FOR_POINTS:
         raise InputError(f"no stiffness rule with {rule_points} points for a thermal stress solve", code="bad_rule",
@@ -347,8 +353,9 @@ def solve_transient_thermal_stress(
     constraints = build_constraints(mesh, study, time=0.0 if moving else None, require_restraint=True)  # before the costly part
 
     face_rule = {} if surface_degree is None else {"surface_degree": surface_degree}
-    system = assemble_thermal(mesh, study, materials, rule_points=conductivity_points, **face_rule)
-    capacity = assemble_capacity(mesh, materials, rule_points=capacity_points)
+    system = assemble_thermal(mesh, study, materials, rule_points=conductivity_points, **face_rule,
+                              conductivity=None if matrices is None else matrices("conductivity"))
+    capacity = assemble_capacity(mesh, materials, rule_points=capacity_points) if matrices is None else matrices("capacity")
     every = max(1, int(output_every))
     if time_tolerance is None:
         run = solve_transient(system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
@@ -362,7 +369,7 @@ def solve_transient_thermal_stress(
     everything = time_tolerance is not None or not keep_all_temperatures
     kept = list(range(last + 1)) if everything else [k for k in range(last + 1) if k % every == 0 or k == last]
 
-    K = assemble_stiffness(mesh, materials, rule_points=rule_points)
+    K = assemble_stiffness(mesh, materials, rule_points=rule_points) if matrices is None else matrices("stiffness")
     reduced, held = constraints.reduce_matrix(K), constraints.T
     states: list[ThermalStressSolution] = []
     for k in kept:

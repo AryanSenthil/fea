@@ -23,6 +23,7 @@ from fea.studies.inhouse import (
     Output,
     Run,
     StudySolver,
+    assemble,
     equilibrium_check,
     heat_balance_check,
     load_vector,
@@ -49,12 +50,15 @@ def run_thermal(run: Run) -> Output:
     transient = bool(study.thermal_options.transient)
     if transient:
         _check_transient(study)
-    run.info["assembly_device"] = "cpu"
-    run.note("thermal matrices are assembled on the CPU; fixed temperatures are eliminated inside the solve stage")
+    run.note("fixed temperatures are eliminated inside the solve stage; the terms of faces (film, radiation, heat flux) are "
+             "assembled on the CPU")
     run.stage(0.0, "assembling the conduction system")
     with run.timed("assemble"):
-        system = thermal.assemble_thermal(mesh, study, run.materials, rule_points=points, **run.thermal_surface())
-        capacity = thermal.assemble_capacity(mesh, run.materials, rule_points=run.rule["capacity"]) if transient else None
+        conductivity = assemble(run, "conductivity")
+        capacity = assemble(run, "capacity") if transient else None
+        system = thermal.assemble_thermal(mesh, study, run.materials, rule_points=points, conductivity=conductivity,
+                                          **run.thermal_surface())
+    run.release_gpu()
     solver = StudySolver(run)
     try:
         if transient:
@@ -261,6 +265,19 @@ def _peaks_over_time(per_time: list[dict[str, Any]], times: list[float]) -> dict
     return out
 
 
+def chain_matrix(run: Run, kind: str):
+    """One element matrix of the run for the thermal stress chain, from the run's assembly device.
+
+    The chain solves between its assemblies (temperatures first, then displacements), and a solve may need the card:
+    the GPU is freed after the last matrix in front of each solve.
+    """
+    matrix = assemble(run, kind)
+    in_time = bool(run.study.thermal_options.transient) and run.temperature is None
+    if kind in ("capacity" if in_time else "conductivity", "stiffness"):
+        run.release_gpu()
+    return matrix
+
+
 def run_transient_thermal_stress(run: Run) -> Output:
     """Temperatures in time (backward Euler) and, at every kept time, the static stress they and the loads cause.
 
@@ -291,7 +308,7 @@ def run_transient_thermal_stress(run: Run) -> Output:
                 mesh, study, run.materials, solve=solver.solve, output_every=every, keep_all_temperatures=keep_all,
                 time_tolerance=tolerance, max_stored_values=TRANSIENT_HISTORY_VALUES,
                 rule_points=points, conductivity_points=conductivity, capacity_points=capacity,
-                surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run))
+                surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run), matrices=partial(chain_matrix, run))
     finally:
         solver.close()
     linear = sum(r["factor_seconds"] + r["solve_seconds"] for r in solver.records)

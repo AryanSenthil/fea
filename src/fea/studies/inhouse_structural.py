@@ -485,6 +485,7 @@ def run_thermal_stress(run: Run) -> Output:
     """
     from fea.fem.thermal import heat_balance
     from fea.fem.thermoelastic import solve_thermal_stress
+    from fea.studies.inhouse_thermal import chain_matrix
 
     mesh, study = run.mesh, run.study
     if study.thermal_options.transient and run.temperature is None:
@@ -501,7 +502,8 @@ def run_thermal_stress(run: Run) -> Output:
         with run.timed("chain"):
             solution = solve_thermal_stress(mesh, study, run.materials, solve=solver.solve, temperature=run.temperature,
                                             rule_points=points, conductivity_points=conductivity,
-                                            surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run))
+                                            surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run),
+                                            matrices=partial(chain_matrix, run))
     finally:
         solver.close()
     linear = sum(r["factor_seconds"] + r["solve_seconds"] for r in solver.records)

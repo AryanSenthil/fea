@@ -669,6 +669,42 @@ def test_the_solver_is_injected_for_both_systems():
     assert err.value.code == "singular_system"
 
 
+def test_element_matrices_from_outside_are_asked_for_once_each_and_used():
+    """``matrices=`` stands in for the assembly (a study runner hands in matrices from its own device): one call per matrix, in
+    the order the chain needs them, and the answer is that of the matrices given."""
+    from fea.fem.assembly import assemble_stiffness
+
+    mesh = box_mesh((0.2, 0.1, 0.1), (4, 2, 2))
+    build = {"conductivity": lambda: th.assemble_conductivity(mesh, {1: METAL}), "capacity": lambda: th.assemble_capacity(mesh, {1: METAL}),
+             "stiffness": lambda: assemble_stiffness(mesh, {1: METAL})}
+    asked = []
+
+    def matrices(kind, scale=1.0):
+        asked.append(kind)
+        return scale * build[kind]()
+
+    steady = study([rollers(1, 3, 5)], [fixed_temperature(1, 350.0), fixed_temperature(2, 300.0)])
+    own, given = solve_thermal_stress(mesh, steady, {1: METAL}), solve_thermal_stress(mesh, steady, {1: METAL}, matrices=matrices)
+    assert asked == ["conductivity", "stiffness"]
+    assert np.array_equal(own.temperature, given.temperature) and np.array_equal(own.displacement, given.displacement)
+
+    asked.clear()
+    solve_thermal_stress(mesh, steady, {1: METAL}, temperature=320.0, matrices=matrices)
+    assert asked == ["stiffness"]  # a temperature that is given needs no conductivity matrix
+
+    asked.clear()
+    in_time = timed([rollers(1, 3, 5)], [fixed_temperature(1, 350.0)], duration=40.0, dt=10.0)
+    own = solve_transient_thermal_stress(mesh, in_time, {1: METAL})
+    given = solve_transient_thermal_stress(mesh, in_time, {1: METAL}, matrices=matrices)
+    assert asked == ["conductivity", "capacity", "stiffness"]
+    for a, b in zip(own.states, given.states, strict=True):
+        assert np.array_equal(a.temperature, b.temperature) and np.array_equal(a.displacement, b.displacement)
+
+    # they are the matrices that are used: ten times the heat capacity is a slower rise
+    slow = solve_transient_thermal_stress(mesh, in_time, {1: METAL}, matrices=lambda kind: matrices(kind, 10.0 if kind == "capacity" else 1.0))
+    assert slow.states[-1].temperature.mean() < own.states[-1].temperature.mean() - 1.0
+
+
 def test_bad_requests_are_refused_by_name():
     mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
     supports, thermal = [rollers(1, 2, 3, 5)], [fixed_temperature(1, 350.0)]

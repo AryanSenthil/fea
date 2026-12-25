@@ -545,9 +545,12 @@ def _start_temperature(study: StudySpec | None, system: ThermalSystem) -> float:
 def assemble_thermal(
     mesh: Mesh, study: StudySpec, materials: dict[int, Material], *, temperature: np.ndarray | None = None,
     rule_points: int = CONDUCTIVITY_RULE_POINTS, surface_degree: int = SURFACE_RULE_DEGREE,
-    time: float | None = None,
+    time: float | None = None, conductivity: sp.spmatrix | None = None,
 ) -> ThermalSystem:
     """Assemble the steady heat-conduction system of a resolved study's thermal conditions.
+
+    ``conductivity`` is the conductivity matrix of the mesh when the caller has it already (assembled on a GPU,
+    or kept from an earlier call); it is not changed. Without it the matrix is assembled here, on the CPU.
 
     With ``time`` (s) each power (heat flow, heat flux, internal heat) is scaled by its amplitude at that
     time; without it the full power is applied. ``solve_transient`` evaluates the amplitudes itself.
@@ -558,7 +561,14 @@ def assemble_thermal(
     (``CCX_SURFACE_RULE_DEGREE`` reproduces CalculiX's film and radiation integration).
     """
     n = mesh.n_nodes
-    K = assemble_conductivity(mesh, materials, rule_points=rule_points)
+    if conductivity is None:
+        K = assemble_conductivity(mesh, materials, rule_points=rule_points)
+    elif conductivity.shape != (n, n):
+        raise InputError(f"the conductivity matrix has shape {conductivity.shape}, the mesh has {n} nodes", code="bad_shape")
+    else:
+        K = sp.csr_matrix(conductivity, dtype=np.float64)  # shares the arrays; every change below makes a new matrix,
+        if not K.has_canonical_format:  # but making it canonical works in place
+            K = K.copy()
     f = np.zeros(n)
     terms: list[ThermalTerm] = []
     notes: list[str] = []
