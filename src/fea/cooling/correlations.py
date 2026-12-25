@@ -230,7 +230,7 @@ def vertical_channel(Ra_s: float, spacing_over_length: float, *, heated_walls: L
     """Open vertical channel between isothermal plates, L = spacing S (Bar-Cohen & Rohsenow 1984).
 
     ``Ra_s`` uses S and the difference between the wall and the entering air; h is based on that same difference.
-    ``heated_walls=1`` is one wall insulated.
+    ``heated_walls=1`` is one wall insulated; the inputs of the answer then say so.
     """
     Ra_s, r = _need("Ra_s", Ra_s), _need("spacing_over_length", spacing_over_length)
     if heated_walls not in (1, 2):
@@ -240,9 +240,10 @@ def vertical_channel(Ra_s: float, spacing_over_length: float, *, heated_walls: L
     _range("Ra_S S/L", El, 0.1, 1e5, flags)
     C1, C2 = (576.0, 2.87) if heated_walls == 2 else (144.0, 2.87)
     nu = (C1 / El**2 + C2 / math.sqrt(El)) ** -0.5
+    one_wall = {"heated walls": 1.0} if heated_walls == 1 else {}
     return _make(nu, "vertical_channel", "vertical parallel-plate channel, Bar-Cohen & Rohsenow",
                  "Bar-Cohen & Rohsenow, J. Heat Transfer 106:116 (1984); Incropera eq. 9.45, Table 9.3",
-                 "natural", "plate spacing", {"Ra_S": Ra_s, "S/L": r, "Ra_S S/L": El}, flags)
+                 "natural", "plate spacing", {"Ra_S": Ra_s, "S/L": r, "Ra_S S/L": El, **one_wall}, flags)
 
 
 def vertical_channel_elenbaas(Ra_s: float, spacing_over_length: float) -> Correlation:

@@ -5,11 +5,18 @@ import threading
 
 import numpy as np
 import pytest
-from cooling_models import box_model
+from cooling_models import box_model, cylinder_face
 from cooling_parts import block_part, faces_with, plate_fin_part
 from scipy.optimize import brentq
 
-from fea.cooling import PlateFinHeatSink, air, heat_sink_estimate
+from fea.cooling import (
+    Environment,
+    PlateFinHeatSink,
+    air,
+    film_coefficient,
+    heat_sink_estimate,
+    surface_from_face,
+)
 from fea.cooling.study import run_cooling_study, supported
 from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError, SelectionError
 from fea.core.geometry import BodiesById, FacesById, FacesByPlane
@@ -161,6 +168,57 @@ def test_a_misspelt_film_option_is_refused_and_keys_of_other_engines_are_named()
     assert note == "solver.extra: nl_max_iterations was not used by this cooling study"
 
 
+def _part_with_a_bore(*cooled, **extra):
+    """2 W in a block that stands 50 mm high; the geometry calls face 2 the inside of an upright 8 mm hole. (mesh, study, materials, model)."""
+    size = (0.04, 0.04, 0.05)
+    model = box_model(*size)
+    bore = cylinder_face(2, 0.004, 0.05, is_hole=True)
+    model = model.model_copy(update={"faces": [bore if f.id == 2 else f for f in model.faces]})
+    study = study_of(heat(2.0), environment=CoolingEnvironment(faces=faces(*cooled)), solver=SolverOptions(device="cpu", extra=extra))
+    return box_mesh(size, (2, 2, 3)), study, {1: ALUMINIUM}, model
+
+
+def test_the_inside_of_a_hole_is_cooled_only_when_asked():
+    """``film_holes`` reaches the formulas: 'external' is the outside of a cylinder of the hole's size, at 100 %."""
+    plain = run_cooling_study(*_part_with_a_bore(1, 2))
+    assert sorted(by_face(plain)) == [1] and plain.steps[0].meta["not_cooled"] == [2]
+    assert any("insides of holes (faces 2) get no cooling" in a.text for a in plain.assumptions)
+    assert plain.provenance.options["film_holes"] == "skip"
+
+    mesh, study, materials, model = _part_with_a_bore(1, 2, film_holes="external")
+    r = run_cooling_study(mesh, study, materials, model)
+    row = by_face(r)[2]
+    assert r.steps[0].meta["not_cooled"] == [] and row["uncertainty"] == 1.0
+    assert any("inside of a hole treated as the outside of a cylinder" in flag for flag in row["flags"])
+    env = Environment.from_contract(study.environment)
+    same = film_coefficient(surface_from_face(model.faces[1], env, holes="external"), env, surface_temperature=row["evaluated_at"])
+    assert row["film_coefficient"] == pytest.approx(same.coefficient, rel=1e-12) and same.natural.name == "vertical cylinder"
+    assert sum(x["convection"] for x in by_face(r).values()) == pytest.approx(2.0, rel=1e-8)
+    assert r.summary["max_temperature"] < plain.summary["max_temperature"] - 1.0
+    check = next(c for c in r.checks if c.name == "film_correlations")
+    assert check.status == "warn" and check.details["rough_estimate"] == [2]
+    said = [a for a in r.assumptions if "insides of holes (faces 2) are cooled like the outside of a cylinder" in a.text]
+    assert len(said) == 1 and said[0].source == "owner" and "ceiling" in said[0].text
+
+
+def test_a_part_cooled_through_holes_alone_keeps_a_temperature_at_the_low_end_of_the_band():
+    """A film at 100 % would vanish at the low end and leave the conduction system without an anchor."""
+    with pytest.raises(SelectionError, match="insides of holes") as e:
+        run_cooling_study(*_part_with_a_bore(2))
+    assert "film_holes" in e.value.hint
+    r = run_cooling_study(*_part_with_a_bore(2, film_holes="external"))
+    s, surface = r.summary, by_face(r)[2]["surface_temperature"]
+    assert s["max_temperature_low"] < s["max_temperature"] < s["max_temperature_high"] < 2000.0
+    assert s["max_temperature_high"] - TA == pytest.approx(10.0 * (surface - TA), rel=0.01)  # a tenth of the film, ten times the rise
+    assert s["max_temperature_low"] - TA == pytest.approx(0.5 * (surface - TA), rel=0.01)
+
+
+def test_an_unknown_way_to_treat_holes_is_refused():
+    with pytest.raises(InputError, match="film_holes") as e:
+        run_cooling_study(*_part_with_a_bore(1, 2, film_holes="duct"))
+    assert e.value.code == "bad_option" and "'skip' or 'external'" in e.value.hint
+
+
 def test_wall_between_a_heater_and_a_fan():
     """Heat in on one face, air along the other: the film carries q, and the wall adds q t / k."""
     size, P = (0.1, 0.1, 0.02), 40.0
@@ -297,6 +355,60 @@ def test_loose_part_is_reported():
     check = next(c for c in r.checks if c.name == "separate_parts")
     assert check.status == "warn" and check.details == {"bodies": [[1], [2]]}
     assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the second block has no heat
+
+
+def _plate_beside_a_wall(*thermal, **environment):
+    """A 4 mm plate with 3 W in it stands 3 mm from a second plate that shares no node with it. (mesh, study, materials, model)"""
+    mesh, model = block_part([0, 0.004, 0.007, 0.011], np.linspace(0, 0.06, 4), np.linspace(0, 0.08, 5), np.array([1, 0, 2]).reshape(3, 1, 1).repeat(3, 1).repeat(4, 2))
+    both = [MaterialAssignment(bodies=BodiesById(ids=[1, 2]), material="aluminum_6061_t6")]
+    study = study_of(heat(3.0), *thermal, environment=CoolingEnvironment(**environment), materials=both, solver=SolverOptions(device="cpu"))
+    return mesh, study, {1: ALUMINIUM, 2: ALUMINIUM}, model
+
+
+def test_a_plate_beside_a_wall_that_gets_no_heat_is_cooled_as_a_channel_with_one_heated_wall():
+    mesh, study, materials, model = _plate_beside_a_wall()
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]  # the heated plate's side of the gap
+    across = faces_with(model, (-1, 0, 0), at=0.007)[0]
+    r = run_cooling_study(mesh, study, materials, model)
+    row = by_face(r)[inner]
+    assert row["gap"]["across"] == across and row["gap"]["heated_walls"] == 1
+    (used,) = row["correlations"]
+    assert used["name"].startswith("vertical parallel-plate channel") and used["inputs"]["heated walls"] == 1
+    a = air((row["evaluated_at"] + TA) / 2)
+    Ra = 9.80665 * (row["evaluated_at"] - TA) / ((row["evaluated_at"] + TA) / 2) * 0.003**3 * a.density**2 * a.specific_heat / (a.viscosity * a.conductivity)
+    El = Ra * 0.003 / 0.08
+    assert row["film_coefficient"] == pytest.approx((144 / El**2 + 2.87 / El**0.5) ** -0.5 * a.conductivity / 0.003, rel=1e-9)
+    # both faces of the gap are cooled faces, the plate's and the wall's
+    assert any("2 of them lie in gaps with a wall that gets no heat" in a.text for a in r.assumptions)
+    assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the wall stays at the air's temperature
+
+    # with heat in the wall too, both walls are heated and the plate is cooled less
+    warm = run_cooling_study(*_plate_beside_a_wall(heat(1e-6, body=2)))
+    assert by_face(warm)[inner]["gap"]["heated_walls"] == 2 and "heated walls" not in by_face(warm)[inner]["correlations"][0]["inputs"]
+    assert by_face(warm)[inner]["film_coefficient"] < row["film_coefficient"]
+    assert warm.summary["max_temperature"] > r.summary["max_temperature"] + 0.5
+    assert not any("gets no heat" in a.text for a in warm.assumptions)
+
+
+@pytest.mark.parametrize("more, heated_walls", [
+    ({}, 1),
+    ({"emissivity": 0.9}, 1),  # it radiates to surroundings at the air's temperature: still not heated
+    ({"emissivity": 0.9, "surroundings_temperature": TA - 10.0}, 1),
+    ({"emissivity": 0.9, "surroundings_temperature": TA + 10.0}, 2),  # warm surroundings heat it
+])
+def test_a_wall_counts_as_heated_when_the_surroundings_warm_it(more, heated_walls):
+    mesh, study, materials, model = _plate_beside_a_wall(**more)
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]
+    assert by_face(run_cooling_study(mesh, study, materials, model))[inner]["gap"]["heated_walls"] == heated_walls
+
+
+def test_a_condition_on_the_wall_makes_it_count_as_heated():
+    """Any thermal condition of the study on a part can heat it, so its walls count as heated: the cooler estimate is not taken on a guess."""
+    mesh, study, materials, model = _plate_beside_a_wall()
+    outer = faces_with(model, (1, 0, 0), at=0.011)[0]  # the far side of the second plate
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]
+    study = study.model_copy(update={"thermal": [*study.thermal, Convection(faces=faces(outer), coefficient=5.0, ambient_temperature=TA)]})
+    assert by_face(run_cooling_study(mesh, study, materials, model))[inner]["gap"]["heated_walls"] == 2
 
 
 def test_solution_does_not_depend_on_the_solver_path():
