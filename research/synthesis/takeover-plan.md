@@ -74,8 +74,10 @@ folders. The three streams are sized by what is left to do, not by lines owned.
 | Source folders | `fem` (not the thermal files), `solvers`, `nonlinear`, `ccx` | `explicit`, `cooling`, `fem/thermal.py`, `fem/thermoelastic.py`, `studies/inhouse_thermal.py` | `core`, `studies`, `verify` (harness), `geometry`, `mesh`, `engine`, `interfaces`, `commands`, `results`, `viz`, `docs`, `scripts` |
 | Engine lines owned | about 27,000 | about 12,000 | about 78,000 |
 | State of that code | finished for what it covers; the largest missing physics | finished, with the longest list of named refusals | the most finished code; many small items and the unbuilt app |
-| Items left, approximate (XL / L / M / S) | 5 / 21 / 29 / 28 | 6 / 22 / 24 / 8 | 6 / 21 / 50 / 65, plus the app |
-| Rough effort at those sizes | about 95 working days | about 100 working days | about 115 working days, plus the app |
+| Items left (XL / L / M / S) | 9 / 23 / 33 / 32 | 7 / 32 / 28 / 16 | 7 / 23 / 61 / 65, plus the app |
+| Rough effort at those sizes | about 130 working days | about 130 working days | about 135 working days, plus the app |
+| Full list | `takeover-stream-1.md` | `takeover-stream-2.md` | `takeover-stream-3.md` |
+| Starting branch | `stream-1-solvers-contact` | `stream-2-events-heat-cooling` | `stream-3-platform-app` |
 
 The effort row counts every item at one hour for S, half a day for M, two days for L and seven days for XL, done by
 one person by hand. It is the size of the whole list, not a schedule: about a third of the items wait on the owner,
