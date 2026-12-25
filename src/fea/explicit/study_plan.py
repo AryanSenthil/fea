@@ -31,7 +31,7 @@ Everything the study contract cannot say is read from ``study.solver.extra`` und
     dead load. ``"dead"`` keeps the original direction and area although large deformation is on. ``"follower"``
     is the default of large deformation said aloud; without large deformation it is refused.
 ``explicit_dt_safety``, ``explicit_bulk_viscosity`` (``[linear, quadratic]``), ``explicit_energy_balance_limit``,
-``explicit_energy_interval`` (s), ``explicit_store_ip_fields``, ``explicit_max_chunk_steps``
+``explicit_energy_interval`` (s), ``explicit_store_ip_fields``, ``explicit_peak_stress``, ``explicit_max_chunk_steps``
     The fields of ``ExplicitOptions`` with the same names. Without ``explicit_energy_interval`` the energies are
     recorded about ``DEFAULT_ENERGY_RECORDS`` times over the event, fewer when the event has few time steps.
 
@@ -268,7 +268,7 @@ def _check_option(name: str, value: Any) -> tuple[Any, str]:
     if key == "pressure":
         ok = value is None or value in (PRESSURE_DEAD, PRESSURE_FOLLOWER)
         return value, "" if ok else f"must be '{PRESSURE_DEAD}' or '{PRESSURE_FOLLOWER}'"
-    if key == "store_ip_fields":
+    if key in ("store_ip_fields", "peak_stress"):
         return value, "" if isinstance(value, bool) else "must be true or false"
     if key == "bulk_viscosity":
         ok = isinstance(value, (list, tuple)) and len(value) == 2 and all(_is_number(x) and x >= 0.0 for x in value)
@@ -833,4 +833,5 @@ def explicit_options(study: StudySpec, plan: Plan) -> ExplicitOptions:
         energy_min_steps=0 if o["explicit_energy_interval"] else DEFAULT_ENERGY_MIN_STEPS,  # an interval the owner names is met exactly
         max_chunk_steps=o["explicit_max_chunk_steps"],
         store_ip_fields=o["explicit_store_ip_fields"],
+        peak_stress=o["explicit_peak_stress"],
     )

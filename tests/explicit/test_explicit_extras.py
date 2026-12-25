@@ -22,7 +22,7 @@ def test_the_table_holds_every_option_and_the_defaults_of_the_engine():
     assert {name.removeprefix("explicit_contact_"): default for name, (default, _) in EXTRA_OPTIONS.items()
             if name.startswith("explicit_contact_")} == CONTACT
     engine = ExplicitOptions()
-    for name in ("dt_safety", "energy_balance_limit", "max_chunk_steps", "store_ip_fields", "energy_interval", "mass_scaling_dt"):
+    for name in ("dt_safety", "energy_balance_limit", "max_chunk_steps", "store_ip_fields", "peak_stress", "energy_interval", "mass_scaling_dt"):
         assert EXTRA_OPTIONS[f"explicit_{name}"][0] == getattr(engine, name), name
     assert EXTRA_OPTIONS["explicit_bulk_viscosity"][0] == (engine.bulk_viscosity_linear, engine.bulk_viscosity_quadratic)
 

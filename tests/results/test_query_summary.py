@@ -454,6 +454,18 @@ def test_numbers_that_only_the_run_knows_are_in_the_summary():
     peak = {"max_von_mises_over_time": 3e8, "max_von_mises_time": 2e-5, "max_von_mises_stored_times": 21, "time_steps": 1400}
     out = query.result_summary(dataclasses.replace(result, summary=peak), mesh)
     assert out["max_von_mises_over_time"] == {"value": 3e8, "unit": "Pa", "time": 2e-5, "stored_times": 21, "time_steps": 1400} and "heat_by_convection" not in out
+    assert "max_von_mises_all_steps" not in out  # a run stored before the stress was followed at every step
+    every = peak | {"max_von_mises_all_steps": 3.6e8, "max_von_mises_all_steps_time": 1.7e-5, "max_von_mises_all_steps_element": 12,
+                    "max_von_mises_points_stored": 2.9e8}
+    out = query.result_summary(dataclasses.replace(result, summary=every), mesh)
+    # a run stored before the last record and the largest miss of one element were written down: those three are not defined
+    assert out["max_von_mises_all_steps"] == {"value": 3.6e8, "unit": "Pa", "time": 1.7e-5, "until": None, "element": 12, "at_stored_times": 2.9e8,
+                                              "missed_most": None, "missed_most_element": None, "time_steps": 1400}
+    every |= {"max_von_mises_all_steps_until": 2e-5, "max_von_mises_missed": 8e7, "max_von_mises_missed_element": 40}
+    out = query.result_summary(dataclasses.replace(result, summary=every), mesh)
+    assert out["max_von_mises_all_steps"] == {"value": 3.6e8, "unit": "Pa", "time": 1.7e-5, "until": 2e-5, "element": 12, "at_stored_times": 2.9e8,
+                                              "missed_most": 8e7, "missed_most_element": 40, "time_steps": 1400}
+    assert out["max_von_mises_over_time"]["value"] == 3e8
     assert query.run_numbers({}) == {} and json.dumps(out, allow_nan=False)
 
 

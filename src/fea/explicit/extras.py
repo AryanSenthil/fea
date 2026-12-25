@@ -29,6 +29,7 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "explicit_energy_balance_limit": (0.05, "The run stops when the energy balance is off by more than this share of the largest energy."),
     "explicit_energy_interval": (None, "Time between two energy and contact records, in s. Not given: duration / 200, and duration / 1000 with contact."),
     "explicit_store_ip_fields": (False, "Also store stress and plastic strain at the integration points in every output step."),
+    "explicit_peak_stress": (True, "Follow the highest von Mises stress of every element at every time step, so that a peak between two stored times is not missed. Off: 2 to 7 % faster, and the highest stress is that of the stored times only."),
     "explicit_max_chunk_steps": (64, "Time steps run on the card between two looks of the host. It changes the time, not the answer."),
     # contact
     "explicit_contact_penalty": (0.05, "Contact stiffness, as a share of the stiffness scale of the elements. Higher: less give in the contact, smaller time steps; far above 1 a run can diverge."),

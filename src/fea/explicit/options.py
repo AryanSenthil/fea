@@ -162,6 +162,8 @@ class ExplicitOptions:
     #: Also store the Cauchy stress and the equivalent plastic strain at the integration points
     #: (``stress_ip`` (n_tets, 4, 6) and ``plastic_strain_ip`` (n_tets, 4)) in every output step.
     store_ip_fields: bool = default_of("explicit_store_ip_fields")
+    #: Keep the highest von Mises stress of every element over all time steps (``ExplicitResult.stress_peak``).
+    peak_stress: bool = default_of("explicit_peak_stress")
 
 
 #: Keys of ``ExplicitResult.energy``; each is an array with one entry per record, in joules except where noted.
@@ -248,6 +250,14 @@ class ExplicitResult:
     timings: dict[str, float] = field(default_factory=dict)  # seconds: setup, compile, loop, output
     notes: list[str] = field(default_factory=list)  # what the run did not model, in plain words
     info: dict[str, Any] = field(default_factory=dict)  # JSON-safe extras
+    #: The highest von Mises stress of the material at the integration points, followed at every time step (the stored
+    #: steps hold the stress of their own times only). ``time`` [s] and ``von_mises`` [Pa]: the highest so far at every
+    #: energy record that passed its checks; ``by_element`` [Pa]: the highest of every element up to the last of these
+    #: records, (n_elements,), and ``element`` where the highest was (a run that stopped later than its last record does
+    #: not give the steps after it: ``time[-1]`` says how far the stress was followed); ``stored`` [Pa] and
+    #: ``stored_by_element`` [Pa]: the highest at the stored output times alone, at the same points, of all and of every
+    #: element. Empty when the run did not follow it (``ExplicitOptions.peak_stress`` off).
+    stress_peak: dict[str, Any] = field(default_factory=dict)
     #: Per body id: "kinetic" and "internal" (stored elastic plus plastic) energy in J, one entry per energy record. A node that
     #: two bodies share counts for each by its share of the mass. Empty for more bodies than ``solver.MAX_BODY_SERIES``.
     body_energy: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
