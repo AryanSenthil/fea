@@ -41,6 +41,11 @@ Every converged increment gives a ``ResultStep`` (kind ``increment``, value = lo
 models), ``plastic_strain`` (equivalent) and ``reaction_force``, the integration-point fields
 ``stress_ip``, ``strain_ip`` and ``plastic_strain_ip``, and ``meta`` with the iteration count, the
 cut-backs before it and the converged flag.
+
+A run that stops before the full load raises ``ConvergenceError`` with ``partial``, the result of its converged
+increments; its last step is the last converged increment, also when ``output_every`` would have passed over it.
+``partial.state`` (``NonlinearState``) is that state with its load factor, and ``solve_nonlinear(...,
+initial_state=partial.state, resume=True)`` goes on from it with the same loads up to the full load.
 """
 
 from __future__ import annotations
@@ -53,13 +58,13 @@ from typing import Any
 
 import numpy as np
 
-from fea.core.errors import ConvergenceError, InputError, JobCancelled, SolverError
+from fea.core.errors import ConvergenceError, InputError, JobCancelled, NotSupportedError, SolverError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import ResultStep
 from fea.core.study import NonlinearOptions
 from fea.nonlinear.assembly import TangentPattern
-from fea.nonlinear.extras import default_of
+from fea.nonlinear.extras import RESTART_OPTION, default_of
 from fea.nonlinear.frame import NodalFrame, supports_from_constraints
 from fea.nonlinear.gpu_element import ELEMENT_DEVICES, DeviceBlocks, DeviceEvaluation, choose_kernel
 from fea.nonlinear.kernels import ElementKernel, Evaluation, IntegrationState
@@ -102,6 +107,8 @@ ARC_BRANCH_SWITCH = "switch"
 ARC_BRANCHES = (ARC_BRANCH_REPORT, ARC_BRANCH_SWITCH)
 #: Clip negative nodal equivalent plastic strain (an artefact of extrapolation) to zero.
 CLIP_NEGATIVE_NODAL_PEEQ = True
+#: Code of the refusal to continue a stopped run under arc-length control.
+RESUME_ARC_LENGTH = "resume_arc_length"
 _LOAD_EPS = 1.0e-12
 
 
@@ -186,11 +193,21 @@ class IncrementReport:
 
 @dataclass
 class NonlinearState:
-    """A converged state that a later call can start from."""
+    """A converged state that a later call can start from.
+
+    The last three say where on the load path the state is. ``solve_nonlinear(..., resume=True)`` reads them to go
+    on with the same loads from there; without ``resume`` they are not used and the load factor starts at 0 again.
+    """
 
     u: np.ndarray  # (n_dof,)
     plastic_strain: np.ndarray  # (n_tets, n_ip, 6)
     peeq: np.ndarray  # (n_tets, n_ip)
+    load_factor: float = 0.0  # the load factor the state is an equilibrium state of
+    #: Size the run would have given its next increment, kept by a run that ran out of increments. None (a finished run,
+    #: or one that stopped because an increment did not converge): a continuation starts with the first increment of its
+    #: options, as it does when that is the smaller of the two (``resumed_increment``).
+    next_increment: float | None = None
+    force_scale: float = 0.0  # N, the largest force scale of the increments up to this state
 
 
 @dataclass
@@ -232,6 +249,15 @@ def _history(value, n: int, what: str) -> Callable[[float], np.ndarray]:
     return lambda t: t * base
 
 
+def resumed_increment(next_increment: float, options: NonlinearOptions) -> float:
+    """Size a continued run gives its first increment when the stopped run left ``next_increment``.
+
+    The smaller of that size and ``options.initial_increment``, and not below ``options.min_increment``: a small first
+    step that was asked for is taken, and a size the stopped run had already cut down is not raised again.
+    """
+    return max(min(float(next_increment), float(options.initial_increment)), float(options.min_increment))
+
+
 def _cancelled(cancel) -> bool:
     if cancel is None:
         return False
@@ -244,8 +270,20 @@ class _Solver:
     """State of one ``solve_nonlinear`` call."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                 constraints=None, follower=None, thermal_strain=None):
+                 constraints=None, follower=None, thermal_strain=None, resume=False):
         self.mesh, self.options, self.controls = mesh, options, controls
+        #: Where the load factor starts and the size of the first increment: 0 and that of the options, unless a
+        #: stopped run is continued (``resume``).
+        self.start_load_factor, self.first_increment = 0.0, None
+        self.peak_force = 0.0
+        if resume:
+            start = float(initial_state.load_factor)
+            if not (np.isfinite(start) and 0.0 <= start < 1.0 - _LOAD_EPS):
+                raise InputError(f"the state to continue from is at load factor {start:.6g}: nothing is left to do from there",
+                                 hint="a run is continued from a state below the full load (load factor 1)")
+            self.start_load_factor, self.peak_force = start, float(initial_state.force_scale)
+            if initial_state.next_increment is not None:
+                self.first_increment = float(initial_state.next_increment)
         self.model = resolve_model(model, options, materials)
         n = mesh.n_dof
         #: Rotated nodal axes for oblique supports; ``None`` when every support is a single degree of freedom.
@@ -325,7 +363,6 @@ class _Solver:
                             "does not say whether it accepts that")
             else:
                 self.linear_solve.symmetric = False
-        self.peak_force = 0.0
         self.force_floor = 0.0
         self.timings = {"kernel": 0.0, "assembly": 0.0, "solve": 0.0}
         self._spare: Any = None  # a tangent whose memory the next one may use
@@ -670,8 +707,12 @@ class _Solver:
 
     # ------------------------------------------------------------------ run
     def start(self) -> None:
-        """Evaluate the starting state (the reference of the first predictor) and set the force floor."""
-        ref = self.evaluate(self.u, 0.0, tangent=True, clock=self.timings)
+        """Evaluate the starting state (the reference of the first predictor) and set the force floor.
+
+        A continued run starts at the load factor of its state, so that the follower loads and the thermal strain of
+        the reference are those the state was converged with.
+        """
+        ref = self.evaluate(self.u, self.start_load_factor, tangent=True, clock=self.timings)
         if not ref.ok:
             raise InputError("the initial state is not admissible (an element is inverted)")
         self.reference = ref
@@ -686,12 +727,7 @@ class _Solver:
         self._spare, self.reference = self.reference.blocks, ev
         self.peak_force = max(self.peak_force, report.force_scale)
         if report.index % max(1, self.controls.output_every) == 0 or last:
-            failed = 0
-            for earlier in reversed(reports[:-1]):
-                if earlier.converged:
-                    break
-                failed += 1
-            steps.append(self._result_step(len(steps), lam, ev, self.f_ext(lam), report, failed))
+            steps.append(self._result_step(len(steps), lam, ev, self.f_ext(lam), report, _cut_backs_before(reports, len(reports) - 1)))
             self.last_reaction = steps[-1].node_fields["reaction_force"]
 
     def run(self, progress, cancel) -> NonlinearResult:
@@ -706,12 +742,15 @@ class _Solver:
         targets = sorted({float(p) for p in c.load_points if _LOAD_EPS < p < 1.0 - _LOAD_EPS} | {1.0})
         steps: list[ResultStep] = []
         reports: list[IncrementReport] = []
-        lam, dlam, done, cuts = 0.0, float(o.initial_increment), 0, 0
+        lam, dlam, done, cuts = self.start_load_factor, float(o.initial_increment), 0, 0
+        if self.first_increment is not None:  # a continued run: not above what the stopped run would have tried next
+            dlam = resumed_increment(self.first_increment, o)
         while lam < 1.0 - _LOAD_EPS:
             if _cancelled(cancel):
                 raise JobCancelled("the nonlinear solve was cancelled")
             if done >= o.max_increments:
-                raise self._give_up(f"the load factor reached only {lam:.6g} after {done} increments (max_increments)", steps, reports)
+                raise self._give_up(f"the load factor reached only {lam:.6g} after {done} increments (max_increments)", steps, reports,
+                                    next_increment=dlam)
             target = next(t for t in targets if t > lam + _LOAD_EPS)
             step = min(dlam, float(o.max_increment), target - lam)
             if target - (lam + step) < max(0.01 * step, _LOAD_EPS):
@@ -740,15 +779,17 @@ class _Solver:
             if progress is not None:
                 progress(lam, f"increment {done}: load factor {lam:.4g}, {report.iterations} iterations")
         summary = self._summary(reports, cuts, time.perf_counter() - t_run)
-        return NonlinearResult(steps=steps, reports=reports, state=self._state(), model=self.model, converged=True, summary=summary)
+        return NonlinearResult(steps=steps, reports=reports, state=self._state(lam), model=self.model, converged=True, summary=summary)
 
     # -------------------------------------------------------------- helpers
     def _global(self, v: np.ndarray) -> np.ndarray:
         """A vector of the driver's axes in global axes (a copy)."""
         return v.copy() if self.frame is None else self.frame.to_global(v)
 
-    def _state(self) -> NonlinearState:
-        return NonlinearState(self._global(self.u), self.state.plastic_strain.copy(), self.state.peeq.copy())
+    def _state(self, load_factor: float, next_increment: float | None = None) -> NonlinearState:
+        """The last converged state, with where on the load path it is (``NonlinearState``)."""
+        return NonlinearState(self._global(self.u), self.state.plastic_strain.copy(), self.state.peeq.copy(),
+                              load_factor=float(load_factor), next_increment=next_increment, force_scale=float(self.peak_force))
 
     def _result_step(self, index: int, lam: float, ev: Evaluation, f_ext: np.ndarray, report: IncrementReport,
                      cut_backs: int) -> ResultStep:
@@ -800,7 +841,8 @@ class _Solver:
             "plasticity": self.model in PLASTIC_MODELS,
             "increments": len(good),
             "cuts": cuts,
-            "load_factor": float(good[-1].load_factor) if good else 0.0,
+            "load_factor": float(good[-1].load_factor) if good else self.start_load_factor,
+            "start_load_factor": self.start_load_factor,  # above 0: a stopped run that was continued
             "max_iterations": int(self.controls.max_iterations),
             "increments_at_iteration_limit": [r.index for r in good if r.iterations >= self.controls.max_iterations],
             "iterations": int(sum(r.iterations for r in reports)),
@@ -838,9 +880,14 @@ class _Solver:
             tail.append(r)
         return any(r.stiffness_sign < 0 or (r.negative_pivots or 0) > 0 or "singular" in r.reason for r in tail)
 
-    def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
+    def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport], *,
+                 next_increment: float | None = None) -> ConvergenceError:
         good = [r for r in reports if r.converged]
-        last = good[-1].load_factor if good else 0.0
+        last = good[-1].load_factor if good else self.start_load_factor
+        if good and (not steps or steps[-1].meta.get("increment") != good[-1].index):
+            # ``output_every`` skipped the last converged increment: it is the state the run stopped in, so it is kept
+            at = max(k for k, r in enumerate(reports) if r.converged)
+            steps.append(self._result_step(len(steps), last, self.reference, self.f_ext(last), good[-1], _cut_backs_before(reports, at)))
         details = {"last_load_factor": last, "model": self.model, "reports": [r.to_dict() for r in reports]}
         if self.controls.arc_length:
             hint = (f"the last converged load factor was {last:.6g}. The arc-length continuation was on: a smaller first arc "
@@ -855,11 +902,25 @@ class _Solver:
             hint = (f"the last converged load factor was {last:.6g}. {offer}Arc-length continuation follows the path "
                     "through a limit load: set the study's nonlinear.arc_length to true (older key nl_arc_length, in code NewtonControls.arc_length); "
                     "see details['reports'] for the residual history")
+            if good:  # without a converged increment there is no new state to go on from
+                hint += (". A run that only ran out of increments can go on from its last converged state instead of starting "
+                         "again: a study names the folder of the stored result of this run in "
+                         f"solver.extra['{RESTART_OPTION}'] (in code solve_nonlinear with initial_state and resume)")
         err = ConvergenceError(f"nonlinear solve did not converge: {message}", hint=hint, details=details)
         err.reports = reports
-        err.partial = NonlinearResult(steps=steps, reports=reports, state=self._state(), model=self.model, converged=False,
-                                      summary=self._summary(reports, len(reports) - len(good), 0.0))
+        err.partial = NonlinearResult(steps=steps, reports=reports, state=self._state(last, next_increment), model=self.model,
+                                      converged=False, summary=self._summary(reports, len(reports) - len(good), 0.0))
         return err
+
+
+def _cut_backs_before(reports: list[IncrementReport], at: int) -> int:
+    """Failed attempts between the converged increment at position ``at`` of the reports and the one before it."""
+    failed = 0
+    for earlier in reversed(reports[:at]):
+        if earlier.converged:
+            break
+        failed += 1
+    return failed
 
 
 def _plain_stats(stats: Any) -> dict[str, Any] | None:
@@ -886,6 +947,7 @@ def solve_nonlinear(
     constraints: Any = None,
     follower: Any = None,
     thermal_strain=None,
+    resume: bool = False,
 ) -> NonlinearResult:
     """Solve a nonlinear static problem on a TET10 mesh by Newton-Raphson with load incrementation.
 
@@ -901,6 +963,14 @@ def solve_nonlinear(
     a list of them (``fea.nonlinear.follower.FollowerPressure``, ``fea.nonlinear.moment.FaceMoment``).
     ``thermal_strain`` is the linear thermal expansion ``alpha dT`` at load factor 1 of every element (n_tets,) or
     of every integration point (n_tets, n_ip).
+
+    ``initial_state`` is a converged state to start from (``NonlinearResult.state``, also of the ``partial`` result
+    that a ``ConvergenceError`` carries). Without ``resume`` the load factor runs from 0 to 1 again, so the loads
+    given here are a new load history on top of that state. With ``resume`` the run goes on with the same loads from
+    the load factor of the state to 1. Its first increment is ``options.initial_increment``, or the increment that a run
+    which ran out of increments would have tried next when that is smaller. The reports and steps are then those of the continuation alone, and
+    ``max_increments`` counts its increments alone. Load control only: a run under arc-length control cannot be
+    continued (``NotSupportedError``).
     """
     options = options if options is not None else NonlinearOptions()
     controls = controls if controls is not None else NewtonControls()
@@ -908,8 +978,14 @@ def solve_nonlinear(
         raise InputError("increments must satisfy 0 < min_increment <= initial_increment and max_increment > 0")
     if controls.element_device not in ELEMENT_DEVICES:
         raise InputError(f"unknown element_device '{controls.element_device}'", hint=f"choices: {', '.join(ELEMENT_DEVICES)}")
+    if resume and initial_state is None:
+        raise InputError("resume continues a stopped run and needs its state", hint="give initial_state, the state of the stopped run")
+    if resume and controls.arc_length:
+        raise NotSupportedError(
+            "a stopped run cannot be continued under arc-length control: the arc-length method starts its path at load factor 0",
+            code=RESUME_ARC_LENGTH, hint="continue under load control (arc_length off), or follow the path again from the start")
     solver = _Solver(mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                     constraints=constraints, follower=follower, thermal_strain=thermal_strain)
+                     constraints=constraints, follower=follower, thermal_strain=thermal_strain, resume=resume)
     try:
         return solver.run(progress, cancel)
     finally:

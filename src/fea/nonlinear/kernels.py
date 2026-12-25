@@ -59,10 +59,29 @@ from fea.nonlinear.voigt import UNIT, VOIGT_I, VOIGT_J, to_tensor, to_voigt
 
 #: Elements per work chunk. About 6 kB of temporaries per element and point: small chunks stay in cache.
 CHUNK_ELEMENTS = 512
-#: Threads used when the caller does not say (the build brief's default for tests).
-DEFAULT_THREADS = 8
+#: The most threads the kernel takes when the caller does not say: the largest count that was measured (see above; the
+#: gain was 3.5x there, and nothing for finite deformation). A count given by the caller is not held to it.
+MAX_DEFAULT_THREADS = 8
 #: Elements mapped at a time when the reference geometry is precomputed.
 _GEOMETRY_CHUNK = 100_000
+
+
+def default_threads() -> int:
+    """Threads of the kernel when the caller gives none: the lane's, else the machine's, at most ``MAX_DEFAULT_THREADS``.
+
+    The rule is the one of the linear solvers (``fea.solvers.api``): ``OMP_NUM_THREADS`` first, which the engine sets to
+    the thread count of the lane a worker runs in, else ``settings().cpu_threads``. ``lane_threads`` is not read here:
+    the engine turns it into that variable (and into ``FEA_CPU_THREADS``) for each worker, and a process that is not a
+    worker has no lane.
+    """
+    first = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    if first.isdigit() and int(first) > 0:
+        count = int(first)
+    else:
+        from fea.core.config import settings
+
+        count = int(settings().cpu_threads)
+    return max(1, min(count, MAX_DEFAULT_THREADS))
 
 
 @dataclass
@@ -127,7 +146,10 @@ def b_matrix(dn: np.ndarray, f: np.ndarray | None = None) -> np.ndarray:
 
 
 class ElementKernel:
-    """Internal force and tangent of a TET10 mesh under one constitutive model."""
+    """Internal force and tangent of a TET10 mesh under one constitutive model.
+
+    ``threads`` is the size of the thread pool, at most the number of processors; ``None`` takes ``default_threads()``.
+    """
 
     def __init__(
         self,
@@ -146,7 +168,7 @@ class ElementKernel:
         self.finite = model in FINITE_MODELS
         self.n_tets = mesh.n_tets
         self.n_dof = mesh.n_dof
-        self.threads = max(1, min(int(threads or DEFAULT_THREADS), os.cpu_count() or 1))
+        self.threads = max(1, min(int(threads or default_threads()), os.cpu_count() or 1))
         points, weights = tet_rule(rule_points)
         self.points, self.n_ip = points, len(weights)
         tets = mesh.tets.astype(np.int64)

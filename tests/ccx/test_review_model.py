@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import re
+import unicodedata
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 from test_model_helpers import CCX_THREADS, need_build, parse_deck, run_dir, two_body_mesh
 
 from fea.ccx.dat import read_dat
@@ -14,7 +16,7 @@ from fea.ccx.frd import read_frd
 from fea.ccx.model import MAX_LINE_CHARS, REAL_FIELD_CHARS, format_reals, real_text, write_deck, write_model
 from fea.ccx.runner import run_ccx
 from fea.core.errors import FeaError, InputError
-from fea.core.geometry import BodiesById
+from fea.core.geometry import BodiesAll, BodiesById
 from fea.core.materials import Material, get_material
 from fea.core.study import MaterialAssignment, StudySpec
 from fea.core.testing import box_mesh
@@ -193,8 +195,23 @@ def test_a_partial_materials_table_does_not_leak_to_other_bodies():
     assert info.materials == {"MAT1": "alloy"} and any("[2]" in n for n in info.notes)
 
 
-def test_a_material_name_cannot_add_a_card():
-    odd = Material(name="x\n*STEP", youngs_modulus=70e9, poisson_ratio=0.33, density=2700.0)
+@pytest.mark.parametrize("name", ["x\n*STEP", "x\r\n*STEP", "x\r*STEP", "x\x0b*STEP", "x\x1e*STEP", "x\x85*STEP", "x\u2028*STEP"])
+def test_a_material_name_cannot_add_a_card(name):
+    """Two guards. The material model refuses a control character in a name; the deck writer puts whatever name reaches it
+    on one comment line, so a material built past the model's check (``model_construct``) cannot start a card either."""
+    values = {"youngs_modulus": 70e9, "poisson_ratio": 0.33, "density": 2700.0}
+    if any(unicodedata.category(ch) == "Cc" for ch in name):
+        with pytest.raises(ValidationError, match="control character"):
+            Material(name=name, **values)
+    odd = Material.model_construct(name=name, **values)  # skips the model's check: the writer is on its own
+    assert odd.name == name
     buf = io.BytesIO()
-    write_model(box_mesh(), _study(MaterialAssignment(material=odd)), {1: odd}, buf)
-    assert not re.search(r"(?m)^\*STEP", buf.getvalue().decode("ascii"))
+    info = write_model(box_mesh(), _study(MaterialAssignment.model_construct(bodies=BodiesAll(), material=odd)), {1: odd}, buf)
+    text = buf.getvalue().decode("ascii")
+    lines = text.splitlines()
+    assert not re.search(r"(?m)^\*STEP", text) and not any(line.startswith("*STEP") for line in lines)
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f]", text)  # nothing but line feeds among the control characters
+    (label,) = [line for line in lines if line.startswith("** MAT1:")]
+    assert label == ("** MAT1: x *STEP" if name.isascii() else "** MAT1: x?*STEP")  # the whole name, on the comment line
+    assert lines[lines.index(label) + 1] == "*MATERIAL, NAME=MAT1" and info.materials == {"MAT1": name}
+    assert text.count("*MATERIAL") == 1

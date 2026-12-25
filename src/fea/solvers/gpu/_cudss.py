@@ -23,9 +23,17 @@ import cupy as cp
 import numpy as np
 from nvmath.bindings import cudss
 
-from fea.core.errors import InputError, SolverError
+from fea.core.errors import InputError, SolverError, ToolMissingError
+from fea.solvers.base import private_name_error
 
 log = logging.getLogger(__name__)
+
+#: The nvmath-python version this module was written for (the pin in pyproject.toml). One private name of it is
+#: called: its search for the cuDSS threading layer. See ``_nvmath_threading_search``.
+NVMATH_WRITTEN_FOR = "1.1.0"
+_NVMATH_SEARCH = ("nvmath.sparse.advanced.direct_solver", "get_threading_lib")
+#: Full path of the threading layer, given by hand: with it nvmath is not asked.
+THREADING_LIB_ENV = "CUDSS_THREADING_LIB"
 
 # cudaDataType_t codes (library_types.h); cuDSS takes them for offsets, indices and values.
 _CUDA_TYPE = {"float32": 0, "float64": 1, "int32": 10, "int64": 24}
@@ -67,17 +75,47 @@ class CudssOptions:
     use_superpanels: bool | None = None
 
 
+def _nvmath_threading_search() -> Any:
+    """nvmath's own search for cuDSS's threading layer, a function outside its public interface; a clear error without it.
+
+    nvmath exports no call that gives the path: its ``DirectSolver`` finds and loads the layer for itself only.
+    The module is read from ``sys.modules`` because the package attribute of the same name is a function. An
+    nvmath that does not have the function gives ``ToolMissingError``, which names the installed version and the
+    one this module was written for; ``_threading_library`` turns it into a warning.
+    """
+    module, name = _NVMATH_SEARCH
+    try:
+        import nvmath.sparse.advanced  # noqa: F401  (loads the module below)
+
+        search = getattr(sys.modules[module], name, None)
+    except (ImportError, KeyError):  # the module itself is gone or has another name
+        search = None
+    if not callable(search):
+        raise private_name_error(
+            "nvmath-python", NVMATH_WRITTEN_FOR, f"{module}.{name}", used_by="the search for the cuDSS threading layer",
+            hint=f"install nvmath-python[cu13]=={NVMATH_WRITTEN_FOR} (the pin in pyproject.toml), or set "
+                 f"{THREADING_LIB_ENV} to the full path of the cuDSS threading layer (cudss_mtlayer_*.dll, next "
+                 "to the cuDSS library)",
+        )
+    return search
+
+
 def _threading_library() -> str | None:
-    """Path of cuDSS's OpenMP threading layer, found next to the cuDSS library itself."""
-    env = os.environ.get("CUDSS_THREADING_LIB")
+    """Path of cuDSS's OpenMP threading layer, found next to the cuDSS library itself; None when there is none.
+
+    The layer only makes the reordering faster, so nothing here refuses the solver: when this nvmath has no
+    search to ask, or the search fails or finds nothing, cuDSS reorders on one thread and a warning says why.
+    """
+    env = os.environ.get(THREADING_LIB_ENV)
     if env:
         return env
     try:
-        import nvmath.sparse.advanced  # noqa: F401  (registers the module below)
-
-        return sys.modules["nvmath.sparse.advanced.direct_solver"].get_threading_lib()
-    except Exception:  # pragma: no cover - layout of nvmath changed
-        return None
+        return _nvmath_threading_search()()
+    except ToolMissingError as exc:  # another nvmath than the one this module was written for
+        log.warning("%s; %s", exc.message, exc.hint)
+    except Exception as exc:  # the search itself failed (the files, not the layout of nvmath)
+        log.warning("the search for the cuDSS threading layer failed: %s", exc)
+    return None
 
 
 def _pin(library: str) -> str | None:

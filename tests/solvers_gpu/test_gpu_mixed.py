@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from fea.core.config import settings
 from fea.core.errors import ConvergenceError, InputError
+from fea.core.gpu import resolve_device
 from fea.solvers.base import SolveResult, backward_error, get_solver, relative_residual
 
 cp = pytest.importorskip("cupy")
@@ -188,7 +188,7 @@ def test_existing_factor_preconditions_a_neighbouring_design(block):
 
 def test_matrix_free_operator_for_the_residual(block):
     """The float64 residual can come from any operator on CuPy arrays; the matrix only builds the factor."""
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         Kg = csp.csr_matrix(block.K)
 
         class Operator:
@@ -210,7 +210,7 @@ def test_matrix_free_operator_for_the_residual(block):
 
 
 def test_cupy_matrix_and_vector_in_without_a_host_round_trip(block):
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         Kg = csp.csr_matrix(block.K)
         bg = cp.asarray(block.b)
         with CudssSolver(precision="mixed", threads=8).factorize(Kg) as fac:

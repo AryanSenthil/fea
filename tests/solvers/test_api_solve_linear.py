@@ -481,7 +481,9 @@ def test_cupy_matrix_goes_to_the_gpu_solver_without_a_host_copy(block, monkeypat
     import cupy as cp
     import cupyx.scipy.sparse as csp
 
-    with cp.cuda.Device(settings().gpu_device):
+    from fea.core.gpu import resolve_device
+
+    with cp.cuda.Device(resolve_device()):
         G = csp.csr_matrix(sp.csr_matrix(block.A))
 
         def no_download(self, *a, **k):

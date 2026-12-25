@@ -155,6 +155,16 @@ def test_the_moment_works_with_oblique_supports_and_with_arc_length():
         ends.append(result.steps[-1].node_fields["displacement"] @ q)
         assert np.abs(ends[-1] - ends[0]).max() < 1e-6 * np.abs(ends[0]).max()
     assert result.summary["arc_length"] is True and np.abs(ends[0]).max() > 0.4 * LENGTH
+    # the stiffness of the moment is outside the matrix, so its factor cannot count the pivots of the tangent: the run
+    # says that it looked for no bifurcation, from the first increment that carried the load to the last one
+    sm = result.summary
+    unchecked = sm["bifurcations_not_checked"]
+    assert unchecked == list(range(1, sm["increments"] + 1)) and len(unchecked) >= 2
+    assert sm["load_factor_history"][0]["negative_pivots"] == 0  # no load yet: nothing outside the matrix
+    assert all(p["negative_pivots"] is None for p in sm["load_factor_history"][1:])
+    (said,) = [note for note in result.provenance.notes if "were not looked for" in note]
+    assert f"at {len(unchecked)} increments (from increment 1 to {unchecked[-1]})" in said
+    assert "moment load" in said and "nl_arc_branch" in said and "Limit points are found all the same" in said
 
 
 # ------------------------------------------------------------------------------ edges and temperature

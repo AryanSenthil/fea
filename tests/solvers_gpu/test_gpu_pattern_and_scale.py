@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from fea.core.config import settings
 from fea.core.errors import InputError
+from fea.core.gpu import resolve_device
 from fea.solvers import api
 from fea.solvers.base import backward_error, get_solver, relative_residual
 
@@ -49,7 +49,7 @@ def missing_upper(A: sp.csr_matrix) -> int:
 
 
 def on_card():
-    return cp.cuda.Device(settings().gpu_device)
+    return cp.cuda.Device(resolve_device())
 
 
 def test_missing_mirrors_are_found_and_stored_as_zeros():

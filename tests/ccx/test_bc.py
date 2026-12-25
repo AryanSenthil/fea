@@ -187,8 +187,9 @@ def test_oblique_frictionless_next_to_a_fixed_face_avoids_constrained_dofs():
 
 def test_oblique_frictionless_with_nonzero_displacement_is_refused():
     mesh, _ = rotated_box()
-    with pytest.raises(NotSupportedError):
+    with pytest.raises(NotSupportedError) as raised:
         support_cards([Frictionless(faces=faces("y0")), Displacement(faces=faces("x0"), ux=1e-3)], mesh)
+    assert raised.value.code == "ccx_oblique_displacement" and raised.value.hint
 
 
 def test_unresolved_selector_is_refused():

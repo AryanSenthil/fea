@@ -277,13 +277,14 @@ def test_cupy_output_stays_on_the_device(mesh, steel):
     import cupy as cp
     import cupyx.scipy.sparse as csp
 
-    from fea.core.config import settings
+    from fea.core.gpu import resolve_device
 
+    card = resolve_device()
     host = assemble_stiffness(mesh, steel)
     for dtype in ("float64", "float32"):
         K = assemble_stiffness(mesh, steel, out="cupy", dtype=dtype)
         assert isinstance(K, csp.csr_matrix) and K.dtype == np.dtype(dtype)
-        assert K.data.device.id == settings().gpu_device
+        assert K.data.device.id == card
         assert K.has_canonical_format
         back = K.get()
         assert np.array_equal(back.indices, host.indices) and np.array_equal(back.indptr, host.indptr)
@@ -294,7 +295,7 @@ def test_cupy_output_stays_on_the_device(mesh, steel):
             assert float(abs(K @ x).max()) < 1e-4 * float(abs(K.data).max())  # translations
         del K, x
     # the explicit device forms resolve to the same card
-    for device in (settings().gpu_device, f"cuda:{settings().gpu_device}"):
+    for device in (card, f"cuda:{card}"):
         assert _same_bits(host, assemble_stiffness(mesh, steel, device=device))
 
 
@@ -397,7 +398,7 @@ def test_runs_on_the_other_card_too(steel):
     import warp as wp
 
     if wp.get_cuda_device_count() < 2:
-        pytest.skip("one CUDA device only")
+        pytest.skip("this test compares card 0 with card 1 and needs two CUDA devices; this machine has one")
     mesh = curved(straight_mesh())
     assert _same_bits(assemble_stiffness(mesh, steel, device=0), assemble_stiffness(mesh, steel, device=1))
     release_device_memory(0)

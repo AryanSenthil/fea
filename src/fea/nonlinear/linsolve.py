@@ -29,7 +29,9 @@ refinement steps is refined on the card with the factor as a preconditioner (``s
 misses too, the system is solved again on the CPU and the count is kept in ``stats``. Call ``close()`` at the
 end (the driver does it for a solver it created).
 
-``AutoSolve`` is the older default (a new ``solve_linear`` call each time) and stays for callers that use it.
+The card of the GPU solver is the one named in ``device``, else the one ``fea.core.gpu.resolve_device`` gives the
+process: the configured card, or card 0 when the machine does not have the configured one. That is the card the GPU
+element kernel computes on, so its tangent and the factorisation meet on one card.
 """
 
 from __future__ import annotations
@@ -45,13 +47,13 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-from fea.core.errors import InputError, SolverError
+from fea.core.errors import FeaError, InputError, SolverError
 
 log = logging.getLogger(__name__)
 
 LinearSolve = Callable[[sp.spmatrix, np.ndarray], np.ndarray]
 
-#: Below this many unknowns the default solve stays in-process (SuperLU); above it, ``solve_linear`` is tried first.
+#: Below this many unknowns the default solve stays in-process (SuperLU); above it, the CPU chain of ``fea.solvers`` is tried first.
 #: Measured 2026-12-21: SuperLU takes 0.5 s at 6k unknowns; a MUMPS worker costs about 1.5 s there and 9 s at 45k.
 SMALL_SYSTEM_DOF = 15_000
 #: With a GPU that may be used, systems above this many unknowns go to cuDSS. Measured 2026-12-22 (RTX A6000,
@@ -105,6 +107,8 @@ REFUSED_BACKENDS = {
 #: accuracy, a trustworthy pivot count, and a faster factorisation than native float64 on this card), then native.
 GPU_PRECISIONS = ("emulated", "double")
 SESSION_DEVICES = ("auto", "cpu", "gpu")
+#: Code of the error for a card named in ``device`` that the machine does not have; the GPU is dropped for the run at once.
+GPU_CARD_MISSING = "gpu_card_missing"
 
 
 class SparseLU:
@@ -170,53 +174,6 @@ class SparseLU:
             res = float(np.linalg.norm(b - a @ x)) / norm_b if norm_b > 0 else 0.0
         self._last = (lu, a)
         self.info = {"backend": "superlu", "residual": res, "negative_pivots": negative, "seconds": time.perf_counter() - t0}
-        return x
-
-
-class AutoSolve:
-    """The default: SuperLU for small systems, ``fea.solvers.api.solve_linear`` in float64 for large ones.
-
-    ``device="cpu"`` (the default) keeps the solve on the CPU (the dispatcher's chain for an indefinite matrix:
-    MUMPS, then SuperLU); ``device="auto"`` lets ``solve_linear`` use cuDSS in float64 when a GPU is present.
-    ``backend`` names one backend.
-    """
-
-    def __init__(self, threads: int | None = None, small_system_dof: int = SMALL_SYSTEM_DOF, *, device: str | int = "cpu",
-                 backend: str = "auto"):
-        self.threads = threads
-        self.small_system_dof = small_system_dof
-        self.device = device
-        self.backend = backend
-        self._lu = SparseLU()
-        self._api: Any = None
-        self.info: dict[str, Any] = {}
-
-    def _solve_linear(self):
-        if self._api is None:
-            try:
-                from fea.solvers.api import solve_linear
-
-                self._api = solve_linear
-            except Exception as exc:  # the solver engine is another builder's package and may be absent
-                log.info("fea.solvers.api is not available (%s); using SuperLU", exc)
-                self._api = False
-        return self._api
-
-    def __call__(self, a: sp.spmatrix, b: np.ndarray) -> np.ndarray:
-        if a.shape[0] > self.small_system_dof and self._solve_linear():
-            t0 = time.perf_counter()
-            try:
-                res = self._api(a, b, backend=self.backend, precision="double", device=self.device, symmetric=True,
-                                positive_definite=False, threads=self.threads)
-                if res.converged and np.isfinite(res.x).all():
-                    self.info = {"backend": res.backend, "residual": float(res.residual),
-                                 "negative_pivots": _negative_pivots(res), "seconds": time.perf_counter() - t0}
-                    return res.x
-                log.warning("solve_linear did not converge (residual %.2e); using SuperLU", res.residual)
-            except Exception as exc:
-                log.warning("solve_linear failed (%s); using SuperLU", exc)
-        x = self._lu(a, b)
-        self.info = self._lu.info
         return x
 
 
@@ -321,6 +278,7 @@ class SessionSolve:
         self._gpu_precisions = [gpu_precision, *(q for q in GPU_PRECISIONS if q != gpu_precision)]
         self._lu = SparseLU()
         self._gpu: Any = None  # the cuDSS solver
+        self._card: int | None = None  # its card, once asked for (``_gpu_index``)
         self._gpu_fact: Any = None  # its factorisation, refactorised for each tangent
         self._gpu_off = backend in ("mumps", "superlu") or device == "cpu"
         self._gpu_failures = 0  # errors in a row
@@ -365,7 +323,7 @@ class SessionSolve:
             return False
         try:
             return self._gpu_index() == int(device)
-        except SolverError:
+        except FeaError:  # no card to be had: the system goes the way a host matrix goes
             return False
 
     def _wants_gpu(self, n: int) -> bool:
@@ -373,14 +331,25 @@ class SessionSolve:
         return not self._gpu_off and (asked or n > self.gpu_min_dof)
 
     def _gpu_index(self) -> int:
-        if isinstance(self.device, int):
-            return int(self.device)
+        """The card of the GPU solver: the one named in ``device``, else the one the process computes on.
+
+        ``fea.core.gpu.resolve_device`` gives it: the configured card (``settings().gpu_device``), or card 0 with a
+        warning when the machine does not have that one (the default is card 1, and a machine with one GPU has only
+        card 0). A card named in ``device`` must exist. The answer is kept for the run; asking loads Warp, which a
+        GPU solve loads anyway.
+        """
         from fea.core.config import settings
 
-        index = settings().gpu_device
-        if index is None:  # switched off after this solver was built
+        if settings().gpu_device is None:  # switched off after this solver was built
             raise SolverError("GPU use is switched off for this process", code="gpu_not_allowed")
-        return int(index)
+        if self._card is None:
+            from fea.core.gpu import resolve_device
+
+            try:
+                self._card = int(resolve_device(self.device if isinstance(self.device, int) else None))
+            except InputError as exc:  # a card named in ``device`` that this machine does not have
+                raise SolverError(exc.message, code=GPU_CARD_MISSING, hint=exc.hint) from exc
+        return self._card
 
     def _drop_gpu(self, why: str) -> None:
         self._gpu_off = True
@@ -399,12 +368,12 @@ class SessionSolve:
                     log.debug("error while releasing the GPU solver", exc_info=True)
 
     def _open_gpu(self) -> None:
-        """Open cuDSS with the first factor precision this build of the solver takes."""
+        """Open cuDSS on the card of ``_gpu_index`` with the first factor precision this build of the solver takes."""
         from fea.core.config import apply_runtime_env
         from fea.solvers.base import get_solver
 
         apply_runtime_env()
-        index = self._gpu_index()
+        index = self._gpu_index()  # before the precisions are tried: a card that is not there is not a missing precision
         for k, precision in enumerate(self._gpu_precisions):
             try:
                 self._gpu = get_solver("cudss", device=index, precision=precision, threads=self.threads)
@@ -441,7 +410,10 @@ class SessionSolve:
             self._gpu_failures += 1
             self._free_gpu()
             self._note(f"the GPU solver failed ({type(exc).__name__}: {exc}); this system went to the CPU")
-            if self._gpu_failures >= GPU_FAILURES_BEFORE_CPU or isinstance(exc, ImportError) or getattr(exc, "code", "") in (
+            code = getattr(exc, "code", "")
+            if code == GPU_CARD_MISSING:
+                self._drop_gpu("the card it was asked to use does not exist")
+            elif self._gpu_failures >= GPU_FAILURES_BEFORE_CPU or isinstance(exc, ImportError) or code in (
                     "tool_missing", "gpu_out_of_memory", "gpu_not_allowed"):
                 self._drop_gpu("it failed repeatedly or cannot be loaded")
             return None

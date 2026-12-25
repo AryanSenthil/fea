@@ -69,6 +69,8 @@ from fea.ccx.bc import (
     temperatures_as_field,
 )
 from fea.ccx.contact import ContactOptions, contact_cards, contact_options, plan_contacts
+from fea.ccx.contact import refused as refused_contacts
+from fea.ccx.refusal import WRONG_WRITER, Refusal, raise_first
 from fea.core.errors import InputError, NotSupportedError
 from fea.core.materials import Material
 from fea.core.mesh import TET_FACES, Mesh
@@ -224,6 +226,64 @@ def refused_inputs(study: StudySpec) -> list[str]:
     if study.type == StudyType.DYNAMIC and explicit and given:
         out.append(f"explicit dynamics has no iterations, so {', '.join('nonlinear.' + n for n in given)} would do nothing")
     return out
+
+
+#: What to do about an entry of ``refused_inputs``.
+INPUT_HINT = "change the setting, or use the in-house backend"
+
+
+_ONE_HISTORY = Refusal("CalculiX takes one history for the temperature of a node, and the temperature loads of this study follow "
+                       "different ones", code="temperature_histories", hint="give every temperature load the same amplitude")
+
+
+def _history_refusals(study: StudySpec) -> list[Refusal]:
+    """Temperature loads that go on one card (``temperatures_as_field``) can only follow one history together."""
+    histories = {load.amplitude for load in study.loads if isinstance(load, (TemperatureChange, *TEMPERATURE_FIELD_LOADS))}
+    if len(histories) < 2:
+        return []
+    if any(isinstance(load, TemperatureChange) and load.bodies.by not in ("all", "id") for load in study.loads):
+        return []  # a selector that is not resolved yet: whether two changes meet on a body is not known before it is
+    return [_ONE_HISTORY] if temperatures_as_field(study) else []
+
+
+def _event_refusals(study: StudySpec, direct: bool) -> list[Refusal]:
+    """What the builder of this study type refuses before it writes anything, in the order it raises it.
+
+    ``direct``: fixed increments are asked for (``NonlinearControls.direct``).
+    """
+    out: list[Refusal] = []
+    scheme = study.transient.scheme if study.transient is not None else "implicit"
+    if study.type == StudyType.QUASI_STATIC:
+        if scheme != "implicit":
+            # the code fea.studies.run gives the same refusal before a run
+            out.append(Refusal("a quasi-static event is solved implicitly", code="ccx_scheme_not_supported",
+                               hint="set transient.scheme to 'implicit'"))
+        if direct:
+            out.append(Refusal("fixed increments (direct) cannot be combined with output time points", code="ccx_direct_in_quasi_static",
+                               hint="CalculiX manual 7.133; leave 'direct' (solver.extra['ccx_direct']) off for a quasi-static event"))
+    if study.type != StudyType.NONLINEAR_STATIC:  # there an amplitude is an input error, which its writer raises first
+        out += _history_refusals(study)
+    if study.type == StudyType.DYNAMIC and scheme == "explicit" and study.transient.rayleigh_beta > 0.0:  # below zero: an input error
+        out.append(Refusal("explicit dynamics in CalculiX takes only mass-proportional damping", code="explicit_beta_damping",
+                           hint="set transient.rayleigh_beta to 0, or use the implicit scheme"))
+    return out
+
+
+def refused(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None, *,
+            controls: NonlinearControls | None = None, contact: ContactOptions | None = None) -> list[Refusal]:
+    """What ``build_steps`` refuses for this study, in the order it raises it; empty when it writes the study. Nothing is written.
+
+    ``build_steps``, the builders and the contact writer call the same functions and raise the first, so this list is
+    the refusal of the run. The entries of ``refused_inputs`` come first, one each; ``build_steps`` raises those
+    together in one error with the same code. The mesh and the materials only make the answer on the contacts exact
+    (``fea.ccx.contact.refused``); ``controls`` and ``contact`` stand for the options of ``study.solver.extra``, as in
+    ``build_steps``. A study type that is not written here has no entry.
+    """
+    if study.type not in NONLINEAR_TYPES:
+        return []
+    inputs = [Refusal(text, code="ccx_input_not_supported", hint=INPUT_HINT) for text in refused_inputs(study)]
+    direct = bool(study.solver.extra.get(EXTRA_PREFIX + "direct", False)) if controls is None else bool(controls.direct)
+    return inputs + _event_refusals(study, direct) + refused_contacts(study, mesh, materials, contact)
 
 
 # --------------------------------------------------------------------------------------- text helpers
@@ -406,9 +466,8 @@ def _joint_temperature(study: StudySpec, mesh: Mesh, deck_name: Mapping[str, str
                        temperatures: Mapping[str, np.ndarray] | None) -> Cards:
     """All temperature loads of the study on one card; they can only follow one history together."""
     histories = {load.amplitude for load in study.loads if isinstance(load, (TemperatureChange, *TEMPERATURE_FIELD_LOADS))}
-    if len(histories) > 1:
-        raise NotSupportedError("CalculiX takes one history for the temperature of a node, and the temperature loads of this study follow "
-                                "different ones", code="temperature_histories", hint="give every temperature load the same amplitude")
+    if len(histories) > 1:  # the builders have raised it already (``_history_refusals``); this is for another caller
+        raise _ONE_HISTORY.error()
     name = histories.pop()
     return temperature_field_cards(study, mesh, stored=temperatures, amplitude=deck_name[name] if name else default)
 
@@ -529,6 +588,7 @@ def _nonlinear_static(study: StudySpec, mesh: Mesh, materials: Mapping[int, Mate
             "a nonlinear static study ramps every load over its one step and takes no amplitudes", code="amplitude_in_static",
             hint="use a quasi_static study with 'transient.duration' for a load history",
         )
+    raise_first(_event_refusals(study, ctl.direct))
     parameters = f", FREQUENCY={int(ctl.output_frequency)}" if ctl.output_frequency != 1 else ""
     contact_model, contact_step, contact_opts = _contact(study, mesh, materials, contact, parameters)
     bc = _boundary_and_loads(study, mesh, temperatures=temperatures)
@@ -554,12 +614,8 @@ def _quasi_static(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material
     _check_materials(mesh, materials)
     if study.transient is None:
         raise InputError("a quasi-static study needs 'transient' time options", code="no_transient")
-    if study.transient.scheme != "implicit":
-        raise NotSupportedError("a quasi-static event is solved implicitly", hint="set transient.scheme to 'implicit'")
     ctl = controls or nonlinear_controls(study)
-    if ctl.direct:
-        raise NotSupportedError("fixed increments (direct) cannot be combined with output time points",
-                                hint="CalculiX manual 7.133; leave 'direct' off for events")
+    raise_first(_event_refusals(study, ctl.direct))
     duration = _duration(study)
     times = output_times(study, ctl)
     if is_linear_model(study, mesh, materials, contact):
@@ -634,21 +690,44 @@ def explicit_increment_estimate(mesh: Mesh, materials: Mapping[int, Material]) -
     return EXPLICIT_STEP_FACTOR * element_transit_time(mesh, materials)
 
 
-def explicit_notes() -> tuple[str, ...]:
-    """What ``*DYNAMIC, EXPLICIT`` in CalculiX 2.24 does and does not do, as found in the manual and by test."""
-    return (
-        "The increment is chosen by CalculiX from the wave speed and the element size; the initial increment is ignored.",
-        "The mass matrix is lumped; no equation system is solved; each increment is one iteration.",
-        "The manual advises linear elements (C3D4, C3D8, C3D6) for explicit runs; this platform meshes C3D10, "
-        "which runs and conserves energy on the wave test but with an increment about 6 times smaller than "
-        "the element transit time.",
-        "Only mass-proportional Rayleigh damping (beta = 0) is allowed without massless contact.",
-        "Selective mass scaling is switched on by a smallest increment (third entry of *DYNAMIC); it changes "
-        "the low frequencies if too many elements are scaled.",
-        "Penalty contact in explicit runs should be node-to-face per the manual; node-to-face is inaccurate "
-        "on quadratic elements. Mortar contact is static only.",
-        "It is single-purpose and slow: about 40 microseconds per element and increment on this machine.",
-    )
+def explicit_increment_planned(mesh: Mesh, materials: Mapping[int, Material], controls: NonlinearControls) -> float:
+    """The increment the increment limit and the output frequency of an explicit deck are sized with, in s.
+
+    The estimate, or ``ccx_explicit_min_increment`` where that is larger: mass is then added until the elements allow it.
+    """
+    return max(explicit_increment_estimate(mesh, materials), controls.explicit_min_increment or 0.0)
+
+
+#: What ``*DYNAMIC, EXPLICIT`` in CalculiX 2.24 does and does not do, as found in the manual and by test, by name.
+EXPLICIT_NOTES = {
+    "increment": "The increment is chosen by CalculiX from the wave speed and the element size; the initial increment is ignored.",
+    "lumped_mass": "The mass matrix is lumped; no equation system is solved; each increment is one iteration.",
+    "elements": "The manual advises linear elements (C3D4, C3D8, C3D6) for explicit runs; this platform meshes C3D10, "
+                "which runs and conserves energy on the wave test but with an increment about 6 times smaller than "
+                "the element transit time.",
+    "damping": "Only mass-proportional Rayleigh damping (beta = 0) is allowed without massless contact.",
+    "mass_scaling": "Selective mass scaling is switched on by a smallest increment (third entry of *DYNAMIC); it changes "
+                    "the low frequencies if too many elements are scaled.",
+    "contact": "Penalty contact in explicit runs should be node-to-face per the manual; node-to-face is inaccurate "
+               "on quadratic elements. Mortar contact is static only.",
+    "cost": "It is single-purpose and slow: about 40 microseconds per element and increment on this machine.",
+}
+#: The notes that qualify the result of an explicit run and that nothing else on its card says. The others say how the
+#: scheme works (the card has that from the solver and time step rows), name a refusal, or speak of the run time.
+_EXPLICIT_RESULT_NOTES = ("elements",)
+_EXPLICIT_CONTACT_NOTES = ("contact",)
+
+
+def explicit_notes(study: StudySpec | None = None) -> tuple[str, ...]:
+    """What ``*DYNAMIC, EXPLICIT`` in CalculiX 2.24 does and does not do, as found in the manual and by test.
+
+    Without a study: every note. With the study of an explicit run: the caveats on its result, for the list of what the
+    run assumed (``fea.ccx.assumptions``): the advice on elements, and the one on contact when the study has contacts.
+    """
+    if study is None:
+        return tuple(EXPLICIT_NOTES.values())
+    chosen = _EXPLICIT_RESULT_NOTES + (_EXPLICIT_CONTACT_NOTES if study.contacts else ())
+    return tuple(EXPLICIT_NOTES[name] for name in chosen)
 
 
 def dynamic_increments(study: StudySpec, controls: NonlinearControls | None = None) -> tuple[float, float, float]:
@@ -695,19 +774,13 @@ def _dynamic(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material],
     duration = _duration(study)
     explicit = study.transient.scheme == "explicit"
     damping = damping_cards(study)
+    raise_first(_event_refusals(study, ctl.direct))
     amplitudes = amplitude_cards(study)
     bc = _boundary_and_loads(study, mesh, temperatures=temperatures)
     times = output_times(study, ctl)
 
     if explicit:
-        if study.transient.rayleigh_beta != 0.0:
-            raise NotSupportedError(
-                "explicit dynamics in CalculiX takes only mass-proportional damping", code="explicit_beta_damping",
-                hint="set transient.rayleigh_beta to 0, or use the implicit scheme",
-            )
-        estimate = explicit_increment_estimate(mesh, materials)
-        if ctl.explicit_min_increment is not None:
-            estimate = max(estimate, ctl.explicit_min_increment)
+        estimate = explicit_increment_planned(mesh, materials, ctl)
         every = ctl.explicit_output_every
         if every is None:
             interval = study.transient.output_interval or duration / ctl.output_frames
@@ -775,13 +848,13 @@ def build_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material],
     builder = _BUILDERS.get(study.type)
     if builder is None:
         raise NotSupportedError(
-            f"study type '{study.type.value}' is not a nonlinear, quasi-static or dynamic study",
+            f"study type '{study.type.value}' is not a nonlinear, quasi-static or dynamic study", code=WRONG_WRITER,
             hint="linear study types are written by fea.ccx.steps_linear.build_steps",
         )
-    refused = refused_inputs(study)
-    if refused:
-        raise NotSupportedError(f"CalculiX cannot run this study as asked: {'; '.join(refused)}", code="ccx_input_not_supported",
-                                hint="change the setting, or use the in-house backend")
+    asked = refused_inputs(study)
+    if asked:
+        raise NotSupportedError(f"CalculiX cannot run this study as asked: {'; '.join(asked)}", code="ccx_input_not_supported",
+                                hint=INPUT_HINT)
     return builder(study, mesh, materials, controls, contact, temperatures)
 
 
@@ -793,11 +866,11 @@ def planned_outputs(study: StudySpec, mesh: Mesh, materials: Mapping[int, Materi
     increments write at the time points and nowhere else, and a linear model is solved once per output time
     (once in all for a nonlinear static study). An estimate where CalculiX picks the increments: a nonlinear
     static step is counted at its initial increment (CalculiX grows it after easy increments and cuts it
-    after hard ones), explicit dynamics at ``explicit_increment_estimate``.
+    after hard ones), explicit dynamics at ``explicit_increment_planned``.
     """
     if study.type not in NONLINEAR_TYPES:
         raise NotSupportedError(
-            f"study type '{study.type.value}' is not a nonlinear, quasi-static or dynamic study",
+            f"study type '{study.type.value}' is not a nonlinear, quasi-static or dynamic study", code=WRONG_WRITER,
             hint="linear study types are written by fea.ccx.steps_linear.build_steps",
         )
     ctl = controls or nonlinear_controls(study)
@@ -813,9 +886,7 @@ def planned_outputs(study: StudySpec, mesh: Mesh, materials: Mapping[int, Materi
         return len(output_times(study, ctl))
     interval = study.transient.output_interval or duration / ctl.output_frames
     if study.transient.scheme == "explicit":
-        estimate = explicit_increment_estimate(mesh, materials)
-        if ctl.explicit_min_increment is not None:
-            estimate = max(estimate, ctl.explicit_min_increment)
+        estimate = explicit_increment_planned(mesh, materials, ctl)
         every = ctl.explicit_output_every or max(1, round(interval / estimate))
         return max(1, math.ceil(duration / estimate / every))
     if ctl.direct:
@@ -835,5 +906,6 @@ def describe(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material]) ->
     if study.type == StudyType.DYNAMIC and study.transient is not None:
         transit = element_transit_time(mesh, materials)
         info.update(scheme=study.transient.scheme, element_transit_time=transit,
-                    explicit_increment_estimate=EXPLICIT_STEP_FACTOR * transit)
+                    explicit_increment_estimate=EXPLICIT_STEP_FACTOR * transit,
+                    explicit_increment_planned=explicit_increment_planned(mesh, materials, nonlinear_controls(study)))
     return info

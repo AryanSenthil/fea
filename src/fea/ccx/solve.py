@@ -28,6 +28,10 @@ Where each number comes from, best source first:
   (``IP_STRESS_ELEMENT_LIMIT``). Above the limit the field is left out and a note check says so.
 * Nodal stress, strain, heat flux and plastic strain: the ``.frd`` file, CalculiX's own extrapolation
   (0.99999 times the integration-point value on uniform fields).
+* Contact opening, slip, pressure and friction stress: the ``.frd`` file, at the nodes of the dependent side of
+  each contact pair and NaN ("no value") elsewhere. The force of each pair: the totals of ``*CONTACT PRINT`` in
+  the ``.dat`` file (``_pair_forces``), in the summary and in ``ResultStep.meta["contact"]``.
+* ``ccx_stress_error_percent``: CalculiX's own estimate of the stress error in the ``.frd`` file. No check uses it.
 
 A run counts as successful by the process exit code and the log only (``fea.ccx.runner``); the ``success``
 flag in the JSON is never read. A failed run raises ``SolverError`` and keeps its work folder, with two
@@ -60,10 +64,19 @@ import numpy as np
 
 from fea.ccx import _reactions as rx
 from fea.ccx import names
+from fea.ccx.contact import (
+    ContactPlan,
+    contact_options,
+    contact_pairs,
+    dependent_nodes,
+    pair_set_name,
+    plan_contacts,
+)
 from fea.ccx.dat import DatData, DatModes, DatTable, ip_stress, read_ccx_json, read_dat
-from fea.ccx.extras import EXTRA_OPTIONS, unknown_keys, unused_settings
-from fea.ccx.frd import FrdBlock, FrdData, read_frd, to_result_steps
+from fea.ccx.extras import EXTRA_OPTIONS, TIME_LIMIT_KEY, time_limit, unknown_keys, unused_settings
+from fea.ccx.frd import CCX_FIELDS, CONTACT_FIELDS, FrdBlock, FrdData, read_frd, to_result_steps
 from fea.ccx.model import MAX_SET_ENTRIES, ModelInfo, write_deck
+from fea.ccx.refusal import Refusal
 from fea.ccx.runner import BUILDS, CcxRun, ccx_version, run_ccx
 from fea.core.config import settings
 from fea.core.errors import InputError, JobCancelled, NotSupportedError, SolverError
@@ -123,6 +136,10 @@ BALANCE_NOISE = 1e-9
 #: Young's modulus is not a buckling answer one should use (the reference load probably pulls instead of
 #: pushing, or stresses nothing); the result gets a warning.
 BUCKLING_STRESS_FRACTION = 0.1
+#: A printed total without an increment number belongs to a result when their times agree to this (7 digits printed).
+TIME_MATCH_RTOL = 1e-5
+#: What ``fea.ccx.dat`` says of an eigenvalue table that is there and lists no mode.
+EMPTY_MODES_WARNING = "eigenvalue table without readable rows"
 #: A mode's frequency in the .dat or JSON table belongs to the .frd mode when they agree to this.
 MODE_MATCH_RTOL = 1e-5
 #: Lines of the CalculiX log quoted in the hint of a failed run.
@@ -187,6 +204,8 @@ class _Plan:
     ip_print: bool = False
     supports: rx.SupportMap | None = None
     fixed_t_nodes: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    pairs: list[ContactPlan] = field(default_factory=list)  # the contacts written as contact pairs
+    contact_nodes: np.ndarray | None = None  # mask of the nodes on their dependent sides
     notes: list[str] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
 
@@ -274,19 +293,43 @@ HANDLED_INPUTS = ("loads.moment", "loads.temperature_linear", "loads.temperature
                   "thermal.view_factor", "initial_velocity", *(f"nonlinear.{name}" for name in NONLINEAR_CONTROLS))
 
 
-def refusals(study: StudySpec) -> list[str]:
+#: The one refusal of the step writers that ``refusals`` leaves out: ``fea.studies.run`` says a contact in a linear study
+#: itself before a run, with hints of its own that depend on the kind of the contact. ``run_refusals`` has it.
+SAID_BY_THE_CALLER = frozenset({"ccx_contact_in_linear_study"})
+
+
+def run_refusals(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None) -> list[Refusal]:
+    """Every refusal a run of this study on CalculiX would meet before CalculiX starts, in the order the run raises them.
+
+    Each entry is the message in plain words, with the ``code`` and the ``hint`` of the error. The entries come from
+    where the run raises them: the inputs this path does not read (``HANDLED_INPUTS``), then the list of the step writer
+    that owns the study type (``steps_linear.refused``, ``steps_nonlinear.refused``, which holds that of the contact
+    writer). The writers raise the first entry of the same lists, so the two cannot differ. Nothing is written and
+    nothing is run. The mesh and the materials are not needed; without the mesh the list leaves out what depends on it:
+    the refusals of a bonded contact (``fea.ccx.contact.refused``). A displacement prescribed across an oblique
+    frictionless face (``fea.ccx.bc``, code ``ccx_oblique_displacement``) is found in the run only.
+    """
+    out = [Refusal(f"it cannot use {text}", code="input_not_supported", hint="remove it from the study, or choose an engine that supports it")
+           for name, text in added_inputs(study).items() if name not in HANDLED_INPUTS]
+    if study.type in LINEAR_TYPES:
+        from fea.ccx.steps_linear import refused as refused_linear
+
+        out += refused_linear(study)
+    elif study.type in EVENT_TYPES:
+        from fea.ccx.steps_nonlinear import refused as refused_events
+
+        out += refused_events(study, mesh, materials)
+    return out
+
+
+def refusals(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None) -> list[Refusal]:
     """What this study asks for that the CalculiX path cannot do, in plain words; empty when it can. Nothing is run.
 
-    ``fea.studies.run.supported`` asks this, so that the answer before a run and the refusal in it are the same.
+    ``fea.studies.run.supported`` asks this, so that the answer before a run and the refusal in it are the same: it is
+    ``run_refusals``, which the step writers raise from, without the refusal the caller states itself
+    (``SAID_BY_THE_CALLER``). Each entry is a string that also carries the ``code`` and the ``hint`` of the error.
     """
-    out = [f"it cannot use {text}" for name, text in added_inputs(study).items() if name not in HANDLED_INPUTS]
-    if study.type in EVENT_TYPES:
-        from fea.ccx.steps_nonlinear import refused_inputs
-
-        out += refused_inputs(study)
-    if study.type == StudyType.BUCKLING and any(isinstance(x, (TemperatureChange, *TEMPERATURE_FIELD_LOADS)) for x in study.loads):
-        out.append("it takes no thermal loads in a buckling study")
-    return out
+    return [refusal for refusal in run_refusals(study, mesh, materials) if refusal.code not in SAID_BY_THE_CALLER]
 
 
 def _validate(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material] | None, build: str,
@@ -486,7 +529,6 @@ def _model_kind(study: StudySpec, mesh: Mesh, table: Mapping[int, Material]) -> 
     """Whether a nonlinear or event study has nothing nonlinear in it, and how each contact is written; (None, []) for the linear types."""
     if study.type not in EVENT_TYPES:
         return None, []
-    from fea.ccx.contact import plan_contacts
     from fea.ccx.steps_nonlinear import is_linear_model
 
     rows = [{"index": p.index, "kind": p.kind, "method": p.method, "dependent": p.dependent, "reason": p.reason,
@@ -520,6 +562,9 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
         plan.supports = rx.support_map(mesh, study.supports)
     if thermal:
         plan.fixed_t_nodes = rx.fixed_temperature_nodes(mesh, study)
+    if study.type in EVENT_TYPES and study.contacts:
+        plan.pairs = contact_pairs(plan_contacts(study, mesh, table))
+        plan.contact_nodes = dependent_nodes(study, mesh, plan.pairs) if plan.pairs else None
     if _transient_thermal(study):
         from fea.ccx.steps_linear import transient_increments
 
@@ -837,6 +882,47 @@ def _heat_rate(head: FrdBlock, temperature: np.ndarray, earlier: tuple[int, int,
     return None
 
 
+def _pair_forces(dat: DatData | None, pairs: list[ContactPlan], step: int, increment: int, time_value: float) -> list[dict[str, Any] | None]:
+    """The force totals of each contact pair at one result, or None for a pair whose totals were not printed.
+
+    ``force`` (N) and ``moment`` (N m, about the origin) are what side b puts on side a, the convention of the contact
+    history (``fea.core.results.HistorySeries``). CalculiX prints what acts on the dependent side, so the sign turns
+    when that is side b. ``normal_force`` is positive where the sides press on each other (CalculiX counts tension).
+    """
+    def table(name: str, set_name: str) -> DatTable | None:
+        found = None
+        for t in dat.tables if dat is not None else []:
+            if t.step == step and t.name == name and t.set_name == set_name and t.values.size and (
+                    t.increment == increment if t.increment is not None else math.isclose(t.time, time_value, rel_tol=TIME_MATCH_RTOL)):
+                found = t
+        return found
+
+    out: list[dict[str, Any] | None] = []
+    for pair in pairs:
+        total, area = (table(name, pair_set_name(pair)) for name in ("surface force and moment", "area and section forces"))
+        if total is None or area is None or not (np.isfinite(total.values).all() and np.isfinite(area.values).all()):
+            out.append(None)
+            continue
+        sign = 1.0 if pair.dependent == "a" else -1.0
+        row = [sign * float(total.column(name)[0]) + 0.0 for name in ("fx", "fy", "fz", "mx", "my", "mz")]  # no -0.0
+        out.append({"force": row[:3], "moment": row[3:], "area": float(area.column("area")[0]),
+                    "normal_force": 0.0 - float(area.column("normal_force")[0]), "shear_force": float(area.column("shear_force")[0])})
+    return out
+
+
+def _open_pairs(forces: list[dict[str, Any] | None], study: StudySpec, mesh: Mesh, pairs: list[ContactPlan],
+                pressure: np.ndarray | None) -> list[int]:
+    """Positions of the pairs without force totals that are open: CalculiX prints none for a face-to-face contact that touches nowhere.
+
+    ``pressure`` is the contact pressure of the same result. A pair is open when it is zero on the whole dependent side; a
+    pair that has pressure and no totals stays unknown, and so does every pair of another contact type, which never has totals.
+    """
+    if pressure is None or contact_options(study).type != "surface_to_surface":
+        return []
+    return [k for k, (force, pair) in enumerate(zip(forces, pairs, strict=True))
+            if force is None and (pressure[dependent_nodes(study, mesh, [pair])] == 0.0).all()]
+
+
 def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], plan: _Plan, frd: FrdData,
                  dat: DatData | None, js: DatData | None, run: CcxRun) -> tuple[list[ResultStep], _Totals, dict[str, str]]:
     """Contract steps from the three result files."""
@@ -852,6 +938,7 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
         supported=supports.mask if supports is not None else np.zeros((n, 3), dtype=bool),
         fixed_temperature=plan.fixed_t_nodes if heated else None,
         applied_heat=lambda step: np.zeros(n),
+        contact_nodes=plan.contact_nodes,
     )
     groups = _groups(frd)
     if len(groups) != len(steps):
@@ -991,6 +1078,13 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
             del fields["reaction_heat"]
             where.pop("reaction_heat", None)
 
+        if any(name in fields for name in CONTACT_FIELDS.values()):
+            forces = _pair_forces(dat, plan.pairs, int(head.step), int(head.increment), time_value)
+            opened = _open_pairs(forces, study, mesh, plan.pairs, fields.get("contact_pressure"))
+            for k in opened:  # no totals because nothing touches: the force is zero, not unknown
+                forces[k] = {"force": [0.0] * 3, "moment": [0.0] * 3, "area": 0.0, "normal_force": 0.0, "shear_force": 0.0}
+            step.meta["contact"] = {"pair_force": [None if f is None else f["force"] for f in forces], "pairs": forces, "open": opened}
+
         # stress at the integration points
         stresses = _find(dat, "stresses", names.ALL_ELEMENTS, *key)
         if stresses is not None and stresses.ids.shape[1] == 2 and len(stresses.columns) == 6:
@@ -1099,6 +1193,56 @@ def _modes_check(study: StudySpec, steps: list[ResultStep], reduced: int) -> Che
     )
 
 
+def _frequency_range(study: StudySpec) -> str:
+    """The bounds a modal study sets on its frequencies, in words."""
+    low, high = study.modal.min_frequency, study.modal.max_frequency
+    return f"at or above {low:g} Hz" + (f" and at or below {high:g} Hz" if high is not None else "")
+
+
+def _lower_bound_check(study: StudySpec, steps: list[ResultStep], reduced: int | None) -> list[Check]:
+    """What ``modal.min_frequency`` did to the number of modes.
+
+    CalculiX computes the ``n_modes`` lowest modes and leaves out those outside the bounds; it has no way to start at
+    the lower one. The modes keep their numbers, so the first number that came back says how many lie below, and the
+    last one whether the computed modes went past the upper bound (the range is then known to be complete).
+    """
+    numbers = sorted(int(s.meta["mode"]) for s in steps if s.kind == "mode")
+    if not study.modal.min_frequency or not numbers or numbers[0] == 1:
+        return []
+    asked, found, below = int(study.modal.n_modes), len(numbers), numbers[0] - 1
+    computed = asked if reduced is None else int(reduced)
+    complete = numbers[-1] < computed or reduced is not None
+    message = (f"{asked} modes were asked for and {found} came back {_frequency_range(study)}: CalculiX computes the lowest modes "
+               f"from 0 Hz on and leaves out those below the lower bound, here {below}. ")
+    if complete:
+        message += "It computed all the modes in that range, so none is missing"
+    else:
+        message += (f"There can be more modes in the range. Ask for {asked + below} modes (modal.n_modes) to get {asked} above the bound, or set "
+                    "solver.backend to 'inhouse', which starts at the bound and gives the full count")
+    return [Check(name="modes_below_lower_bound", status="info" if complete else "warn", kind="note", message=message, value=float(found), limit=float(asked),
+                  details={"requested": asked, "found": found, "below_the_bound": below, "computed": computed, "range_complete": complete,
+                           "min_frequency": float(study.modal.min_frequency)})]
+
+
+def _no_mode_in_range(exc: SolverError, study: StudySpec, dat: DatData | None, reduced: int | None) -> SolverError | None:
+    """The error for a modal run whose computed modes all lie outside the study's bounds; None for any other run.
+
+    CalculiX finishes such a run with an empty eigenvalue table and a ``.frd`` file without a node block, which reads
+    like a file that was cut off (``exc``).
+    """
+    if exc.code != "frd_no_nodes" or study.type != StudyType.MODAL or not study.modal.min_frequency or dat is None or dat.modes:
+        return None
+    if not any(EMPTY_MODES_WARNING in w for w in dat.warnings) or any("eigenvalue row left out" in w for w in dat.warnings):
+        return None  # the table itself is missing or damaged: that is a file problem
+    computed = int(study.modal.n_modes) if reduced is None else int(reduced)
+    return SolverError(
+        f"none of the {computed} lowest modes is {_frequency_range(study)}: CalculiX computes the lowest modes from 0 Hz on and leaves out "
+        "those outside the bounds", code="ccx_no_mode_in_range",
+        hint="ask for more modes (modal.n_modes), lower modal.min_frequency, or set solver.backend to 'inhouse', which starts at the lower bound",
+        details={"requested": int(study.modal.n_modes), "computed": computed, "min_frequency": study.modal.min_frequency,
+                 "max_frequency": study.modal.max_frequency})
+
+
 def _energy_totals(dat: DatData | None, name: str) -> list[float]:
     """A whole-model energy printed after every result, in file order."""
     if dat is None:
@@ -1169,7 +1313,8 @@ def _energy_bound(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], s
 def _energy_check(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], steps: list[ResultStep], dat: DatData | None) -> Check:
     """Whether a dynamic run stayed a solution: finite, and no more energy in it than the loads can have put there."""
     strain, kinetic = _energy_totals(dat, "total internal energy"), _energy_totals(dat, "total kinetic energy")
-    finite = all(np.isfinite(field).all() for s in steps for field in s.node_fields.values())
+    # the fields of ``CCX_FIELDS`` say nothing about the motion, and the contact ones have no value on most nodes
+    finite = all(np.isfinite(field).all() for s in steps for name, field in s.node_fields.items() if name not in CCX_FIELDS)
     totals = [abs(s) + abs(k) for s, k in zip(strain, kinetic, strict=False)]
     if not finite or not all(math.isfinite(e) for e in totals):
         return Check(name="energy_growth", status="fail", message="the result holds numbers that are not finite: the time integration broke down: " + ENERGY_ADVICE)
@@ -1284,6 +1429,65 @@ def _dat_total(dat: DatData | None, name: str) -> float | None:
     return values[-1] if values else None
 
 
+def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[ContactPlan]) -> dict[str, Any]:
+    """Headline numbers of the contact pairs, in the shape the explicit engine uses: ``contact``, ``contact_history``, ``contact_units``.
+
+    One row per pair: the force of side b on side a at the last result (zero when the contact is open there) and where it
+    was largest, the largest pressure, slip and friction stress over all results. The largest force carries its time, or
+    the load factor in a nonlinear static study, which has no history because its results are no moments in time. A force
+    that is not known at the last result is left out and ``why_no_force`` says so; ``_contact_notes`` says why a history is missing.
+    """
+    held = [s for s in steps if "contact" in s.meta]
+    if not held:
+        return {}
+
+    def largest(*fields: str) -> float | None:
+        """Largest size of a contact value over all results and all pairs; None when no node had one."""
+        sizes = [np.sqrt(sum(s.node_fields[name] ** 2 for name in fields)) for s in held if all(name in s.node_fields for name in fields)]
+        sizes = [v[np.isfinite(v)] for v in sizes]
+        return max((float(v.max()) for v in sizes if v.size), default=None)
+
+    timed = study.type != StudyType.NONLINEAR_STATIC
+    rows: list[dict[str, Any]] = []
+    for k, pair in enumerate(pairs):
+        row: dict[str, Any] = {"name": f"contacts[{pair.index}] ({pair.kind})", "index": pair.index, "dependent": pair.dependent}
+        seen = [(float(s.value), s.meta["contact"]["pairs"][k]) for s in held if s.meta["contact"]["pairs"][k] is not None]
+        if seen:
+            at, top = max(seen, key=lambda item: float(np.linalg.norm(item[1]["force"])))
+            last = held[-1].meta["contact"]["pairs"][k]
+            row |= {"why_no_force": "CalculiX printed no force totals for this contact at the last result"} if last is None else last
+            row |= {"peak_force": float(np.linalg.norm(top["force"])), "peak_force_vector": top["force"],
+                    ("peak_time" if timed else "peak_load_factor"): at}
+        else:
+            row["why_no_force"] = "CalculiX printed no force totals for this contact: it does so for surface_to_surface contact only (ccx_contact_type)"
+        rows.append(row)
+    pressure = [s.node_fields["contact_pressure"] for s in held if "contact_pressure" in s.node_fields]
+    top_pressure = max((float(p[np.isfinite(p)].max()) for p in pressure if np.isfinite(p).any()), default=None)
+    out: dict[str, Any] = {"contact": {"pairs": rows, "max_pressure": top_pressure, "max_slip": largest("contact_slip_1", "contact_slip_2"),
+                                       "max_shear": largest("contact_shear_1", "contact_shear_2")},
+                           "contact_units": {"time": "s", "pair_force": "N", "force": "N", "moment": "N m", "area": "m^2", "normal_force": "N",
+                                             "shear_force": "N", "peak_force": "N", "max_pressure": "Pa", "max_slip": "m", "max_shear": "Pa"}}
+    if timed and all(f is not None for s in held for f in s.meta["contact"]["pair_force"]):
+        out["contact_history"] = {"time": [float(s.value) for s in held], "pair_force": [s.meta["contact"]["pair_force"] for s in held]}
+    return out
+
+
+def _contact_notes(study: StudySpec, steps: list[ResultStep], pairs: list[ContactPlan]) -> list[str]:
+    """What the reader of the pair forces has to know: which are zero because the contact was open, and why a history is missing."""
+    held = [s.meta["contact"] for s in steps if "contact" in s.meta]
+
+    def counted(numbers: list[int]) -> str:
+        return ", ".join(f"contacts[{pair.index}] at {n} of {len(held)} results" for pair, n in zip(pairs, numbers, strict=True) if n)
+
+    out = []
+    if opened := counted([sum(k in c.get("open", ()) for c in held) for k in range(len(pairs))]):
+        out.append("CalculiX prints no force totals while a contact is open. Where the contact pressure is zero on the whole dependent side "
+                   f"the force of the pair is recorded as zero: {opened}")
+    if study.type != StudyType.NONLINEAR_STATIC and (unknown := counted([sum(c["pairs"][k] is None for c in held) for k in range(len(pairs))])):
+        out.append(f"the summary has no contact_history: CalculiX printed no force totals for {unknown}")
+    return out
+
+
 def _summary(study: StudySpec, steps: list[ResultStep], totals: _Totals, dat: DatData | None,
              stop: dict[str, Any] | None = None, plan: _Plan | None = None) -> dict[str, Any]:
     """Headline numbers, JSON-safe, SI."""
@@ -1321,6 +1525,8 @@ def _summary(study: StudySpec, steps: list[ResultStep], totals: _Totals, dat: Da
             if "heat_flux" in s.node_fields]
     if flux:
         out["max_heat_flux"] = max(flux)
+    if plan is not None and plan.pairs:
+        out.update(_contact_summary(study, steps, plan.pairs))
     modes = [s for s in steps if s.kind == "mode"]
     if modes:
         out["frequencies_hz"] = [float(s.value) for s in modes]
@@ -1399,12 +1605,45 @@ def _radiation_advice(study: StudySpec, mesh: Mesh, errors: list[str]) -> str:
     return text + (f"; radiation alone would carry the heat off at about {level - CELSIUS_ZERO:.0f} degC)." if level else ").")
 
 
-def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, kept: bool) -> SolverError:
+#: The code of the runner when a run was stopped at its time limit (``fea.ccx.runner``).
+TIMED_OUT = "ccx_timeout"
+#: How the limit is named when the caller of ``run_ccx_study`` gave it and the study did not.
+TIMEOUT_ARGUMENT = "the timeout argument of run_ccx_study"
+
+
+def _run_limit(study: StudySpec, timeout: float | None) -> tuple[float | None, str]:
+    """Seconds the CalculiX run may take and who says so: the smaller of ``solver.extra['ccx_time_limit']`` and ``timeout``.
+
+    (None, "") when neither is given: the run then goes on until it ends or is cancelled.
+    """
+    own = time_limit(study)
+    if own is not None and (timeout is None or own <= float(timeout)):
+        return own, f"solver.extra['{TIME_LIMIT_KEY}']"
+    return (None, "") if timeout is None else (float(timeout), TIMEOUT_ARGUMENT)
+
+
+def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, kept: bool,
+                 limit: tuple[float | None, str] = (None, ""), timeout: float | None = None) -> SolverError:
+    """The runner's error with the work folder and the log in its hint. ``limit``: the time limit of the run (``_run_limit``);
+    ``timeout``: the argument of ``run_ccx_study``, to name the other limit when both were given."""
     details = dict(exc.details)
     details["workdir"] = str(run_dir)
     errors = [str(e) for e in (details.get("run") or {}).get("errors") or []]
     advice = _radiation_advice(study, mesh, errors)
     message = "CalculiX found no steady temperatures for this study: radiation makes it nonlinear" if advice else exc.message
+    seconds, source = limit
+    if exc.code == TIMED_OUT and seconds is not None:  # say whose limit it was and how long the run had
+        wall = (details.get("run") or {}).get("wall_time")
+        had = f"; it was stopped after {float(wall):.1f} s" if isinstance(wall, (int, float)) else ""
+        message = f"CalculiX did not finish within the time limit of {seconds:g} s ({source}){had}"
+        own = time_limit(study)
+        if own is None or timeout is None:
+            way = f"Raise {source}, or leave it out for a run without a time limit"
+        else:
+            other = f"solver.extra['{TIME_LIMIT_KEY}'] = {own:g} s" if source == TIMEOUT_ARGUMENT else f"{TIMEOUT_ARGUMENT}, {float(timeout):g} s"
+            way = f"Raise {source}; the other limit given ({other}) holds too, so raise both or leave both out as needed"
+        advice = f"{way}; or make the run shorter (a coarser mesh, fewer increments)."
+        details["time_limit"] = {"seconds": seconds, "source": source}
     return type(exc)(message, code=exc.code, hint=_hint(run_dir, str(details.get("log_tail", "")), kept, advice), details=details)
 
 
@@ -1510,6 +1749,12 @@ def run_ccx_study(
     passed to the runner. A failed run raises ``SolverError`` and leaves the work folder in place; with
     ``keep_files=False`` the job's files are removed after a successful read.
 
+    The CalculiX run has no time limit unless one is given: ``study.solver.extra["ccx_time_limit"]`` (seconds, the
+    setting a study started through ``fea.studies.run.run_study`` carries) or ``timeout`` (seconds, for a caller such as
+    the verification harness); the smaller one counts when both are given. A run that reaches the limit is stopped and
+    raises ``SolverError`` with code ``ccx_timeout``, which names the limit and says how long the run had. The limit is
+    for one CalculiX run: a study that is run a second time (a tie that had to become a stiff contact) has it again.
+
     ``temperatures`` holds, by result id, the nodal temperatures (K, on this mesh) of every stored result a
     ``temperature_result`` load names (``fea.fem.loads.stored_temperature``); a study with such a load is refused without it.
 
@@ -1533,6 +1778,7 @@ def run_ccx_study(
 
     report(0.0, "checking the study")
     table, checks = _validate(mesh, study, materials, build, n_threads)
+    limit = _run_limit(study, timeout)  # a wrong ccx_time_limit is refused here, before anything is written
     plan = _plan(study, mesh, table, temperatures)
     if study.type in LINEAR_TYPES and plan.transient is None:  # a transient step follows its amplitudes
         from fea.ccx.steps_linear import ignored_amplitudes
@@ -1566,7 +1812,7 @@ def run_ccx_study(
     stopped: SolverError | None = None
     reduced_modes: int | None = None
     try:
-        run = run_ccx(run_dir, jobname, build=build, threads=n_threads, timeout=timeout, cancel=cancel,
+        run = run_ccx(run_dir, jobname, build=build, threads=n_threads, timeout=limit[0], cancel=cancel,
                       progress=solving if progress is not None else None, total_time=plan.total_time)
     except SolverError as exc:
         partial = _stopped_run(exc, study)
@@ -1576,7 +1822,7 @@ def run_ccx_study(
         elif fewer is not None:
             run, reduced_modes = fewer
         else:
-            raise _run_failure(exc, run_dir, study, mesh, keep_files) from exc
+            raise _run_failure(exc, run_dir, study, mesh, keep_files, limit, timeout) from exc
     t_solved = time.perf_counter()
     _stop_if_cancelled(cancel, "after the solve")
 
@@ -1588,6 +1834,8 @@ def run_ccx_study(
     try:
         if "frd" not in run.outputs:
             raise SolverError(f"CalculiX wrote no {jobname}.frd file", code="frd_missing")
+        if "dat" in run.outputs:  # before the .frd file: it says why that one can hold no result
+            dat = read_dat(run.outputs["dat"])
         frd = read_frd(run.outputs["frd"], strict=stopped is None)
         if stopped is not None:  # keep the converged increments only
             finished = _finished_increments(run, frd)
@@ -1595,8 +1843,6 @@ def run_ccx_study(
             kept = [b for b in frd.blocks if (b.step, b.increment) in converged]
             dropped = len({(b.step, b.increment) for b in frd.blocks}) - len({(b.step, b.increment) for b in kept})
             frd = replace(frd, blocks=kept)
-        if "dat" in run.outputs:
-            dat = read_dat(run.outputs["dat"])
         if "json" in run.outputs:
             try:
                 js = read_ccx_json(run.outputs["json"])
@@ -1604,8 +1850,11 @@ def run_ccx_study(
                 checks.append(_note("json_not_read", f"the MultiSolver JSON was not used: {exc.message}"))
         steps, totals, sources = _build_steps(mesh, study, table, plan, frd, dat, js, run)
     except SolverError as exc:
+        outside = _no_mode_in_range(exc, study, dat, reduced_modes)
+        if outside is not None:
+            raise outside from exc
         if stopped is not None:
-            raise _run_failure(stopped, run_dir, study, mesh, keep_files) from exc
+            raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from exc
         again = _bonded_as_contact(exc, study, contact_methods)
         if again is None:
             raise _read_failure(exc, run, run_dir, keep_files, _tie_advice(exc, contact_methods)) from exc
@@ -1616,7 +1865,7 @@ def run_ccx_study(
         return _say_bonded_as_contact(second, study, mesh, table, contact_methods)
     if not steps:
         if stopped is not None:
-            raise _run_failure(stopped, run_dir, study, mesh, keep_files) from stopped
+            raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from stopped
         raise _read_failure(SolverError("the .frd file holds no result block", code="frd_empty"), run, run_dir, keep_files)
     t_read = time.perf_counter()
 
@@ -1629,6 +1878,8 @@ def run_ccx_study(
     extra: list[Check] = []
     if reduced_modes is not None:
         extra.append(_modes_check(study, steps, reduced_modes))
+    if study.type == StudyType.MODAL:
+        extra += _lower_bound_check(study, steps, reduced_modes)
     if plan.transient is not None and study.type == StudyType.THERMAL_STRESS:
         extra += _inertia_check(dat)
     if study.type == StudyType.DYNAMIC:
@@ -1640,6 +1891,13 @@ def run_ccx_study(
     notes = ["nodal stress, strain and heat flux are CalculiX's own extrapolation from the integration points "
              "(0.99999 times the integration-point value on a uniform field)",
              f"deck numbers carry at most 20 characters; the .frd file is {'binary' if plan.binary else 'ASCII'}"]
+    ccx_fields = {name: {"unit": unit, "description": text} for name, (unit, text) in CCX_FIELDS.items() if any(name in s.node_fields for s in steps)}
+    if "ccx_stress_error_percent" in ccx_fields:
+        notes.append("ccx_stress_error_percent (%): " + CCX_FIELDS["ccx_stress_error_percent"][1])
+    if any(name in ccx_fields for name in CONTACT_FIELDS.values()):
+        notes.append("contact pressure, friction stress, opening and slip are CalculiX's values on the dependent side of each contact "
+                     "(contact_methods names it); every other node has no value (NaN), the other side of the contact too")
+        notes += _contact_notes(study, steps, plan.pairs)
     if plan.supports is not None and plan.supports.oblique_nodes.size:
         notes.append(f"{plan.supports.oblique_nodes.size} node(s) are held along oblique normals by equations")
     if study.type in EVENT_TYPES and any("reaction_force" in s.node_fields for s in steps):
@@ -1675,6 +1933,12 @@ def run_ccx_study(
         files = {}
     version = ccx_version(build)
     thermal_only = study.type == StudyType.THERMAL
+    explicit_facts: dict[str, float] = {}
+    if _is_explicit(study):  # the estimate the step writer starts from for the increment limit and the output frequency
+        from fea.ccx.steps_nonlinear import describe
+
+        facts = describe(study, mesh, table)
+        explicit_facts = {name: float(facts[name]) for name in ("element_transit_time", "explicit_increment_estimate", "explicit_increment_planned")}
     provenance = Provenance(
         backend=f"ccx-{build}",
         linear_solver=run.solver,
@@ -1696,6 +1960,7 @@ def run_ccx_study(
         jobname=jobname,
         files=files,
         field_sources=sources,
+        ccx_fields=ccx_fields,
         source_digits=dict(SOURCE_DIGITS),
         peak_memory_bytes=run.peak_memory_bytes,
         ccx_wall_time=run.wall_time,
@@ -1714,6 +1979,7 @@ def run_ccx_study(
         results_planned=int(plan.results),
         node_print=bool(plan.node_print),
         ip_stress_print=bool(plan.ip_print),
+        **explicit_facts,
     )
     from fea.studies.assumptions import collect_assumptions  # at run time: that package is above this one
 

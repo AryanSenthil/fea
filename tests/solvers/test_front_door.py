@@ -248,6 +248,30 @@ def test_warm_up_is_quiet_when_the_gpu_libraries_are_missing(monkeypatch):
     assert api.warm_up() == {}
 
 
+def test_warm_up_is_quiet_when_the_warm_up_itself_finds_a_tool_missing(monkeypatch, caplog):
+    """The libraries import, but the first solve refuses one: the caller gets an empty dict and the log the reason."""
+    import logging
+    import types
+
+    from fea.core.errors import SolverError, ToolMissingError
+
+    def refuse(error):
+        def run(device=None):
+            raise error
+        return run
+
+    fake = types.ModuleType("fea.solvers.gpu")
+    monkeypatch.setitem(sys.modules, "fea.solvers.gpu", fake)
+    monkeypatch.setattr(api, "gpu_present", lambda: True)
+    fake.warm_up = refuse(ToolMissingError("this library cannot be used"))
+    with caplog.at_level(logging.INFO, logger=api.__name__):
+        assert api.warm_up() == {}
+    assert "GPU solver warm-up skipped: tool_missing: this library cannot be used" in caplog.text
+    fake.warm_up = refuse(SolverError("a real failure"))  # anything else is not hidden
+    with pytest.raises(SolverError, match="a real failure"):
+        api.warm_up()
+
+
 @pytest.mark.gpu
 def test_warm_up_runs_on_the_gpu():
     _need_cudss()

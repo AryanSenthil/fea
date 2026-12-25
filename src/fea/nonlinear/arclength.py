@@ -43,6 +43,14 @@ displacement reaches ``arc_stop_displacement``. The summary holds the load facto
   it) passes zero. With ``arc_branch = "switch"`` the run leaves the path along that mode, which is how a
   perfect column buckles; with ``"report"`` (the default) it stays on the path it was on, which is unstable
   from there.
+
+A bifurcation is seen through the count of negative pivots only. Where the linear solver gives none (the stiffness
+of a moment load is added outside the matrix, an unsymmetric tangent on a solver that then has no count, a solver
+without one), nothing is looked for: the increments are listed in ``bifurcations_not_checked`` and a path note says
+so and why. Limit points and the plateau need no count.
+
+The state a trace ends in gets no further increment, so its tangent is factorised once more at the end of the run, for
+this check alone: a trace that ends just past a buckling point reports it.
 """
 
 from __future__ import annotations
@@ -165,6 +173,10 @@ class ArcLength:
             {"increment": 0, "load_factor": 0.0, "arc": 0.0, "negative_pivots": None, "stiffness_parameter": 1.0,
              "slope": None}]
         self.bifurcations: list[dict[str, Any]] = []
+        #: Increments at whose end no bifurcation could be looked for, because the tangent there or the one before came
+        #: without a count of negative pivots, and why each count was missing.
+        self.unchecked: list[int] = []
+        self.no_count: dict[int, str] = {}
         self.notes: list[str] = []
         self.mode: np.ndarray | None = None  # buckling mode at the last bifurcation found
         self.shifted = 0  # solves of a singular tangent that needed the diagonal shift
@@ -352,11 +364,32 @@ class ArcLength:
             dl *= SWITCH_GROWTH
         return None
 
+    def why_no_count(self) -> str:
+        """Why the tangent solve just made (the predictor's) came without a count of negative pivots."""
+        s = self.s
+        if s._update is not None:
+            return ("the stiffness of a moment load is added outside the matrix that is factorised, so the pivots of the "
+                    "factor are not those of the tangent")
+        if not s.symmetric:
+            return "the tangent is unsymmetric (the full load stiffness of a follower pressure) and its factor came without a count"
+        return ("the linear solver gave no count of negative pivots (a solver that has none, or SuperLU after it moved "
+                "pivots off the diagonal or above the size up to which it counts)")
+
     def check_bifurcation(self, pred: _Predictor, lam: float) -> bool:
-        """Record a bifurcation when the tangent at this state has more negative pivots and no limit point explains it."""
+        """Record a bifurcation when the tangent at this state has more negative pivots and no limit point explains it.
+
+        Without a count for this state or for the one before, nothing can be said: the increment goes into
+        ``unchecked``, which the summary and a note of the run report.
+        """
         s, pts = self.s, self.points
         self.mode = None
-        if len(pts) < 2 or pred.pivots is None or pts[-2]["negative_pivots"] is None:
+        here = int(pts[-1]["increment"])
+        if pred.pivots is None:
+            self.no_count[here] = self.why_no_count()
+        if len(pts) < 2:
+            return False
+        if pred.pivots is None or pts[-2]["negative_pivots"] is None:
+            self.unchecked.append(here)
             return False
         before = pts[-2]
         if pred.pivots <= before["negative_pivots"]:
@@ -382,6 +415,28 @@ class ArcLength:
                               "iteration (the increment went far past it); smaller increments locate it")
         return True
 
+    def check_end(self, lam: float, prev: tuple[np.ndarray, float] | None) -> None:
+        """Look for a bifurcation in the state the run ends in, which no predictor starts from.
+
+        One more factorisation. Only the count of negative pivots of the last increment is taken over: its stiffness
+        parameter and its slope stay as they are, so limit points and a plateau are judged as without this look.
+        """
+        if len(self.points) < 2:
+            return
+        here = int(self.points[-1]["increment"])
+        try:
+            pred = self.predict(lam, prev)
+        except SolverError as exc:
+            self.no_count[here] = f"the tangent of the state the run ended in could not be solved ({exc.message})"
+            self.unchecked.append(here)
+            return
+        self.points[-1]["negative_pivots"] = pred.pivots
+        if self.check_bifurcation(pred, lam) and self.s.controls.arc_branch == ARC_BRANCH_SWITCH:
+            self.notes.append(f"the run ended at increment {here}, just past the bifurcation near load factor {lam:.6g}, so no "
+                              "increment was left to switch to the buckled branch")
+        for key, value in pred.clock.items():
+            self.s.timings[key] += value
+
     # ------------------------------------------------------------------ the run
     def run(self, progress, cancel) -> NonlinearResult:
         s = self.s
@@ -400,6 +455,7 @@ class ArcLength:
             if _cancelled(cancel):
                 raise JobCancelled("the nonlinear solve was cancelled")
             if done >= o.max_increments:
+                self.check_end(lam, prev)
                 raise self._give_up(f"the path was followed for {done} increments (max_increments) without reaching an end: "
                                     f"the load factor is {lam:.6g}", steps, reports)
             switching = False
@@ -407,6 +463,9 @@ class ArcLength:
                 try:
                     pred = self.predict(lam, prev)
                 except SolverError as exc:
+                    if done:
+                        self.no_count[done] = f"the tangent there could not be solved ({exc.message})"
+                        self.unchecked.append(done)
                     raise self._give_up(f"the tangent at load factor {lam:.6g} could not be solved ({exc.message})",
                                         steps, reports) from exc
                 self.points[-1].update(negative_pivots=pred.pivots, slope=pred.sign / pred.norm,
@@ -491,11 +550,12 @@ class ArcLength:
                     dl = min(dl, c.arc_length_max)
             if progress is not None:
                 progress(min(max(lam, 0.0), 1.0), f"increment {done}: load factor {lam:.4g}, {out.report.iterations} iterations")
+        self.check_end(lam, prev)
         s.path = self.summary(end)
         marks = {p["increment"]: p["mark"] for p in s.path["load_factor_history"] if p["mark"]}
         for step in steps:
             step.meta["path_mark"] = marks.get(step.meta.get("increment"))
-        return NonlinearResult(steps=steps, reports=reports, state=s._state(), model=s.model, converged=True,
+        return NonlinearResult(steps=steps, reports=reports, state=s._state(lam), model=s.model, converged=True,
                                summary=s._summary(reports, cuts, time.perf_counter() - t_run))
 
     def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
@@ -548,6 +608,16 @@ class ArcLength:
                     "mark": marks.get(p["increment"])} for p in pts]
         first_max = next((p for p in critical if p["kind"] in ("limit_maximum", "plateau")), None)
         first_fork = next((p for p in critical if p["kind"] == "bifurcation"), None)
+        unchecked = sorted(set(self.unchecked))
+        blind: list[str] = []
+        if unchecked:
+            reasons = list(dict.fromkeys(self.no_count[k] for k in sorted(self.no_count)))  # each once, in the order met
+            where = (f"increment {unchecked[0]}" if len(unchecked) == 1
+                     else f"{len(unchecked)} increments (from increment {unchecked[0]} to {unchecked[-1]})")
+            blind.append(
+                f"bifurcation (buckling) points were not looked for at {where}: {'; '.join(reasons)}. A buckling point "
+                "there is passed without a report, and arc_branch 'switch' (nl_arc_branch in a study) has nothing to act "
+                "on. Limit points are found all the same, from the turns of the load factor")
         return {
             "arc_method": METHOD,
             "path_end": end,  # "full_load", "increments", "displacement"; "" when the run stopped
@@ -557,8 +627,11 @@ class ArcLength:
             "limit_load_factor": None if first_max is None else float(first_max["estimate"]),
             "bifurcation_between": None if first_fork is None else list(first_fork["between"]),
             "bifurcation_load_factor": None if first_fork is None else first_fork["estimate"],
+            # increments at which no bifurcation could be looked for (no count of negative pivots); empty: all were checked,
+            # the last one too (``check_end``)
+            "bifurcations_not_checked": unchecked,
             "shifted_solves": int(self.shifted),
-            "path_notes": list(self.notes) + ([
+            "path_notes": list(self.notes) + blind + ([
                 f"the tangent was singular in {self.shifted} linear solve(s) (a mechanism, as on a perfectly plastic "
                 f"plateau); those were solved with a diagonal shift of {SINGULAR_SHIFT:g} of the largest diagonal entry, "
                 "which changes the search direction and not the equilibrium"] if self.shifted else []),

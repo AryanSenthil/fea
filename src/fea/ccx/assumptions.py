@@ -76,7 +76,7 @@ def statements(study: StudySpec, provenance: Provenance | None = None, *,
             leave.add("min_increment")
         leave |= _nonlinear(study, kind, linear, explicit, add)
     if kind == _S.DYNAMIC and study.transient is not None:
-        _dynamics(study, explicit, add)
+        _dynamics(study, explicit, add, facts)
     if kind in _EVENTS and study.transient is not None and not (explicit and study.solver.extra.get("ccx_explicit_output_every")):
         _output_times(study, add)
     if kind in _THERMAL and study.temperature_from is None:
@@ -129,11 +129,15 @@ def _nonlinear(study: StudySpec, kind: StudyType, linear: bool, explicit: bool, 
     return _CUT_BACK_ROWS
 
 
-def _dynamics(study: StudySpec, explicit: bool, add: Any) -> None:
+def _dynamics(study: StudySpec, explicit: bool, add: Any, facts: dict[str, Any]) -> None:
+    """Time integration of a dynamic study. ``facts``: what the run recorded (``Provenance`` extras), empty before one."""
     from fea.ccx.steps_nonlinear import (
         DEFAULT_DYNAMIC_INCREMENTS,
+        EXPLICIT_NOTES,
+        EXPLICIT_STEP_FACTOR,
         HHT_ALPHA,
         dynamic_increments,
+        explicit_notes,
         nonlinear_controls,
     )
 
@@ -142,6 +146,17 @@ def _dynamics(study: StudySpec, explicit: bool, add: Any) -> None:
         if ctl.explicit_min_increment is not None:
             add("physics", f"Mass is added to every element that needs a time step below {_time(ctl.explicit_min_increment)} "
                            "(ccx_explicit_min_increment); that lowers the high frequencies.", "owner")
+        estimate, transit = facts.get("explicit_increment_estimate"), facts.get("element_transit_time")
+        planned = facts.get("explicit_increment_planned")
+        if estimate and transit:  # recorded by the run from the mesh and the materials
+            larger = (f" ccx_explicit_min_increment is larger, so the run was sized with {_time(float(planned))} instead."
+                      if planned and float(planned) > float(estimate) else "")
+            add("solver", f"Before the run the time step was estimated at {_time(float(estimate))}: {EXPLICIT_STEP_FACTOR:g} of the "
+                          f"{_time(float(transit))} a wave needs to cross the smallest element (measured for this element type). "
+                          f"CalculiX computes the step it really takes.{larger}")
+        topics = {EXPLICIT_NOTES["elements"]: "mesh", EXPLICIT_NOTES["contact"]: "contact"}
+        for text in explicit_notes(study):  # what is known of CalculiX's explicit scheme that bears on this result
+            add(topics.get(text, "solver"), text)
         return
     try:
         first, largest, smallest = dynamic_increments(study, ctl)

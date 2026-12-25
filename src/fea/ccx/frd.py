@@ -55,6 +55,33 @@ FIELD_MAP = {
     "FLUX": "heat_flux",
     "PE": "plastic_strain",  # CalculiX 2.24 names the PEEQ block "PE"
     "PEEQ": "plastic_strain",
+    "ERROR": "ccx_stress_error_percent",  # STR(%), written with every nodal stress
+}
+#: Component of the ``CONTACT`` block -> node field. One block holds six fields, so it is not in ``FIELD_MAP``.
+CONTACT_FIELDS = {
+    "COPEN": "contact_opening",
+    "CSLIP1": "contact_slip_1",
+    "CSLIP2": "contact_slip_2",
+    "CPRESS": "contact_pressure",
+    "CSHEAR1": "contact_shear_1",
+    "CSHEAR2": "contact_shear_2",
+}
+#: The contact fields that have no value where the block is all zero: CalculiX has no contact there then, so the
+#: pressure and the shear stress are zero, while the opening and the slip are not known.
+CONTACT_MOTIONS = ("contact_opening", "contact_slip_1", "contact_slip_2")
+_NO_VALUE = "No value (NaN) away from the dependent side of a contact"
+_NO_MOTION = f"{_NO_VALUE}, and where CalculiX has no contact at that moment"
+_TANGENT = "the {} tangent direction CalculiX picks on the face, which it does not write out"
+#: The node fields that only CalculiX returns: name -> (SI unit or "%", what the number is).
+CCX_FIELDS = {
+    "contact_opening": ("m", f"Distance between the two sides; negative where they overlap, which is the contact pressure over the contact stiffness. {_NO_MOTION}."),
+    "contact_slip_1": ("m", f"Sliding of the two sides along {_TANGENT.format('first')}. {_NO_MOTION}."),
+    "contact_slip_2": ("m", f"Sliding of the two sides along {_TANGENT.format('second')}. {_NO_MOTION}."),
+    "contact_pressure": ("Pa", f"Contact pressure, positive where the sides press on each other and negative where a bonded contact is pulled. {_NO_VALUE}."),
+    "contact_shear_1": ("Pa", f"Friction stress along {_TANGENT.format('first')}. {_NO_VALUE}."),
+    "contact_shear_2": ("Pa", f"Friction stress along {_TANGENT.format('second')}. {_NO_VALUE}."),
+    "ccx_stress_error_percent": ("%", "CalculiX's own estimate of the error of the stress at the node (its STR(%) output), a rule of thumb from how much the "
+                                      "stress varies in the elements there. It is not the error band of this program and no check uses it."),
 }
 #: Multiply the shear components of TOSTRAIN by this to get tensor shear. CalculiX 2.24 writes tensor
 #: shear (e_xy, not gamma_xy); verified with a pure-shear patch test (tests/ccx/test_frd_ccx.py).
@@ -871,6 +898,28 @@ def _field_array(block: FrdBlock, fname: str, n_nodes: int) -> np.ndarray:
     return out[:, 0].copy() if width == 1 else out
 
 
+def _contact_arrays(block: FrdBlock, nodes: np.ndarray) -> dict[str, np.ndarray]:
+    """The node fields of a ``CONTACT`` block; NaN at every node that is not in the boolean mask ``nodes``.
+
+    CalculiX writes the block for every node of the mesh, with zeros where there is nothing to say, so the file does
+    not tell a node away from a contact from one without pressure: the caller has to name the nodes.
+    """
+    idx = block.node_ids - 1
+    inside = (idx >= 0) & (idx < nodes.size)
+    inside[inside] = nodes[idx[inside]]
+    touching = (block.values[inside] != 0.0).any(axis=1)
+    out: dict[str, np.ndarray] = {}
+    for col, component in enumerate(block.components):
+        name = CONTACT_FIELDS.get(component)
+        if name is None:
+            log.warning("frd block %s has a component %s that is not known here; it is left out", block.name, component)
+            continue
+        values = block.values[inside, col]
+        out[name] = np.full(nodes.size, np.nan)
+        out[name][idx[inside]] = np.where(touching, values, np.nan) if name in CONTACT_MOTIONS else values
+    return out
+
+
 def _check_nodes(frd: FrdData, mesh: Mesh, rtol: float, atol_rel: float) -> None:
     ids = frd.node_ids
     if ids.size == 0:
@@ -961,6 +1010,7 @@ def to_result_steps(
     applied_force: StepValues | None = None,
     fixed_temperature: np.ndarray | None = None,
     applied_heat: StepValues | None = None,
+    contact_nodes: np.ndarray | None = None,
     coord_rtol: float = COORD_RTOL,
     coord_atol_rel: float = COORD_ATOL_REL,
 ) -> list[ResultStep]:
@@ -971,7 +1021,8 @@ def to_result_steps(
     CalculiX writes first in a buckling step carries 0 in its header; it is the static state under the step's
     loads, so its value is 1, the load factor. ``kind`` sets the kind of static-like steps (``static``,
     ``thermal``, ``increment``, ``time``); ``mode`` or ``buckling_mode`` instead demands that the file holds such
-    steps. ``auto`` infers it. Fields of a mode are scaled to unit generalised mass together.
+    steps. ``auto`` infers it. Fields of a mode are scaled to unit generalised mass together, except the stress
+    error estimate, which is a percentage.
 
     CalculiX writes ``FORC`` as the internal nodal force: the reaction plus the applied load at supported dofs and
     the applied load alone at free ones (a node can be both, e.g. supported in y and loaded in x). For the
@@ -987,6 +1038,10 @@ def to_result_steps(
     (n_nodes,) or node indices), minus ``applied_heat`` (n_nodes,) in W there. CalculiX leaves the stored heat out
     of ``RFL``, so in a transient ``applied_heat`` must be a function that returns the applied heat minus
     ``C dT/dt`` (``_reactions.stored_heat``); without one a transient step gets no ``reaction_heat``.
+
+    ``contact_nodes`` is the boolean mask (n_nodes,) of the nodes CalculiX reports contact results on: those of the
+    dependent sides. The contact fields (``CONTACT_FIELDS``) are written only when it is given, with NaN, "no value",
+    at every other node, because the file itself holds zeros there.
 
     ``applied_force`` and ``applied_heat`` may be functions of the step (kind, value and its other fields), for loads
     that follow a history or the temperature. Nothing is subtracted in modes. ``fea.ccx._reactions`` computes masks
@@ -1020,6 +1075,11 @@ def to_result_steps(
                              f"not {support_mask.shape}")
         if support_mask.ndim == 1:
             support_mask = np.repeat(support_mask[:, None], 3, axis=1)
+    touched = None
+    if contact_nodes is not None:
+        touched = np.asarray(contact_nodes)
+        if touched.dtype != bool or touched.shape != (mesh.n_nodes,):
+            raise InputError(f"contact_nodes must be a boolean mask of shape ({mesh.n_nodes},)")
     steps: list[ResultStep] = []
     for i, (g, (k, value, label)) in enumerate(zip(groups, kinds, strict=True)):
         blocks: dict[str, FrdBlock] = {}
@@ -1034,7 +1094,12 @@ def to_result_steps(
         if k == "mode":
             gm = next((m for m in map(_generalised_mass, g) if m is not None), None)
             if gm is not None and gm > 0 and abs(gm - 1.0) > 1e-12:
-                fields = {fname: arr / math.sqrt(gm) for fname, arr in fields.items()}  # all are linear in the mode
+                fields = {fname: arr if fname == FIELD_MAP["ERROR"] else arr / math.sqrt(gm)
+                          for fname, arr in fields.items()}  # all but the percentage are linear in the mode
+        if touched is not None:
+            for b in g:
+                if b.name == "CONTACT" and b.n_nodes:
+                    fields.update(_contact_arrays(b, touched))
         step = ResultStep(index=i, kind=k, value=float(value), label=label, node_fields=fields)  # type: ignore[arg-type]
         _reactions(step, support_mask, applied_force, held, applied_heat, transient=g[0].ictype == 1)
         steps.append(step)

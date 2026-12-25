@@ -14,9 +14,10 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as sla
-from pyamg import smoothed_aggregation_solver
+from pyamg import MultilevelSolver, smoothed_aggregation_solver
 
 from fea.core.errors import ConvergenceError, InputError, NotSupportedError, SolverError
+from fea.solvers.base import private_name_error
 from fea.solvers.krylov import DEFAULT_BACKWARD_TOL, DEFAULT_GMRES_RESTART, KrylovInfo, gmres, pcg
 
 log = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ AMG_DEFAULT_OPTIONS: dict[str, Any] = {
     "coarse_solver": "splu",
 }
 AMG_OPTION_KEYS = frozenset(AMG_DEFAULT_OPTIONS) | {"improve_candidates", "diagonal_dominance"}
+#: The pyamg version this module was written for (the pin in pyproject.toml). One private name of it is called:
+#: the multigrid cycle, ``MultilevelSolver.__solve``, under the name Python stores it by. See ``_amg_cycle``.
+PYAMG_WRITTEN_FOR = "5.4.1"
+_AMG_CYCLE_NAME = "_MultilevelSolver__solve"
 
 
 def rigid_body_modes(nodes: np.ndarray) -> np.ndarray:
@@ -219,12 +224,32 @@ class SuperLUSolver:
 # -------------------------------------------------------------------------------------------- AMG-PCG
 
 
+def _amg_cycle(owner: Any = MultilevelSolver) -> Any:
+    """pyamg's multigrid cycle, a private method, from the class or from one hierarchy; a clear error without it.
+
+    pyamg has no public call for the cycle alone. ``solve(b, maxiter=1)`` and ``aspreconditioner()`` run the same
+    cycle and give the same numbers bit for bit, but each adds two residual norms on the finest level: 14 to 16
+    percent more time per cycle (measured at 4,860 and 63,504 unknowns of P2 elasticity). So the private method
+    is called, and a pyamg that does not have it is refused with ``ToolMissingError``, which names the installed
+    version and the one this module was written for. ``AmgPcgSolver`` asks when it is made, before any setup.
+    Only the name is checked, not the arguments it takes: a new pin means reading the method again.
+    """
+    cycle = getattr(owner, _AMG_CYCLE_NAME, None)
+    if not callable(cycle):
+        raise private_name_error(
+            "pyamg", PYAMG_WRITTEN_FOR, f"MultilevelSolver.{_AMG_CYCLE_NAME}", used_by="the AMG-PCG solver",
+            hint=f"install pyamg=={PYAMG_WRITTEN_FOR} (the pin in pyproject.toml), or use a direct solver "
+                 "(cudss, cholmod, mumps or superlu)",
+        )
+    return cycle
+
+
 def _cycle_operator(ml: Any, cycle: str) -> Any:
     """One multigrid cycle from a zero guess, as a preconditioner (no residual norms computed)."""
     levels = ml.levels
     if len(levels) == 1:
         return lambda r: np.asarray(ml.coarse_solver(levels[0].A, r), dtype=np.float64)
-    run = ml._MultilevelSolver__solve  # pyamg 5.4.1: the cycle itself; aspreconditioner() adds two residual norms
+    run = _amg_cycle(ml)  # the cycle itself; aspreconditioner() adds two residual norms
 
     def apply(r: np.ndarray) -> np.ndarray:
         x = np.zeros_like(r)
@@ -295,6 +320,7 @@ class AmgPcgSolver:
                  tol: float = 1e-10, maxiter: int = AMG_DEFAULT_MAXITER, backward_tol: float | None = DEFAULT_BACKWARD_TOL,
                  strict: bool = True, cycle: str = "V", threads: int | None = None,
                  amg: dict[str, Any] | None = None):
+        _amg_cycle()  # a pyamg without the cycle this module calls is refused here, not after the setup
         if near_nullspace is not None:
             near_nullspace = np.asarray(near_nullspace, dtype=np.float64)
             if near_nullspace.ndim == 1:

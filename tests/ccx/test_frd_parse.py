@@ -334,4 +334,4 @@ def test_speed_small_synthetic_is_exact(tmp_path):
     (step,) = to_result_steps(frd, mesh)
     assert np.array_equal(step.node_fields["stress"], expect["STRESS"])  # file order is xx yy zz xy yz zx
     assert np.array_equal(step.node_fields["strain"], expect["TOSTRAIN"])
-    assert set(step.node_fields) == {"displacement", "stress", "strain", "reaction_force"}
+    assert set(step.node_fields) == {"displacement", "stress", "strain", "reaction_force", "ccx_stress_error_percent"}

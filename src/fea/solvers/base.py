@@ -30,7 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 import scipy.sparse as sp
 
-from fea.core.errors import InputError
+from fea.core.errors import InputError, ToolMissingError
 
 #: A Euclidean norm squares the entries: below about 1e-154 the squares underflow to zero, above 1e154 they
 #: overflow. A vector whose largest entry is outside this range is scaled before its norm is taken.
@@ -97,6 +97,36 @@ def get_solver(name: str, **options: Any) -> LinearSolver:
         raise InputError(f"unknown linear solver '{name}'", hint=f"choices: {', '.join(sorted(SOLVER_FACTORIES))}")
     module_name, attr = SOLVER_FACTORIES[name].split(":")
     return getattr(importlib.import_module(module_name), attr)(**options)
+
+
+def installed_version(package: str) -> str:
+    """The version of an installed package (its distribution name, as in pyproject.toml), or "unknown"."""
+    from importlib import metadata
+
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def private_name_error(package: str, written_for: str, missing: str, *, used_by: str, hint: str) -> ToolMissingError:
+    """The error for a private name of a third-party package that the installed package does not have.
+
+    Two spots in the solvers call a name that is not part of a package's public interface, because the package
+    offers no public call for the same thing: pyamg's multigrid cycle (``fea.solvers.cpu``) and nvmath's search
+    for the cuDSS threading layer (``fea.solvers.gpu._cudss``). Each works with the version pinned in
+    pyproject.toml. Another version may not have the name; this error then names the package, the version that is
+    installed and the version the code was written for (also in ``details``), where an ``AttributeError`` inside a
+    solve would say none of them. AMG cannot run without its cycle and refuses with it; cuDSS runs without the
+    threading layer, so there its words are a warning. Returned, not raised: the caller raises it.
+    """
+    installed = installed_version(package)
+    return ToolMissingError(
+        f"{package} {installed} is installed, but {used_by} was written for {package} {written_for} and calls a "
+        f"private name of it that the installed package does not have: {missing}",
+        hint=hint,
+        details={"package": package, "installed": installed, "written_for": written_for, "missing": missing},
+    )
 
 
 def _safe_magnitude(top: float) -> bool:

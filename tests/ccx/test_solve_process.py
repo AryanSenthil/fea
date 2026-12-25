@@ -224,6 +224,28 @@ def test_time_limit_gives_a_clean_solver_error():
     assert err.value.details["run"]["timed_out"] is True
 
 
+def test_the_time_limit_of_the_study_ends_a_run_started_through_run_study():
+    """``solver.extra["ccx_time_limit"]``: before it, only ``run_ccx_study(timeout=...)`` could end a run that does not finish."""
+    from fea.core.geometry import BodiesById
+    from fea.core.study import MaterialAssignment
+    from fea.studies.run import run_study
+
+    mesh, spec = long_study()
+    spec = spec.model_copy(update={"materials": [MaterialAssignment(bodies=BodiesById(ids=[1]), material=HARDENING)]})  # resolved
+    spec.solver.extra["ccx_time_limit"] = 3.0
+    folder = run_dir("timeout_by_option")
+    t0 = time.perf_counter()
+    with pytest.raises(SolverError) as err:
+        run_study(mesh, spec, {1: HARDENING}, backend="ccx", confidence=False, workdir=folder)
+    took = time.perf_counter() - t0
+    print(f"[measured] a 3 s ccx_time_limit through run_study came back after {took:.2f} s")
+    assert took <= 3.0 + KILL_SECONDS + 2.0  # measured 3.25 s; the checks of run_study before the run are in it
+    assert_clean_failure(err.value, folder, "ccx_timeout")
+    assert err.value.details["run"]["timed_out"] is True
+    assert "the time limit of 3 s (solver.extra['ccx_time_limit'])" in err.value.message and "it was stopped after 3." in err.value.message
+    assert err.value.hint.startswith("Raise solver.extra['ccx_time_limit']")
+
+
 @pytest.mark.parametrize("damage", ["truncated", "missing"])
 def test_damaged_result_files_give_a_clean_solver_error(monkeypatch, damage):
     """The run itself succeeds; the .frd file is then cut in half, or gone."""

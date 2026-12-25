@@ -51,6 +51,7 @@ from fea.ccx.bc import (
     thermal_cards,
 )
 from fea.ccx.dat import read_dat
+from fea.ccx.frd import CCX_FIELDS, CONTACT_FIELDS
 from fea.ccx.model import write_deck
 from fea.ccx.runner import run_ccx
 from fea.ccx.steps_linear import buckle_accuracy, build_steps, ignored_amplitudes
@@ -84,7 +85,7 @@ from fea.results.store import load_result, save_result
 
 #: Shape of every field of the contract after its leading node or element count.
 NODE_SHAPES = {"displacement": (3,), "velocity": (3,), "temperature": (), "stress": (6,), "strain": (6,), "reaction_force": (3,),
-               "reaction_heat": (), "heat_flux": (3,), "plastic_strain": ()}
+               "reaction_heat": (), "heat_flux": (3,), "plastic_strain": (), **dict.fromkeys(CCX_FIELDS, ())}
 ELEM_SHAPES = {"stress_ip": (4, 6)}
 PLASTIC = Material(name="perfectly_plastic", youngs_modulus=200e9, poisson_ratio=0.3, density=7850.0,
                    yield_strength=250e6)
@@ -99,7 +100,9 @@ def assert_contract(result: ResultSet, mesh, spec: StudySpec) -> None:
         assert isinstance(step.value, float) and math.isfinite(step.value) and step.label
         for name, arr in step.node_fields.items():
             assert arr.shape == (mesh.n_nodes, *NODE_SHAPES[name]), name
-            assert arr.dtype == np.float64 and arr.flags.c_contiguous and np.isfinite(arr).all(), name
+            assert arr.dtype == np.float64 and arr.flags.c_contiguous, name
+            # a contact field has no value (NaN) away from the contact, and is never infinite
+            assert not np.isinf(arr).any() if name in CONTACT_FIELDS.values() else np.isfinite(arr).all(), name
         for name, arr in step.elem_fields.items():
             assert arr.shape == (mesh.n_tets, *ELEM_SHAPES[name]), name
             assert arr.dtype == np.float64 and np.isfinite(arr).all(), name
@@ -134,7 +137,7 @@ def test_static_result_meets_the_contract():
     result = solve(spec, mesh, "contract_static")
     assert_contract(result, mesh, spec)
     step = result.steps[0]
-    assert set(step.node_fields) == {"displacement", "stress", "strain", "reaction_force"}
+    assert set(step.node_fields) == {"displacement", "stress", "strain", "reaction_force", "ccx_stress_error_percent"}
     assert set(step.elem_fields) == {"stress_ip"}
     p = result.provenance
     assert p.backend == "ccx-multisolver" and p.linear_solver.upper() == "MUMPS"
@@ -142,7 +145,7 @@ def test_static_result_meets_the_contract():
     assert extra["threads"] == THREADS and extra["build"] == "multisolver" and extra["jobname"] == "job"
     assert extra["peak_memory_bytes"] > 0 and extra["frd_binary"] is False
     assert extra["field_sources"] == {"displacement": "json", "stress": "frd", "strain": "frd",
-                                      "reaction_force": "json", "stress_ip": "dat"}
+                                      "reaction_force": "json", "stress_ip": "dat", "ccx_stress_error_percent": "frd"}
     assert {"inp", "frd", "dat", "json", "log"} <= set(extra["files"])
     assert all(Path(path).is_file() for path in extra["files"].values())
     assert [c.name for c in result.checks[:2]] == ["ccx_run", "force_balance"]
@@ -158,7 +161,7 @@ def _typed_studies() -> dict[str, tuple[StudySpec, list[str], dict[str, set[str]
     fixed = [Fixed(faces=faces("x0"))]
     hot = [FixedTemperature(faces=faces("x0"), temperature=300.0),
            HeatFluxLoad(faces=faces("x1"), flux=2.0e3), InternalHeat(power=50.0)]
-    structural = {"displacement", "stress", "strain", "reaction_force"}
+    structural = {"displacement", "stress", "strain", "reaction_force", "ccx_stress_error_percent"}
     return {
         "modal": (study("modal", supports=fixed, modal={"n_modes": 3}), ["mode"] * 3, {"mode": {"displacement"}}),
         "buckling": (study("buckling", supports=fixed, buckling={"n_modes": 2},

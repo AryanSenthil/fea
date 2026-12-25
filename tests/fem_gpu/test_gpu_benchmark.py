@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from gpu_helpers import peak_memory_hook, rigid_modes
 
-from fea.core.config import settings
+from fea.core.gpu import resolve_device
 from fea.core.materials import get_material
 from fea.core.testing import box_mesh
 from fea.fem.gpu import GpuPattern, assemble_stiffness, estimate_device_memory, release_device_memory
@@ -26,7 +26,7 @@ KERNELS_S_PER_MILLION = {"float64": 2.0, "float32": 1.0}
 def test_large_assembly(divisions):
     import cupy as cp
 
-    device = settings().gpu_device
+    device = resolve_device()
     mesh = box_mesh(divisions=(divisions,) * 3)
     steel = {1: get_material("steel")}
     millions = mesh.n_tets / 1e6

@@ -53,6 +53,7 @@ from fea.ccx.bc import (
     temperatures_as_field,
     thermal_cards,
 )
+from fea.ccx.refusal import WRONG_WRITER, Refusal, raise_first
 from fea.core.errors import InputError, NotSupportedError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
@@ -229,6 +230,90 @@ def ignored_amplitudes(study: StudySpec) -> list[str]:
     return sorted({item.amplitude for item in items if getattr(item, "amplitude", None)})
 
 
+# ------------------------------------------------------------------------------- what is refused
+def _contact_refusals(study: StudySpec) -> list[Refusal]:
+    """CalculiX takes a contact in its nonlinear steps only: none of the writers here writes one."""
+    if not study.contacts:
+        return []
+    if is_transient_thermal(study):
+        return [Refusal("contacts are not supported in the transient thermal CalculiX step", code="ccx_contact_in_linear_study",
+                        hint="use a conformal mesh for bonded bodies")]
+    return [Refusal("contacts are not supported in the linear CalculiX steps", code="ccx_contact_in_linear_study",
+                    hint="use a conformal mesh for bonded bodies, or a nonlinear study for contact")]
+
+
+def _buckling_refusals(study: StudySpec) -> list[Refusal]:
+    if any(isinstance(x, _TEMPERATURE_LOADS) for x in study.loads):
+        return [Refusal("CalculiX takes no thermal loads in a buckling study", code="ccx_thermal_load_in_buckling",
+                        hint="remove the temperature change, or run a static study for it")]
+    return []
+
+
+def _explicit_thermal_refusals(study: StudySpec) -> list[Refusal]:
+    if study.transient is not None and study.transient.scheme != "implicit":
+        return [Refusal("transient heat conduction is integrated with backward Euler (implicit) only", code="explicit_thermal",
+                        hint="set transient.scheme to 'implicit'")]
+    return []
+
+
+def _thermal_stress_refusals(study: StudySpec) -> list[Refusal]:
+    """What neither thermal stress writer takes: the temperatures of another result, and a temperature change on top of the solved field."""
+    out: list[Refusal] = []
+    if study.temperature_from is not None:
+        out.append(Refusal(
+            "temperatures from a finished thermal result are not supported on the CalculiX path yet", code="ccx_temperature_from",
+            hint="leave 'temperature_from' empty; the deck then solves the heat transfer itself. The in-house backend "
+                 "(solver.backend 'inhouse') is the one that reads 'temperature_from'"))
+    if any(isinstance(x, TemperatureChange) for x in study.loads):
+        out.append(Refusal("a temperature change cannot be combined with a solved temperature field", code="ccx_temperature_change_on_field",
+                           hint="drop the temperature change load from the thermal stress study"))
+    return out
+
+
+def _stress_free_refusals(study: StudySpec) -> list[Refusal]:
+    """A transient thermal stress run is stress-free at its initial temperature, whatever ``reference_temperature`` says."""
+    start = float(study.thermal_options.initial_temperature)
+    if abs(start - float(study.reference_temperature)) <= STRESS_FREE_TEMPERATURE_TOL:
+        return []
+    return [Refusal(
+        f"the initial temperature {start:g} K differs from the stress-free temperature "
+        f"{float(study.reference_temperature):g} K: CalculiX takes the initial state of a transient as stress-free",
+        code="ccx_initial_not_stress_free",
+        # every route named here runs: a static study with a temperature_result load on both backends
+        # (fea.ccx.solve.HANDLED_INPUTS, fea.studies.run.LINEAR_INPUTS), 'temperature_from' on the in-house backend only
+        hint="set reference_temperature equal to thermal_options.initial_temperature. For another stress-free temperature, "
+             "solve the temperatures alone in a transient thermal study, then run a static study with a load of kind "
+             "'temperature_result' that names that result and the time you want: CalculiX and the in-house backend both run it. "
+             "A thermal stress study that names the result in 'temperature_from' runs on the in-house backend only "
+             "(solver.backend 'inhouse'), with the temperatures of the last time of that result")]
+
+
+def _transient_refusals(study: StudySpec) -> list[Refusal]:
+    """What ``transient_thermal_steps`` refuses, in the order it raises it."""
+    out = _contact_refusals(study) + _explicit_thermal_refusals(study)
+    if study.type == StudyType.THERMAL_STRESS:
+        out += _thermal_stress_refusals(study) + _stress_free_refusals(study)
+    return out
+
+
+def refused(study: StudySpec) -> list[Refusal]:
+    """What the writer of this linear or transient thermal study refuses, in the order it raises it; empty when it writes the study.
+
+    The writers call the same functions and raise the first, so this list is the refusal of the run. Nothing is written
+    and nothing but the study is read. A study type that is not written here has no entry.
+    """
+    if study.type not in LINEAR_TYPES:
+        return []
+    if is_transient_thermal(study):
+        return _transient_refusals(study)
+    out = _contact_refusals(study)
+    if study.type == StudyType.BUCKLING:
+        out += _buckling_refusals(study)
+    if study.type == StudyType.THERMAL_STRESS:
+        out += _thermal_stress_refusals(study)
+    return out
+
+
 def buckle_accuracy(study: StudySpec) -> float:
     """Accuracy of ``*BUCKLE``: ``study.buckling.accuracy``, or ``solver.extra["ccx_buckle_accuracy"]`` if given."""
     raw = _extra(study, "ccx_buckle_accuracy", study.buckling.accuracy)
@@ -288,9 +373,7 @@ def buckling_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material
     """
     _check_materials(mesh, materials)
     _warn_ignored(study, thermal=True)
-    if any(isinstance(x, _TEMPERATURE_LOADS) for x in study.loads):
-        raise NotSupportedError("thermal loads in a buckling study are not supported on the CalculiX path",
-                                hint="remove the temperature change, or run a static study for it")
+    raise_first(_buckling_refusals(study))
     if not study.loads and not any(isinstance(s, Displacement | EdgeDisplacement) for s in study.supports):
         raise InputError("a buckling study needs a reference load", code="no_load")
     sup, lds = _supports(study, mesh, required=True), _loads(study, mesh)
@@ -301,7 +384,8 @@ def buckling_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material
 def heat_transfer_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material]) -> str:
     """A ``*HEAT TRANSFER, STEADY STATE`` step, preceded by the initial temperatures."""
     if study.thermal_options.transient:
-        raise NotSupportedError("transient heat transfer is written by the transient step writer, not here")
+        raise NotSupportedError("transient heat transfer is written by the transient step writer, not here", code=WRONG_WRITER,
+                                hint="call fea.ccx.steps_linear.transient_thermal_steps for a study with thermal_options.transient")
     _check_materials(mesh, materials, conductivity=True)
     _warn_ignored(study, loads=True)
     th = _thermal(study, mesh)
@@ -315,15 +399,9 @@ def thermal_stress_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int, M
     The stress-free temperature is ``study.reference_temperature`` (the initial temperature of the deck).
     """
     if study.thermal_options.transient:
-        raise NotSupportedError("transient thermal stress is written by the transient step writer, not here")
-    if study.temperature_from is not None:
-        raise NotSupportedError(
-            "temperatures from a finished thermal result are not supported on the CalculiX path yet",
-            hint="leave 'temperature_from' empty; the deck then solves the heat transfer itself",
-        )
-    if any(isinstance(x, TemperatureChange) for x in study.loads):
-        raise NotSupportedError("a temperature change cannot be combined with a solved temperature field",
-                                hint="drop the temperature change load from the thermal stress study")
+        raise NotSupportedError("transient thermal stress is written by the transient step writer, not here", code=WRONG_WRITER,
+                                hint="call fea.ccx.steps_linear.transient_thermal_steps for a study with thermal_options.transient")
+    raise_first(_thermal_stress_refusals(study))
     _check_materials(mesh, materials, conductivity=True, expansion=True)
     th, sup, lds = _thermal(study, mesh), _supports(study, mesh, required=True), _loads(study, mesh)
     model = initial_temperature_cards(study.reference_temperature) + _model_text([th, sup, lds])
@@ -351,9 +429,7 @@ def transient_increments(study: StudySpec) -> tuple[float, int, int]:
         raise InputError("the study asks for a transient thermal run and gives no time options",
                          code="missing_transient",
                          hint="set transient=TransientOptions(duration=..., initial_increment=...) on the study")
-    if options.scheme != "implicit":
-        raise NotSupportedError("transient heat conduction is integrated with backward Euler (implicit) only",
-                                code="explicit_thermal", hint="set transient.scheme to 'implicit'")
+    raise_first(_explicit_thermal_refusals(study))
     from fea.fem.thermal import transient_steps  # the one place that states the rule
 
     first = None if options.initial_increment is None else float(options.initial_increment)
@@ -432,12 +508,10 @@ def transient_thermal_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int
     """
     if not is_transient_thermal(study):
         raise NotSupportedError(
-            f"study type '{study.type.value}' without thermal_options.transient is not a transient thermal study",
+            f"study type '{study.type.value}' without thermal_options.transient is not a transient thermal study", code=WRONG_WRITER,
             hint="steady and linear study types are written by fea.ccx.steps_linear.build_steps",
         )
-    if study.contacts:
-        raise NotSupportedError("contacts are not supported in the transient thermal CalculiX step",
-                                hint="use a conformal mesh for bonded bodies")
+    raise_first(_transient_refusals(study))
     stressed = study.type == StudyType.THERMAL_STRESS
     _check_materials(mesh, materials, conductivity=True, expansion=stressed)
     for body in (int(b) for b in mesh.body_ids()):
@@ -459,22 +533,6 @@ def transient_thermal_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int
         return (model + _model_text([th]) + f"*STEP, INC={n + TRANSIENT_INC_MARGIN}\n" + procedure + th.step
                 + outputs + "*END STEP\n")
 
-    if study.temperature_from is not None:
-        raise NotSupportedError(
-            "temperatures from a finished thermal result are not supported on the CalculiX path yet",
-            hint="leave 'temperature_from' empty; the deck then solves the heat transfer itself",
-        )
-    if any(isinstance(x, TemperatureChange) for x in study.loads):
-        raise NotSupportedError("a temperature change cannot be combined with a solved temperature field",
-                                hint="drop the temperature change load from the thermal stress study")
-    if abs(start - float(study.reference_temperature)) > STRESS_FREE_TEMPERATURE_TOL:
-        raise NotSupportedError(
-            f"the initial temperature {start:g} K differs from the stress-free temperature "
-            f"{float(study.reference_temperature):g} K: CalculiX takes the initial state of a transient as "
-            "stress-free", code="ccx_initial_not_stress_free",
-            hint="set reference_temperature equal to thermal_options.initial_temperature, or solve the "
-                 "temperatures alone and run a thermal stress study on the field of the time you want",
-        )
     if not study.supports:
         raise InputError("a thermal stress solve needs at least one support", code="no_supports",
                          hint="without supports the stiffness matrix is singular (rigid-body motion)")
@@ -512,12 +570,10 @@ def build_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material],
     writer = _WRITERS.get(study.type)
     if writer is None:
         raise NotSupportedError(
-            f"study type '{study.type.value}' is not a linear CalculiX study",
+            f"study type '{study.type.value}' is not a linear CalculiX study", code=WRONG_WRITER,
             hint="nonlinear, quasi-static and dynamic steps come from the nonlinear step writer",
         )
-    if study.contacts:
-        raise NotSupportedError("contacts are not supported in the linear CalculiX steps",
-                                hint="use a conformal mesh for bonded bodies, or a nonlinear study for contact")
+    raise_first(_contact_refusals(study))
     ignored = ignored_amplitudes(study)
     if ignored:
         log.warning("study '%s' (%s): amplitude(s) %s are ignored, the full value is applied",

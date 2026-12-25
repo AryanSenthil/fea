@@ -1,5 +1,7 @@
 """The default linear solve of a nonlinear run: one solver kept open, cuDSS in float64 on an allowed GPU, else the CPU chain."""
 
+import types
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -263,6 +265,79 @@ def test_a_study_that_asks_for_the_gpu_without_one_runs_on_the_cpu_and_says_so(m
     assert any("asked for and cannot be used (no CUDA device was found)" in note for note in result.provenance.notes)
 
 
+@pytest.fixture
+def one_card(monkeypatch):
+    """A machine whose only GPU is card 0 while card 1 is configured (the default), without the hardware.
+
+    ``fea.core.gpu.resolve_device`` answers as it does there: card 0 for the configured card, an error for a card that
+    is named and absent. The GPU solver factorises on the CPU. ``opened`` lists the cards it was opened on, ``asked``
+    what the card was asked for.
+    """
+    import fea.solvers.base
+    from fea.core import gpu
+    from fea.core.config import settings
+
+    seen = types.SimpleNamespace(opened=[], asked=[])
+
+    def resolve_device(device=None):
+        seen.asked.append(device)
+        if device not in (None, 0):
+            raise InputError(f"GPU device {device} does not exist; this machine has 1", hint="cards are numbered 0 to 0")
+        return 0
+
+    class Card:
+        def factorize(self, a, *, symmetric=True, positive_definite=False):
+            matrix, lu = sp.csc_matrix(a), linsolve.SparseLU()
+            return types.SimpleNamespace(n=a.shape[0], stats={"negative_pivots": 0}, solve=lambda b: lu(matrix, b), free=lambda: None)
+
+        def close(self):
+            pass
+
+    def get_solver(name, *, device, precision, threads=None):
+        seen.opened.append(device)
+        return Card()
+
+    monkeypatch.setenv("FEA_GPU_DEVICE", "1")  # it wins over machine.toml
+    settings.cache_clear()
+    monkeypatch.setattr(gpu, "resolve_device", resolve_device)
+    monkeypatch.setattr(linsolve, "gpu_usable", lambda: (True, ""))
+    monkeypatch.setattr(fea.solvers.base, "get_solver", get_solver)
+    yield seen
+    monkeypatch.undo()
+    settings.cache_clear()
+
+
+def test_the_gpu_solver_opens_the_card_the_process_computes_on_when_the_configured_one_is_absent(one_card):
+    """Card 0 is opened, where the GPU element kernel puts the tangent, and the run's record names that card."""
+    from fea.core.config import settings
+
+    assert settings().gpu_device == 1
+    a = _grid_matrix(8)
+    b = _rhs(a.shape[0])
+    with SessionSolve(device="gpu") as solver:
+        assert solver.takes_matrix_on(0, a.shape[0]) and not solver.takes_matrix_on(1, a.shape[0])
+        for _ in range(2):
+            assert _residual(a, solver(a, b), b) < RESIDUAL_TOL and solver.info["backend"] == "cudss"
+        assert one_card.opened == [0] and solver.stats["gpu_device"] == 0 and not solver.stats["notes"]
+    assert one_card.asked == [None]  # once for the run
+
+
+def test_a_named_card_that_is_absent_is_reported_as_that_and_the_cpu_solves(one_card):
+    """It used to be noted as a factor precision that the solver lacks, and tried again for the next system."""
+    a = _grid_matrix(8)
+    b = _rhs(a.shape[0])
+    with SessionSolve(device=1) as solver:
+        assert not solver.takes_matrix_on(1, a.shape[0])
+        assert _residual(a, solver(a, b), b) < RESIDUAL_TOL and solver.info["backend"] == "superlu"
+        notes = " ".join(solver.stats["notes"])
+        assert "GPU device 1 does not exist; this machine has 1" in notes and "factor precision" not in notes
+        assert "dropped for this run: the card it was asked to use does not exist" in notes
+        asked = len(one_card.asked)
+        solver(a, b)
+        assert len(one_card.asked) == asked and solver.stats["by_backend"] == {"superlu": 2}  # not tried again
+    assert one_card.opened == [] and solver.stats["gpu_device"] is None
+
+
 def test_the_driver_closes_its_own_solver_and_leaves_a_given_one_open():
     mesh = box_mesh((2.0, 1.0, 1.0), (2, 1, 1))
     f_ext = traction_vector(mesh, 2, (1.2 * SY, 0.0, 0.0))
@@ -283,7 +358,7 @@ def test_the_driver_closes_its_own_solver_and_leaves_a_given_one_open():
 @pytest.mark.parametrize("kind", ["positive definite", "indefinite", "unsymmetric"])
 def test_gpu_solver_reuses_the_symbolic_analysis(kind):
     """cuDSS in float64: the first tangent is analysed and factorised, every later one refactorised on the same pattern."""
-    from fea.core.config import settings
+    from fea.core.gpu import resolve_device
 
     ok, why = gpu_usable()
     if not ok:
@@ -299,7 +374,8 @@ def test_gpu_solver_reuses_the_symbolic_analysis(kind):
             assert _residual(system, x, b) < RESIDUAL_TOL
             assert solver.info["backend"] == "cudss"
         assert solver.stats["by_backend"] == {"cudss": 3} and solver.stats["refactorizations"] == 2
-        assert solver.stats["gpu_device"] == settings().gpu_device and not solver.stats["notes"]
+        # the card the process computes on: the configured one, or card 0 when this machine does not have that one
+        assert solver.stats["gpu_device"] == resolve_device(None) and not solver.stats["notes"]
         assert solver.stats["gpu_precision"] == "emulated"  # cuDSS's emulated float64 factor is the first choice
         if kind == "unsymmetric":
             assert solver.info["negative_pivots"] is None

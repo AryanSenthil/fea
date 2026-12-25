@@ -183,6 +183,50 @@ def test_threads_and_chunks_do_not_change_a_single_bit():
     assert results[0][2].max() > 0
 
 
+def test_the_kernel_takes_its_threads_from_the_lane_or_the_machine_when_none_are_given(monkeypatch):
+    """No count from the caller: the lane's count in a worker, else the machine's ``cpu_threads``, at most eight."""
+    import os
+    import types
+
+    from fea.engine import worker
+    from fea.nonlinear import kernels
+    from fea.nonlinear.linsolve import SparseLU
+
+    def machine(cpu_threads: int) -> None:
+        monkeypatch.setattr("fea.core.config.settings", lambda: types.SimpleNamespace(cpu_threads=cpu_threads, lane_threads=None))
+
+    assert kernels.MAX_DEFAULT_THREADS == 8
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    for cpu_threads, want in ((1, 1), (6, 6), (8, 8), (16, 8), (64, 8)):
+        machine(cpu_threads)
+        assert kernels.default_threads() == want
+    # a worker of the engine: the lane's count wins over the machine's, in both directions
+    machine(16)
+    for lane, want in ((3, 3), (12, 8)):
+        for name, value in worker.lane_environment("cpu", lane).items():
+            monkeypatch.setenv(name, value)
+        assert kernels.default_threads() == want
+    machine(2)
+    assert kernels.default_threads() == 8
+    monkeypatch.setenv("OMP_NUM_THREADS", "3,2")  # nested levels: the first one counts
+    assert kernels.default_threads() == 3
+    for unusable in ("", "0", "many"):  # as if it were not set
+        monkeypatch.setenv("OMP_NUM_THREADS", unusable)
+        assert kernels.default_threads() == 2
+
+    # the kernel and the run's record use that count; a count that is given is taken as it is
+    cores = os.cpu_count() or 1
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    mesh = box_mesh((2.0, 1.0, 1.0), (2, 1, 1))
+    for given, want in ((None, 3), (1, 1), (12, 12)):
+        kernel = ElementKernel(mesh, {1: ELASTIC}, "svk", threads=given)
+        assert kernel.threads == min(want, cores)
+        kernel.close()
+    res = solve_nonlinear(mesh, {1: ELASTIC}, f_ext=traction_vector(mesh, 2, (1e6, 0.0, 0.0)), fixed_dofs=uniaxial_supports(mesh),
+                          model="linear_elastic", controls=NewtonControls(element_device="cpu"), linear_solve=SparseLU())
+    assert res.summary["threads"] == min(3, cores)
+
+
 def test_model_selection_and_input_errors():
     opts = NonlinearOptions
     assert resolve_model("auto", opts(large_deformation=False, plasticity=True), {1: EPP}) == "j2_small"
@@ -215,17 +259,20 @@ def test_model_selection_and_input_errors():
 
 
 def test_default_solve_through_the_solver_engine_matches_superlu():
-    """Large systems go to ``fea.solvers.api.solve_linear`` (CPU, float64); forced here on a small one."""
+    """Large systems go to the CPU chain of ``fea.solvers`` (float64, MUMPS first); forced here on a small one."""
     pytest.importorskip("fea.solvers.api")
-    from fea.nonlinear.linsolve import AutoSolve, SparseLU
+    from fea.nonlinear.linsolve import SessionSolve, SparseLU
 
     mesh, mat, f_ext, fixed = _cantilever((6, 1, 1))
     opts = NonlinearOptions(initial_increment=1.0)
-    engine = AutoSolve(small_system_dof=0)
-    via_engine = solve_nonlinear(mesh, {1: mat}, f_ext=0.25 * f_ext, fixed_dofs=fixed, model="svk", options=opts, linear_solve=engine)
+    with SessionSolve(device="cpu", small_system_dof=0) as engine:
+        via_engine = solve_nonlinear(mesh, {1: mat}, f_ext=0.25 * f_ext, fixed_dofs=fixed, model="svk", options=opts, linear_solve=engine)
+        used, notes = dict(engine.stats["by_backend"]), list(engine.stats["notes"])
+        assert via_engine.summary["linear_solver"] == engine.info["backend"]
     via_superlu = solve_nonlinear(mesh, {1: mat}, f_ext=0.25 * f_ext, fixed_dofs=fixed, model="svk", options=opts, linear_solve=SparseLU())
-    print("solver engine backend used:", engine.info.get("backend"))
-    assert via_engine.summary["linear_solver"] == engine.info["backend"]
+    print("solver engine backends used:", used)
+    assert sum(used.values()) == via_engine.summary["iterations"] and "cudss" not in used
+    assert set(used) == {"mumps"} or notes, "another backend answered without a note saying why"
     assert np.abs(via_engine.state.u - via_superlu.state.u).max() < 1e-8 * np.abs(via_superlu.state.u).max()
 
 

@@ -7,9 +7,10 @@ study model, so reading it costs nothing. A key that starts with ``ccx_`` and is
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from fea.core.errors import FeaError
+from fea.core.errors import FeaError, InputError
 from fea.core.study import StudySpec, StudyType
 
 PREFIX = "ccx_"
@@ -22,9 +23,12 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "ccx_ip_stress": (None, "Print stress at the integration points. Not given: up to 250,000 elements times results."),
     "ccx_ip_output": (False, "Nonlinear and event studies: also print strain and plastic strain at the integration points."),
     "ccx_frequency_storage": (False, "Modal: keep the file of modes for a later step."),
+    # the run itself
+    "ccx_time_limit": (None, "Seconds the CalculiX run may take; it is stopped at the limit and the study fails with ccx_timeout. Not given: no limit."),
     # accuracy and increments
     "ccx_buckle_accuracy": (None, "Buckling: relative accuracy of the factors (older name of buckling.accuracy, and wins over it)."),
-    "ccx_direct": (False, "Fixed increments: none is cut or grown. nonlinear_static and implicit dynamic studies."),
+    "ccx_direct": (False, "Fixed increments: none is cut or grown. nonlinear_static and implicit dynamic studies; a quasi_static study "
+                          "is refused with it, because its output times need increments that can be cut."),
     "ccx_output_frequency": (1, "nonlinear_static: keep a result for every n-th increment; the last one is always kept."),
     "ccx_output_frames": (20, "Events: evenly spaced results when transient.output_interval is not given."),
     "ccx_residual_tolerance": (None, "Largest residual force over the average force (older name of nonlinear.residual_tolerance). Not given: 0.005."),
@@ -39,7 +43,10 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "ccx_explicit_min_increment": (None, "Explicit dynamics: smallest increment in s; mass is added to elements that need a smaller one. Not given: no mass is added."),
     "ccx_explicit_output_every": (None, "Explicit dynamics: keep a result every n-th increment. Not given: from the output interval."),
     # contact
-    "ccx_contact_type": ("surface_to_surface", "How contact pairs are treated: surface_to_surface, node_to_surface or mortar (static only)."),
+    "ccx_contact_type": ("surface_to_surface", "How contact pairs are treated: surface_to_surface or node_to_surface. mortar is refused unless "
+                                               "ccx_contact_allow_mortar is set."),
+    "ccx_contact_allow_mortar": (False, "Let ccx_contact_type 'mortar' through (static steps only), to try it on a newer CalculiX build. "
+                                        "It crashed both CalculiX 2.24 builds tested here, so it is refused without this."),
     "ccx_contact_bonded_method": ("tie", "Bonded contact as a constraint (tie) or as a stiff contact that never opens (tied_contact)."),
     "ccx_contact_normal_stiffness": (None, "Contact stiffness in Pa/m. Not given: ccx_contact_stiffness_factor times E of the softer side over ccx_contact_reference_length."),
     "ccx_contact_stiffness_factor": (50.0, "Contact stiffness as a multiple of E over the reference length."),
@@ -71,7 +78,8 @@ _EVERY_CONTACT_KEYS = ("ccx_contact_dependent",)
 #: Study types a key acts in; a key that is not here acts in every type (or is tied to the contacts).
 _TYPES: dict[str, frozenset[StudyType]] = {
     "ccx_frequency_storage": frozenset({_S.MODAL}), "ccx_buckle_accuracy": frozenset({_S.BUCKLING}),
-    "ccx_direct": frozenset({_S.NONLINEAR_STATIC, _S.DYNAMIC}), "ccx_ip_output": _NONLINEAR,
+    # quasi_static too: the step writer refuses it there (fea.ccx.steps_nonlinear), which is not "no effect"
+    "ccx_direct": _NONLINEAR, "ccx_ip_output": _NONLINEAR,
     "ccx_ip_stress": frozenset(StudyType) - {_S.THERMAL, _S.MODAL},
     "ccx_output_frequency": frozenset({_S.NONLINEAR_STATIC}), "ccx_output_frames": _EVENTS,
     **{key: _NONLINEAR for key in (*_ITERATIONS, *_LINE_SEARCH)},
@@ -85,6 +93,22 @@ _INCREMENT_FIELDS = ("initial_increment", "min_increment", "max_increment", "max
 def unknown_keys(study: StudySpec) -> list[str]:
     """Keys that start with ``ccx_`` and that nothing here reads."""
     return sorted(k for k in study.solver.extra if k.startswith(PREFIX) and k not in EXTRA_OPTIONS)
+
+
+#: The key of the time limit of a run, in seconds.
+TIME_LIMIT_KEY = "ccx_time_limit"
+
+
+def time_limit(study: StudySpec) -> float | None:
+    """Seconds the CalculiX run of this study may take (``solver.extra["ccx_time_limit"]``), or None for no limit."""
+    raw = study.solver.extra.get(TIME_LIMIT_KEY)
+    if raw is None:
+        return None
+    value = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else math.nan
+    if not (math.isfinite(value) and value > 0.0):
+        raise InputError(f"solver.extra['{TIME_LIMIT_KEY}'] must be a positive number of seconds, got {raw!r}", code="bad_time_limit",
+                         hint=f"give the seconds the CalculiX run may take, e.g. 3600, or leave {TIME_LIMIT_KEY} out for no limit")
+    return value
 
 
 #: Limits on the size of an increment that fixed increments (``ccx_direct``) leave nothing to do.
@@ -144,6 +168,8 @@ def _why_not_contact(key: str, study: StudySpec) -> str | None:
         return "ccx_contact_stick_slope gives the stiffness itself"
     if key in _LINE_SEARCH and extra.get("ccx_contact_type", "surface_to_surface") != "surface_to_surface":
         return "it is for surface_to_surface contact"
+    if key == "ccx_contact_allow_mortar" and extra.get("ccx_contact_type", "surface_to_surface") != "mortar":
+        return "ccx_contact_type is not 'mortar'"
     return None
 
 

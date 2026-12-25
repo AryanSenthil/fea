@@ -222,7 +222,7 @@ def test_transient_thermal_stress_matches_the_inhouse_solvers():
     result = solve(spec, mesh, "transient_thermal_stress")
     assert [(s.kind, s.value) for s in result.steps] == [("time", t) for t in (2.0, 4.0, 6.0, 8.0, 10.0)]
     assert result.provenance.model_extra["deck_steps"] == ["*UNCOUPLED TEMPERATURE-DISPLACEMENT"]
-    expected = {"temperature", "heat_flux", "reaction_heat", "displacement", "stress", "strain", "reaction_force"}
+    expected = {"temperature", "heat_flux", "reaction_heat", "displacement", "stress", "strain", "reaction_force", "ccx_stress_error_percent"}
     assert all(set(s.node_fields) == expected and set(s.elem_fields) == {"stress_ip"} for s in result.steps)
     sources = result.steps[0].meta["sources"]
     assert sources["displacement"] == sources["temperature"] == sources["reaction_force"] == "json"

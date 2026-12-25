@@ -193,11 +193,11 @@ def test_rerun_is_bitwise_identical():
 def test_matches_gpu_assembly():
     """The Warp/GPU geometric stiffness (another builder's) must agree with this CPU one."""
     gpu = pytest.importorskip("fea.fem.gpu.assembly")
-    from fea.core.config import settings
+    from fea.core.gpu import resolve_device
 
     m = _distorted_box()
     s = _random_stress(m)
     cpu = assemble_geometric_stiffness(m, s)
-    other = gpu.assemble_geometric_stiffness(m, s, device=settings().gpu_device)
+    other = gpu.assemble_geometric_stiffness(m, s, device=resolve_device())
     assert np.array_equal(cpu.indptr, other.indptr) and np.array_equal(cpu.indices, other.indices)
     assert abs(cpu - other).max() <= 1e-13 * abs(cpu).max()

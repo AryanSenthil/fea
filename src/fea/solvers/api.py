@@ -187,16 +187,18 @@ def warm_up(device: int | str | None = None) -> dict[str, float]:
     (1.5 to 2 s with warm disk caches, about 20 s when CuPy has to compile), so the first real solve does not
     carry them. ``device`` is a card number or ``"cuda:N"``; None is the configured card. Returns an empty
     dict and loads nothing when GPU use is switched off for this process, when the driver reports no GPU, or
-    when the GPU libraries are not installed: a server can call it at start-up without asking first.
+    when a GPU library is not installed or is refused as unusable (``ToolMissingError``, also from the warm-up
+    solves themselves; the log says why): a server can call it at start-up without asking first.
     """
     if not gpu_present():
         return {}
     try:
         from fea.solvers.gpu import warm_up as gpu_warm_up
+
+        return dict(gpu_warm_up(device))
     except (ImportError, ToolMissingError) as exc:
         log.info("GPU solver warm-up skipped: %s", _describe(exc))
         return {}
-    return dict(gpu_warm_up(device))
 
 
 def backend_chain(backend: str | LinearSolver = "auto", device: str | int = "auto", *, symmetric: bool = True,

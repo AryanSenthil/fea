@@ -288,14 +288,14 @@ def test_a_trace_that_ends_away_from_the_full_load_is_graded_as_such():
 
 
 # ---------------------------------------------------------------------- columns
-def column_run(mesh, *, side: float = 0.0, branch: str = "report"):
+def column_run(mesh, *, side: float = 0.0, branch: str = "report", linear_solve=None, max_increments: int = 400, **controls):
     area = THICK * BROAD
     f = traction_vector(mesh, 2, (-COLUMN_LOAD / area, side * COLUMN_LOAD / area, 0.0))
     fixed = np.concatenate([face_dofs(mesh, 1, c) for c in range(3)])
-    return solve_nonlinear(mesh, {1: ALU}, f_ext=f, fixed_dofs=fixed,
+    return solve_nonlinear(mesh, {1: ALU}, f_ext=f, fixed_dofs=fixed, linear_solve=linear_solve,
                            options=NonlinearOptions(large_deformation=True, plasticity=False, initial_increment=0.1,
-                                                    max_increment=0.1, max_increments=400),
-                           controls=NewtonControls(arc_length=True, arc_branch=branch))
+                                                    max_increment=0.1, max_increments=max_increments),
+                           controls=NewtonControls(arc_length=True, arc_branch=branch, **controls))
 
 
 def column_ratios(res, mesh, side: float) -> list[float]:
@@ -346,13 +346,81 @@ def test_a_perfect_column_switches_to_the_buckled_branch_on_request():
     res = column_run(mesh, branch="switch")
     sm = res.summary
     assert sm["path_end"] == "full_load" and [p["kind"] for p in sm["critical_points"]] == ["bifurcation"]
-    assert sm["critical_points"][0]["switched"] is True and sm["path_notes"] == []
+    assert sm["critical_points"][0]["switched"] is True
+    # the only note: just past the switch the tangent is close to singular, SuperLU moves pivots off the diagonal and
+    # has no count for some states, so the increments that end on such a state or start from one were not checked
+    (note,) = sm["path_notes"]
+    switch = sm["critical_points"][0]["increment"]
+    blind = [p["increment"] for p in sm["load_factor_history"] if p["negative_pivots"] is None]
+    assert blind and min(blind) > switch and max(blind) < sm["increments"] - 1
+    assert sm["bifurcations_not_checked"] == sorted(set(blind) | {k + 1 for k in blind})
+    assert note.startswith("bifurcation (buckling) points were not looked for") and "SuperLU after it moved pivots" in note
     ratios = column_ratios(res, mesh, 0.0)
     assert len(ratios) >= 5 and max(abs(r - 1.0) for r in ratios) < COLUMN_TOL
     assert sm["load_factor_history"][-1]["negative_pivots"] == 0  # the buckled branch is stable
     assert abs(res.steps[-1].node_fields["displacement"][mesh.face_nodes(2), 1].mean()) > 0.6 * LENGTH
     assert [p["mark"] for p in sm["load_factor_history"] if p["mark"]] == ["bifurcation"]
     print(f"perfect column, buckled branch: load / elastica at the same deflection {min(ratios):.4f} to {max(ratios):.4f}")
+
+
+@pytest.mark.parametrize("branch", ["report", "switch"])
+def test_a_solver_without_a_pivot_count_says_that_no_bifurcation_was_looked_for(branch):
+    """The same column and the same factorisation, but nothing tells the run the signs of the pivots: it passes the
+    buckling load on the straight path, as before, and now says that it could not look."""
+    mesh = mirrored_box((LENGTH, THICK, BROAD), (20, 1, 2))
+    counted = column_run(mesh, branch="report").summary
+    lu = SparseLU()
+    blind = column_run(mesh, branch=branch, linear_solve=lambda a, b: lu(a, b))  # a plain function: no ``info``
+    sm = blind.summary
+    assert sm["path_end"] == "full_load" and sm["critical_points"] == [] and sm["bifurcation_load_factor"] is None
+    assert np.abs(blind.u[:, 1]).max() < 1e-4 * LENGTH  # straight, past the buckling load
+    assert all(p["negative_pivots"] is None for p in sm["load_factor_history"])
+    # every increment, the last one too: the state the run ends in is looked at as well
+    assert sm["bifurcations_not_checked"] == list(range(1, sm["increments"] + 1)) and sm["increments"] > 3
+    (said,) = sm["path_notes"]
+    assert said.startswith(f"bifurcation (buckling) points were not looked for at {sm['increments']} increments")
+    assert "the linear solver gave no count of negative pivots" in said and "passed without a report" in said
+    # with the count the same path reports the point, and has nothing to add
+    assert [p["kind"] for p in counted["critical_points"]] == ["bifurcation"]
+    assert counted["bifurcations_not_checked"] == [] and counted["path_notes"] == []
+    a, b = ([p["load_factor"] for p in s["load_factor_history"]] for s in (counted, sm))
+    assert len(a) == len(b) and np.abs(np.array(a) - np.array(b)).max() < 1e-9
+
+
+@pytest.mark.parametrize("branch", ["report", "switch"])
+def test_a_trace_that_ends_on_the_buckling_increment_reports_the_bifurcation(branch):
+    """No increment starts from the last state of a trace; the buckling point just before it is reported all the same."""
+    mesh = mirrored_box((LENGTH, THICK, BROAD), (20, 1, 2))
+    (whole,) = column_run(mesh).summary["critical_points"]
+    ended = column_run(mesh, branch=branch, arc_increments=whole["increment"])
+    sm = ended.summary
+    assert sm["path_end"] == "increments" and sm["increments"] == whole["increment"]
+    (point,) = sm["critical_points"]
+    assert point["kind"] == "bifurcation" and point["increment"] == whole["increment"] and point["switched"] is False
+    assert point["negative_pivots"] == whole["negative_pivots"] == [0, 1]
+    assert point["between"] == pytest.approx(whole["between"], rel=1e-9)
+    assert point["estimate"] == pytest.approx(whole["estimate"], rel=1e-6)
+    assert sm["load_factor_history"][-1]["mark"] == "bifurcation" and ended.steps[-1].meta["path_mark"] == "bifurcation"
+    assert sm["bifurcations_not_checked"] == []
+    assert [("no increment was left to switch" in note) for note in sm["path_notes"]] == ([True] if branch == "switch" else [])
+    # one increment earlier there is nothing to report
+    before = column_run(mesh, arc_increments=whole["increment"] - 1).summary
+    assert before["critical_points"] == [] and before["bifurcations_not_checked"] == []
+
+
+def test_a_run_out_of_increments_on_the_buckling_increment_reports_the_bifurcation():
+    mesh = mirrored_box((LENGTH, THICK, BROAD), (20, 1, 2))
+    (whole,) = column_run(mesh).summary["critical_points"]
+    with pytest.raises(ConvergenceError) as info:
+        column_run(mesh, max_increments=whole["increment"])
+    (point,) = info.value.partial.summary["critical_points"]
+    assert point["kind"] == "bifurcation" and point["increment"] == whole["increment"]
+
+
+def test_a_study_whose_solver_counts_the_pivots_has_no_such_note():
+    result = run_nonlinear_study(*bar_study()[:2], {1: ALU})
+    assert result.summary["bifurcations_not_checked"] == []
+    assert not any("were not looked for" in note for note in result.provenance.notes)
 
 
 # ---------------------------------------------------------------------- the pieces

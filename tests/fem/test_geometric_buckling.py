@@ -55,10 +55,10 @@ def assembled_stiffness(mesh, young, nu):
 
 def gpu_stiffness(mesh, young, nu):
     assembly = pytest.importorskip("fea.fem.gpu.assembly")
-    from fea.core.config import settings
+    from fea.core.gpu import resolve_device
 
     mat = Material(name="column", youngs_modulus=young, poisson_ratio=nu, density=7850.0)
-    return sp.csr_matrix(assembly.assemble_stiffness(mesh, {1: mat}, device=settings().gpu_device))
+    return sp.csr_matrix(assembly.assemble_stiffness(mesh, {1: mat}, device=resolve_device()))
 
 
 STIFFNESS = {"skfem": skfem_stiffness, "assembly": assembled_stiffness, "gpu": gpu_stiffness}

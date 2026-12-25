@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from fea.core.config import settings
+from fea.core.gpu import resolve_device
 
 cp = pytest.importorskip("cupy")
 csp = pytest.importorskip("cupyx.scipy.sparse")
@@ -18,7 +18,7 @@ N = 400
 
 @pytest.fixture(autouse=True)
 def _device():
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         yield
 
 

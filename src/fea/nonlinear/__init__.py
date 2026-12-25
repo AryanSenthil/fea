@@ -5,20 +5,34 @@ the place where integration-point state, tangent and convergence reporting are u
 control, and as the in-house path of ``nonlinear_static`` studies (``run_nonlinear_study``,
 ``supported``). Names load on first use, so importing the package loads neither NumPy nor SciPy.
 
-Can do: TET10 meshes; small-strain J2 plasticity with piecewise-linear isotropic hardening; total
-Lagrangian St. Venant-Kirchhoff, compressible neo-Hookean and Hencky elasticity; finite-strain J2 in
-logarithmic strain space; dead loads; prescribed displacements; supports as the linear path's
-constraint map (sliding planes along any direction, symmetry planes), with reactions; a pressure that
-follows the deforming surface, with its load stiffness; thermal strain from a temperature change;
-Newton-Raphson with increment cutting and a line search; arc-length continuation through limit loads,
-snap-through and buckling, with the limit and bifurcation points marked; the linear solves on the GPU
-(cuDSS, float64, one symbolic analysis per run) when one is present and allowed, else on the CPU chain.
+Can do:
+
+* elements and materials: TET10 meshes with the 4, 14, 15 or 24 point rule; small-strain J2 plasticity with
+  piecewise-linear isotropic hardening; total Lagrangian St. Venant-Kirchhoff, compressible neo-Hookean and
+  Hencky elasticity; finite-strain J2 in logarithmic strain space;
+* loads: forces and gravity as dead loads; a pressure and a moment as dead loads on the undeformed shape, or
+  with large deformation a pressure that follows the deforming surface and a moment that keeps its size and
+  direction in space while its faces turn, both with their load stiffness; thermal strain from a uniform
+  temperature change, from a linear temperature field and from the temperatures of a stored result (a field is
+  interpolated to the integration points, where the kernels take one value each);
+* supports, with reactions: the linear path's constraint map as long as it acts on one node at a time (fixed
+  and prescribed displacements on faces and on edges, sliding planes along any direction, symmetry planes);
+* the method: Newton-Raphson with increment cutting and a line search; arc-length continuation through limit
+  loads, snap-through and buckling, with the limit and bifurcation points marked (a bifurcation only where
+  the linear solver counts the negative pivots; the run lists the increments it could not check); a run under load control
+  that stopped is continued from its stored result (``solver.extra["nl_restart_from"]``, ``fea.nonlinear.restart``);
+* where it runs: on the GPU for larger models when one is present and allowed (the element kernel, and the
+  linear solves by cuDSS with a float64 factor and one symbolic analysis per run), else on the CPU (the
+  threaded element kernel; SuperLU in the process for small systems, MUMPS for larger ones).
 
 Load control (the default) stops at a limit load and reports the last converged load factor; the
 arc-length continuation is asked for (``NewtonControls.arc_length``, the study's ``nonlinear.arc_length``).
 
-Cannot do: contact, constraints that couple several nodes, kinematic hardening, creep, temperature
-fields that vary in space, elements other than TET10.
+Cannot do: contact (a bonded contact is taken only between faces that already share their nodes),
+constraints that couple several nodes, a load history named by a load or a support of a study (every load
+and prescribed displacement of a study grows with one load factor), heat conditions in the study,
+kinematic hardening, creep, elements other than TET10. ``supported(study)`` says what a given study asks
+for that is not there.
 """
 
 from fea._lazy import lazy

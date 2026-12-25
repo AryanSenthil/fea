@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
+#: The key that names the stored result of a stopped run to go on from (``fea.nonlinear.study``).
+RESTART_OPTION = "nl_restart_from"
+
 #: key -> (default, what it does). ``None``: the text says what happens when it is not given.
 EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     # older names of fields of ``study.nonlinear``: a control given both ways is refused
@@ -36,6 +39,8 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "nl_shrink_iterations": (10, "An increment counts as hard above this many iterations."),
     "nl_load_points": ((), "Load factors (above 0, up to 1) that an increment must end on exactly."),
     "nl_output_every": (1, "Keep a result step for every n-th converged increment; the last one is always kept."),
+    RESTART_OPTION: (None, "Go on from the last converged state of a stopped run of this study on this mesh: the absolute path of the folder of its stored result "
+                           "(<workspace>/results/<result id>). Not given: the run starts at no load."),
     # arc length: only with nonlinear.arc_length
     "nl_arc_length_initial": (None, "Arc length: first arc in m (norm of the displacement change of all nodes). Not given: what nonlinear.initial_increment would make it."),
     "nl_arc_length_max": (None, "Arc length: largest arc in m. Not given: only nonlinear.max_increment limits it."),

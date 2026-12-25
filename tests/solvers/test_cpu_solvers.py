@@ -7,9 +7,18 @@ import pytest
 import scipy.sparse as sp
 from test_cpu_problems import elasticity, laplace_box, thin_plate
 
-from fea.core.errors import ConvergenceError, InputError, SolverError
+from fea.core.config import settings
+from fea.core.errors import ConvergenceError, InputError, SolverError, ToolMissingError
+from fea.solvers import api
 from fea.solvers.base import Factorization, LinearSolver, get_solver, relative_residual
-from fea.solvers.cpu import AmgPcgSolver, SuperLUSolver, _cycle_operator, _whole_nodes, rigid_body_modes
+from fea.solvers.cpu import (
+    PYAMG_WRITTEN_FOR,
+    AmgPcgSolver,
+    SuperLUSolver,
+    _cycle_operator,
+    _whole_nodes,
+    rigid_body_modes,
+)
 from fea.solvers.krylov import componentwise_backward_error
 
 TOL = 1e-10
@@ -150,6 +159,42 @@ def test_amg_cycle_matches_pyamg_preconditioner(block):
     ours = _cycle_operator(ml, "V")(r)
     theirs = ml.aspreconditioner(cycle="V") @ r
     np.testing.assert_allclose(ours, theirs, rtol=1e-12, atol=1e-12 * np.abs(theirs).max())
+
+
+def test_a_pyamg_without_its_private_cycle_is_refused_with_both_versions(block, monkeypatch):
+    """The cycle is a private method of pyamg. Without it the solver names the pyamg that is there and the one it needs."""
+    from importlib.metadata import version
+
+    from pyamg import MultilevelSolver
+
+    installed = version("pyamg")
+    built = AmgPcgSolver(near_nullspace=block.near_nullspace).factorize(block.A)  # a hierarchy from before
+    monkeypatch.delattr(MultilevelSolver, "_MultilevelSolver__solve")
+    for call in (AmgPcgSolver, lambda: get_solver("pcg_amg"), lambda: _cycle_operator(built._ml, "V")):
+        with pytest.raises(ToolMissingError) as err:
+            call()
+        assert err.value.code == "tool_missing"
+        assert err.value.details == {"package": "pyamg", "installed": installed, "written_for": PYAMG_WRITTEN_FOR,
+                                     "missing": "MultilevelSolver._MultilevelSolver__solve"}
+        assert f"pyamg {installed} is installed" in err.value.message
+        assert f"written for pyamg {PYAMG_WRITTEN_FOR}" in err.value.message
+        assert f"pyamg=={PYAMG_WRITTEN_FOR}" in err.value.hint
+    # the front door reports the same words and goes on with the next backend
+    res = api.solve_linear(block.A, block.b, backend="pcg_amg", near_nullspace=block.near_nullspace)
+    assert res.converged and res.backend != "pcg_amg" and res.fallback_from == "pcg_amg"
+    assert relative_residual(block.A, res.x, block.b) <= TOL
+    assert any(note.startswith(f"pcg_amg: unavailable: tool_missing: pyamg {installed} is installed") for note in res.notes)
+    with pytest.raises(SolverError) as none_left:
+        api.solve_linear(block.A, block.b, backend="pcg_amg", fallback=False, near_nullspace=block.near_nullspace)
+    assert f"written for pyamg {PYAMG_WRITTEN_FOR}" in none_left.value.details["attempts"][0]["reason"]
+
+
+def test_the_pyamg_the_cycle_was_written_for_is_the_pinned_one():
+    """A new pin in pyproject.toml means the private cycle has to be read again; then ``PYAMG_WRITTEN_FOR`` follows."""
+    import tomllib
+
+    pins = tomllib.loads((settings().root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    assert f"pyamg=={PYAMG_WRITTEN_FOR}" in pins
 
 
 def test_amg_without_near_nullspace_is_worse(block):

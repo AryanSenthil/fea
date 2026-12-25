@@ -306,7 +306,8 @@ def support_cards(supports: Sequence, mesh: Mesh, *, amplitudes: bool = False, h
                     for node, n in zip(nodes.tolist(), normals, strict=True):
                         oblique.setdefault(node, []).append(n)
         else:
-            raise NotSupportedError(f"support kind '{getattr(support, 'kind', type(support).__name__)}' has no CalculiX card")
+            raise NotSupportedError(f"support kind '{getattr(support, 'kind', type(support).__name__)}' has no CalculiX card",
+                                    code="ccx_support_kind", hint="use another support, or the in-house backend")
     model, extra = _oblique_constraints(oblique, prescribed)
     if extra:
         step.append("*BOUNDARY\n" + "".join(extra))
@@ -324,7 +325,7 @@ def _oblique_constraints(oblique: dict[int, list[np.ndarray]], prescribed: np.nd
         if clash.any():
             raise NotSupportedError(
                 f"node {node + 1} lies on an oblique frictionless face and has a nonzero prescribed "
-                "displacement along a direction the face normal involves",
+                "displacement along a direction the face normal involves", code="ccx_oblique_displacement",
                 hint="CalculiX equations are homogeneous; prescribe that displacement on faces that do not touch the oblique support",
             )
         rows[:, fixed] = 0.0
@@ -430,7 +431,8 @@ def load_cards(load, mesh: Mesh, *, reference_temperature: float = 293.15, ampli
             model += temperature_history_cards(amplitude, history, reference_temperature=reference_temperature,
                                                delta=load.delta, total_time=total_time)
         return Cards(model=model, step=_keyword("*TEMPERATURE", amplitude) + data)
-    raise NotSupportedError(f"load kind '{getattr(load, 'kind', type(load).__name__)}' has no CalculiX card")
+    raise NotSupportedError(f"load kind '{getattr(load, 'kind', type(load).__name__)}' has no CalculiX card",
+                            code="ccx_load_kind", hint="use another load, or the in-house backend")
 
 
 def temperatures_as_field(study: StudySpec) -> bool:
@@ -572,4 +574,5 @@ def thermal_cards(condition, mesh: Mesh, *, amplitude: str | None = None,
         q = fmt(float(condition.power) / volume)
         lines = [f"{names.body_element_set(b)}, BF, {q}\n" for b in bodies]
         return Cards(step=_keyword("*DFLUX", amplitude) + "".join(lines))
-    raise NotSupportedError(f"thermal condition '{getattr(condition, 'kind', type(condition).__name__)}' has no CalculiX card")
+    raise NotSupportedError(f"thermal condition '{getattr(condition, 'kind', type(condition).__name__)}' has no CalculiX card",
+                            code="ccx_thermal_kind", hint="use another thermal condition, or the in-house backend")

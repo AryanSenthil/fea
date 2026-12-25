@@ -242,7 +242,7 @@ def test_the_options_table_holds_the_values_the_writers_use():
 
     fields = {f"ccx_{f.name}": f.default for f in dataclasses.fields(NonlinearControls)}
     fields |= {f"ccx_contact_{f.name}": f.default for f in dataclasses.fields(ContactOptions)}
-    other = {"ccx_frd_binary", "ccx_node_print", "ccx_ip_stress", "ccx_buckle_accuracy", "ccx_frequency_storage"}
+    other = {"ccx_frd_binary", "ccx_node_print", "ccx_ip_stress", "ccx_buckle_accuracy", "ccx_frequency_storage", "ccx_time_limit"}
     assert set(EXTRA_OPTIONS) == set(fields) | other
     assert {k: EXTRA_OPTIONS[k][0] for k in fields} == fields and all(text.strip() for _, text in EXTRA_OPTIONS.values())
 
@@ -298,6 +298,69 @@ def test_the_result_states_the_largest_increment_that_acted(tmp_path):
     result = run(tmp_path, spec)
     assert "Time increments start at 5 µs (ccx_dynamic_max_increment), never grow beyond that" in said(result, "solver")
     assert result.provenance.ccx_increments >= 200
+
+
+# --------------------------------------------------------------------- the caveats of CalculiX's explicit scheme
+def test_an_explicit_study_states_the_caveats_of_the_explicit_scheme():
+    """``explicit_notes`` had no caller, so none of what is known of ``*DYNAMIC, EXPLICIT`` reached a result."""
+    from fea.ccx.assumptions import statements
+    from fea.ccx.steps_nonlinear import EXPLICIT_NOTES, explicit_notes
+
+    assert explicit_notes() == tuple(EXPLICIT_NOTES.values()) and len(EXPLICIT_NOTES) == 7  # the whole list, as before
+    spec = CASES["dynamic explicit"]
+    assert explicit_notes(spec) == (EXPLICIT_NOTES["elements"],)
+    rows = {a.text: a for a in statements(spec)[1]}  # before a run: from the study alone
+    assert rows[EXPLICIT_NOTES["elements"]].topic == "mesh" and rows[EXPLICIT_NOTES["elements"]].source == "engine"
+    assert EXPLICIT_NOTES["contact"] not in rows and not [text for text in rows if "was estimated" in text]
+    touching = spec.model_copy(update={"contacts": [Contact(kind="frictionless", faces_a=faces(6), faces_b=faces(11))]})
+    assert explicit_notes(touching) == (EXPLICIT_NOTES["elements"], EXPLICIT_NOTES["contact"])
+    rows = {a.text: a for a in statements(touching)[1]}
+    assert rows[EXPLICIT_NOTES["contact"]].topic == "contact" and rows[EXPLICIT_NOTES["elements"]].topic == "mesh"
+    for other in ("dynamic", "quasi_static", "nonlinear_static", "static"):  # the implicit scheme and the other types: none of it
+        assert not {a.text for a in statements(CASES[other])[1]} & set(EXPLICIT_NOTES.values()), other
+    # every row is of a known topic, says nothing twice and none of it speaks of iterations
+    said_ = [a.text for a in statements(touching)[1]]
+    assert len(set(said_)) == len(said_) and {a.topic for a in statements(touching)[1]} <= set(TOPICS) and "Newton" not in "\n".join(said_)
+
+
+def test_a_smallest_increment_above_the_estimate_is_the_size_the_run_was_planned_with():
+    """The writer sizes the increment limit and the output frequency with it, so the record and the row name it."""
+    from fea.ccx.assumptions import statements
+    from fea.ccx.steps_nonlinear import describe
+    from fea.core.results import Provenance
+
+    plain = CASES["dynamic explicit"]
+    estimate = describe(plain, BAR, {1: ALU})["explicit_increment_estimate"]
+    for factor, replaced in ((3.0, True), (0.5, False)):
+        spec = plain.model_copy(update={"solver": plain.solver.model_copy(update={"extra": {"ccx_explicit_min_increment": factor * estimate}})})
+        facts = describe(spec, BAR, {1: ALU})
+        assert facts["explicit_increment_estimate"] == estimate
+        assert facts["explicit_increment_planned"] == pytest.approx(max(factor, 1.0) * estimate)
+        (row,) = [a.text for a in statements(spec, Provenance(backend="ccx-multisolver", **facts))[1] if "was estimated" in a.text]
+        assert ("so the run was sized with" in row) is replaced
+
+
+@pytest.mark.ccx
+def test_an_explicit_result_states_the_caveats_and_the_time_step_it_was_sized_with(tmp_path):
+    from fea.ccx.steps_nonlinear import EXPLICIT_NOTES, EXPLICIT_STEP_FACTOR, describe, element_transit_time
+
+    result = run(tmp_path / "explicit", CASES["dynamic explicit"])
+    facts = result.provenance.model_extra
+    transit = element_transit_time(BAR, {1: ALU})
+    assert facts["element_transit_time"] == pytest.approx(transit, rel=1e-12)
+    assert facts["explicit_increment_estimate"] == pytest.approx(EXPLICIT_STEP_FACTOR * transit, rel=1e-12)
+    assert facts["explicit_increment_estimate"] == describe(CASES["dynamic explicit"], BAR, {1: ALU})["explicit_increment_estimate"]
+    assert EXPLICIT_NOTES["elements"] in said(result, "mesh") and EXPLICIT_NOTES["contact"] not in said(result)
+    row = next(a.text for a in result.assumptions if "was estimated" in a.text)
+    assert row.startswith("Before the run the time step was estimated at ") and f"{EXPLICIT_STEP_FACTOR:g} of the " in row
+    assert "CalculiX computes the step it really takes" in row
+    # the step CalculiX took is of the size of the estimate (the factor was measured on this element type)
+    took = float(CASES["dynamic explicit"].transient.duration) / result.provenance.ccx_increments
+    print(f"[measured] estimate {facts['explicit_increment_estimate']:.3e} s, CalculiX took {took:.3e} s on average")
+    assert 0.5 < took / facts["explicit_increment_estimate"] < 2.0
+    implicit = run(tmp_path / "implicit", CASES["dynamic"])
+    assert "explicit_increment_estimate" not in implicit.provenance.model_extra and "was estimated" not in said(implicit)
+    assert EXPLICIT_NOTES["elements"] not in said(implicit)
 
 
 # --------------------------------------------------------------------------------- item 7: strong radiation

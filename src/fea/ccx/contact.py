@@ -41,7 +41,8 @@ from typing import Any, Literal
 import numpy as np
 
 from fea.ccx import names
-from fea.core.errors import InputError, NotSupportedError
+from fea.ccx.refusal import Refusal, raise_first
+from fea.core.errors import FeaError, InputError
 from fea.core.materials import Material, get_material
 from fea.core.mesh import Mesh
 from fea.core.study import Contact, EdgeDisplacement, StudySpec, StudyType
@@ -71,6 +72,10 @@ EXTRA_PREFIX = "ccx_contact_"
 
 ContactType = Literal["surface_to_surface", "node_to_surface", "mortar"]
 _TYPE_TEXT = {"surface_to_surface": "SURFACE TO SURFACE", "node_to_surface": "NODE TO SURFACE", "mortar": "MORTAR"}
+#: The contact types that run on this platform. ``mortar`` crashed both CalculiX 2.24 builds on the two-block test, so it
+#: is refused unless ``allow_mortar`` (``solver.extra["ccx_contact_allow_mortar"]``) is set.
+WORKING_TYPES = ("surface_to_surface", "node_to_surface")
+MORTAR_OVERRIDE = "ccx_contact_allow_mortar"
 
 
 @dataclass(frozen=True)
@@ -80,8 +85,12 @@ class ContactOptions:
     Set them in ``study.solver.extra`` as ``ccx_contact_<field>`` or pass an instance.
     """
 
-    #: Formulation of every contact pair in the deck (CalculiX allows only one type per deck).
+    #: Formulation of every contact pair in the deck (CalculiX allows only one type per deck). ``"mortar"`` is refused
+    #: unless ``allow_mortar`` is set.
     type: ContactType = "surface_to_surface"
+    #: Let ``type="mortar"`` through, for someone who wants to try it on a newer CalculiX build. It crashed both 2.24 builds
+    #: on the two-block test of this platform, so it is off unless asked for.
+    allow_mortar: bool = False
     #: ``"tie"``: ``*TIE`` constraints. ``"tied_contact"``: penalty contact with ``PRESSURE-OVERCLOSURE=TIED``.
     bonded_method: Literal["tie", "tied_contact"] = "tie"
     #: Slope of the linear pressure-overclosure curve in Pa/m; ``None`` = ``stiffness_factor * E / reference_length``.
@@ -111,6 +120,8 @@ class ContactOptions:
             raise InputError(f"unknown contact type '{self.type}'", hint=f"choices: {', '.join(_TYPE_TEXT)}")
         if self.bonded_method not in ("tie", "tied_contact"):
             raise InputError(f"unknown bonded method '{self.bonded_method}'", hint="choices: tie, tied_contact")
+        if not isinstance(self.allow_mortar, bool):
+            raise InputError(f"contact option 'allow_mortar' must be true or false, got {self.allow_mortar!r}")
         for name in ("normal_stiffness", "stiffness_factor", "reference_length", "stick_slope", "stick_slope_ratio"):
             value = getattr(self, name)
             if value is not None and not (math.isfinite(value) and value > 0.0):
@@ -379,8 +390,74 @@ def _plan_one(index: int, contact: Contact, mesh: Mesh, mats: Mapping[int, Mater
     return ContactPlan(method="contact_pair", interaction=interaction, normal_stiffness=stiffness, notes=tuple(notes), **plan)
 
 
+def contact_pairs(plans: list[ContactPlan]) -> list[ContactPlan]:
+    """The contacts CalculiX reports contact results for: those written as a contact pair (a ``*TIE`` has none)."""
+    return [p for p in plans if p.method in ("contact_pair", "tied_contact")]
+
+
+def pair_set_name(plan: ContactPlan) -> str:
+    """How ``fea.ccx.dat`` names the force totals of a pair: "<dependent surface>/<independent surface>"."""
+    return f"{plan.dependent_surface}/{plan.independent_surface}"
+
+
+def dependent_nodes(study: StudySpec, mesh: Mesh, plans: list[ContactPlan]) -> np.ndarray:
+    """Boolean mask of the nodes on the dependent sides of the contact pairs: CalculiX has contact results only there."""
+    mask = np.zeros(mesh.n_nodes, dtype=bool)
+    for plan in contact_pairs(plans):
+        contact = study.contacts[plan.index]
+        mask[mesh.face_nodes(list(_face_ids(contact.faces_a if plan.dependent == "a" else contact.faces_b, "contact faces")))] = True
+    return mask
+
+
 def _comment(text: str) -> str:
     return f"** {text}"[:MAX_LINE_CHARS] + "\n"
+
+
+def _refusals(kind: str, allow_mortar: bool, dynamic: bool, methods: list[str]) -> list[Refusal]:
+    """The refusals of a deck whose contacts are written by ``methods`` (``ContactPlan.method``), in the order they are raised."""
+    out: list[Refusal] = []
+    if not any(method in ("contact_pair", "tied_contact") for method in methods):
+        return out  # no contact pair is written, so no formulation is used
+    if kind == "mortar" and not allow_mortar:
+        out.append(Refusal(
+            "mortar contact is not offered: it crashed both CalculiX 2.24 builds on the two-block test of this platform",
+            code="ccx_mortar_contact",
+            hint=f"set solver.extra['ccx_contact_type'] to '{WORKING_TYPES[0]}' (face-to-face penalty contact, the default and the tested "
+                 f"formulation) or to '{WORKING_TYPES[1]}'. To try mortar on a newer CalculiX build, set solver.extra['{MORTAR_OVERRIDE}'] to true"))
+    if kind == "mortar" and dynamic:
+        out.append(Refusal("mortar contact is available in static steps only (CalculiX manual 6.7.8)", code="ccx_mortar_in_dynamics",
+                           hint="use the default face-to-face penalty contact"))
+    if "tied_contact" in methods and kind != "surface_to_surface":
+        out.append(Refusal("tied contact needs face-to-face penalty contact for every pair of the deck", code="ccx_tied_contact_type",
+                           hint="keep ccx_contact_type at 'surface_to_surface', or bond with bonded_method='tie'"))
+    return out
+
+
+def refused(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None,
+            options: ContactOptions | None = None) -> list[Refusal]:
+    """What ``contact_cards`` refuses for this study, in the order it raises it; empty when it writes the contacts. Nothing is written.
+
+    With the mesh the answer is the writer's own. Without it only what is certain is listed: nothing is written for a
+    bonded contact whose faces share their nodes, so a bonded contact counts as no contact pair, and one that is to be
+    written as ``tied_contact`` in a deck that cannot have it is refused in the run (``ccx_tied_contact_type``). A wrong
+    option or a wrong contact is no refusal: the writer raises its own ``InputError`` for it.
+    """
+    if not study.contacts:
+        return []
+
+    def option(name: str) -> Any:
+        if options is not None:
+            return getattr(options, name)
+        return study.solver.extra.get(EXTRA_PREFIX + name, ContactOptions.__dataclass_fields__[name].default)
+
+    if mesh is not None:
+        try:
+            methods = [plan.method for plan in plan_contacts(study, mesh, materials, options)]
+        except FeaError:  # a wrong contact or option: the writer says so itself
+            return []
+    else:
+        methods = ["tie" if contact.kind == "bonded" else "contact_pair" for contact in study.contacts]
+    return _refusals(option("type"), option("allow_mortar") is True, study.type == StudyType.DYNAMIC, methods)
 
 
 def contact_cards(
@@ -402,13 +479,11 @@ def contact_cards(
     model: list[str] = []
     step: list[str] = []
     written: set[str] = set()
-    pairs = [p for p in plans if p.method in ("contact_pair", "tied_contact")]
-    if opts.type == "mortar" and study.type == StudyType.DYNAMIC and pairs:
-        raise NotSupportedError("mortar contact is available in static steps only (CalculiX manual 6.7.8)",
-                                hint="use the default face-to-face penalty contact")
-    if opts.type == "mortar" and pairs:
-        log.warning("mortar contact crashed both CalculiX 2.24 builds on the two-block test of this platform; "
-                    "face-to-face penalty contact is the tested formulation")
+    pairs = contact_pairs(plans)
+    raise_first(_refusals(opts.type, opts.allow_mortar, study.type == StudyType.DYNAMIC, [p.method for p in plans]))
+    if opts.type == "mortar" and pairs:  # asked for by name, with the override
+        log.warning("mortar contact was let through by %s: it crashed both CalculiX 2.24 builds on the two-block test of this "
+                    "platform; face-to-face penalty contact is the tested formulation", MORTAR_OVERRIDE)
 
     for plan in plans:
         contact = study.contacts[plan.index]
@@ -443,9 +518,6 @@ def contact_cards(
                      f"{plan.dependent_surface}, {plan.independent_surface}\n")
 
     if pairs:
-        if any(p.method == "tied_contact" for p in pairs) and opts.type != "surface_to_surface":
-            raise NotSupportedError("tied contact needs face-to-face penalty contact for every pair of the deck",
-                                    hint="keep ccx_contact_type at 'surface_to_surface', or bond with bonded_method='tie'")
         if opts.output:
             step.append(f"*CONTACT FILE{output_parameters}\nCDIS, CSTR\n")
             if opts.type == "surface_to_surface":

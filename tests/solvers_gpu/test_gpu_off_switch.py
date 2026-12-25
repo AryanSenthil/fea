@@ -10,7 +10,8 @@ import pytest
 import scipy.sparse as sp
 
 from fea.core.config import settings
-from fea.core.errors import ToolMissingError
+from fea.core.errors import InputError, ToolMissingError
+from fea.core.gpu import resolve_device, warp
 from fea.solvers.base import get_solver
 
 cp = pytest.importorskip("cupy")
@@ -107,9 +108,32 @@ def test_a_factorisation_built_before_the_switch_refuses_to_solve_but_still_free
 
 def test_cuda_and_none_both_mean_the_configured_card():
     A, b = small_system()
-    configured = settings().gpu_device
+    configured = resolve_device()  # card 0 when the configured card does not exist on this machine
+    if settings().gpu_device < warp().get_cuda_device_count():
+        assert configured == settings().gpu_device
     for device in (None, "cuda", f"cuda:{configured}", configured):
         with CudssSolver(device=device, precision="double", threads=8) as solver:
             assert solver.device == configured
             with solver.factorize(A) as fac:
                 assert fac.device == configured and fac.stats["device"] == configured
+
+
+def test_a_configured_card_that_does_not_exist_means_card_0():
+    """One card and no machine.toml: the configured card is 1, which is not there. ``None`` and "cuda" then mean card 0."""
+    A, b = small_system()
+    missing = warp().get_cuda_device_count()  # one past the last card of this machine
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("FEA_GPU_DEVICE", str(missing))
+        settings.cache_clear()
+        try:
+            assert settings().gpu_device == missing and resolve_device() == 0
+            for device in (None, "cuda"):
+                with CudssSolver(device=device, precision="double", threads=8) as solver, solver.factorize(A) as fac:
+                    assert solver.device == fac.device == fac.stats["device"] == 0
+                    assert np.abs(A @ fac.solve(b) - b).max() <= 1e-9
+            for device in (missing, f"cuda:{missing}"):  # a card named in the call must exist
+                with pytest.raises(InputError):
+                    CudssSolver(device=device, precision="double")
+        finally:
+            patch.undo()
+            settings.cache_clear()

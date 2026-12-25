@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from fea.core.config import settings
 from fea.core.errors import InputError, SolverError
+from fea.core.gpu import resolve_device
 from fea.solvers.base import get_solver, relative_residual
 
 cp = pytest.importorskip("cupy")
@@ -62,7 +62,7 @@ def test_refactorize_rejects_another_pattern(block):
 
 def test_refactorize_after_an_in_place_update_on_the_gpu(block):
     """The assembly keeps the matrix on the GPU and rewrites its values in place; no host copy is involved."""
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         Kg = csp.csr_matrix(block.K)
         with CudssSolver(precision="mixed", threads=8).factorize(Kg) as fac:
             x1 = fac.solve_refined(block.b).x
@@ -83,7 +83,7 @@ def test_fill_ordering_can_be_reused_by_a_second_factorisation(block):
 
 
 def test_device_level_calls_stay_on_the_gpu(block):
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         bg = cp.asarray(block.b)
         with get_solver("cudss", precision="mixed", threads=8).factorize(block.K) as fac:
             assert not hasattr(fac, "matvec")  # host code treats an object with matvec as the matrix itself
@@ -111,7 +111,7 @@ def test_stats_describe_the_factor(block):
         assert s["n"] == block.n and s["nnz"] == block.K.nnz and s["nnz_factor"] > block.K.nnz
         assert s["fill_ratio"] == pytest.approx(s["nnz_factor"] / s["nnz"])
         assert s["peak_memory_bytes"] >= s["memory_bytes"] > 8 * s["nnz"]
-        assert s["device_memory_used_bytes"] >= 0 and s["device"] == settings().gpu_device
+        assert s["device_memory_used_bytes"] >= 0 and s["device"] == resolve_device()
         assert all(s["timings"][k] > 0 for k in ("analysis", "factor", "upload"))
         assert s["equilibrated"] is True and s["deterministic"] is False and s["perturbed_pivots"] == 0
     assert m["nnz_factor"] == d["nnz_factor"]
@@ -120,7 +120,7 @@ def test_stats_describe_the_factor(block):
 
 
 def test_free_releases_the_memory_pool_and_blocks_further_use(block):
-    with cp.cuda.Device(settings().gpu_device):
+    with cp.cuda.Device(resolve_device()):
         pool = cp.get_default_memory_pool()
         pool.free_all_blocks()
         baseline = pool.used_bytes()

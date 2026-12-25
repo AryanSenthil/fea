@@ -5,7 +5,7 @@ import pytest
 import scipy.sparse as sp
 from gpu_helpers import curved
 
-from fea.core.config import settings
+from fea.core.gpu import device_name
 from fea.core.testing import box_mesh
 from fea.fem.gpu import assemble_stiffness, element_matrices
 
@@ -21,7 +21,7 @@ def test_stiffness_equals_warp_sparse_bsr_assembly(steel):
     ne, n = mesh.n_tets, mesh.n_nodes
     ke = element_matrices(mesh, "stiffness", materials=steel)
     blocks = ke.reshape(ne, 10, 3, 10, 3).transpose(0, 1, 3, 2, 4).reshape(ne * 100, 3, 3)
-    device = f"cuda:{settings().gpu_device}"
+    device = device_name()
     rows = wp.array(np.repeat(mesh.tets, 10, axis=1).ravel(), dtype=wp.int32, device=device)
     cols = wp.array(np.tile(mesh.tets, (1, 10)).ravel(), dtype=wp.int32, device=device)
     values = wp.array(np.ascontiguousarray(blocks), dtype=wp.mat33d, device=device)

@@ -34,13 +34,31 @@ through a limit load: snap-through, buckling, plastic collapse. The load factor 
 holds ``load_factor_history`` (every increment, limit and bifurcation points marked), ``critical_points``,
 ``limit_load_factor`` and ``path_end`` ("full_load", or "increments" / "displacement" for a trace that the
 options ``nl_arc_increments`` or ``nl_arc_stop_displacement`` end, whose last state is then not the full load
-and whose ``nonlinear_converged`` gate says so with a warning).
+and whose ``nonlinear_converged`` gate says so with a warning). ``bifurcations_not_checked`` lists the increments
+at which no bifurcation could be looked for, because the linear solver gave no count of negative pivots (a moment
+load with large deformation, for one); a note of the run then says so and why. The last increment is checked too.
 
 A run that stops before the full load (a limit load, most often) raises the driver's ``ConvergenceError``;
 its hint offers the arc-length option when the run was load controlled.
 Nothing converged is lost: ``error.partial`` is the ``ResultSet`` of the converged increments
 (``summary["completed"]`` is false), ``error.details["last_load_factor"]`` the last converged load factor, and
 ``error.nonlinear_result`` the driver's own ``NonlinearResult`` with the state to restart from.
+
+A stopped run can be continued (``fea.nonlinear.restart``). The last step of ``error.partial`` is the state the run
+stopped in, with the plastic strain tensor at the integration points for a plastic model, and
+``summary["restart"]`` says where on the load path it is and which inputs it belongs to. Once that result is stored,
+a run of the same study on the same mesh goes on from it with ``solver.extra["nl_restart_from"]``, the folder of the
+stored result: another mesh, other loads, supports, contacts, materials, model or integration rule are refused by
+name, increments, tolerances and solver settings may change. Its first increment is ``nonlinear.initial_increment``, or
+the size the stopped run would have tried next when that is smaller (a note then says so). The result of the continuation holds the increments
+after that state; a note and ``summary["continued_from"]`` give the load factor it went on from. A run under
+arc-length control cannot be continued. No other solver can go on from such a state, so a study with this option that
+this path cannot run is an error of ``supported`` as well as of the run: backend 'auto' stops there and does not start
+the study again from no load on CalculiX.
+
+When the GPU solver replaced pivots while it factorised a tangent (``linear_solves["gpu_perturbed_pivots"]``), a note
+says for how many tangents; a run in which it never did says nothing. It is no check, so it does not change how the
+result is graded.
 """
 
 from __future__ import annotations
@@ -57,7 +75,7 @@ from typing import Any
 
 import numpy as np
 
-from fea.core.errors import ConvergenceError, InputError, NotSupportedError
+from fea.core.errors import ConvergenceError, FeaError, InputError, NotSupportedError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import Assumption, Check, Provenance, ResultSet, ResultStep, von_mises
@@ -80,13 +98,21 @@ from fea.core.study import (
     is_resolved,
 )
 from fea.fem.shape import integration_rule, tet10_shape, tet_rule
-from fea.nonlinear.driver import ARC_BRANCHES, NewtonControls, NonlinearResult, solve_nonlinear
-from fea.nonlinear.extras import EXTRA_OPTIONS
+from fea.nonlinear.driver import (
+    ARC_BRANCHES,
+    NewtonControls,
+    NonlinearResult,
+    NonlinearState,
+    resumed_increment,
+    solve_nonlinear,
+)
+from fea.nonlinear.extras import EXTRA_OPTIONS, RESTART_OPTION
 from fea.nonlinear.follower import LOAD_STIFFNESS, LOAD_STIFFNESS_MODES, FollowerPressure
 from fea.nonlinear.gpu_element import ELEMENT_DEVICES
 from fea.nonlinear.linsolve import GPU_PRECISIONS, REFUSED_BACKENDS, SESSION_BACKENDS, SessionSolve
 from fea.nonlinear.models import AUTO, FINITE_MODELS, MODELS, PLASTIC_MODELS, has_yield_data, resolve_model
 from fea.nonlinear.moment import FaceMoment
+from fea.nonlinear.restart import BAD_FOLDER, WITH_ARC_LENGTH, input_marks, keep_state, read_state
 from fea.results.yield_limit import limit_text, perfectly_plastic_text, small_strain_check, summary_entries
 
 log = logging.getLogger(__name__)
@@ -128,6 +154,9 @@ class Plan:
     pressure: str = PRESSURE_DEAD  # what a pressure load does: "follower" or "dead"
     load_stiffness: str = LOAD_STIFFNESS
     rule_points: int = 4
+    restart_from: str | None = None  # folder of the stored result of a stopped run to go on from (``nl_restart_from``)
+    continues: bool = False  # the study has ``nl_restart_from``, whatever its value: no other solver may take it over
+    restart_error: FeaError | None = None  # what is wrong with that request itself; its message is in ``problems`` too
     notes: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)  # why the study cannot run; empty when it can
     typed: set[str] = dataclasses.field(default_factory=set)  # controls that came as fields of ``NonlinearOptions``
@@ -245,6 +274,15 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
                 plan.problems.append(f"{key} must be one of {', '.join(LOAD_STIFFNESS_MODES)}, got {value!r}")
             else:
                 plan.load_stiffness = str(value)
+        elif name == "restart_from":
+            plan.continues = True
+            if not isinstance(value, str) or not value.strip():
+                plan.restart_error = InputError(
+                    f"{key} must be the folder of the stored result of a stopped run, as text, got {value!r}", code=BAD_FOLDER,
+                    hint=f"give {key} the absolute path of that folder, <workspace>/results/<result id>, or take it out of "
+                         "solver.extra to run the study from the start")
+            else:
+                plan.restart_from = value.strip()
         else:
             checked, problem = _control_value(name, value, getattr(NewtonControls(), name))
             if problem:
@@ -269,6 +307,14 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
     if plan.controls.arc_length and plan.controls.load_points:
         plan.problems.append(f"{plan.called('arc_length')} cannot be combined with {OPTION_PREFIX}load_points: the "
                              "arc-length method finds the load factor itself")
+    if plan.restart_from is not None and plan.controls.arc_length:
+        plan.restart_error = NotSupportedError(
+            f"{RESTART_OPTION} cannot be combined with {plan.called('arc_length')}: a stopped run is continued under "
+            "load control, and the arc-length method starts its path at no load", code=WITH_ARC_LENGTH,
+            hint=f"go on under load control (nonlinear.arc_length false), or take {RESTART_OPTION} out of solver.extra and "
+                 "follow the whole path by arc length from the start")
+    if plan.restart_error is not None:
+        plan.problems.append(plan.restart_error.message)
     if not plan.controls.arc_length:
         given = sorted(OPTION_PREFIX + name for name in changes if name.startswith("arc_"))
         if given:
@@ -367,6 +413,19 @@ def _heated_bodies(study: StudySpec, bodies: list[int]) -> list[int]:
     return sorted(heated)
 
 
+def _refusal(problems: list[str], plan: Plan) -> FeaError:
+    """The error of a study this path cannot run; a wrong request to continue a stopped run keeps its own type and code."""
+    if plan.restart_error is not None:
+        plan.restart_error.details["reasons"] = problems
+        return plan.restart_error
+    way_out = (f"no other solver can go on from a stopped run of this one, so take {RESTART_OPTION} out of solver.extra to run "
+               "the study from the start on another" if plan.continues else "use backend 'ccx'")
+    return NotSupportedError(
+        "the in-house nonlinear solver does not cover this study: " + "; ".join(problems),
+        code="nonlinear_study_not_supported", hint=f"change the study as the message says, or {way_out}",
+        details={"reasons": problems})
+
+
 def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None,
               controls: NewtonControls | None = None) -> tuple[bool, str]:
     """Whether the in-house nonlinear solver can run this study, and the plain-words reason when it cannot.
@@ -374,10 +433,16 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
     With the study alone the answer covers what the study itself says. ``mesh`` and ``materials`` add what
     only they can tell (a bonded contact between faces that do not share nodes, a body without a material or
     without a thermal expansion coefficient); ``run_nonlinear_study`` asks again with both.
+
+    A study that asks to go on from a stopped run (``nl_restart_from``) and cannot is not answered but refused, with the
+    error of the run: to a "no" backend 'auto' would answer with CalculiX, which would run the study again from no load.
+    Only a study that names backend 'ccx' itself gets the plain answer.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)
-    problems, _ = _problems(study, mesh, materials, controls)
+    problems, plan = _problems(study, mesh, materials, controls)
+    if problems and plan.continues and study.solver.backend != "ccx":
+        raise _refusal(problems, plan)
     return (not problems, "; ".join(problems))
 
 
@@ -456,6 +521,23 @@ def _load_degrees(study: StudySpec) -> dict[str, int | None]:
     return dict(CALCULIX_LOAD_DEGREES if study.solver.integration == CALCULIX_PRESET else ENGINE_LOAD_DEGREES)
 
 
+def _moments_turn(study: StudySpec, plan: Plan) -> bool:
+    """Whether a moment load acts on its turning faces: equilibrium is then taken on the deformed shape. A
+    small-deformation model named by ``nl_model`` keeps the undeformed one."""
+    return bool(study.nonlinear.large_deformation) and (plan.model == AUTO or plan.model in FINITE_MODELS)
+
+
+def _load_rules(study: StudySpec, plan: Plan) -> dict[str, Any]:
+    """What this adapter decides about the loads beyond their definition; a continued run must decide the same."""
+    has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
+    has_moment = any(isinstance(load, MomentLoad) for load in study.loads)
+    has_field = any(isinstance(load, TEMPERATURE_FIELD_LOADS) for load in study.loads)  # these strain by T - reference_temperature
+    return {"pressure": plan.pressure if has_pressure else None,
+            "stress_free_temperature": float(study.reference_temperature) if has_field else None,
+            "moment_turns": _moments_turn(study, plan) if has_moment else None,
+            "degrees": _load_degrees(study)}
+
+
 def _loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan,
            temperatures: Mapping[str, Any] | None = None) -> _Loads:
     from fea.fem.loads import (
@@ -466,8 +548,7 @@ def _loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan
     )
 
     follow = plan.pressure == PRESSURE_FOLLOWER
-    # equilibrium on the deformed shape: a small-deformation model named by nl_model keeps the undeformed one
-    turn = bool(study.nonlinear.large_deformation) and (plan.model == AUTO or plan.model in FINITE_MODELS)
+    turn = _moments_turn(study, plan)
     dead = [load for load in study.loads
             if not isinstance(load, (TemperatureChange, *TEMPERATURE_FIELD_LOADS))
             and not (follow and isinstance(load, PressureLoad)) and not (turn and isinstance(load, MomentLoad))]
@@ -635,6 +716,22 @@ def _precision_text(asked: str, stats: Mapping[str, Any]) -> str:
     return f"{text}; the study asked for precision '{asked}'"
 
 
+def _perturbed_pivots(stats: Mapping[str, Any]) -> str | None:
+    """The note of a run in which the GPU solver replaced pivots of a tangent; None when it never did.
+
+    The words are those of the linear solver's own note (``fea.solvers.api``): a factor with perturbed pivots is one of
+    a nearby matrix, and its answer counts only because it was measured against the matrix itself.
+    """
+    count = stats.get("gpu_perturbed_pivots")
+    if isinstance(count, bool) or not isinstance(count, (int, float)) or not count > 0:
+        return None
+    count, solved = int(count), int((stats.get("by_backend") or {}).get("cudss", 0))
+    share = f"{count} of the {solved} tangents it solved" if solved >= count else f"{count} tangent(s)"
+    return (f"cudss: pivots were perturbed in the factorisation of {share}, which is therefore one of a nearby matrix each "
+            "time; every answer was measured in float64 against the tangent itself and accepted (the count is in "
+            "linear_solves['gpu_perturbed_pivots'])")
+
+
 # --------------------------------------------------------------------------------------- the run
 class _Run:
     """One study run: what was set up, and how its driver result becomes a ``ResultSet``."""
@@ -650,11 +747,41 @@ class _Run:
         self.loads: _Loads | None = None
         self.constraints: Any = None
         self.solver: Any = None
+        #: Load factor the run starts at, and what it went on from: 0 and nothing, unless a stopped run is continued.
+        self.start = 0.0
+        self.continued: dict[str, Any] | None = None
+
+    def marks(self) -> dict[str, str]:
+        """The marks of the inputs that a run going on from this one must share (``fea.nonlinear.restart``)."""
+        bodies = {int(b) for b in self.mesh.body_ids()}
+        return input_marks(self.study, {b: m for b, m in self.materials.items() if int(b) in bodies},
+                           _load_rules(self.study, self.plan))
+
+    def continue_from(self, where: str) -> NonlinearState:
+        """Read the state of the stopped run stored in the folder ``where`` and note that this run goes on from it."""
+        state, about = read_state(where, self.mesh, model=self.model, rule_points=self.plan.rule_points, marks=self.marks())
+        self.start, self.continued = float(state.load_factor), about
+        self.notes.append(
+            f"the run continued from load factor {self.start:.6g}: it started in the last converged state of the stopped run "
+            f"stored in '{about['folder']}' ({RESTART_OPTION}), and its steps and its increment history are those after that state")
+        asked = float(self.study.nonlinear.initial_increment)
+        first = asked if state.next_increment is None else resumed_increment(state.next_increment, self.study.nonlinear)
+        if first < asked:
+            self.notes.append(
+                f"the first increment of the continued run was at most {first:.6g}, the size the stopped run had come down to, and "
+                f"not nonlinear.initial_increment ({asked:.6g}), which is larger")
+        if about["stored_as"] != "float64":
+            close = "to about seven digits" if about["stored_as"] == "float32" else "only as closely as that type holds it"
+            self.notes.append(
+                f"the state the run continued from was stored as {about['stored_as']}, so it is the state the other run stopped "
+                f"in {close}; the increments of this run are converged to the tolerances of the study all the same")
+        return state
 
     def _path(self, nl: NonlinearResult, summary: dict[str, Any], checks: list[Check], completed: bool) -> None:
         """Add what an arc-length run found to the summary and the notes; grade a trace that ends away from the full load."""
         keys = ("arc_method", "path_end", "full_load_reached", "load_factor_history", "critical_points",
-                "limit_load_factor", "bifurcation_between", "bifurcation_load_factor", "shifted_solves")
+                "limit_load_factor", "bifurcation_between", "bifurcation_load_factor", "bifurcations_not_checked",
+                "shifted_solves")
         summary.update({"arc_length": True, **{k: nl.summary.get(k) for k in keys}})
         self.notes.extend(_path_text(nl))
         end = nl.summary.get("path_end")
@@ -678,7 +805,7 @@ class _Run:
         mesh, study, plan = self.mesh, self.study, self.plan
         history = [r.to_dict() for r in nl.reports]
         good = [r for r in nl.reports if r.converged]
-        reached = float(good[-1].load_factor) if good else 0.0
+        reached = float(good[-1].load_factor) if good else self.start
         stats = getattr(self.solver, "stats", None) or {}
         used = stats.get("by_backend", {})
         main = max(used, key=used.get) if used else str(nl.summary.get("linear_solver", "")) or None
@@ -692,6 +819,9 @@ class _Run:
             self.notes.append(f"element kernel: it ran on the CPU ({nl.summary['element_device_note']})")
         if stats.get("gpu_unused") and study.solver.device != "cpu":
             self.notes.append(f"linear solver: the GPU was not used ({stats['gpu_unused']})")
+        perturbed = _perturbed_pivots(stats)
+        if perturbed is not None:
+            self.notes.append(f"linear solver: {perturbed}")
         self.notes.append(_precision_text(study.solver.precision, stats))
 
         summary: dict[str, Any] = {
@@ -713,8 +843,17 @@ class _Run:
             "linear_solver": main, "linear_solves": stats or None, "element_device": element_device,
             "increment_history": history,
         }
+        if self.continued is not None:
+            summary["continued_from"] = dict(self.continued)
         if not completed:
             summary.update({"stop_reason": stop_reason, "reached": reached, "reached_quantity": "load factor"})
+            # the state to go on from: on the last step, and where on the load path it is in the summary
+            summary["restart"], why_not = keep_state(nl, model=self.model, rule_points=plan.rule_points, marks=self.marks())
+            self.notes.append(
+                f"the last step is the state the run stopped in, at load factor {reached:.6g}: once this result is stored, a run of "
+                f"this study on this mesh goes on from it with solver.extra['{RESTART_OPTION}'], the folder of the stored result"
+                if summary["restart"] is not None else
+                f"this stopped run cannot be continued with solver.extra['{RESTART_OPTION}']: {why_not}")
 
         checks = _gate_checks(history, plan.controls.max_iterations)
         if nl.summary.get("arc_length"):
@@ -829,6 +968,10 @@ def run_nonlinear_study(
     temperatures in K that the study's ``temperature_result`` loads name (``run_study`` reads them). Raises ``NotSupportedError`` for a study this path cannot
     run (see ``supported``) and ``ConvergenceError`` with ``partial`` (a ``ResultSet`` of the converged
     increments) and ``details["last_load_factor"]`` when the run stops before the full load.
+
+    With ``solver.extra["nl_restart_from"]`` the run goes on from the state of a stopped run of this study on this
+    mesh, read from the folder of its stored result; a result that is not there or does not fit is refused with one of
+    the codes of ``fea.nonlinear.restart`` before anything is solved.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)
@@ -837,16 +980,14 @@ def run_nonlinear_study(
                          hint="resolve it against the geometry first: fea.core.study.resolve_study")
     problems, plan = _problems(study, mesh, materials, controls)
     if problems:
-        raise NotSupportedError(
-            "the in-house nonlinear solver does not cover this study: " + "; ".join(problems),
-            code="nonlinear_study_not_supported", hint="change the study as the message says, or use backend 'ccx'",
-            details={"reasons": problems})
+        raise _refusal(problems, plan)
     from fea.fem.constraints import build_constraints
 
     run = _Run(mesh, study, materials, plan)
     if study.contacts:
         run.notes.append(f"{len(study.contacts)} bonded contact(s) join faces that share their nodes: the bodies are "
                          "already one mesh there, so nothing was added")
+    state = run.continue_from(plan.restart_from) if plan.restart_from is not None else None
     if progress is not None:
         progress(0.0, "assembling loads and supports")
     t0 = time.perf_counter()
@@ -870,7 +1011,8 @@ def run_nonlinear_study(
             outcome = solve_nonlinear(
                 mesh, materials, f_ext=run.loads.dead, constraints=run.constraints, model=run.model,
                 options=study.nonlinear, linear_solve=solver, progress=report, cancel=_cancel_fn(cancel),
-                controls=plan.controls, follower=run.loads.turning, thermal_strain=run.loads.thermal_strain)
+                controls=plan.controls, follower=run.loads.turning, thermal_strain=run.loads.thermal_strain,
+                initial_state=state, resume=state is not None)
         except ConvergenceError as exc:
             partial = getattr(exc, "partial", None)
             if isinstance(partial, NonlinearResult):

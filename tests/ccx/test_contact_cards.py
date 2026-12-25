@@ -272,14 +272,53 @@ def test_other_input_errors():
 def test_formulations_calculix_cannot_combine():
     mesh = h.two_blocks()
     study, materials = study_with([pair()], study_type="dynamic")
-    with pytest.raises(NotSupportedError, match="mortar"):
-        contact_cards(study, mesh, materials, ContactOptions(type="mortar"))
+    with pytest.raises(NotSupportedError, match="static steps only") as err:  # also for someone who lets mortar through
+        contact_cards(study, mesh, materials, ContactOptions(type="mortar", allow_mortar=True))
+    assert err.value.code == "ccx_mortar_in_dynamics"
     study, materials = study_with([pair("bonded")])
-    with pytest.raises(NotSupportedError, match="tied contact"):
+    with pytest.raises(NotSupportedError, match="tied contact") as err:
         contact_cards(study, mesh, materials, ContactOptions(type="node_to_surface", bonded_method="tied_contact"))
-    # mortar is written for static steps (it crashes in this CalculiX build; see the report)
-    study, materials = study_with([pair()], study_type="quasi_static")
-    assert "TYPE=MORTAR" in contact_cards(study, mesh, materials, ContactOptions(type="mortar"))[0]
+    assert err.value.code == "ccx_tied_contact_type"
+
+
+@pytest.mark.parametrize("study_type", ["nonlinear_static", "quasi_static", "dynamic"])
+def test_mortar_contact_is_refused_by_name(study_type, caplog):
+    """It crashed both CalculiX 2.24 builds on the two-block test: before, a run only logged a warning and then crashed."""
+    mesh = h.two_blocks()
+    study, materials = study_with([pair()], study_type=study_type, extra={"ccx_contact_type": "mortar"})
+    for options in (None, ContactOptions(type="mortar")):  # from solver.extra, and passed in
+        with caplog.at_level("WARNING", logger="fea.ccx.contact"), pytest.raises(NotSupportedError, match="mortar contact is not offered") as err:
+            contact_cards(study, mesh, materials, options)
+        assert err.value.code == "ccx_mortar_contact" and not caplog.records  # refused, not warned about
+        for working in cc.WORKING_TYPES:
+            assert f"'{working}'" in err.value.hint
+        assert "ccx_contact_allow_mortar" in err.value.hint
+        assert [r.code for r in cc.refused(study, mesh, materials, options)][0] == "ccx_mortar_contact"
+    assert cc.refused(study)[0].code == "ccx_mortar_contact"  # known from the study alone, before a run
+    for working in cc.WORKING_TYPES:  # the types the hint names are written
+        fine, _ = study_with([pair()], study_type=study_type, extra={"ccx_contact_type": working})
+        assert cc.refused(fine, mesh, materials) == [] and "*CONTACT PAIR" in contact_cards(fine, mesh, materials)[0]
+
+
+def test_mortar_contact_is_written_only_with_the_override(caplog):
+    mesh = h.two_blocks()
+    asked = {"ccx_contact_type": "mortar", "ccx_contact_allow_mortar": True}
+    study, materials = study_with([pair()], study_type="quasi_static", extra=asked)
+    assert contact_options(study).allow_mortar is True and ContactOptions().allow_mortar is False
+    with caplog.at_level("WARNING", logger="fea.ccx.contact"):
+        model, _ = contact_cards(study, mesh, materials)
+    assert "TYPE=MORTAR" in model and cc.refused(study, mesh, materials) == [] and cc.refused(study) == []
+    assert "ccx_contact_allow_mortar" in caplog.text and "crashed both CalculiX 2.24 builds" in caplog.text  # still said
+    # the override is for mortar alone, and it must be a plain yes
+    off, _ = study_with([pair()], study_type="quasi_static", extra={**asked, "ccx_contact_allow_mortar": False})
+    assert [r.code for r in cc.refused(off, mesh, materials)] == ["ccx_mortar_contact"]
+    with pytest.raises(InputError, match="allow_mortar"):
+        contact_cards(*study_with([pair()], extra={**asked, "ccx_contact_allow_mortar": "yes"})[:1], mesh, materials)
+    # a deck that writes no contact pair uses no formulation: nothing to refuse
+    tie, _ = study_with([pair("bonded")], extra={"ccx_contact_type": "mortar"})
+    assert cc.refused(tie, mesh, materials) == [] and cc.refused(tie) == [] and "*TIE" in contact_cards(tie, mesh, materials)[0]
+    none, _ = study_with([], extra={"ccx_contact_type": "mortar"})
+    assert cc.refused(none) == [] and contact_cards(none, mesh, materials) == ("", "")
 
 
 def test_no_contacts_no_cards():
