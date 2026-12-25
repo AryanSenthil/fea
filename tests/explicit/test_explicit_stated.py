@@ -10,8 +10,6 @@ from fea.explicit.extras import default_of
 from fea.explicit.study_contact import explain_divergence
 from fea.explicit.study_plan import plan_study
 
-pytest.importorskip("fea.explicit.contact")
-
 DROP = {"initial_velocity": DOWN, "duration": 2.0e-5}
 UNSTABLE = "the time step was too large for the model, or an element inverted; lower dt_safety"
 

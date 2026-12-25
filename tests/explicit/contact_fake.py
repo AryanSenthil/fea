@@ -3,6 +3,7 @@
 It is not contact: every node is tied to where it started by a linear spring of stiffness ``k``. The force,
 the step limit and the energy terms go through the same seams as the real module
 (see ``scratch/explicit_contact/INTERFACE.md``), and all three have closed forms a hook test can check.
+It is a test helper, handed to the engine through ``ContactSetup.builder``; it is not part of the package.
 """
 
 # No "from __future__ import annotations": Warp reads kernel argument annotations as objects.
@@ -17,7 +18,7 @@ def _spring_kernel(dtype: str):
     S = wp.float64 if dtype == "float64" else wp.float32
     V = wp.types.vector(3, S)
 
-    @wp.kernel(enable_backward=False, module=f"fea_contact_fake_{dtype}")
+    @wp.kernel(enable_backward=False, module=f"fea_test_contact_fake_{dtype}")
     def spring(u: wp.array(dtype=wp.vec3d), k: S, omega2: wp.float64, scal: wp.array(dtype=wp.float64), force: wp.array(dtype=V)):
         i = wp.tid()
         d = u[i]

@@ -23,7 +23,7 @@ from fea.core.study import (
     TransientOptions,
 )
 from fea.core.testing import BOX_FACES, box_mesh
-from fea.explicit import lumped_mass, run_explicit_study, supported
+from fea.explicit import contact, lumped_mass, run_explicit_study, supported
 from fea.explicit.study_contact import (
     CONTACT_DEFAULTS,
     SCHEME_CHOICES,
@@ -34,7 +34,6 @@ from fea.explicit.study_contact import (
 )
 from fea.explicit.study_plan import plan_study
 
-contact = pytest.importorskip("fea.explicit.contact")
 pytestmark = pytest.mark.gpu
 
 STEEL = material(name="steel")
