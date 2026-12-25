@@ -1779,6 +1779,114 @@ cases:
       faces:
       - base
     formula: sqrt(h P k A) (T_base - T_inf) tanh(m L)
+- id: lumped_block_cooling
+  title: Hot block cooling in air (lumped capacity)
+  study_type: thermal
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Transient conduction, e.g. Incropera et al., Fundamentals of Heat and Mass Transfer, 6th ed. (2007),
+      chapter 5
+    section: lumped capacitance method, sec. 5.1-5.2
+    access: paid
+    note: closed form evaluated in code
+  targets:
+  - name: t_centre_half_tau
+    quantity: temperature at the centre after half a time constant (202.5 s)
+    value: 341.6724527770107
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 5.1-5.2 (eqs. 5.6-5.8; criterion Bi < 0.1, eq. 5.10)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: lumped_cooling'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.01
+      - 0.01
+      - 0.01
+      at: 202.50000000000006
+    formula: T_inf + (T_i - T_inf) exp(-t / tau), tau = rho c V / (h A)
+  - name: t_centre_tau
+    quantity: temperature at the centre after one time constant (405 s)
+    value: 322.58035529371534
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 5.1-5.2 (eqs. 5.6-5.8; criterion Bi < 0.1, eq. 5.10)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: lumped_cooling'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.01
+      - 0.01
+      - 0.01
+      at: 405.0000000000001
+    formula: T_inf + (T_i - T_inf) exp(-t / tau), tau = rho c V / (h A)
+  - name: t_corner_tau
+    quantity: temperature at the corner after one time constant (405 s)
+    value: 322.58035529371534
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 5.1-5.2 (eqs. 5.6-5.8; criterion Bi < 0.1, eq. 5.10)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: lumped_cooling'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.02
+      - 0.02
+      - 0.02
+      at: 405.0000000000001
+    formula: T_inf + (T_i - T_inf) exp(-t / tau), tau = rho c V / (h A)
+  - name: t_centre_end
+    quantity: temperature at the centre after two time constants (810 s)
+    value: 303.976822658929
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.8
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        sec. 5.1-5.2 (eqs. 5.6-5.8; criterion Bi < 0.1, eq. 5.10)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: lumped_cooling'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.01
+      - 0.01
+      - 0.01
+      at: 810.0000000000002
+    formula: T_inf + (T_i - T_inf) exp(-t / tau), tau = rho c V / (h A)
 - id: free_expansion
   title: Free thermal expansion of a block
   study_type: static
@@ -2029,6 +2137,163 @@ cases:
       at: last
     correction: the research synthesis gave -105 MPa without a component; review-07 fixed it as the axial (zz) stress.
       The Altair page turns the axes, so its component has another name
+- id: plate_in_still_air
+  title: Heated plate standing in still air (natural convection and radiation)
+  study_type: electronics_cooling
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Free convection on a vertical plate with radiation to large surroundings, e.g. Incropera et al., Fundamentals
+      of Heat and Mass Transfer, 6th ed. (2007)
+    section: eq. 9.26 (Churchill and Chu), example 9.2, Table A.4 (air)
+    access: paid
+    note: correlation and energy balance evaluated in code with the air properties of the table
+  targets:
+  - name: t_plate
+    quantity: temperature at the centre of the plate
+    value: 335.0146782614026
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.4186217826140262
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 9.26 (Churchill and Chu), Table A.4 (air at one atmosphere), example 9.2
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_still_air'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.002
+      - 0.06
+      at: last
+    formula: P = 2 W H [h (T - T_air) + eps sigma (T^4 - T_air^4)] for the faces, h = Nu k / H, Nu from Churchill
+      and Chu; plus P t / (8 k W H) from the faces to the mid-plane
+  - name: q_front
+    quantity: 'heat into the plate through the front face (negative: it leaves)'
+    value: -6.0
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 9.26 (Churchill and Chu), Table A.4 (air at one atmosphere), example 9.2
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_still_air'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - front
+    formula: -P / 2, by symmetry
+  - name: q_back
+    quantity: 'heat into the plate through the back face (negative: it leaves)'
+    value: -6.0
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 9.26 (Churchill and Chu), Table A.4 (air at one atmosphere), example 9.2
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_still_air'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - back
+    formula: -P / 2, by symmetry
+- id: wall_in_air_stream
+  title: Wall heated on one side, air blowing along the other (forced convection)
+  study_type: electronics_cooling
+  tier: T0
+  needs_ccx: false
+  source:
+    document: Laminar flow along a flat plate, e.g. Incropera et al., Fundamentals of Heat and Mass Transfer, 6th
+      ed. (2007)
+    section: eq. 7.30 (average Nusselt number), Table A.4 (air)
+    access: paid
+    note: correlation evaluated in code with the air properties of the table
+  targets:
+  - name: t_cooled_face
+    quantity: temperature at the centre of the cooled face
+    value: 340.8224196479713
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.45672419647971313
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 7.30 (laminar flow along a plate at one temperature, average), Table A.4 (air)
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_air_stream'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.05
+      - 0.02
+      at: last
+    formula: T_air + q / h, h = 0.664 Re_L^(1/2) Pr^(1/3) k / L
+  - name: t_heated_face
+    quantity: temperature at the centre of the heated face
+    value: 348.8224196479713
+    unit: K
+    tolerances:
+    - kind: fail
+      absolute: 0.45672419647971313
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 7.30 (laminar flow along a plate at one temperature, average), Table A.4 (air)
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_air_stream'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: temperature
+      point:
+      - 0.05
+      - 0.05
+      - 0.0
+      at: last
+    formula: T_air + q / h, h = 0.664 Re_L^(1/2) Pr^(1/3) k / L, plus q t / k_wall across the wall
+  - name: q_cooled
+    quantity: 'heat into the wall through the cooled face (negative: it leaves)'
+    value: -8.0
+    unit: W
+    tolerances:
+    - kind: fail
+      relative: 0.02
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Incropera, DeWitt, Bergman & Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (Wiley, 2007),
+        eq. 7.30 (laminar flow along a plate at one temperature, average), Table A.4 (air)
+      access: paid
+      note: 'evaluated by fea.verify.cases._cooled_plates: plate_in_air_stream'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: heat_flow
+      faces:
+      - cooled
+    formula: -P
 - id: epp_thick_cylinder
   title: 'Elastic-perfectly-plastic thick cylinder: limit pressure'
   study_type: nonlinear_static
