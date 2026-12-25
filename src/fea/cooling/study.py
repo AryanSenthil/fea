@@ -54,6 +54,11 @@ GEOMETRY_TOLERANCE = 0.01
 MIN_EXPOSED_SHARE = 1e-3
 #: Face ids written out in a sentence before the rest is only counted.
 MAX_IDS_IN_TEXT = 12
+#: What ``film_holes`` can be: the ``holes`` of ``fea.cooling.model.conditions_for_faces``.
+HOLE_CHOICES = ("skip", "external")
+#: With the films at the low end of their uncertainty each keeps at least this share of its value. A film that is
+#: given with 100 % would otherwise vanish, and a part cooled through such faces alone would have no temperature.
+BAND_LOW_FLOOR = 0.1
 
 
 # ------------------------------------------------------------------ what can run
@@ -134,6 +139,8 @@ def _options(study: StudySpec) -> dict[str, Any]:
     for name, value in out.items():
         if name == "film_band":
             ok = isinstance(value, bool)
+        elif name == "film_holes":
+            ok = value in HOLE_CHOICES
         elif value is None:
             ok = name == "critical_reynolds"
         else:
@@ -141,7 +148,7 @@ def _options(study: StudySpec) -> dict[str, Any]:
             ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 and whole
         if not ok:
             raise InputError(f"solver.extra['{name}'] has the unusable value {value!r}", code="bad_option",
-                             hint="film_band is true or false; the other film options are positive numbers")
+                             hint="film_band is true or false and film_holes is 'skip' or 'external'; the other film options are positive numbers")
     return out
 
 
@@ -308,8 +315,8 @@ def _film_check(cooling: CoolingConditions, environment: Environment) -> Check:
 
 
 def _scaled(cooling: CoolingConditions, side: float) -> list[Convection | Radiation]:
-    """The conditions with every film moved to one end of its uncertainty (side -1 or +1)."""
-    return [c.model_copy(update={"coefficient": c.coefficient * (1.0 + side * cooling.films[c.faces.ids[0]].uncertainty)})
+    """The conditions with every film moved to one end of its uncertainty (side -1 or +1); the low end keeps ``BAND_LOW_FLOOR``."""
+    return [c.model_copy(update={"coefficient": c.coefficient * max(BAND_LOW_FLOOR, 1.0 + side * cooling.films[c.faces.ids[0]].uncertainty)})
             if isinstance(c, Convection) else c for c in cooling.conditions]
 
 
@@ -374,11 +381,12 @@ def run_cooling_study(
         environment = Environment.from_contract(study.environment, **extra)
         exposure = classify_surface(mesh)
         faces, exposed, notes = _cooled_faces(mesh, study, exposure)
-        films = film_reevaluator(geometry, faces, environment)
+        films = film_reevaluator(geometry, faces, environment, holes=options["film_holes"])
         first = films(dict.fromkeys(faces, environment.air_temperature + STARTING_RISE_K))
         if not first.films:
             raise SelectionError("none of the faces can be cooled: they are all insides of holes",
-                                 hint="no formula covers the air inside a hole; give those faces a convection condition instead")
+                                 hint="no formula covers the air inside a hole; give those faces a convection condition instead, or set "
+                                      "solver.extra film_holes to 'external' for a ceiling")
     if study.supports or study.loads:
         run.note("supports and mechanical loads play no part in a cooling study")
 

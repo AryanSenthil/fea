@@ -602,6 +602,7 @@ def conditions_for_faces(
     films: dict[int, FilmResult] = {}
     used: dict[int, float] = {}
     skipped: list[int] = []
+    inside: list[int] = []
     per_face: list[Assumption] = []
     for i in ids:
         face = known[i]
@@ -610,6 +611,8 @@ def conditions_for_faces(
         if surface is None:
             skipped.append(i)
             continue
+        if face.is_hole and surface.kind == "cylinder":
+            inside.append(i)
         if gap is None:
             surface = _in_a_row(surface, face, rows, way)
         Ts = _per_face(surface_temperature_guess, i, "surface temperature")
@@ -663,4 +666,9 @@ def conditions_for_faces(
     if skipped:
         shared.append(Assumption(text=f"The insides of holes (faces {', '.join(map(str, skipped))}) get no cooling.",
                                  source="engine", topic="physics"))
+    if inside:
+        shared.append(Assumption(
+            text=f"The insides of holes (faces {', '.join(map(str, inside))}) are cooled like the outside of a cylinder of the same size, as "
+                 "asked for. That is a ceiling: less air reaches the inside of a hole, so these film coefficients carry 100 % uncertainty.",
+            source="owner", topic="physics"))
     return CoolingConditions(conditions, shared, films, used, tuple(skipped), per_face, in_gap)
