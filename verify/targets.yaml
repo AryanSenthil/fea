@@ -3593,6 +3593,212 @@ cases:
       reduce: impulse
       level: 0.0
     formula: (1/4) 2 m v
+- id: impact_hertz_sphere_points
+  title: Hertz impact of an elastic ball on a rigid plane, contact at points
+  study_type: dynamic
+  tier: T2
+  needs_ccx: false
+  source:
+    document: Johnson, K. L., Contact Mechanics (Cambridge University Press, 1985)
+    section: sec. 11.4, impact of elastic spheres (section number from memory)
+    access: paid
+  targets:
+  - name: contact_szz_at_peak
+    quantity: stress zz at the first point of contact at half the contact time (minus the peak contact pressure)
+    value: -11797673016.507782
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.03
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: stress
+      component: zz
+      point:
+      - 0.0
+      - 0.0
+      - 0.0
+      at: 1.8980494732430514e-05
+    formula: -(2 E* / pi) sqrt(d / R), d the peak approach
+  - name: top_uz_after_rebound
+    quantity: displacement z of the top of the ball one contact time after it has left the plane
+    value: 0.00018980494732430514
+    unit: m
+    tolerances:
+    - kind: warn
+      absolute: 3.796098946486103e-06
+    - kind: fail
+      absolute: 9.490247366215258e-06
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: z
+      point:
+      - 0.0
+      - 0.0
+      - 0.02
+      at: 7.592197892972205e-05
+    formula: '+v t_c: back at the touch position at t_c, then moving away at the speed it came with'
+  - name: peak_floor_force
+    quantity: largest force z of the plane on the quarter model
+    value: 3983.562513851964
+    unit: N
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: max
+      level: 0.0
+    formula: (1/4) (4/3) E* sqrt(R) d^(3/2)
+  - name: contact_time
+    quantity: time from first touch (t = 0) to the end of the force of the plane
+    value: 3.796098946486103e-05
+    unit: s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: last_time
+      level: 0.0
+    formula: 2.9433 d / v = 2.8683 (m^2 / (R E*^2 v))^(1/5)
+  - name: peak_approach
+    quantity: lowest displacement z of the centre of mass of the ball
+    value: -6.448766609903428e-05
+    unit: m
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series:
+        field: displacement
+        component: z
+        kind: body_mean
+        bodies:
+          by: name
+          names:
+          - ball
+      reduce: min
+      level: 0.0
+    formula: -(15 m v^2 / (16 E* sqrt(R)))^(2/5)
+  - name: rebound_speed
+    quantity: mean velocity z of the ball after it has left the plane
+    value: 5.0
+    unit: m/s
+    tolerances:
+    - kind: warn
+      absolute: 0.1
+    - kind: fail
+      absolute: 0.25
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      field: velocity
+      component: z
+      kind: body_mean
+      bodies:
+        by: name
+        names:
+        - ball
+    formula: 'v: restitution 1 in Hertz''s theory (the energy left as vibration is not counted by it)'
+  - name: floor_impulse
+    quantity: impulse z of the plane on the quarter model over the contact
+    value: 0.08220500776893293
+    unit: N s
+    tolerances:
+    - kind: warn
+      relative: 0.02
+    - kind: fail
+      relative: 0.05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hertz, H. (1881) J. reine angew. Math. 92:156-171; Johnson, K. L., Contact Mechanics (CUP, 1985),
+        sec. 11.4 (quasi-static impact, first yield); Goldsmith, W., Impact (1960), ch. 4; energy radiated into
+        the half-space after Hunter, S. C. (1957) J. Mech. Phys. Solids 5:162-171 with the point-load response of
+        Miller, G. F., Pursey, H. (1954) Proc. R. Soc. A 223:521-541 and (1955) 233:55-69
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: hertz_impact'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: history
+      series: wall_force
+      component: z
+      reduce: impulse
+      level: 0.0
+    formula: (1/4) 2 m v
 - id: impact_ball_drop
   title: Elastic ball dropped on a rigid plane
   study_type: dynamic
