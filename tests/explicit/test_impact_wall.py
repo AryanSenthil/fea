@@ -39,6 +39,10 @@ ROD_LENGTH, ROD_RADIUS, ROD_SPEED, ROD_TIME = 32.4e-3, 3.2e-3, 227.0, 80e-6
 ROD_SHORTENING_TOL = 0.01  # measured 0.1 % apart on the mesh of the benchmark test
 ROD_WIDENING_TOL = 0.04  # measured 1.4 % apart there
 ROD_IMPULSE_TOL = 0.12
+#: Contact at points inside the surface triangles (solver.extra explicit_contact_scheme "points"): shortening against the run
+#: with the end held, by (cells across the radius, cells along the rod). On the mesh of the test above it misses
+#: ROD_SHORTENING_TOL (contact at nodes: -0.75 %); on a mesh half again as fine it is inside (contact at nodes: -0.12 %).
+ROD_POINTS_SHORTENING = {(2, 20): -0.0128, (3, 30): -0.0060}
 
 
 def test_an_elastic_bar_leaves_a_rigid_wall_after_two_transits_with_the_speed_it_came_with():
@@ -148,10 +152,12 @@ def test_a_dropped_ball_bounces_back_to_its_height_again_and_again():
     assert energy["external"][-1] == pytest.approx(mass.sum() * gravity * (drop - height[-1]), rel=1e-3)  # the work of gravity
 
 
-def taylor_study(held: bool) -> StudySpec:
+def taylor_study(held: bool, scheme: str | None = None) -> StudySpec:
     copper = material(name="copper, perfectly plastic", E=110e9, nu=0.3, rho=8970.0, yield_strength=314e6)
     planes = ("x0", "y0", "z0") if held else ("x0", "y0")  # two symmetry planes, and the wall as a support or as contact
     extra = {} if held else {"explicit_rigid_walls": [{"point": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "name": "anvil"}]}
+    if scheme is not None:
+        extra["explicit_contact_scheme"] = scheme
     return StudySpec(
         name="copper rod against a wall", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material=copper)],
         supports=[Frictionless(faces=FacesById(ids=[BOX_FACES[f]])) for f in planes],
@@ -184,3 +190,24 @@ def test_the_taylor_bar_against_a_rigid_wall_through_contact_matches_the_run_wit
     shape = mesh.nodes + result.steps[-1].node_fields["displacement"]
     assert shape[foot, 2].min() > -summary["contact"]["max_penetration"] * (1 + 1e-6)  # nothing went through the wall
     assert shape[foot, 2].max() > 1e-5  # and the rim of the foot has lifted off it, which a held end cannot do
+
+
+@pytest.mark.parametrize("cells", list(ROD_POINTS_SHORTENING))
+def test_the_taylor_bar_with_contact_at_points_shortens_less_than_with_its_end_held(cells):
+    """The number quoted for the contact method 'points': 1.28 % less shortening than the held end, against a limit of 1 %.
+
+    It is a miss of the coarse mesh: with three cells across the radius the same comparison is 0.6 % apart.
+    """
+    copper = taylor_study(True).materials[0].material
+    mesh = quarter_cylinder(ROD_RADIUS, ROD_LENGTH, *cells)
+    shortening = {}
+    for held in (True, False):
+        result = run_explicit_study(mesh, taylor_study(held, None if held else "points"), {1: copper})
+        shape = mesh.nodes + result.steps[-1].node_fields["displacement"]
+        shortening[held] = ROD_LENGTH - np.ptp(shape[:, 2])
+        assert result.summary["completed"] and {c.name: c.status for c in result.checks}["energy_balance"] == "pass"
+    assert result.summary["contact"]["setup"]["scheme"] == "points"
+    apart = shortening[False] / shortening[True] - 1.0
+    print(f"[measured] Taylor bar {cells}, contact at points against the held end: shortening {100 * apart:+.2f} %")
+    assert apart == pytest.approx(ROD_POINTS_SHORTENING[cells], abs=1.5e-3)
+    assert (abs(apart) > ROD_SHORTENING_TOL) == (cells == (2, 20))

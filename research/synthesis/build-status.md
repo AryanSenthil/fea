@@ -11,7 +11,8 @@ machine A by the builders unless marked otherwise. Nothing is committed to git y
   forces are within 0.2 % on bars, and within about 5 % of the Hertz solution for a ball; a ball dropped at default settings
   comes back to within 0.05 % of its height. The stress right at a contact is the
   exception: with the default contact method it does not settle (3, 7 and 17 % too low on finer and finer meshes), and every
-  such result says so. A second method, `explicit_contact_scheme` = "points", is within 1.3 % on all three meshes.
+  such result says so. A second method, `explicit_contact_scheme` = "points", is within 1.4 % on all three meshes
+  (0.9 % below, 1.3 % above, 0.7 % below; the verification case `impact_hertz_sphere_points` holds it).
 - New study inputs are in: moment loads, supports on edges, linear or stored temperature fields, mesh size at a point,
   view factor for radiation, solver controls, start velocity, rigid walls and general contact. Each engine uses an input
   or refuses it by name; none ignores one silently (table in `scratch/contract_growth/FIELDS.md`).
@@ -238,9 +239,13 @@ a git remote, ParaView, OpenFOAM, Microsoft MPI.
 - An elastic block sliding from rest at friction 0.5 goes about 15 % too far against a rigid one. About 11 points are real
   vibration of the block and about 4 come from the method; up to friction 0.3 the comparison is fair.
 - CalculiX runs of impacts with contact are slow (minutes on a coarse mesh) and refuse rigid walls.
-- Contact method "points" is not ready to be the default. Near the angle at which a part starts to slip it slides too fast
-  (3.4 times at 1.05 times that angle; the result warns), and the Taylor bar shortens 1.28 % less than its
-  reference, against a limit of 1 %. Its stress is checked against theory for a ball on a wall only, not between two bodies.
+- Contact method "points" is not ready to be the default. Near the angle at which a part starts to slip it is less
+  reliable than the default: an undamped block slips at 0.95 times that angle, where the default holds it, and at 1.05
+  times it slides 1.7 times as fast as a rigid block (1.5 times with the default; the result warns). An earlier figure,
+  "3.4 times at 1.05 times that angle" for a damped block, could not be repeated and is withdrawn. The Taylor bar
+  shortens 1.28 % less than the run with its end held on the test's mesh, against a limit of 1 %; on a mesh half again
+  as fine it is 0.6 %. Tests hold these numbers (`tests/explicit/test_impact_friction.py`, `test_impact_wall.py`).
+  Its stress is checked against theory for a ball on a wall only, not between two bodies.
 - A moment load keeps its direction in space as the part turns. There is no rigid coupling and no torque that turns with
   the part. CalculiX refuses a moment with large deformation; the in-house engine takes it.
 - Dynamic events take no temperature field. CalculiX takes no rigid walls or general contact.
