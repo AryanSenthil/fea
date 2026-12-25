@@ -4,7 +4,8 @@ Both are estimates for a first choice of heat sink and fan, before any study: no
 The numbers come from ``fea.cooling.heatsink``. The commands read the arguments with their units, call it, and pass on
 everything it reports: the formula behind the film coefficient with its typical error, the simpler formulas that bound the
 resistance, the flags and the assumptions. What it does not model and a caller can ask for is refused by name: fins that
-do not stand upright in still air, and a heat sink in series with another resistance.
+do not stand upright in still air, a duct around the fins in still air, a heat source under 1/200 of the base, and a heat
+sink in series with another resistance.
 """
 
 from __future__ import annotations
@@ -43,6 +44,14 @@ FAN_CURVE_HINT = ("list the points of the fan curve by rising flow, starting at 
 #: Said of every fan that is set against the fins of a heat sink.
 FAN_ON_FINS = ("The pressure drop of the heat sink is that of its fins alone: entrance loss, friction along the fins and exit loss. All the air of "
                "the fan passes between the fins, and nothing else stands in its way.")
+#: Said in its place when the duct is larger than the fins.
+FAN_AROUND_FINS = ("The pressure drop of the heat sink is that of its fins alone: entrance loss, friction along the fins and exit loss. Part of the "
+                   "air of the fan passes around the fins: the fan is set against the pressure drop of the fins at the part that passes between "
+                   "them (Simons, Electronics Cooling, Feb. 2004), and nothing else stands in its way.")
+#: The duct, in both commands.
+DUCT_WIDTH_DOC = ("inside width of a duct wider than the base, so that air also passes around the fins: a number in m, or text such as '140 mm'. "
+                  "Default: the base width.")
+DUCT_HEIGHT_DOC = "its inside height above the foot of the fins, a number in m, or text such as '40 mm'. Default: the fin height."
 
 
 class HeatSink(Args):
@@ -123,12 +132,14 @@ def _plate_fin(given: HeatSink) -> tuple[Any, list[AssumptionRow]]:
     return sink, rows
 
 
-def _fins_as_system(sink: Any, air_temperature: float, pressure: float) -> tuple[Any, list[str]]:
-    """The pressure drop of the fins as a function of the flow, for air as it enters, and the flags of that air."""
-    from fea.cooling import air, heat_sink_pressure_drop
+def _fins_as_system(sink: Any, air_temperature: float, pressure: float, duct_width: float | None = None,
+                    duct_height: float | None = None) -> tuple[Any, list[str]]:
+    """The pressure drop of the fins as a function of the flow, for air as it enters, and the flags of that air. In a duct
+    larger than the fins the flow is that of the duct, and the pressure drop that of the part which passes between the fins."""
+    from fea.cooling import air, bypass_split
 
     state = air(air_temperature, pressure)
-    return (lambda flow: heat_sink_pressure_drop(sink, flow, state)), list(state.flags)
+    return (lambda flow: bypass_split(sink, flow, state, duct_width=duct_width, duct_height=duct_height).pressure_drop), list(state.flags)
 
 
 def _meet(fan_curve: FanCurve, system: Any, more_flags: list[str] | None = None) -> FanPoint:
@@ -182,11 +193,10 @@ class HeatSinkArgs(Args):
     pressure: AirPressure = Field(101325.0, gt=0, description=(
         "Pressure of the air: a number in Pa, or text such as '101.3 kPa'. Thinner air at altitude cools less. Default: 101325 Pa (sea level)."))
     flow_rate: VolumeFlow | None = Field(None, gt=0, description=(
-        "A fan, by the volume of air that passes between the fins: a number in m^3/s, or text such as '20 m^3/h'. Of flow_rate, approach_velocity, "
+        "A fan, by the volume of air it moves: a number in m^3/s, or text such as '20 m^3/h'. Of flow_rate, approach_velocity, "
         "channel_velocity and fan_curve give one, or none of them for still air."))
     approach_velocity: Velocity | None = Field(None, gt=0, description=(
-        "A fan, by the speed of the air in front of the fins, in a duct as wide and as tall as the fins so that all of it passes between them: "
-        "a number in m/s, or text such as '2 m/s'."))
+        "A fan, by the speed of the air in the duct in front of the fins: a number in m/s, or text such as '2 m/s'."))
     channel_velocity: Velocity | None = Field(None, gt=0, description=(
         "A fan, by the speed of the air between the fins, which is higher than the speed in front of them: a number in m/s, or text such as '2.5 m/s'."))
     fan_curve: FanCurve | None = Field(None, min_length=2, description=(
@@ -201,6 +211,14 @@ class HeatSinkArgs(Args):
     surroundings_temperature: CoolingTemperature | None = Field(None, gt=0, description=(
         "Temperature of what the heat sink radiates to (walls, an enclosure), which counts only with emissivity: a number in K, or text such as "
         "'25 degC'. Default: the air temperature."))
+    duct_width: Length | None = Field(None, gt=0, description="With a fan: " + DUCT_WIDTH_DOC)
+    duct_height: Length | None = Field(None, gt=0, description="With a fan: " + DUCT_HEIGHT_DOC)
+    source_width: Length | None = Field(None, gt=0, description=(
+        "Width across the fins of a heat source smaller than the base: a number in m, or text such as '30 mm'. Default: the base width."))
+    source_length: Length | None = Field(None, gt=0, description=(
+        "Its length along the fins: a number in m, or text such as '20 mm'. Default: the base length."))
+    source_offset: list[Length] = Field([0.0, 0.0], min_length=2, max_length=2, description=(
+        "Its middle from the middle of the base, as [across, along] the fins: ['20 mm', 0]. Default: [0, 0]."))
 
 
 class CorrelationRow(BaseModel):
@@ -222,8 +240,11 @@ class CorrelationRow(BaseModel):
 class HeatSinkOutput(BaseModel):
     text: str = Field(description="The estimate in words, ready to show.")
     resistance: float = Field(description=(
-        "K/W: the underside of the base above the entering air, per watt. Convection, radiation when an emissivity is given, and conduction through the base."))
-    base_temperature: float | None = Field(description="K. null when neither power nor base_temperature was given.")
+        "K/W: the underside of the base above the entering air, per watt. Convection, radiation when an emissivity is given, conduction through the base "
+        "and, under a heat source smaller than the base, the spreading in it."))
+    spreading_resistance: float = Field(description="K/W: the part of 'resistance' that a heat source smaller than the base adds. 0 without one.")
+    base_temperature: float | None = Field(description=(
+        "K: the mean over the heat source when one smaller than the base is given. null when neither power nor base_temperature was given."))
     base_temperature_rise: float | None = Field(description="K: the base above the entering air. null when neither power nor base_temperature was given.")
     power: float | None = Field(description="W: as given, or worked out from base_temperature. null when neither was given.")
     air_temperature: float = Field(description="K: the entering air, as given.")
@@ -246,7 +267,10 @@ class HeatSinkOutput(BaseModel):
     channel_velocity: float | None = Field(description="m/s between the fins. null in still air.")
     reynolds: float | None = Field(description="Reynolds number on the hydraulic diameter of one channel. null in still air.")
     pressure_drop: float | None = Field(description="Pa across the fins at that flow: entrance loss, friction and exit loss. null in still air.")
-    air_temperature_rise: float | None = Field(description="K: how much warmer the air leaves. null in still air, and when neither power nor base_temperature was given.")
+    air_temperature_rise: float | None = Field(description=(
+        "K: how much warmer the air between the fins leaves. null in still air, and when neither power nor base_temperature was given."))
+    duct_flow_rate: float | None = Field(description="m^3/s: all the air in a duct larger than the fins; 'flow_rate' is the part between the fins. null without such a duct.")
+    bypass_fraction: float | None = Field(description="The share of the air in such a duct that passes around the fins: 0.6 is 60 %. null without such a duct.")
     fan: FanPoint | None = Field(description="With fan_curve: where the fan settles against the fins. null otherwise.")
     flags: list[str] = Field(description=(
         "Cautions, such as an input outside the range of a formula or of the air properties and, with fan_curve, those of the fan point. Read them "
@@ -260,7 +284,9 @@ def _estimate_in_words(found: Any, args: HeatSinkArgs, fan: FanPoint | None, cau
     def q(value: float, kind: str) -> str:
         return format_quantity(value, kind, TEXT_DIGITS)
 
-    said = [f"Thermal resistance {found.resistance:.{TEXT_DIGITS}g} K/W, from the underside of the base to the entering air. Convection is {found.regime}: "
+    spread = (f", of which {found.spreading_resistance:.{TEXT_DIGITS}g} K/W is the spreading from the heat source into the base"
+              if found.spreading_resistance > 0.0 else "")
+    said = [f"Thermal resistance {found.resistance:.{TEXT_DIGITS}g} K/W, from the underside of the base to the entering air{spread}. Convection is {found.regime}: "
             f"film coefficient {q(found.film_coefficient, 'film')}, with a typical error of {100 * found.uncertainty:.0f} %."]
     if found.base_temperature is None:
         said.append("Neither a power nor a base temperature was given, so there is no temperature to quote.")
@@ -277,8 +303,12 @@ def _estimate_in_words(found: Any, args: HeatSinkArgs, fan: FanPoint | None, cau
         warmer = "" if warmed is None else f"; it leaves {q(abs(warmed), 'temperature_delta')} {'warmer' if warmed >= 0 else 'colder'}"
         said.append(f"The air passes at {_flow(found.flow_rate)}, {q(found.channel_velocity, 'velocity')} between the fins, and loses "
                     f"{q(found.pressure_drop, 'pressure')} across them{warmer}.")
+        if found.bypass_fraction is not None:
+            said.append(f"That is what passes between the fins: of the {_flow(found.duct_flow_rate)} in the duct, {100 * found.bypass_fraction:.0f} % "
+                        "passes around them.")
     if fan is not None:
-        said.append(f"That is the flow at which the fan meets the fins, at {q(fan.pressure, 'pressure')} on its curve.")
+        said.append(f"{'That' if found.bypass_fraction is None else 'The flow in the duct'} is the flow at which the fan meets the fins, at "
+                    f"{q(fan.pressure, 'pressure')} on its curve.")
     if cautions:
         said.append(f"Read 'flags' before quoting it: {cautions} {'caution' if cautions == 1 else 'cautions'}.")
     return " ".join(said)
@@ -290,8 +320,10 @@ def heat_sink(ctx: Context, args: HeatSinkArgs) -> HeatSinkOutput:
     """A first estimate from published formulas, before any study: it needs no geometry and no mesh, and stores nothing. Give the
     power to get the temperature of the base, or the base temperature to get the power; with a fan the resistance alone needs
     neither. The film coefficient comes from one formula, named in 'correlation' with its typical error, and 'limits' holds
-    simpler formulas that bound the resistance. Not modelled: air that passes around the fins, a heat source smaller than the
-    base, and fins that do not stand upright in still air. Pass 'flags' and 'assumptions' on with the numbers."""
+    simpler formulas that bound the resistance. A duct larger than the fins (duct_width, duct_height) lets part of the air pass
+    around them, and a heat source smaller than the base (source_width, source_length) adds the spreading of the heat in the
+    base plate; both count only when given. Not modelled: fins that do not stand upright in still air, a duct in still air,
+    and friction of the air that passes around the fins. Pass 'flags' and 'assumptions' on with the numbers."""
     from fea.cooling import heat_sink_estimate
     from fea.studies.describe import format_quantity
 
@@ -317,11 +349,13 @@ def heat_sink(ctx: Context, args: HeatSinkArgs) -> HeatSinkOutput:
     sink, rows = _plate_fin(args.heat_sink)
     fan = None
     if args.fan_curve is not None:
-        fan = _meet(args.fan_curve, *_fins_as_system(sink, args.air_temperature, args.pressure))
+        fan = _meet(args.fan_curve, *_fins_as_system(sink, args.air_temperature, args.pressure, args.duct_width, args.duct_height))
         flows = {"flow_rate": fan.flow_rate}
     try:
         found = heat_sink_estimate(sink, base_temperature=args.base_temperature, power=args.power, air_temperature=args.air_temperature,
-                                   pressure=args.pressure, emissivity=args.emissivity, surroundings_temperature=args.surroundings_temperature, **flows)
+                                   pressure=args.pressure, emissivity=args.emissivity, surroundings_temperature=args.surroundings_temperature,
+                                   duct_width=args.duct_width, duct_height=args.duct_height, source_width=args.source_width,
+                                   source_length=args.source_length, source_offset=tuple(args.source_offset), **flows)
     except InputError as exc:
         radiating = exc.code == "no_solution" and args.emissivity is not None
         raise _hinted(exc, "surroundings much hotter than the base heat it more than the air cools it: check surroundings_temperature, base_temperature "
@@ -332,20 +366,22 @@ def heat_sink(ctx: Context, args: HeatSinkArgs) -> HeatSinkOutput:
                            "Thinner air at altitude cools less.")]
     if fan is not None:
         rows += [_fan_curve_row(args.fan_curve), _row(
-            f"{FAN_ON_FINS} The flow of the fan is found for air as it enters; the fins then warm it, so the pressure drop of the estimate at that "
+            f"{FAN_ON_FINS if found.bypass_fraction is None else FAN_AROUND_FINS} The flow of the fan is found for air as it enters; the fins then warm it, so the pressure drop of the estimate at that "
             f"flow ({format_quantity(found.pressure_drop, 'pressure', TEXT_DIGITS)}) is not exactly the pressure of the fan "
             f"({format_quantity(fan.pressure, 'pressure', TEXT_DIGITS)}).")]
     formula = dataclasses.asdict(found.correlation)
     rise = None if found.base_temperature is None else found.base_temperature - args.air_temperature
     flags = list(dict.fromkeys([*found.flags, *(fan.flags if fan is not None else [])]))  # a caution of the fan point is one of the estimate too
     return HeatSinkOutput(
-        text=_estimate_in_words(found, args, fan, len(flags)), resistance=found.resistance, base_temperature=found.base_temperature, base_temperature_rise=rise,
+        text=_estimate_in_words(found, args, fan, len(flags)), resistance=found.resistance, spreading_resistance=found.spreading_resistance,
+        base_temperature=found.base_temperature, base_temperature_rise=rise,
         power=found.power, air_temperature=args.air_temperature, regime=found.regime, film_coefficient=found.film_coefficient,
         uncertainty=found.uncertainty, correlation=CorrelationRow(**js(formula), in_range=found.correlation.in_range), limits=js(found.limits),
         fin_efficiency=found.fin_efficiency, radiation_coefficient=found.radiation_coefficient, spacing=found.spacing,
         optimum_spacing=found.optimum_spacing, wetted_area=found.wetted_area, conductivity=sink.conductivity, flow_rate=found.flow_rate,
         channel_velocity=found.channel_velocity, reynolds=found.reynolds, pressure_drop=found.pressure_drop,
-        air_temperature_rise=found.air_temperature_rise, fan=fan, flags=flags, assumptions=rows)
+        air_temperature_rise=found.air_temperature_rise, duct_flow_rate=found.duct_flow_rate, bypass_fraction=found.bypass_fraction, fan=fan,
+        flags=flags, assumptions=rows)
 
 
 # ============================================================================================ fan point
@@ -371,11 +407,15 @@ class FanPointArgs(Args):
         "With heat_sink: temperature of the air that enters the fins, a number in K, or text such as '25 degC'. Default: 293.15 K (20 degC)."))
     pressure: AirPressure = Field(101325.0, gt=0, description=(
         "With heat_sink: pressure of the air, a number in Pa, or text such as '101.3 kPa'. Default: 101325 Pa (sea level)."))
+    duct_width: Length | None = Field(None, gt=0, description="With heat_sink: " + DUCT_WIDTH_DOC)
+    duct_height: Length | None = Field(None, gt=0, description="With heat_sink: " + DUCT_HEIGHT_DOC)
 
 
 class FanPointOutput(FanPoint):
     text: str = Field(description="The operating point in words, ready to show.")
     system: str = Field(description="What the fan was set against, in words.")
+    bypass_fraction: float | None = Field(description=(
+        "With a heat sink in a duct larger than its fins: the share of the flow that passes around the fins, 0.6 is 60 %. null otherwise."))
     assumptions: list[AssumptionRow] = Field(description="What the point rests on. Pass them on with the numbers.")
 
 
@@ -383,17 +423,18 @@ class FanPointOutput(FanPoint):
          input=FanPointArgs, output=FanPointOutput, tags=("cooling",))
 def fan_point(ctx: Context, args: FanPointArgs) -> FanPointOutput:
     """Give the curve of the fan and what it blows through: a heat sink (the pressure drop of its fins, with all the air passing
-    between them) or a system resistance (a pressure drop at one flow, and how it grows with the flow). The answer is the
-    stable crossing of the two curves; a fan with a stall dip can cross twice, and 'flags' then says so. Curves that do not
-    cross are refused with the reason: the fan curve ends before it comes down to the system, or the fan gives no pressure.
-    A heat sink in series with another resistance is not built. For the temperatures at that flow, give the same fan_curve
-    to cooling.heat_sink."""
-    from fea.cooling import system_curve
+    between them unless duct_width or duct_height makes the duct larger than the fins) or a system resistance (a pressure drop
+    at one flow, and how it grows with the flow). The answer is the stable crossing of the two curves; a fan with a stall dip
+    can cross twice, and 'flags' then says so. Curves that do not cross are refused with the reason: the fan curve ends before
+    it comes down to the system, or the fan gives no pressure. A heat sink in series with another resistance is not built. For
+    the temperatures at that flow, give the same fan_curve to cooling.heat_sink."""
+    from fea.cooling import air, bypass_split, system_curve
     from fea.studies.describe import format_quantity
 
     def q(value: float, kind: str) -> str:
         return format_quantity(value, kind, TEXT_DIGITS)
 
+    around = None
     if args.heat_sink is not None and args.system is not None:
         raise NotSupportedError("a heat sink in series with another resistance is not built: the fan is set against one of the two", code="series_resistance_not_supported",
                                 hint="give the system alone, as the pressure drop of everything in the way of the air at one flow, or the heat sink alone")
@@ -403,14 +444,19 @@ def fan_point(ctx: Context, args: FanPointArgs) -> FanPointOutput:
     rows = [_fan_curve_row(args.fan_curve)]
     if args.heat_sink is not None:
         sink, _ = _plate_fin(args.heat_sink)
-        point = _meet(args.fan_curve, *_fins_as_system(sink, args.air_temperature, args.pressure))
+        point = _meet(args.fan_curve, *_fins_as_system(sink, args.air_temperature, args.pressure, args.duct_width, args.duct_height))
+        split = bypass_split(sink, point.flow_rate, air(args.air_temperature, args.pressure), duct_width=args.duct_width, duct_height=args.duct_height)
+        around = split.bypass_fraction if split.bypass_velocity > 0.0 else None  # no room around the fins: no bypass to speak of
         against = (f"a heat sink of {sink.fin_count} fins, {q(sink.spacing, 'length')} apart, {q(sink.fin_height, 'length')} high and {q(sink.length, 'length')} long, "
                    f"with air at {q(args.air_temperature, 'temperature')} and {format_quantity(args.pressure, 'pressure', 4)}")
-        rows.append(_row(f"{FAN_ON_FINS} The air keeps the temperature it enters with: cooling.heat_sink with the same fan_curve adds the heat."))
+        if around is not None:
+            against += f", in a duct that lets {100 * around:.0f} % of the air pass around the fins"
+        rows.append(_row(f"{FAN_ON_FINS if around is None else FAN_AROUND_FINS} The air keeps the temperature it enters with: cooling.heat_sink "
+                         "with the same fan_curve adds the heat."))
         rows += _air_defaults(args, "The pressure drop of the fins changes with it.",
                               "Thinner air loses less pressure across the fins, and a fan gives less pressure in it: the fan curve has to be for the same air.")
     else:
-        unused = sorted({"air_temperature", "pressure"} & args.model_fields_set)
+        unused = sorted({"air_temperature", "pressure", "duct_width", "duct_height"} & args.model_fields_set)
         if unused:
             raise InputError(f"{listed(unused)} {'counts' if len(unused) == 1 else 'count'} only with heat_sink: a system resistance is the pressure drop "
                              "that was measured or worked out, whatever the air was", code="bad_value", hint=f"leave {listed(unused)} out")
@@ -426,4 +472,4 @@ def fan_point(ctx: Context, args: FanPointArgs) -> FanPointOutput:
     text = f"The fan settles at {_flow(point.flow_rate)} and {q(point.pressure, 'pressure')}, against {against}. It puts {q(point.air_power, 'power')} into the air."
     if point.flags:
         text += f" Read 'flags' before quoting it: {len(point.flags)} {'caution' if len(point.flags) == 1 else 'cautions'}."
-    return FanPointOutput(text=text, system=against, assumptions=rows, **point.model_dump())
+    return FanPointOutput(text=text, system=against, bypass_fraction=around, assumptions=rows, **point.model_dump())

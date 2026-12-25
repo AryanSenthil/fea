@@ -20,6 +20,7 @@ import fea.commands.cooling  # noqa: F401 - registers the commands
 from fea.cooling import (
     PlateFinHeatSink,
     air,
+    bypass_split,
     fan_operating_point,
     heat_sink_estimate,
     heat_sink_pressure_drop,
@@ -98,7 +99,19 @@ ESTIMATES = {  # what is asked with units, and the same in SI for the library
     "flow rate alone": ({"flow_rate": "72 m^3/h"}, {"flow_rate": 0.02}),
     "thin warm air": ({"power": "50 W", "flow_rate": "36 m^3/h", "air_temperature": "40 degC", "pressure": "80 kPa"},
                       {"power": 50.0, "flow_rate": 0.01, "air_temperature": 313.15, "pressure": 80e3}),
+    "a duct larger than the fins": ({"power": "50 W", "approach_velocity": "2 m/s", "duct_width": "140 mm", "duct_height": "40 mm"},
+                                    {"power": 50.0, "approach_velocity": 2.0, "duct_width": 0.14, "duct_height": 0.04}),
+    "a small heat source, still air": ({"power": "10 W", "source_width": "30 mm", "source_length": "20 mm", "source_offset": ["20 mm", "-10 mm"]},
+                                       {"power": 10.0, "source_width": 0.03, "source_length": 0.02, "source_offset": (0.02, -0.01)}),
+    "a duct and a strip of heat": ({"base_temperature": "60 degC", "flow_rate": "36 m^3/h", "duct_height": "45 mm", "source_length": "25 mm"},
+                                   {"base_temperature": 333.15, "flow_rate": 0.01, "duct_height": 0.045, "source_length": 0.025}),
 }
+#: The resistance [K/W] of the cases that were there before the duct and the heat source, from the library at commit a660855.
+BEFORE = {"still air, power": 2.789805041546892, "still air, base temperature, radiation": 1.70951037092822,
+          "approach velocity, power": 0.43108479338225236, "channel velocity, base temperature": 0.36004371130575663,
+          "flow rate alone": 0.21211217312312738, "thin warm air": 0.38383373962574363}
+#: The duct and the heat source given as the heat sink itself: a duct the size of the fins' face, a source the size of the base.
+NO_ROOM, WHOLE_BASE = {"duct_width": "100 mm", "duct_height": "30 mm"}, {"source_width": "100 mm", "source_length": "100 mm", "source_offset": [0, 0]}
 
 
 @pytest.mark.parametrize("case", list(ESTIMATES))
@@ -113,7 +126,20 @@ def test_the_estimate_is_the_librarys_in_every_field(workspace, case):
     else:
         assert out.base_temperature_rise == pytest.approx(found.base_temperature - out.air_temperature, rel=SAME)
     assert out.fan is None and f"{found.resistance:.3g} K/W" in out.text and found.regime in out.text
-    assert chars(out) < AIM_CHARS  # measured: 2230 to 2550 characters
+    assert chars(out) < AIM_CHARS  # measured: 2305 to 2625 characters, and 2803 to 3327 with a duct or a heat source
+
+
+@pytest.mark.parametrize("case", list(BEFORE))
+def test_without_a_duct_and_a_heat_source_the_answer_is_the_one_of_before(workspace, case):
+    """The inputs for the duct and the heat source, left out or given as the heat sink itself, change no number."""
+    given, _ = ESTIMATES[case]
+    out = ask(workspace, "cooling.heat_sink", heat_sink=SINK, **given)
+    assert out.resistance == pytest.approx(BEFORE[case], rel=SAME)  # measured: 0 off
+    assert out.spreading_resistance == 0.0 and out.duct_flow_rate is None and out.bypass_fraction is None
+    said = out.assumptions[1].text
+    assert "no spreading resistance" in said and ("All air passes between the fins" in said) == (out.flow_rate is not None)
+    as_itself = {**WHOLE_BASE, **(NO_ROOM if out.flow_rate is not None else {})}  # a duct is for a fan
+    assert ask(workspace, "cooling.heat_sink", heat_sink=SINK, **given, **as_itself) == out  # every field, the words too
 
 
 def test_the_resistance_is_the_textbook_straight_fin(workspace):
@@ -194,7 +220,7 @@ def test_what_the_estimate_rests_on_comes_with_it(workspace):
     texts = [row.text for row in out.assumptions]
     assert texts[:len(found.assumptions)] == [a.text for a in found.assumptions] and len(found.assumptions) == 3
     everything = " ".join(texts)
-    for said in ("no spreading resistance", "bypass around them is not modelled", "Radiation is left out", "Teertstra"):
+    for said in ("no spreading resistance", "no duct larger than the fins is given", "Radiation is left out", "Teertstra"):
         assert said in everything, said
     defaults = [row for row in out.assumptions if row.source == "default"]
     assert [row.topic for row in defaults] == ["load", "load"]
@@ -241,20 +267,68 @@ def test_a_fan_curve_gives_the_flow_at_which_the_fan_meets_the_fins(workspace):
     point = fan_operating_point(FAN_SI, lambda flow: heat_sink_pressure_drop(sink, flow, entering))
     assert out.fan.flow_rate == pytest.approx(point.flow_rate, rel=SAME) and out.fan.pressure == pytest.approx(point.pressure, rel=SAME)
     assert out.fan.air_power == pytest.approx(point.air_power, rel=SAME) and out.fan.flags == list(point.flags) == []
-    assert out.fan.flow_rate == pytest.approx(0.012778, rel=1e-4) and out.fan.pressure == pytest.approx(14.444, rel=1e-4)  # measured: 0.0127779 m^3/s, 14.4442 Pa
+    # measured: 0.0122885 m^3/s, 15.4231 Pa. Before the friction between the fins was made continuous from Re 2300 to 4000 (this
+    # point is at Re 3279): 0.0127779 m^3/s, 14.4442 Pa
+    assert out.fan.flow_rate == pytest.approx(0.012288, rel=1e-4) and out.fan.pressure == pytest.approx(15.423, rel=1e-4)
     assert out.fan.pressure == pytest.approx(SHUT_OFF * (1 - out.fan.flow_rate / FREE_FLOW), rel=CROSSING)  # on the straight fan line; measured: 2e-16 off
-    assert out.fan.air_power == pytest.approx(out.fan.flow_rate * out.fan.pressure, rel=SAME)  # 0.18457 W
+    assert out.fan.air_power == pytest.approx(out.fan.flow_rate * out.fan.pressure, rel=SAME)  # 0.18953 W
     passed_on(out, heat_sink_estimate(sink, power=50.0, flow_rate=point.flow_rate))  # the estimate is the library's at that flow
     assert out.flow_rate == pytest.approx(point.flow_rate, rel=SAME) and out.regime == "forced, transition"
-    # the fins warm the air, so the estimate's own pressure drop at that flow is a little below the fan's: measured 14.192 Pa against 14.444 Pa, -1.74 %
-    assert -0.03 < out.pressure_drop / out.fan.pressure - 1 < 0
+    assert out.duct_flow_rate is None and out.bypass_fraction is None  # no duct larger than the fins: all the air of the fan between them
+    # the fins warm the air, which makes it thinner and stickier; between Re 2300 and 4000 the stickier air loses more, so the
+    # estimate's own pressure drop at that flow is a little above the fan's: measured 15.723 Pa against 15.423 Pa, +1.95 %
+    # (before the friction was made continuous: 14.192 Pa against 14.444 Pa, -1.74 %)
+    assert 0 < out.pressure_drop / out.fan.pressure - 1 < 0.03
     said = " ".join(row.text for row in out.assumptions)
-    for words in ("found for air as it enters", "(14.2 Pa)", "(14.4 Pa)", "smooth line through its 2 points", "nothing else stands in its way"):
+    for words in ("found for air as it enters", "(15.7 Pa)", "(15.4 Pa)", "smooth line through its 2 points", "nothing else stands in its way"):
         assert words in said, words
-    assert "at which the fan meets the fins, at 14.4 Pa on its curve" in out.text and chars(out) < AIM_CHARS  # measured: 3317 characters
+    assert "at which the fan meets the fins, at 15.4 Pa on its curve" in out.text and chars(out) < AIM_CHARS  # measured: 3397 characters
 
     alone = ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK)  # the other command, asked for the same crossing
     assert (alone.flow_rate, alone.pressure, alone.air_power) == pytest.approx((out.fan.flow_rate, out.fan.pressure, out.fan.air_power), rel=SAME)
+
+
+def test_a_fan_in_a_duct_larger_than_the_fins_meets_the_fins_at_the_part_that_passes_between_them(workspace):
+    """A duct 140 mm wide and 40 mm high around fins 100 mm wide and 30 mm high. The fan sees the pressure drop of the fins at
+    the flow that passes between them, and its own flow is all the air in the duct."""
+    duct = {"duct_width": "140 mm", "duct_height": "40 mm"}
+    out = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", fan_curve=FAN, **duct)
+    sink, entering = library_sink(), air(T_AIR, P_AIR)
+    point = fan_operating_point(FAN_SI, lambda flow: bypass_split(sink, flow, entering, duct_width=0.14, duct_height=0.04).pressure_drop)
+    assert (out.fan.flow_rate, out.fan.pressure) == pytest.approx((point.flow_rate, point.pressure), rel=SAME)
+    assert out.fan.flow_rate == pytest.approx(0.016834, rel=1e-4) and out.fan.pressure == pytest.approx(6.3319, rel=1e-4)  # measured: 0.0168340 m^3/s, 6.33192 Pa
+    assert out.fan.pressure == pytest.approx(SHUT_OFF * (1 - out.fan.flow_rate / FREE_FLOW), rel=CROSSING)  # on the straight fan line; measured: 7e-16 off
+    passed_on(out, heat_sink_estimate(sink, power=50.0, flow_rate=point.flow_rate, duct_width=0.14, duct_height=0.04))
+    assert out.duct_flow_rate == pytest.approx(out.fan.flow_rate, rel=SAME) and out.flow_rate == pytest.approx(out.duct_flow_rate * (1 - out.bypass_fraction), rel=SAME)
+    assert out.bypass_fraction == pytest.approx(0.64387, rel=1e-4) and out.regime == "forced, laminar"  # 0.005995 of 0.016834 m^3/s between the fins
+    alone = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", fan_curve=FAN)  # the same fan, all its air between the fins
+    assert out.resistance > alone.resistance and out.base_temperature_rise == pytest.approx(21.596, rel=1e-4) and alone.base_temperature_rise == pytest.approx(16.570, rel=1e-4)
+    said = " ".join(row.text for row in out.assumptions)
+    for words in ("Of the air in the duct (140 x 40 mm at the fins), 64 % passes around the fins", "Simons & Schmidt", "Friction around the fins is left out",
+                  "Part of the air of the fan passes around the fins", "nothing else stands in its way", "(6.23 Pa)", "(6.33 Pa)"):
+        assert words in said, words
+    assert "of the 0.01683 m³/s in the duct, 64 % passes around them" in out.text and "The flow in the duct is the flow at which the fan meets the fins" in out.text
+    assert chars(out) < AIM_CHARS  # measured: 4071 characters
+
+    point_alone = ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK, **duct)  # the other command, asked for the same crossing
+    assert (point_alone.flow_rate, point_alone.pressure) == pytest.approx((out.fan.flow_rate, out.fan.pressure), rel=SAME)
+    split = bypass_split(sink, point.flow_rate, entering, duct_width=0.14, duct_height=0.04)
+    assert point_alone.bypass_fraction == pytest.approx(split.bypass_fraction, rel=SAME) and split.pressure_drop == pytest.approx(point.pressure, rel=CROSSING)
+    assert point_alone.bypass_fraction == pytest.approx(0.64154, rel=1e-4)  # for air as it enters; the estimate above warms it: 0.64387
+    assert "in a duct that lets 64 % of the air pass around the fins" in point_alone.system and point_alone.system in point_alone.text
+    assert "Part of the air of the fan passes around the fins" in " ".join(row.text for row in point_alone.assumptions)
+    fitted = ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK, **NO_ROOM)  # a duct the size of the fins: as without one
+    assert fitted == ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK) and fitted.bypass_fraction is None
+
+
+def test_a_small_heat_source_is_said_in_the_answer(workspace):
+    out = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", approach_velocity="2 m/s", source_width="30 mm", source_length="20 mm")
+    whole = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", approach_velocity="2 m/s")
+    assert out.spreading_resistance == pytest.approx(0.14546, rel=1e-4) and out.resistance == pytest.approx(whole.resistance + out.spreading_resistance, rel=SAME)
+    assert out.base_temperature_rise == pytest.approx(whole.base_temperature_rise + 50.0 * out.spreading_resistance, rel=SAME)  # 28.86 K against 21.59 K
+    assert "0.577 K/W, from the underside of the base to the entering air, of which 0.145 K/W is the spreading from the heat source into the base" in out.text
+    assert "spreading" not in whole.text and "The heat enters the base over 30 x 20 mm, in the middle of the base" in out.assumptions[1].text
+    assert out.film_coefficient == whole.film_coefficient and out.pressure_drop == whole.pressure_drop  # the fins and the air are as they were
 
 
 def test_a_caution_of_the_fan_point_is_a_caution_of_the_estimate(workspace):
@@ -264,7 +338,7 @@ def test_a_caution_of_the_fan_point_is_a_caution_of_the_estimate(workspace):
     sink, entering = library_sink(), air(T_AIR, P_AIR)
     point = fan_operating_point(dip, lambda flow: heat_sink_pressure_drop(sink, flow, entering))
     assert point.flags and "more than once" in point.flags[0] and out.fan.flags == list(point.flags)
-    assert out.fan.flow_rate == pytest.approx(point.flow_rate, rel=SAME) and out.fan.flow_rate > 0.012  # measured: 0.0147767 m^3/s, past the hump
+    assert out.fan.flow_rate == pytest.approx(point.flow_rate, rel=SAME) and out.fan.flow_rate > 0.012  # measured: 0.0147362 m^3/s, past the hump
     found = heat_sink_estimate(sink, power=50.0, flow_rate=point.flow_rate)
     passed_on(out, found)
     assert out.flags == [*found.flags, *point.flags] and "Read 'flags' before quoting it: 1 caution." in out.text  # the estimate itself has none here
@@ -325,7 +399,11 @@ def test_a_heat_sink_as_the_system_is_the_pressure_drop_of_its_fins(workspace):
     assert (out.flow_rate, out.pressure, out.air_power) == pytest.approx((point.flow_rate, point.pressure, point.air_power), rel=SAME)
     assert out.pressure == pytest.approx(heat_sink_pressure_drop(sink, out.flow_rate, entering), rel=CROSSING)  # the fins drop what the fan gives; measured: 0 off
     usual = ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK)
-    assert out.flow_rate > usual.flow_rate  # thinner air is easier to push: measured 0.013703 against 0.012778 m^3/s
+    # The thin warm air stays laminar between these fins (Re 2252), where it is the stickiness of the air that costs pressure and
+    # not its weight; the usual air is between laminar and turbulent (Re 3279) and loses a little less. Measured: 0.012013
+    # against 0.012288 m^3/s. Before the friction was made continuous the thin air was past a step at Re 2300: 0.013703 against 0.012778.
+    assert out.flow_rate == pytest.approx(0.012013, rel=1e-4) and usual.flow_rate == pytest.approx(0.012288, rel=1e-4)
+    assert out.bypass_fraction is None and usual.bypass_fraction is None
     assert "15 fins, 5.54 mm apart, 30 mm high and 100 mm long" in out.system and "40 °C" in out.system and "80 kPa" in out.system
     said = " ".join(row.text for row in out.assumptions)
     assert "nothing else stands in its way" in said and "cooling.heat_sink with the same fan_curve adds the heat" in said
@@ -381,6 +459,10 @@ def test_what_is_not_built_is_refused_by_name(workspace):
     assert blown.resistance == pytest.approx(ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="10 W", flow_rate=0.01).resistance, rel=SAME)
     series = refusal(workspace, "cooling.fan_point", NotSupportedError, fan_curve=FAN, heat_sink=SINK, system={"pressure": 10.0, "flow": 0.01})
     assert series.code == "series_resistance_not_supported" and "in series" in series.message and "system alone" in series.hint
+    closed_in = refusal(workspace, "cooling.heat_sink", NotSupportedError, heat_sink=SINK, power="10 W", duct_width="140 mm")
+    assert closed_in.code == "duct_in_still_air_not_supported" and "in still air is not built" in closed_in.message and "give a fan" in closed_in.hint
+    speck = refusal(workspace, "cooling.heat_sink", NotSupportedError, heat_sink=SINK, power="10 W", source_width="0.4 mm")  # under 100 mm / 200
+    assert speck.code == "tiny_heat_source_not_supported" and "under 1/200 of the side of the base is not built" in speck.message and "conduction study" in speck.hint
 
 
 HEAT_SINK_MISTAKES = {  # the mistake: (arguments on top of the heat sink, code, words of the message, words of the hint)
@@ -402,6 +484,16 @@ HEAT_SINK_MISTAKES = {  # the mistake: (arguments on top of the heat sink, code,
                                            "orientation: Input should be 'vertical' or 'horizontal'", "'orientation' takes"),
     "an argument that does not exist": ({"power": 10.0, "fluid": "water"}, "invalid_input", "fluid: Extra inputs are not permitted", "the arguments of 'cooling.heat_sink' are"),
     "air hotter than anything solid": ({"power": 10.0, "air_temperature": "5000 K"}, "invalid_input", "5000 K is above 4000 K", "'air_temperature' takes"),
+    "a duct narrower than the base": ({"flow_rate": 0.01, "duct_width": "50 mm"}, "bad_value", "the duct is narrower than the base", "at least base_width"),
+    "a duct lower than the fins, with a fan curve": ({"fan_curve": FAN, "duct_height": "10 mm"}, "bad_value", "the duct is lower than the fins", "at least fin_height"),
+    "a heat source larger than the base": ({"power": 10.0, "source_width": "200 mm"}, "bad_value", "the heat source is larger than the base", "along base_width"),
+    "a heat source that reaches beyond the base": ({"power": 10.0, "source_width": "30 mm", "source_offset": ["40 mm", 0]}, "bad_value",
+                                                   "the heat source reaches beyond the base", "make the source smaller or move it"),
+    "a place without a heat source": ({"power": 10.0, "source_offset": ["10 mm", 0]}, "missing_value", "source_offset is given without a heat source",
+                                      "give source_width or source_length"),
+    "a place of three numbers": ({"power": 10.0, "source_width": "30 mm", "source_offset": [0, 0, 0]}, "invalid_input",
+                                 "source_offset: List should have at most 2 items", "'source_offset' takes"),
+    "a duct of no width": ({"flow_rate": 0.01, "duct_width": 0}, "invalid_input", "duct_width: Input should be greater than 0", "'duct_width' takes"),
 }
 
 
@@ -432,6 +524,8 @@ FAN_POINT_MISTAKES = {
     "air for a system that has none": ({"system": {"pressure": 10.0, "flow": 0.01}, "air_temperature": 300.0, "pressure": 9e4}, "bad_value",
                                        "air_temperature, pressure count only with heat_sink", "leave air_temperature, pressure out"),
     "one air value for a system": ({"system": {"pressure": 10.0, "flow": 0.01}, "pressure": 9e4}, "bad_value", "pressure counts only with heat_sink", "leave pressure out"),
+    "a duct for a system": ({"system": {"pressure": 10.0, "flow": 0.01}, "duct_width": "140 mm"}, "bad_value", "duct_width counts only with heat_sink", "leave duct_width out"),
+    "a duct narrower than the base": ({"heat_sink": SINK, "duct_width": "50 mm"}, "bad_value", "the duct is narrower than the base", "at least base_width"),
     "an exponent beyond the square law": ({"system": {"pressure": 10.0, "flow": 0.01, "exponent": 3}}, "invalid_input",
                                           "system.exponent: Input should be less than or equal to 2", "from 1 to 2"),
     "a system known at no flow": ({"system": {"pressure": 10.0, "flow": 0}}, "invalid_input", "system.flow: Input should be greater than 0", "'system.flow' takes"),
@@ -473,11 +567,11 @@ def test_both_commands_are_short_read_only_and_described():
         spec = get_command(name)
         assert found[name] is spec and spec.handler.__module__ == "fea.commands.cooling"
         assert spec.summary.endswith(".") and len(spec.summary) < 120 and spec.summary.count(". ") == 0, (name, spec.summary)
-        assert spec.description and len(spec.description) < 1000, name  # measured: 593 and 620 characters
+        assert spec.description and len(spec.description) < 1000, name  # measured: 834 and 689 characters
         assert spec.read_only and not spec.long_running and not spec.gpu and not spec.exclusive and not spec.is_destructive, name
         assert spec.tags == ("cooling",), name
         given, _ = command_schemas(spec, titles=False)  # what a model reads in a tool list
-        assert len(json.dumps(given, separators=(",", ":"))) < 8_000, name  # the bound of the other short commands; measured: 6761 and 5034 characters
+        assert len(json.dumps(given, separators=(",", ":"))) < 8_000, name  # the bound of the other short commands; measured: 7980 and 5674 characters
         for model, mode in ((spec.input_model, "validation"), (spec.output_model, "serialization")):
             schema = model.model_json_schema(mode=mode)
             jsonschema.Draft202012Validator.check_schema(schema)
@@ -491,7 +585,9 @@ def test_every_number_says_its_unit():
     """Arguments say the unit a bare number is in and show text with units; the numbers of an answer name their SI unit."""
     takes = {"power": ("number in W", "'50 W'"), "base_temperature": ("number in K", "'70 degC'"), "air_temperature": ("number in K", "'25 degC'"),
              "pressure": ("number in Pa", "'101.3 kPa'"), "flow_rate": ("number in m^3/s", "'20 m^3/h'"), "approach_velocity": ("number in m/s", "'2 m/s'"),
-             "channel_velocity": ("number in m/s", "'2.5 m/s'"), "surroundings_temperature": ("number in K", "'25 degC'")}
+             "channel_velocity": ("number in m/s", "'2.5 m/s'"), "surroundings_temperature": ("number in K", "'25 degC'"),
+             "duct_width": ("number in m", "'140 mm'"), "duct_height": ("number in m", "'40 mm'"), "source_width": ("number in m", "'30 mm'"),
+             "source_length": ("number in m", "'20 mm'"), "source_offset": ("[across, along]", "['20 mm', 0]")}
     fields = get_command("cooling.heat_sink").input_model.model_fields
     for name, words in takes.items():
         assert all(word in fields[name].description for word in words), name
@@ -502,12 +598,15 @@ def test_every_number_says_its_unit():
     assert "W/(m*K)" in sink["conductivity"].description and "materials.list" in sink["material"].description
     point = get_command("cooling.fan_point").input_model.model_fields
     assert point["fan_curve"].description in fields["fan_curve"].description  # one wording for the curve in both commands
+    for name in ("duct_width", "duct_height"):  # and one for the duct
+        assert point[name].description.removeprefix("With heat_sink: ") == fields[name].description.removeprefix("With a fan: ")
     assert "{'pressure': '25 Pa', 'flow': '50 m^3/h'}" in point["system"].description
 
     given = get_command("cooling.heat_sink").output_model.model_fields
     units = {"resistance": "K/W", "base_temperature": "K", "base_temperature_rise": "K", "power": "W", "air_temperature": "K", "film_coefficient": "W/(m^2*K)",
              "radiation_coefficient": "W/(m^2*K)", "spacing": "m", "optimum_spacing": "m", "wetted_area": "m^2", "conductivity": "W/(m*K)", "flow_rate": "m^3/s",
-             "channel_velocity": "m/s", "pressure_drop": "Pa", "air_temperature_rise": "K", "limits": "K/W"}
+             "channel_velocity": "m/s", "pressure_drop": "Pa", "air_temperature_rise": "K", "limits": "K/W", "spreading_resistance": "K/W",
+             "duct_flow_rate": "m^3/s"}
     for name, unit in units.items():
         assert given[name].description.startswith(unit), (name, given[name].description)
     assert "0.1 is 10 %" in given["uncertainty"].description and "no band on the resistance" in given["uncertainty"].description

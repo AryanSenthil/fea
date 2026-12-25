@@ -141,10 +141,26 @@ def test_the_heat_sink_estimate_is_the_same_through_every_interface(ask, interfa
     args = {"heat_sink": SINK, "power": "50 W", "fan_curve": FAN, "air_temperature": "25 degC", "emissivity": 0.9}
     out, engine = ask(interface, "cooling.heat_sink", args), ask("engine", "cooling.heat_sink", args)
     assert out == engine  # every field: the numbers, the formula, the limits, the flags and the assumptions
-    assert out["resistance"] == pytest.approx(0.32034, rel=1e-3) and out["base_temperature_rise"] == pytest.approx(50.0 * out["resistance"], rel=1e-9)  # measured: 0.320341 K/W
-    assert out["fan"]["flow_rate"] == pytest.approx(0.012817, rel=1e-3) and out["conductivity"] == 167.0  # measured: 0.0128174 m^3/s; the library's aluminium
+    # measured: 0.333551 K/W and 0.0122346 m^3/s. Before the friction between the fins was made continuous from Re 2300 to 4000,
+    # where this fan settles: 0.320341 K/W and 0.0128174 m^3/s
+    assert out["resistance"] == pytest.approx(0.33355, rel=1e-3) and out["base_temperature_rise"] == pytest.approx(50.0 * out["resistance"], rel=1e-9)
+    assert out["fan"]["flow_rate"] == pytest.approx(0.012235, rel=1e-3) and out["conductivity"] == 167.0  # the library's aluminium
     assert out["correlation"]["name"] and out["limits"]["perfect_fins"] < out["resistance"] and len(out["assumptions"]) == 7
     assert [row["source"] for row in out["assumptions"]].count("default") == 2  # the library material and the air pressure nobody chose
+    assert out["spreading_resistance"] == 0.0 and out["duct_flow_rate"] is None and out["bypass_fraction"] is None  # neither was asked for
+
+
+@INTERFACES
+def test_a_duct_and_a_small_heat_source_go_through_every_interface(ask, interface):
+    """The same fan in a duct 140 mm wide and 40 mm high, with the heat entering over 30 x 20 mm off the middle of the base."""
+    args = {"heat_sink": SINK, "power": "50 W", "fan_curve": FAN, "air_temperature": "25 degC", "duct_width": "140 mm", "duct_height": "40 mm",
+            "source_width": "30 mm", "source_length": "20 mm", "source_offset": ["20 mm", "-10 mm"]}
+    out, engine = ask(interface, "cooling.heat_sink", args), ask("engine", "cooling.heat_sink", args)
+    assert out == engine  # every field
+    assert out["resistance"] == pytest.approx(0.66426, rel=1e-3) and out["spreading_resistance"] == pytest.approx(0.22759, rel=1e-3)  # measured: 0.664260 and 0.227591 K/W
+    assert out["bypass_fraction"] == pytest.approx(0.64492, rel=1e-3) and out["duct_flow_rate"] == out["fan"]["flow_rate"] == pytest.approx(0.016852, rel=1e-3)
+    assert out["flow_rate"] == pytest.approx(out["duct_flow_rate"] * (1 - out["bypass_fraction"]), rel=1e-9)  # 0.005984 m^3/s between the fins
+    assert "64 % passes around them" in out["text"] and "0.228 K/W is the spreading" in out["text"] and len(out["assumptions"]) == 7
 
 
 def test_the_command_line_takes_the_arguments_as_options(capsys):
@@ -164,6 +180,12 @@ REFUSALS = {  # what is asked: (command, arguments, code, words of the message, 
                                             "series_resistance_not_supported", "in series", "system alone", 3, 501),
     "a fan curve that ends above the system": ("cooling.fan_point", {"fan_curve": [[0, "40 Pa"], ["72 m^3/h", "35 Pa"]], "system": {"pressure": "10 Pa", "flow": "72 m^3/h"}},
                                                "no_operating_point", "do not cross", "extend the fan curve to zero pressure", 2, 422),
+    "a duct around the fins in still air": ("cooling.heat_sink", {"heat_sink": SINK, "power": "10 W", "duct_width": "140 mm"},
+                                            "duct_in_still_air_not_supported", "is not built", "give a fan", 3, 501),
+    "a heat source of a speck": ("cooling.heat_sink", {"heat_sink": SINK, "power": "10 W", "source_width": "0.4 mm"},
+                                 "tiny_heat_source_not_supported", "is not built", "conduction study", 3, 501),
+    "a heat source larger than the base": ("cooling.heat_sink", {"heat_sink": SINK, "power": "10 W", "source_length": "200 mm"},
+                                           "bad_value", "larger than the base", "along the fins", 2, 422),
     "fins that fill the base": ("cooling.heat_sink", {"heat_sink": {**SINK, "fin_thickness": "8 mm"}, "power": "10 W"},
                                 "bad_value", "the fins fill the whole base", "fewer or thinner fins", 2, 422),
     "a material that is not in the library": ("cooling.heat_sink", {"heat_sink": {**SINK, "material": "unobtainium"}, "power": "10 W"},
