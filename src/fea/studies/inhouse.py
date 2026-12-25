@@ -352,10 +352,12 @@ def _pick_assembly_device(run: Run) -> str:
 
 
 def assemble(run: Run, kind: str, *, stress_ip: np.ndarray | None = None) -> sp.csr_matrix:
-    """Stiffness, mass or geometric stiffness of the run's mesh on the host, assembled on the run's device.
+    """Stiffness, mass, geometric stiffness, conductivity or heat capacity of the run's mesh on the host, assembled
+    on the run's device.
 
-    The GPU and CPU assemblies give the same sparsity and values to round-off, so the result does not depend
-    on the device. A GPU that is out of memory hands the matrix to the CPU, with a note.
+    The GPU and CPU assemblies give the same values to round-off, so the result does not depend on the device
+    (the two heat matrices from the GPU also store the entries that are exactly zero). A GPU that is out of
+    memory hands the matrix to the CPU, with a note.
     """
     mesh, materials, rule = run.mesh, run.materials, run.rule
     points = rule[kind]
@@ -379,6 +381,11 @@ def assemble(run: Run, kind: str, *, stress_ip: np.ndarray | None = None) -> sp.
         from fea.fem.assembly import assemble_mass
 
         return assemble_mass(mesh, materials, rule_points=points, threads=threads)
+    if kind in ("conductivity", "capacity"):
+        from fea.fem import thermal
+
+        build = thermal.assemble_conductivity if kind == "conductivity" else thermal.assemble_capacity
+        return build(mesh, materials, rule_points=points)
     from fea.fem.geometric import assemble_geometric_stiffness
 
     return assemble_geometric_stiffness(mesh, stress_ip, rule_points=points)
@@ -394,6 +401,10 @@ def _assemble_gpu(run: Run, kind: str, points: int, stress_ip: np.ndarray | None
         return gpu.assemble_stiffness(run.mesh, run.materials, **common)
     if kind == "mass":
         return gpu.assemble_mass(run.mesh, run.materials, **common)
+    if kind == "conductivity":
+        return gpu.assemble_conductivity(run.mesh, run.materials, **common)
+    if kind == "capacity":
+        return gpu.assemble_capacity(run.mesh, run.materials, **common)
     return gpu.assemble_geometric_stiffness(run.mesh, stress_ip, **common)
 
 
