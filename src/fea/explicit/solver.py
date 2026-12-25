@@ -333,13 +333,7 @@ def _build_contact(setup: ContactSetup, mesh, materials, device, dtype: str, ref
     """The contact object of a run: from the contact module, or from the builder the set-up names."""
     builder = setup.builder
     if builder is None:
-        try:
-            from fea.explicit.contact import build_contact as builder
-        except ImportError as exc:
-            raise NotSupportedError(
-                "this build has no contact module (fea.explicit.contact), so surface pairs and rigid walls cannot be run",
-                code="contact_not_available", hint="run without contact, or use backend 'ccx'",
-            ) from exc
+        from fea.explicit.contact import build_contact as builder
     extra = {} if setup.options is None else {"options": setup.options}
     return builder(
         mesh, materials, pairs=tuple(setup.pairs), walls=tuple(setup.walls), device=device, dtype=dtype, mass=ref.mass_node,
