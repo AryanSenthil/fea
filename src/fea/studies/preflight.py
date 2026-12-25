@@ -1884,8 +1884,7 @@ def _unused_in_house(run: _Run, engine: str, runs_on: str, keys: list[str]) -> l
                 unused(["tolerance"], f"{how} factors the matrix, so its answer is the same whatever is asked", "Leave it out; it acts on the iterative solver (pcg_amg) and on the GPU.")
             if solver.device == "gpu":
                 small = f": {_unknowns(run):,} unknowns are few, and solved faster there" if name in (None, "auto") else ""
-                heat = run.type in THERMAL_TYPES  # their matrices are assembled on the CPU too, a thermal stress study's stiffness included
-                _gpu_not_used(run, f"{how} runs on the CPU{small}", None if heat else "the matrices are assembled", heat,
+                _gpu_not_used(run, f"{how} runs on the CPU{small}", "the matrices are assembled", False,  # heat matrices too
                               "Leave it out. To solve on the GPU all the same, set solver.extra.small_system_dofs to 0." if small else "")
         elif run.type in (_S.MODAL, _S.BUCKLING):
             same_as_default("an eigenvalue solve")

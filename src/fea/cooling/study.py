@@ -347,7 +347,7 @@ def run_cooling_study(
     """
     from fea.fem import thermal
     from fea.studies.gates import thermal_balance_gate
-    from fea.studies.inhouse import Run, StudySolver, heat_round_off, peak, solver_check
+    from fea.studies.inhouse import Run, StudySolver, assemble, heat_round_off, peak, solver_check
 
     _refuse(_refusal(study))
     if geometry is None:
@@ -386,8 +386,11 @@ def run_cooling_study(
     try:
         run.stage(0.1, "assembling the conduction system")
         with run.timed("assemble"):
+            conductivity = assemble(run, "conductivity")
+            run.release_gpu()  # the solve may need the card
             solve = StudyThermalSolve(mesh, study, materials, first.films, exposed=exposed, solve=solver.solve,
-                                      rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"])
+                                      rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"],
+                                      conductivity=conductivity)
         with run.timed("solve"):
             settled: FilmIteration = iterate_film(
                 solve, first, films, tolerance=options["film_tolerance"], max_iterations=options["film_max_iterations"],
@@ -440,7 +443,9 @@ def run_cooling_study(
                             details={"bodies": exposure.separate_groups}))
 
     main = solver.main
-    device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
+    solve_device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
+    assembly_device = run.assembly_device_used
+    device = next((d for d in (solve_device, assembly_device) if d != "cpu"), "cpu")
     for record in solver.records:
         for text in record["notes"]:
             run.note(f"linear solver: {text}")
@@ -455,7 +460,7 @@ def run_cooling_study(
 
     provenance = Provenance(
         backend="inhouse-cpu" if device == "cpu" else "inhouse-gpu", linear_solver=main["backend"] if main else None,
-        precision=main["precision"] if main else None, device=device,
+        precision=main["precision"] if main else None, device=device, assembly_device=assembly_device, solve_device=solve_device,
         iterations=sum(int(r["iterations"]) for r in solver.records), residual=max((r["residual"] for r in solver.records), default=None),
         n_nodes=mesh.n_nodes, n_elements=mesh.n_tets, n_dof=mesh.n_nodes,
         timings={**{k: float(v) for k, v in run.timings.items()}, "total": time.perf_counter() - t0},

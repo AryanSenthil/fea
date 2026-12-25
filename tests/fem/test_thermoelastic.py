@@ -19,7 +19,7 @@ from fea.fem import thermoelastic
 from fea.fem.loads import THERMAL_QUAD_DEGREE, assemble_loads, resultant
 from fea.fem.recovery import extrapolate_by_body
 from fea.fem.shape import STIFFNESS_RULE_POINTS, tet10_shape, tet_rule, tet_rule_degree
-from fea.fem.thermoelastic import solve_thermal_stress
+from fea.fem.thermoelastic import solve_thermal_stress, solve_transient_thermal_stress
 from fea.verify import analytic
 
 E, NU, ALPHA, K_COND = 210e9, 0.3, 12e-6, 50.0
@@ -431,6 +431,210 @@ def test_transient_temperatures_can_be_passed_in():
     assert "not used" in " ".join(s.notes)
 
 
+# ------------------------------------------------------------------ in time
+C_P = 460.0
+METAL = STEEL.model_copy(update={"specific_heat": C_P})
+T_START = 300.0
+
+
+def timed(supports, thermal=(), loads=(), *, duration, dt, **extra) -> StudySpec:
+    """A thermal stress study in time, from ``T_START``; the stress-free temperature stays ``T_REF``."""
+    return study(supports, thermal, loads, thermal_options={"transient": True, "initial_temperature": T_START},
+                 transient={"duration": duration, "initial_increment": dt}, **extra)
+
+
+def test_a_blocked_block_heated_evenly_follows_the_closed_form():
+    """Heat made evenly in a block that cannot expand: T = T0 + P t / (rho c V), and a pressure that grows with it.
+
+    Backward Euler is exact for a rate that does not change, and the mesh holds a uniform field exactly, so the
+    answer is right to rounding at every time. The stress-free temperature is not the one the run starts from.
+    """
+    size, power = (0.1, 0.05, 0.05), 400.0
+    mesh = distorted(size, (4, 2, 2))
+    spec = timed([rollers(1, 2, 3, 4, 5, 6)], [{"kind": "internal_heat", "power": power}], duration=60.0, dt=5.0)
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL})
+    assert run.n_steps == 12 and run.dt == 5.0 and np.allclose(run.times, 5.0 * np.arange(13), rtol=0, atol=1e-12)
+    rate = power / (7850.0 * C_P * np.prod(size))  # K/s
+    for time, state in zip(run.times, run.states, strict=True):
+        change = T_START + rate * time - T_REF
+        assert np.abs(state.delta_t - change).max() < 1e-9 * change
+        want = -E * ALPHA * change / (1 - 2 * NU)  # the same in every direction
+        assert np.abs(state.stress_ip[..., :3] - want).max() < 1e-9 * abs(want)
+        assert np.abs(state.stress_ip[..., 3:]).max() < 1e-9 * abs(want)
+        assert np.abs(state.displacement).max() < 1e-12 and state.stats["time"] == time
+
+
+def slab_mean(fourier: float, terms: int = 200) -> float:
+    """Mean of (T - T0) / (T1 - T0) in a slab with one face held at T1 from t = 0 and the other insulated."""
+    n = 2 * np.arange(terms) + 1
+    return float(1.0 - (8.0 / (np.pi * n) ** 2 * np.exp(-(n * np.pi / 2) ** 2 * fourier)).sum())
+
+
+def test_a_wall_held_hot_loads_a_blocked_bar_as_the_series_says():
+    """One end of a blocked bar is held hot from t = 0. The axial stress is uniform and follows the mean temperature:
+    sigma = -E alpha (mean T - T_ref) / (1 - 2 nu), with the mean from the series of a slab. The error is that of
+    backward Euler, first order: half the time step gives half the error.
+    """
+    L, hot, duration = 0.1, 400.0, 240.0
+    mesh = box_mesh((L, 0.02, 0.02), (16, 1, 1))
+    diffusivity = K_COND / (7850.0 * C_P)
+    errors = {}
+    for dt in (20.0, 10.0, 5.0):
+        spec = timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, hot)], duration=duration, dt=dt)
+        run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, output_every=int(round(60.0 / dt)))
+        assert np.allclose(run.times, [0.0, 60.0, 120.0, 180.0, 240.0])
+        worst = 0.0
+        for time, state in zip(run.times[1:], run.states[1:], strict=True):
+            mean = T_START + (hot - T_START) * slab_mean(diffusivity * time / L**2)
+            want = -E * ALPHA * (mean - T_REF) / (1 - 2 * NU)
+            wall = state.reaction_force[mesh.face_nodes(1), 0].sum() / 0.02**2  # the wall pushes back along +x
+            # one axial stress everywhere, as far as elements with a linear strain follow a curved temperature
+            assert np.abs(state.stress_ip[..., 0] + wall).max() < 2e-3 * abs(want)
+            worst = max(worst, abs(-wall - want) / (E * ALPHA * (hot - T_START) / (1 - 2 * NU)))
+        errors[dt] = worst
+    print(f"[measured] axial stress against the series, over E alpha dT / (1 - 2 nu): {errors}")
+    assert errors[5.0] < 6e-3
+    assert errors[20.0] / errors[10.0] == pytest.approx(2.0, rel=0.25) and errors[10.0] / errors[5.0] == pytest.approx(2.0, rel=0.25)
+
+
+def test_every_stored_time_is_the_static_answer_to_its_own_temperatures_and_loads():
+    """Heat, a pressure and a wall that moves, each on its own history; the stored times are every second step."""
+    L = 0.4
+    histories = [{"name": "heat", "points": [(0.0, 0.2), (40.0, 1.0)]}, {"name": "wall", "points": [(0.0, 0.0), (20.0, 1.0)]},
+                 {"name": "press", "points": [(0.0, 1.0), (40.0, 0.0)]}]
+    mesh = distorted((L, 0.1, 0.1), (5, 2, 2))
+    spec = timed(
+        [rollers(1, 3, 5), held(2, ux=1.0e-4) | {"amplitude": "wall"}],
+        [{"kind": "heat_flow", "faces": ids(4), "power": 200.0, "amplitude": "heat"}, fixed_temperature(3, 310.0)],
+        [{"kind": "pressure", "faces": ids(6), "magnitude": 3.0e6, "amplitude": "press"}], amplitudes=histories,
+        duration=40.0, dt=4.0)
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, output_every=2)
+    assert np.allclose(run.times, [0.0, 8.0, 16.0, 24.0, 32.0, 40.0]) and run.stats["n_stored"] == 6
+    heat = th.solve_transient(th.assemble_thermal(mesh, spec, {1: METAL}), th.assemble_capacity(mesh, {1: METAL}),
+                              initial=T_START, duration=40.0, dt=4.0)
+    for k, (time, state) in enumerate(zip(run.times, run.states, strict=True)):
+        assert np.array_equal(state.temperature, heat.temperatures[2 * k])
+        alone = solve_thermal_stress(mesh, spec, {1: METAL}, temperature=heat.temperatures[2 * k], time=float(time))
+        scale = np.abs(alone.displacement).max()
+        assert np.abs(state.displacement - alone.displacement).max() < ROUND_OFF * scale
+        assert np.abs(state.stress_ip - alone.stress_ip).max() < ROUND_OFF * np.abs(alone.stress_ip).max()
+        assert np.abs(state.reaction_force - alone.reaction_force).max() < 1e-8 * np.abs(alone.reaction_force).max()
+        moved = float(np.interp(time, [0.0, 20.0], [0.0, 1.0])) * 1.0e-4
+        assert np.abs(state.displacement[mesh.face_nodes(2), 0] - moved).max() < 1e-15
+        # what a time of a transient has and a given field has not: the heat the held wall puts in, and the flux
+        assert state.heat_flux.shape == (mesh.n_nodes, 3) and state.thermal_system is not None
+        assert np.array_equal(state.reaction_heat, heat.reaction_heat(2 * k), equal_nan=True)
+    assert np.isnan(run.states[0].reaction_heat[mesh.face_nodes(3)]).all()  # a jump at the start has no finite heat flow
+
+    steps = run.result_steps()
+    assert [(s.index, s.kind, s.value) for s in steps] == [(k, "time", 8.0 * k) for k in range(6)]
+    assert steps[-1].label == "time 40 s" and steps[-1].meta["time_step"] == 4.0
+    assert set(steps[-1].node_fields) == {"displacement", "temperature", "stress", "strain", "reaction_force", "reaction_heat",
+                                          "heat_flux"}
+    json.dumps(steps[-1].meta)
+    json.dumps(run.stats)
+    assert run.stats["scheme"] == "backward_euler" and run.stats["response"] == "static"
+    assert any("no mass enters" in note for note in run.notes)
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_the_solver_meets_one_matrix_per_kind_in_time(moving):
+    """All thermal steps share one matrix object and all static solves another, so each is factored once."""
+    seen = []
+
+    def spy(A, b):
+        if not any(A is known for known in seen):
+            seen.append(A)
+        return th.default_solve(A, b)
+
+    mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
+    wall = held(2, ux=1.0e-5) | ({"amplitude": "wall"} if moving else {})
+    spec = timed([rollers(1, 3, 5), wall], [fixed_temperature(1, 350.0)], duration=30.0, dt=5.0,
+                 amplitudes=[{"name": "wall", "points": [(0.0, 0.0), (30.0, 1.0)]}])
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, solve=spy)
+    assert len(run.states) == 7
+    assert [A.shape[0] for A in seen] == [mesh.n_nodes - mesh.face_nodes(1).size, run.states[0].constraints.n_free]
+    last = run.states[-1].displacement[mesh.face_nodes(2), 0]
+    assert np.abs(last - 1.0e-5).max() < 1e-18
+
+
+def test_with_a_step_that_adapts_the_stored_times_are_those_of_the_output_interval():
+    """``time_tolerance`` hands the temperatures to the adaptive stepper; every stored time still gets its static answer."""
+    mesh = box_mesh((0.1, 0.02, 0.02), (8, 1, 1))
+    spec = timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, 400.0)], duration=240.0, dt=10.0)
+    spec = spec.model_copy(update={"transient": spec.transient.model_copy(update={"output_interval": 60.0})})
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, time_tolerance=1e-3)
+    assert np.allclose(run.times, [0.0, 60.0, 120.0, 180.0, 240.0]) and run.stats["adaptive_time_step"]
+    assert run.thermal.n_steps > 24 and run.thermal.stats["shortest_step"] < 1.0 and np.array_equal(run.kept, np.arange(5))
+    for time, state in zip(run.times, run.states, strict=True):
+        alone = solve_thermal_stress(mesh, spec, {1: METAL}, temperature=state.temperature, time=float(time))
+        assert np.abs(state.stress_ip - alone.stress_ip).max() <= ROUND_OFF * np.abs(alone.stress_ip).max()
+    steps = run.result_steps()
+    assert [s.meta["time_step"] for s in steps[1:]] == list(run.thermal.steps[1:]) and steps[0].meta["time_step"] == run.dt
+    with pytest.raises(InputError) as err:  # every step stored, and more of them than allowed
+        solve_transient_thermal_stress(mesh, timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, 400.0)], duration=240.0, dt=10.0),
+                                       {1: METAL}, time_tolerance=1e-3, max_stored_values=10 * mesh.n_nodes)
+    assert err.value.code == "too_many_stored_times"
+
+
+def test_what_the_chain_in_time_refuses():
+    mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
+    supports, thermal = [rollers(1, 2, 3, 5)], [fixed_temperature(1, 350.0)]
+    cases = {
+        "missing_transient": study(supports, thermal),
+        "explicit_thermal": timed(supports, thermal, duration=10.0, dt=1.0).model_copy(
+            update={"transient": timed(supports, thermal, duration=10.0, dt=1.0).transient.model_copy(update={"scheme": "explicit"})}),
+        "temperature_given_twice": timed(supports, thermal, duration=10.0, dt=1.0).model_copy(update={"temperature_from": "earlier"}),
+        "unconstrained": timed([], thermal, duration=10.0, dt=1.0),
+    }
+    for code, spec in cases.items():
+        with pytest.raises((InputError, NotSupportedError)) as err:
+            solve_transient_thermal_stress(mesh, spec, {1: METAL})
+        assert err.value.code == code, (code, err.value.code)
+    with pytest.raises(InputError) as err:  # the capacity needs a specific heat
+        solve_transient_thermal_stress(mesh, timed(supports, thermal, duration=10.0, dt=1.0), {1: STEEL})
+    assert "specific heat" in str(err.value) or "specific_heat" in str(err.value)
+    with pytest.raises(InputError) as err:
+        solve_transient_thermal_stress(mesh, timed(supports, thermal, duration=10.0, dt=1.0), {1: METAL}, rule_points=5)
+    assert err.value.code == "bad_rule"
+
+
+@pytest.mark.ccx
+def test_same_mesh_thermal_stress_in_time_matches_calculix(tmp_path):
+    """CalculiX's temperature-displacement step, with its rules for faces and for the heat capacity.
+
+    CalculiX integrates the mechanical part as dynamics; with time steps far above the periods of the bar that is
+    the static answer. Its stress-free state is the initial one, so the two temperatures are set equal here.
+    """
+    from fea.ccx.solve import run_ccx_study
+
+    mesh = box_mesh((0.5, 0.2, 0.1), (6, 2, 1))
+    pulse = {"name": "pulse", "points": [(0.0, 0.0), (4.0, 1.0), (10.0, 0.25)]}
+    spec = timed(
+        [{"kind": "fixed", "faces": ids(1)}],
+        [fixed_temperature(1, 350.0), {"kind": "heat_flux", "faces": ids(3), "flux": 5.0e3, "amplitude": "pulse"},
+         {"kind": "internal_heat", "power": 200.0, "amplitude": "pulse"},
+         {"kind": "convection", "faces": ids(5), "coefficient": 40.0, "ambient_temperature": 290.0}],
+        [{"kind": "pressure", "faces": ids(2), "magnitude": 2.0e6, "amplitude": "pulse"}], amplitudes=[pulse],
+        duration=10.0, dt=1.0).model_copy(update={"reference_temperature": T_START})
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, surface_degree=th.CCX_SURFACE_RULE_DEGREE, capacity_points=4)
+    theirs = run_ccx_study(mesh, spec, {1: METAL}, workdir=tmp_path, threads=4)
+    assert [s.value for s in theirs.steps] == pytest.approx(list(run.times[1:]))
+    worst = dict.fromkeys(("temperature", "displacement", "stress at points", "reaction force"), 0.0)
+
+    def off(ours, other, scale=None):
+        return float(np.abs(ours - other).max() / (np.abs(other).max() if scale is None else scale))
+
+    for state, step in zip(run.states[1:], theirs.steps, strict=True):
+        rise = np.abs(state.temperature - T_START).max()
+        worst["temperature"] = max(worst["temperature"], off(state.temperature, step.node_fields["temperature"], rise))
+        worst["displacement"] = max(worst["displacement"], off(state.displacement, step.node_fields["displacement"]))
+        worst["stress at points"] = max(worst["stress at points"], off(state.stress_ip, step.elem_fields["stress_ip"]))
+        worst["reaction force"] = max(worst["reaction force"], off(state.reaction_force, step.node_fields["reaction_force"]))
+    print(f"[measured] worst over the ten increments: {worst}")
+    assert max(worst.values()) < 1e-4, worst
+
+
 # ---------------------------------------------------- the interface and errors
 def test_result_step_uses_the_contract_names():
     mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
@@ -465,6 +669,42 @@ def test_the_solver_is_injected_for_both_systems():
     assert err.value.code == "singular_system"
 
 
+def test_element_matrices_from_outside_are_asked_for_once_each_and_used():
+    """``matrices=`` stands in for the assembly (a study runner hands in matrices from its own device): one call per matrix, in
+    the order the chain needs them, and the answer is that of the matrices given."""
+    from fea.fem.assembly import assemble_stiffness
+
+    mesh = box_mesh((0.2, 0.1, 0.1), (4, 2, 2))
+    build = {"conductivity": lambda: th.assemble_conductivity(mesh, {1: METAL}), "capacity": lambda: th.assemble_capacity(mesh, {1: METAL}),
+             "stiffness": lambda: assemble_stiffness(mesh, {1: METAL})}
+    asked = []
+
+    def matrices(kind, scale=1.0):
+        asked.append(kind)
+        return scale * build[kind]()
+
+    steady = study([rollers(1, 3, 5)], [fixed_temperature(1, 350.0), fixed_temperature(2, 300.0)])
+    own, given = solve_thermal_stress(mesh, steady, {1: METAL}), solve_thermal_stress(mesh, steady, {1: METAL}, matrices=matrices)
+    assert asked == ["conductivity", "stiffness"]
+    assert np.array_equal(own.temperature, given.temperature) and np.array_equal(own.displacement, given.displacement)
+
+    asked.clear()
+    solve_thermal_stress(mesh, steady, {1: METAL}, temperature=320.0, matrices=matrices)
+    assert asked == ["stiffness"]  # a temperature that is given needs no conductivity matrix
+
+    asked.clear()
+    in_time = timed([rollers(1, 3, 5)], [fixed_temperature(1, 350.0)], duration=40.0, dt=10.0)
+    own = solve_transient_thermal_stress(mesh, in_time, {1: METAL})
+    given = solve_transient_thermal_stress(mesh, in_time, {1: METAL}, matrices=matrices)
+    assert asked == ["conductivity", "capacity", "stiffness"]
+    for a, b in zip(own.states, given.states, strict=True):
+        assert np.array_equal(a.temperature, b.temperature) and np.array_equal(a.displacement, b.displacement)
+
+    # they are the matrices that are used: ten times the heat capacity is a slower rise
+    slow = solve_transient_thermal_stress(mesh, in_time, {1: METAL}, matrices=lambda kind: matrices(kind, 10.0 if kind == "capacity" else 1.0))
+    assert slow.states[-1].temperature.mean() < own.states[-1].temperature.mean() - 1.0
+
+
 def test_bad_requests_are_refused_by_name():
     mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
     supports, thermal = [rollers(1, 2, 3, 5)], [fixed_temperature(1, 350.0)]
@@ -483,7 +723,8 @@ def test_bad_requests_are_refused_by_name():
     assert code(study(supports), temperature=np.zeros(3)) == "bad_field"
     assert code(study(supports), temperature=-20.0) == "bad_field"
     assert code(study(supports, thermal), rule_points=11) == "bad_rule"
-    assert thermoelastic.__all__ == ["ThermalStressSolution", "solve_thermal_stress"]
+    assert thermoelastic.__all__ == ["ThermalStressSolution", "TransientThermalStress", "solve_thermal_stress",
+                                     "solve_transient_thermal_stress"]
 
 
 # ------------------------------------------------------------------ CalculiX
