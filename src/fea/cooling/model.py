@@ -4,13 +4,15 @@ This is the standard first pass in thermal design: every face is treated as if i
 published correlation gives its average film coefficient. No air flow is solved, so air that is heated by one
 part and then passes another, recirculation, shielding and closed boxes are not seen. Expect 10-30 % where a
 correlation fits and 50 % where the flow strikes a face. Flat faces that face each other across a gap (fins,
-slots) use channel correlations instead of open-air ones; see ``fea.cooling.gaps``. SI units.
+slots) use channel correlations instead of open-air ones, whatever their direction in space; see ``fea.cooling.gaps``.
+Given the mesh of the part, the lengths of a flat face are measured on its outline there; without it they come from
+its bounding box, which fits only a face square to the coordinate axes. SI units.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -20,9 +22,20 @@ from scipy.optimize import brentq
 
 from fea.cooling import correlations as corr
 from fea.cooling.fluids import FluidState, fluid_state
-from fea.cooling.gaps import Gap, find_gaps, rows_across
+from fea.cooling.gaps import (
+    MAX_GAP_VARIATION,
+    MAX_LEAN_DEG,
+    ROUND_OFF,
+    Gap,
+    Outline,
+    find_gaps,
+    outlines,
+    rows_across,
+    wall_directions,
+)
 from fea.core.errors import InputError, SelectionError
 from fea.core.geometry import FaceInfo, FacesById, GeometryModel
+from fea.core.mesh import Mesh
 from fea.core.results import Assumption
 from fea.core.study import Convection, CoolingEnvironment, Radiation
 from fea.core.units import Area, Direction, Length
@@ -53,6 +66,8 @@ MIN_CYLINDER_COVERAGE = 0.45
 INCLINED_BAND_DEG = (10.0, 80.0)
 #: Surface temperatures above ambient that a heat-flux search may reach, K.
 MAX_TEMPERATURE_RISE = 3000.0
+#: Pairs of faces that are named in one sentence before the rest is only counted.
+MAX_PAIRS_IN_TEXT = 6
 
 
 class Environment(CoolingEnvironment):
@@ -92,6 +107,8 @@ class Surface(BaseModel):
     length: Length | None = None  # cylinder: along the axis
     gap: Length | None = None  # plate: distance to a parallel plate it faces; None = open air
     gap_closed: tuple[Direction, ...] = ()  # plate: outward normals of the faces that close the sides of the gap
+    #: plate: walls that lean have no one distance; ``gap`` is its mean, and this the largest departure from it as a share of it
+    gap_variation: float = 0.0
     view_factor: float = 1.0  # share of its view that is surroundings, for radiation
     minimum_uncertainty: float = 0.0
     notes: tuple[str, ...] = ()
@@ -183,6 +200,20 @@ class _Mode:
         self.notes.append(f"{note}; {100 * share:.0f} % of the channel value was used")
         self.at_least(BLOCKED_GAP_UNCERTAINTY, "judgement; the channel formula is a ceiling for this gap")
 
+    def lean(self, variation: float) -> None:
+        """The walls of the gap lean, so its width varies by the share ``variation`` about the mean that was used.
+
+        Taken strip by strip, each at its own width, the mean of the value over a width that varies evenly differs
+        from the value at the mean width by at most the square of that share: in a narrow gap in still air the
+        coefficient goes with the cube of the width, and the mean of the cube is (1 + v^2) times the cube of the
+        mean. With moving air it is less. The air does not flow strip by strip, so this is a judgement, added to
+        the uncertainty of the formula.
+        """
+        if variation > 0.0:
+            self.notes.append(f"the walls of this gap lean: its width varies by {100 * variation:.0f} % about the mean, which was used")
+            self.at_least(self.correlation.uncertainty + variation**2,
+                          f"{self.correlation.uncertainty_basis}; raised by the square of the share by which the width of the gap varies (judgement)")
+
 
 def _blocked(s: Surface, way: np.ndarray) -> bool:
     """True when a face closes the gap at the end the flow comes from or goes to."""
@@ -254,7 +285,7 @@ def _natural(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mod
     elif s.gap is not None:
         S, H = s.gap, _size(s.height, math.sqrt(s.area), "height")
         longest = _longest_side(s)
-        if S < longest:  # a gap wider than it is long is open air
+        if S < longest * (1.0 - ROUND_OFF):  # a gap wider than it is long is open air; so is one just as wide, however the part is turned
             flat = math.sin(math.radians(PARALLEL_FLOW_LIMIT_DEG))
             lying = max(0.0, (abs(n_up) - flat) / (1.0 - flat))  # 0 up to the limit, 1 for a horizontal gap
             H += (longest - H) * lying  # lying down it breathes no better than standing on its longest side
@@ -266,6 +297,7 @@ def _natural(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mod
                 best.hold_back(1.0 - lying * (1.0 - BLOCKED_GAP_SHARE), "the face lies in a horizontal gap, which no correlation here covers")
             elif _blocked(s, up):
                 best.hold_back(BLOCKED_GAP_SHARE, "the gap is closed above or below, so less air gets in than the channel formula assumes")
+            best.lean(s.gap_variation)
     return best
 
 
@@ -306,7 +338,7 @@ def _forced(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mode
     into = max(-1.0, min(1.0, float(_unit(s.normal, "normal") @ way)))
     L = _size(s.flow_length, math.sqrt(_size(s.area, None, "area")), "flow_length")
     turned = _turned(into)
-    if s.gap is not None and (turned == 0.0 or s.gap < _longest_side(s)):  # as in still air: a gap wider than long is open air
+    if s.gap is not None and (turned == 0.0 or s.gap < _longest_side(s) * (1.0 - ROUND_OFF)):  # as in still air: a gap wider than long is open air
         # the gap comes first: the walls of a gap across the air shelter each other, so neither is an open plate in the wind.
         # What gets in cools no better than air blown along the longest side, held back like a gap that is closed at an end.
         S = s.gap
@@ -322,6 +354,7 @@ def _forced(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mode
         elif turned > 0.0:
             best.hold_back(1.0 - turned * (1.0 - BLOCKED_GAP_SHARE), f"{ACROSS_GAP_NOTE} at {math.degrees(math.asin(abs(into))):.0f} deg "
                            "instead of passing along it, so less air gets in than the channel formula assumes")
+        best.lean(s.gap_variation)
         return best
     best = plate(U, L)
     if turned > 0.0:
@@ -411,21 +444,25 @@ def film_coefficient(
 
 
 # ------------------------------------------------------------------ CAD faces
-def _extent(face: FaceInfo, direction: np.ndarray) -> float:
-    """Length of the face's bounding box along a direction (exact for rectangles with edges along the axes)."""
+def _extent(face: FaceInfo, direction: np.ndarray, outline: Outline | None = None) -> float:
+    """Length of a face along a direction: that of its outline on the mesh, which is exact for a flat face whatever its
+    direction; without one, that of its bounding box (exact for rectangles with edges along the axes)."""
+    if outline is not None:
+        return outline.extent(direction)
     b = face.bbox
     return float(np.abs(direction) @ np.array([b[3] - b[0], b[4] - b[1], b[5] - b[2]]))
 
 
-def _plate_from(face: FaceInfo, n: np.ndarray, env: Environment, notes: tuple[str, ...], floor: float) -> Surface:
-    """A plate with the face's area and the sizes of its bounding box."""
+def _plate_from(face: FaceInfo, n: np.ndarray, env: Environment, notes: tuple[str, ...], floor: float,
+                outline: Outline | None = None) -> Surface:
+    """A plate with the face's area and the sizes of its outline on the mesh, or else of its bounding box."""
     up, _ = _up(env)
     side = math.sqrt(face.area)
 
     def along(d: np.ndarray) -> float:
         t = d - (d @ n) * n
         size = float(np.linalg.norm(t))
-        L = _extent(face, t / size) if size > 1e-6 else 0.0
+        L = _extent(face, t / size, outline) if size > 1e-6 else 0.0
         return L if L > 0.0 else side
 
     e = np.zeros(3)
@@ -436,6 +473,8 @@ def _plate_from(face: FaceInfo, n: np.ndarray, env: Environment, notes: tuple[st
         perimeter = face.perimeter
     elif face.surface_type == "plane" and face.n_edges == 1:  # a full disc has one edge
         perimeter = 2.0 * math.sqrt(math.pi * face.area)
+    elif outline is not None:  # that of the smallest rectangle around the face, in the face's own plane
+        perimeter = 2.0 * float((outline.high - outline.low).sum())
     else:
         perimeter = 2.0 * (_extent(face, a) + _extent(face, np.cross(n, a)))
     flow = along(_unit(env.velocity, "velocity")) if env.moving else side
@@ -444,20 +483,23 @@ def _plate_from(face: FaceInfo, n: np.ndarray, env: Environment, notes: tuple[st
 
 
 def surface_from_face(face: FaceInfo, environment: Environment, *, holes: Literal["skip", "external"] = "skip",
-                      gap: Gap | None = None) -> Surface | None:
+                      gap: Gap | None = None, outline: Outline | None = None) -> Surface | None:
     """Describe a CAD face for the correlations; ``None`` for the inside of a hole when ``holes="skip"``.
 
     Sizes come from the bounding box, and the perimeter of a flat face from the geometry when it was measured. Rounded edges (part cylinders) count as plates facing outward; cones, tori
     and free-form faces count as vertical plates of their own height with a larger uncertainty. ``gap`` (from
     ``find_gaps``) puts a flat face in a channel; pass the gap's wall as ``face`` to describe a channel floor.
+    ``outline`` is the outline of a flat face on the mesh (``fea.cooling.gaps.outlines``): its sizes are then measured
+    there, which a bounding box gives only for a face square to the coordinate axes.
     """
     if face.area <= 0.0:
         raise InputError(f"face {face.id} has no area", code="bad_value")
     if face.surface_type == "plane" and face.normal is not None:
-        plate = _plate_from(face, _unit(face.normal, f"normal of face {face.id}"), environment, (), 0.0)
+        plate = _plate_from(face, _unit(face.normal, f"normal of face {face.id}"), environment, (), 0.0, outline)
         if gap is None:
             return plate
-        return plate.model_copy(update={"gap": gap.width, "gap_closed": gap.closed, "view_factor": gap.view_factor})
+        return plate.model_copy(update={"gap": gap.width, "gap_closed": gap.closed, "view_factor": gap.view_factor,
+                                        "gap_variation": gap.variation})
     if face.surface_type == "cylinder" and face.radius and face.axis_direction and face.axis_origin:
         axis = _unit(face.axis_direction, f"axis of face {face.id}")
         i = int(np.argmax(np.abs(axis)))
@@ -488,21 +530,28 @@ def surface_from_face(face: FaceInfo, environment: Environment, *, holes: Litera
     return _plate_from(face, _unit(n, "normal"), environment, (note,), CURVED_FACE_UNCERTAINTY)
 
 
-def _in_a_row(surface: Surface, face: FaceInfo, rows: Mapping[int, Mapping[int, tuple[float, float]]], way: np.ndarray) -> Surface:
+def _in_a_row(surface: Surface, face: FaceInfo, rows: Sequence[tuple[np.ndarray, Mapping[int, tuple[float, float]]]], way: np.ndarray,
+              outline: Outline | None = None) -> Surface:
     """An open face that the air reaches over the openings of gaps, such as a fin tip with the wind across the fins.
 
     Hardly any air enters the gaps, so one boundary layer grows over the whole row. A plate that starts at each strip would get
     several times the film coefficient, and a finned part would look better cooled across the fins than along them.
+    ``rows`` holds, for each direction in which gaps are crossed, the rows of ``fea.cooling.gaps.rows_across``.
     """
-    mine = {axis: row[face.id] for axis, row in rows.items() if face.id in row}
+    mine = [(across, row[face.id]) for across, row in rows if face.id in row]
     if not mine or surface.kind != "plate" or face.surface_type != "plane":
         return surface
     n = _unit(surface.normal, "normal")
-    along = np.abs(way - (way @ n) * n)
-    size = np.array(face.bbox[3:]) - np.array(face.bbox[:3])
-    for axis, (start, end) in mine.items():
-        size[axis] += (end - start - size[axis]) * _turned(way[axis])
-    length = float(along @ size / np.linalg.norm(along))
+    flow = way - (way @ n) * n
+    # the face along the first row it lies in, and square to that
+    first = mine[0][0] - (mine[0][0] @ n) * n
+    first = first / np.linalg.norm(first)
+    sides = (first, np.cross(n, first))
+    size = [_extent(face, side, outline) for side in sides]
+    for across, (start, end) in mine:
+        k = 0 if abs(across @ sides[0]) >= abs(across @ sides[1]) else 1
+        size[k] += (end - start - size[k]) * _turned(float(way @ across))
+    length = float((abs(flow @ sides[0]) * size[0] + abs(flow @ sides[1]) * size[1]) / np.linalg.norm(flow))
     if not length > (surface.flow_length or 0.0):
         return surface
     return surface.model_copy(update={
@@ -570,11 +619,42 @@ def _environment_assumptions(env: Environment) -> list[Assumption]:
     return out
 
 
+def _pairs(pairs: Sequence[tuple[int, int]]) -> str:
+    """Pairs of faces for a sentence."""
+    text = ", ".join(f"{a} and {b}" for a, b in pairs[:MAX_PAIRS_IN_TEXT])
+    return f"Faces {text}" + (f" and {len(pairs) - MAX_PAIRS_IN_TEXT} more pairs" if len(pairs) > MAX_PAIRS_IN_TEXT else "")
+
+
+def _left_open(found: Mapping[int, Gap], cooled: Mapping[int, FilmResult], known: Mapping[int, FaceInfo]) -> list[Assumption]:
+    """What the search for gaps did not cover, said of the faces that are cooled."""
+    out = []
+    for reason, limit in (("angle", f"more than {MAX_LEAN_DEG:g} deg from parallel (up to {{angle:.0f}} deg)"),
+                          ("width", f"so that the distance between them varies by more than {100 * MAX_GAP_VARIATION:.0f} % about its mean")):
+        pairs = {tuple(sorted((p.face, p.across))): p for p in getattr(found, "left_open", ()) if p.reason == reason and p.face in cooled}
+        if pairs:
+            text = limit.format(angle=max(p.angle for p in pairs.values()))
+            out.append(Assumption(
+                text=f"{_pairs(sorted(pairs))} face each other, but lean {text}: they are not taken as the walls of a channel and "
+                     "are cooled as open faces, which is too much cooling if the gap between them is narrow.", source="engine", topic="physics"))
+    unknown = [i for i in getattr(found, "unknown", ()) if i in cooled]
+    if unknown:
+        out.append(Assumption(
+            text=f"{len(unknown)} flat faces are not square to the coordinate axes, and without the mesh of the part their shape is not "
+                 "known: no gaps were looked for at them, and they are cooled as open faces, which is too much cooling for fins.",
+            source="engine", topic="geometry"))
+    curved = [i for i in cooled if known[i].surface_type != "plane"]
+    if curved:
+        out.append(Assumption(
+            text=f"Gaps are looked for between flat faces only: the {len(curved)} curved faces are cooled as if alone in open air, which is "
+                 "too much cooling where they stand close together (pins, round fins, curved walls).", source="engine", topic="physics"))
+    return out
+
+
 def conditions_for_faces(
     model: GeometryModel, face_ids: Iterable[int], environment: Environment, *,
     surface_temperature_guess: float | Mapping[int, float], emissivity: float | Mapping[int, float] | None = None,
     view_factors: Mapping[int, float] | None = None, holes: Literal["skip", "external"] = "skip",
-    gaps: Mapping[int, Gap] | None = None,
+    gaps: Mapping[int, Gap] | None = None, mesh: Mesh | None = None,
 ) -> CoolingConditions:
     """Convection (and radiation) conditions for the faces of a CAD model, one set per face.
 
@@ -583,6 +663,9 @@ def conditions_for_faces(
     environment's value, and with none there either radiation is left out. Flat faces that face each other are treated
     as channels (fins); ``gaps`` takes the answer of ``find_gaps`` if you have it, or ``{}`` to treat every face as open. ``view_factors`` gives, per face, the share of its view that is surroundings;
     the default is 1 in open air and the gap's own value in a gap. It is passed on as ``Radiation.view_factor``.
+    ``mesh`` is the mesh of the part: with it (or with gaps that ``find_gaps`` found on it) the shape of each flat face is
+    taken from its triangles, so gaps are found and lengths measured whatever the direction of the faces. Without it
+    only faces square to the coordinate axes are searched for gaps, and lengths come from bounding boxes.
     """
     ids = list(dict.fromkeys(int(i) for i in face_ids))
     known = {f.id: f for f in model.faces}
@@ -593,9 +676,14 @@ def conditions_for_faces(
         raise SelectionError("no faces were given to cool")
     if emissivity is None:
         emissivity = environment.emissivity
-    found = find_gaps(model) if gaps is None else gaps
+    found = find_gaps(model, mesh) if gaps is None else gaps
+    shapes = getattr(found, "outlines", None)
+    if shapes is None:
+        shapes = outlines(model, mesh)[0] if mesh is not None else {}
+    shapes = {i: s for i, s in shapes.items() if s.measured}  # a bounding box is read as before, from the face itself
     way = _unit(environment.velocity, "velocity") if environment.moving else np.zeros(3)
-    rows = {axis: rows_across(model, found, axis) for axis in range(3) if found and _turned(way[axis]) > 0.0}
+    crossed = [d for d in wall_directions(model, found) if _turned(float(way @ d)) > 0.0] if found and environment.moving else []
+    rows = [(d, rows_across(model, found, d)) for d in crossed]
     conditions: list[Convection | Radiation] = []
     films: dict[int, FilmResult] = {}
     used: dict[int, float] = {}
@@ -604,12 +692,13 @@ def conditions_for_faces(
     for i in ids:
         face = known[i]
         gap = found.get(i)
-        surface = surface_from_face(face if gap is None else known[gap.wall], environment, holes=holes, gap=gap)
+        described = face if gap is None else known[gap.wall]
+        surface = surface_from_face(described, environment, holes=holes, gap=gap, outline=shapes.get(described.id))
         if surface is None:
             skipped.append(i)
             continue
         if gap is None:
-            surface = _in_a_row(surface, face, rows, way)
+            surface = _in_a_row(surface, face, rows, way, shapes.get(i))
         Ts = _per_face(surface_temperature_guess, i, "surface temperature")
         film = film_coefficient(surface, environment, surface_temperature=Ts)
         films[i], used[i] = film, Ts
@@ -617,6 +706,8 @@ def conditions_for_faces(
         if gap is not None:
             label += (f", {1000 * gap.width:.3g} mm from face {gap.across}" if gap.wall == i else
                       f", floor of the {1000 * gap.width:.3g} mm gap between faces {gap.wall} and {gap.across}")
+            if gap.lean > 0.0:
+                label += f", whose walls lean at {gap.lean:.1f} deg to each other"
         conditions.append(Convection(faces=select, coefficient=film.coefficient, ambient_temperature=environment.air_temperature))
         per_face.append(Assumption(text=f"{label}: {film.describe()}", source="engine", topic="physics"))
         if emissivity is not None:
@@ -638,9 +729,16 @@ def conditions_for_faces(
         text="Film coefficients come from published correlations, not from a flow solution. Each face is treated as if alone in "
              "open air: heating of the air by other parts, shielding, recirculation and closed boxes are not included.",
         source="engine", topic="physics"))
-    shared.append(Assumption(
-        text="Face lengths come from bounding boxes; cut-outs are ignored." if measured else
-        "Face lengths and perimeters come from bounding boxes; cut-outs are ignored.", source="engine", topic="geometry"))
+    on_mesh = [f for f in flat if f.id in shapes]
+    if not on_mesh:
+        sizes = ("Face lengths come from bounding boxes; cut-outs are ignored." if measured else
+                 "Face lengths and perimeters come from bounding boxes; cut-outs are ignored.")
+    else:
+        rest = len(films) - len(on_mesh)
+        sizes = ("The lengths of flat faces are measured on the mesh, across the whole face in the direction that counts; cut-outs are ignored."
+                 + ("" if measured else " Their perimeters are those of the smallest rectangle around each face.")
+                 + (f" The lengths of the other {rest} faces come from bounding boxes." if rest else ""))
+    shared.append(Assumption(text=sizes, source="engine", topic="geometry"))
     if measured:
         shared.append(Assumption(text="Perimeters of flat faces were measured on the geometry, the borders of holes included.",
                                  source="engine", topic="geometry"))
@@ -652,8 +750,13 @@ def conditions_for_faces(
         if met:
             air += (f" {met} of them lie in gaps whose walls meet the air: it hardly enters there, and they get a value below that of a "
                     "gap the air blows along.")
+        leaning = [g for g in in_gap.values() if g.lean > 0.0]
+        if leaning:
+            air += (f" {len(leaning)} of them lie in gaps whose walls lean, by up to {max(g.lean for g in leaning):.1f} deg to each other: "
+                    "the mean width of such a gap was used, and the uncertainty raised by the square of the share by which its width varies.")
         shared.append(Assumption(
             text=f"{len(in_gap)} flat faces that face each other across a gap are treated as channels.{air}", source="engine", topic="physics"))
+    shared += _left_open(found, films, known)
     if emissivity is None:
         shared.append(Assumption(
             text="Radiation is left out because no emissivity was given. In still air it often carries as much heat as convection, "
