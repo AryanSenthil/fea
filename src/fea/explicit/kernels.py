@@ -302,9 +302,12 @@ def kernels(dtype: str) -> SimpleNamespace:
         thermal strain are left out when the kernel is compiled, so a run without heat pays nothing for them (as one
         kernel with a test at run time it lost a fifth of its speed on the finite-strain models); the same holds for
         ``damp`` and the lines for stiffness damping, and for ``peak`` and the lines that keep the highest von Mises
-        stress an element has seen (2 to 8 % of the speed, see ``extras``: ``explicit_peak_stress``)."""
+        stress an element has seen (2 to 7 % of the speed, see ``extras``: ``explicit_peak_stress``).
 
-        @wp.kernel(enable_backward=False, module=mod)
+        Each of them is a module of its own, so that only the one a run uses is compiled: as kernels of the one module
+        of the other kernels, all eight were built at the first run on a machine, used or not."""
+
+        @wp.kernel(enable_backward=False, module=f"{mod}_element_{int(heat)}{int(damp)}{int(peak)}")
         def element_forces(
             conn: wp.array2d(dtype=wp.int32),
             mat: wp.array(dtype=wp.int32),
