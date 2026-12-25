@@ -442,13 +442,25 @@ def test_a_closed_cavity_is_not_cooled_by_the_outside_air():
 
 def test_contacts_and_separate_parts():
     mesh = two_part_mesh()
-    loose = check_study(cooling(), mesh=mesh)
-    assert "no heat passes" in named(loose, "cooling_separate_parts")[0].message.lower()
-    glued = cooling(contacts=[Contact(faces_a=F(2), faces_b=F(7))])
-    c = named(check_study(glued, mesh=mesh), "cooling_contacts")[0]
-    assert (c.status, c.subject, c.faces) == ("fail", "contacts[0]", [2, 7])
+    loose = named(check_study(cooling(), mesh=mesh), "cooling_separate_parts")[0]
+    assert loose.status == "warn" and "no heat passes" in loose.message.lower()
+    assert "lie against each other in 1 place (0.01 m² in all)" in loose.message and "not cooled there" in loose.message
+    # a contact between the faces that touch passes heat from one mesh to the other, as perfect contact or with a conductance
+    for joint in (Contact(faces_a=F(2), faces_b=F(7)), Contact(kind="frictionless", faces_a=F(2), faces_b=F(7), conductance="2 kW/(m^2*K)")):
+        assert not names(check_study(cooling(contacts=[joint]), mesh=mesh)) & {"cooling_contacts", "cooling_separate_parts"}
+    # between faces that do not touch no heat can cross (was: every bonded contact without shared nodes was refused)
+    apart = cooling(contacts=[Contact(faces_a=F(1), faces_b=F(8))])
+    c = named(check_study(apart, mesh=mesh), "cooling_contacts")[0]
+    assert (c.status, c.subject, c.faces) == ("fail", "contacts[0]", [1, 8]) and "do not lie against each other" in c.message
+    assert "cooling_contacts" not in names(check_study(apart))  # only the mesh shows it
+    # a contact that can part has no perfect thermal contact: it must say how much heat crosses
     sliding = cooling(contacts=[Contact(kind="frictionless", faces_a=F(2), faces_b=F(7))])
-    assert named(check_study(sliding), "cooling_contacts")[0].status == "fail"
+    c = named(check_study(sliding), "cooling_contacts")[0]
+    assert c.status == "fail" and "gives no conductance" in c.message and "conductance" in c.hint
+    # a conductance between faces that share their nodes: the temperature cannot differ across one mesh
+    one = cooling(contacts=[Contact(faces_a=F(7), faces_b=F(7), conductance=500.0)])
+    c = named(check_study(one, mesh=joined_mesh()), "cooling_contacts")[0]
+    assert c.status == "fail" and "share 25 of 25 nodes" in c.message and "conformal_interfaces false" in c.hint
     assert not names(check_study(cooling(), mesh=joined_mesh())) & {"cooling_contacts", "cooling_separate_parts"}
 
 

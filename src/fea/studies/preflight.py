@@ -129,6 +129,7 @@ class PreflightLimits(BaseModel):
     pressure_range: tuple[float, float] = (100.0, 1e10)  # Pa
     gravity_range: tuple[float, float] = (0.1, 200.0)  # m/s^2; 9810 is mm/s^2 typed as m/s^2
     film_coefficient_range: tuple[float, float] = (0.5, 1e5)  # W/(m^2 K): still air to boiling
+    contact_conductance_range: tuple[float, float] = (1.0, 1e7)  # W/(m^2 K): an air gap of 25 mm to a soldered joint
     # electronics cooling: the first three are the ranges of the property formulas in fea.cooling.fluids
     air_temperature_range: tuple[float, float] = (250.0, 1000.0)  # K
     water_temperature_range: tuple[float, float] = (274.0, 373.0)  # K, liquid
@@ -224,7 +225,8 @@ NEEDS_LOAD = frozenset({_S.STATIC, _S.NONLINEAR_STATIC, _S.QUASI_STATIC, _S.DYNA
 #: Study types solved with small displacements and a linear material.
 LINEAR_TYPES = frozenset({_S.STATIC, _S.THERMAL_STRESS, _S.BUCKLING})
 NONLINEAR_TYPES = frozenset({_S.NONLINEAR_STATIC, _S.QUASI_STATIC, _S.DYNAMIC})
-#: Study types in which no engine has contact: bodies are joined by shared nodes, or not at all.
+#: Study types in which no engine has contact: bodies are joined by shared nodes, or not at all. The one exception is the
+#: heat across a contact, which the in-house thermal solver works out between separate meshes (``_heat_contact``).
 NO_CONTACT_TYPES = frozenset({_S.STATIC, _S.MODAL, _S.BUCKLING, _S.THERMAL, _S.THERMAL_STRESS})
 #: Study types with no time axis: amplitudes have no effect (the full load is applied).
 NO_TIME_TYPES = frozenset({_S.STATIC, _S.MODAL, _S.BUCKLING})
@@ -841,28 +843,33 @@ def _check_cooling(run: _Run) -> None:
 
 
 def _cooling_contacts(run: _Run) -> None:
-    """Heat crosses only between bodies that share nodes."""
+    """Heat crosses between bodies that share nodes, and through a contact between bodies that are meshed apart."""
     study, mesh = run.study, run.facts.mesh
+    heat = _optional("fea.fem.thermal_contact")
     for i, c in enumerate(study.contacts):
-        if c.kind != "bonded":
-            run.add("cooling_contacts", "fail",
-                    f"contacts[{i}] is {c.kind}. The cooling model has no heat transfer across such a contact, so it cannot run.",
-                    "Make the contact bonded, or remove it if the parts do not touch.", subject=f"contacts[{i}]")
-        elif mesh is not None:
-            a, b = run.ids(c.faces_a), run.ids(c.faces_b)
-            if a and b and not np.intersect1d(mesh.face_nodes(a), mesh.face_nodes(b)).size:
-                run.add("cooling_contacts", "fail",
-                        f"contacts[{i}] bonds {faces_text(a, run.facts)} to {faces_text(b, run.facts)}, but the two sides share no "
-                        "mesh nodes, so no heat would cross.",
-                        "Mesh with mesh.conformal_interfaces on, so touching bodies share nodes.", subject=f"contacts[{i}]",
-                        faces=sorted({*a, *b}))
+        if heat is not None:
+            _heat_contact(run, heat, i, c, run.ids(c.faces_a), run.ids(c.faces_b), "cooling_contacts")
     groups = run.facts.exposure.separate_groups if mesh is not None else []
     if len(groups) > 1 and not study.contacts:
         text = "; ".join(f"bod{'y' if len(g) == 1 else 'ies'} {', '.join(map(str, g))}" for g in groups[:6])
+        touching = run.facts.exposure.touching
+        where = (f" They lie against each other in {len(touching)} place{'s' if len(touching) > 1 else ''} "
+                 f"({format_quantity(sum(touching.values()), 'area', 3)} in all): no heat crosses there, and the faces are not cooled there."
+                 if touching else " They do not lie against each other anywhere.")
         run.add("cooling_separate_parts", "warn",
-                f"The mesh is in {len(groups)} parts that share no nodes ({text}). No heat passes between them, and faces where "
-                "they touch are cooled as if they were open.",
-                "If the parts touch, mesh with mesh.conformal_interfaces on. If they do not, ignore this.")
+                f"The mesh is in {len(groups)} parts that share no nodes ({text}), and the study has no contact between them. No heat "
+                f"passes from one part to another.{where}",
+                "If heat passes where the parts touch, give the study a contact between those faces: bonded for perfect thermal "
+                "contact, or with a conductance. Or mesh with mesh.conformal_interfaces on. If the parts do not touch, ignore this.")
+
+
+def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: list[int], name: str) -> None:
+    """A contact in a study whose solver passes heat across it (in-house thermal, cooling): what that solver refuses, in its
+    own words (``fea.fem.thermal_contact.contact_refusal``). With the mesh, it is also asked whether the faces touch at all."""
+    problem = heat.contact_refusal(c, run.facts.mesh if a and b else None, a, b, touching=True)
+    if problem is not None:
+        _, what, hint = problem
+        run.add(name, "fail", f"contacts[{i}] {what}.", _sentence(hint), subject=f"contacts[{i}]", faces=sorted({*a, *b}))
 
 
 def _heat_source(run: _Run, env: CoolingEnvironment | None) -> None:
@@ -2728,7 +2735,10 @@ def _check_conflicts(run: _Run) -> None:
                     "different bodies; within one body the faces are already joined by the material.",
                     "Pick the faces of the other body for one side, or remove the contact.", subject=f"contacts[{i}]",
                     faces=sorted(set(a) | set(b)), final=_contact_refused(run, c, a, b))
-        if run.type in NO_CONTACT_TYPES:
+        heat = _optional("fea.fem.thermal_contact") if run.type is _S.THERMAL and study.solver.backend != "ccx" else None
+        if heat is not None:  # the in-house thermal solver passes heat across a contact between separate meshes
+            _heat_contact(run, heat, i, c, a, b, "backend_support")
+        elif run.type in NO_CONTACT_TYPES:
             _contact_in_a_linear_study(run, i, c, a, b)
         if c.kind == "frictional" and c.friction == 0.0:
             run.add("contact_kind_fit", "warn",
@@ -3069,6 +3079,30 @@ def _conduction_rise(run: _Run, group: list[int], heat: _Heat) -> tuple[float, f
     return (T, heat.power * distance / (max(k) * section)) if section > 0 else None
 
 
+def _joined_by_heat(run: _Run, groups: list[list[int]]) -> list[list[int]]:
+    """``groups`` with those merged that a contact joins, whatever its kind: the bodies on its two sides share their
+    heat although they may not move together.
+
+    A contact that can part passes heat with its conductance. Without one it is refused by its own check, and a second
+    finding that the body 'touches no other body' would contradict that one."""
+    facts, place = run.facts, {body: k for k, group in enumerate(groups) for body in group}
+    merged = list(range(len(groups)))
+
+    def find(k: int) -> int:
+        while merged[k] != k:
+            k = merged[k]
+        return k
+
+    for c in run.study.contacts:
+        sides = [place[f.body] for ids in (run.ids(c.faces_a), run.ids(c.faces_b)) for f in map(facts.face, ids) if f.body in place]
+        for k in sides[1:]:
+            merged[find(k)] = find(sides[0])
+    out: dict[int, list[int]] = {}
+    for k, group in enumerate(groups):
+        out.setdefault(find(k), []).extend(group)
+    return sorted(sorted(group) for group in out.values())
+
+
 def _check_heat_balance(run: _Run) -> None:
     """Where the temperature must end up from the heat that goes in and the ways out, before any solve.
 
@@ -3081,6 +3115,7 @@ def _check_heat_balance(run: _Run) -> None:
     if not _solves_thermal(study) or run.type == _S.ELECTRONICS_COOLING or not facts.has_model or not study.thermal or not facts.all_body_ids:
         return
     groups, how = run.groups
+    groups = _joined_by_heat(run, groups)
     transient, (_, hot) = study.thermal_options.transient, lim.temperature_range
     for group in groups:
         heat = _heat_of(run, group)
@@ -3724,6 +3759,15 @@ def _check_units(run: _Run) -> None:
         elif isinstance(c, _HEAT_INPUTS) and _solves_thermal(study) and not (c.flux if isinstance(c, HeatFluxLoad) else c.power):
             run.add("zero_load", "warn", f"thermal[{i}] ({c.kind.replace('_', ' ')}) is zero, so it does nothing.",
                     "Set the heat input or remove it.", subject=f"thermal[{i}]")
+    for i, c in enumerate(study.contacts):
+        lo, hi = lim.contact_conductance_range
+        if c.conductance is not None and not lo <= c.conductance <= hi:
+            run.add("contact_conductance_range", "warn",
+                    f"contacts[{i}] ({c.kind}) has a contact conductance of {format_quantity(c.conductance, 'film')}, outside {lo:g} to "
+                    f"{hi:g} W/(m²·K) (an air gap of 1 mm about 26, dry metal joints 2000 to 20000, joints with thermal grease up to "
+                    "about 200000, soldered joints above that).",
+                    "Check the value and its unit: it is the heat per area and per kelvin, not a resistance and not a conductivity.",
+                    subject=f"contacts[{i}].conductance", value=c.conductance, limit=hi if c.conductance > hi else lo)
 
 
 def _field_range(run: _Run, load: LinearTemperature) -> tuple[float, float] | None:
@@ -3826,6 +3870,8 @@ def _input_path(study: StudySpec, names: Mapping[str, str], reason: str) -> str:
             return next(f"{group}[{i}]" for i, x in enumerate(getattr(study, group)) if x.kind == kind)
         if name == "thermal.view_factor":
             return next(f"thermal[{i}].view_factor" for i, c in enumerate(study.thermal) if isinstance(c, Radiation) and c.view_factor != 1.0)
+        if name == "contacts.conductance":
+            return next(f"contacts[{i}].conductance" for i, c in enumerate(study.contacts) if c.conductance is not None)
         return name
     if m := re.search(r"\b(load|support|contact) (\d+)\b", reason):
         return f"{m[1]}s[{m[2]}]"

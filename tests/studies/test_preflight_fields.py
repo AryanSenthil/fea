@@ -175,6 +175,8 @@ TABLE: dict[str, Row] = {
     "Contact.faces_a": ("unknown_face", "fail", lambda: contact(faces_a=NOWHERE)),
     "Contact.faces_b": ("unknown_face", "fail", lambda: contact(faces_b=NOWHERE)),
     "Contact.friction": ("contact_friction", "warn", lambda: contact(kind="frictional", friction=30)),
+    # 2e-4 is the resistance of a joint of 5000 W/(m^2 K), typed where the conductance belongs
+    "Contact.conductance": ("contact_conductance_range", "warn", lambda: heat(contacts=[{"faces_a": ONE, "faces_b": END, "conductance": 2e-4}])),
     "Amplitude.name": ("amplitude_name", "fail", lambda: study(amplitudes=[{"name": "", "points": [[0, 0], [1, 1]]}])),
     "Amplitude.points": ("amplitude_points", "fail", lambda: study(amplitudes=[{"name": "a", "points": [[1, 0], [0, 1]]}])),
     "MaterialAssignment.bodies": ("unknown_body", "fail", lambda: study(materials=[{"material": "steel", "bodies": {"by": "id", "ids": [1, 9]}}])),
