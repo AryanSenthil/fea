@@ -38,9 +38,13 @@ MATERIALS = {1: STEEL, 2: ALUMINIUM}
 WIDTH, LOWER, UPPER = 0.05, 0.02, 0.03  # m
 BOTTOM, JOINT_LOWER, JOINT_UPPER, TOP = 5, 6, 11, 12
 T_FIXED, FLUX, CONDUCTANCE = 300.0, 2.0e4, 5000.0  # K, W/m^2, W/(m^2 K)
-EXACT_RTOL = 1e-10  # relative; face temperatures, jumps and heat flows of slabs in series, through a linear solve: measured 1.3e-15 to 1.8e-12
-JUMP_RTOL = 1e-8  # the jump of perfect contact, 0.013 K, as the difference of two temperatures near 311 K: measured 5.2e-12
-AREA_RTOL = 1e-12  # the area over which two flat faces lie against each other: measured 1.6e-15
+# Limits of round-off, each about ten times what was measured.
+EXACT_RTOL = 2e-11  # relative; face temperatures, jumps and heat flows of slabs in series, through a linear solve: measured 2e-16 to 1.8e-12
+JUMP_RTOL = 2e-11  # the jump of perfect contact, 0.016 K, as the difference of two temperatures near 311 K: measured 1.2e-12
+AREA_RTOL = 2e-14  # the area over which two flat faces lie against each other: measured 1.6e-15
+STORED_RTOL = 5e-12  # in time, the heat that crosses in a step against the power less what the slab stored: measured 5.3e-13 of the power
+START_ATOL = 3e-12  # W, the heat across a contact while both sides are at one temperature: measured 2.8e-13
+IN_PLANE = 1e-16  # m, the distance found between two faces at the same height of 20 mm: measured 6.9e-18
 
 
 def F(*ids: int) -> FacesById:
@@ -98,20 +102,56 @@ def test_two_slabs_meshed_apart_are_slabs_in_series(mesh):
 
 def test_a_bonded_contact_between_two_meshes_is_perfect_contact(mesh):
     """Was refused ('the in-house path has no tie between separate meshes'). The jump the large conductance leaves is
-    stated in the assumptions and listed in the step: a 500th of the temperature difference across one element of the
-    steel slab (its triangles have legs of a third of the width), 0.0133 K of an 11.6 K rise here. Measured: the jump is
-    that closed form to 5.2e-12, the heat that crosses the power to 1.8e-12, the highest temperature right to 2.4e-14."""
+    stated in the assumptions and listed in the step: a 250th of the temperature difference across one element of the
+    steel slab, which is 10 mm deep (two elements through its 20 mm), so 0.016 K of an 11.6 K rise here. The aluminium
+    slab has elements of the same depth and conducts better, so the steel sets it. Measured: the jump is that closed
+    form to 1.2e-12, the heat that crosses the power to 1.2e-12, the highest temperature right to 2e-16."""
     result = run_study(mesh, study(joint()), MATERIALS, confidence=False)
     row, = result.steps[0].meta["contacts"]
     assert row["basis"] == "perfect contact" and row["heat"] == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_RTOL)
     jump = row["temperature_b"] - row["temperature_a"]
     assert jump == pytest.approx(FLUX / row["conductance"], rel=JUMP_RTOL)
-    assert jump == pytest.approx(FLUX * (WIDTH / 3) / STEEL.conductivity / 500.0, rel=JUMP_RTOL)
+    assert jump == pytest.approx(FLUX * (LOWER / 2) / STEEL.conductivity / 250.0, rel=JUMP_RTOL)  # 0.016 K
     rise = FLUX * (LOWER / STEEL.conductivity + UPPER / ALUMINIUM.conductivity)
     assert result.summary["max_temperature"] == pytest.approx(T_FIXED + rise + jump, rel=EXACT_RTOL)
     said = [a.text for a in result.assumptions if a.topic == "contact" and a.source == "engine"]
-    assert any("perfect thermal contact between two meshes that share no nodes" in text and "500 times" in text for text in said)
+    assert any("perfect thermal contact between two meshes that share no nodes" in text and "250 times" in text
+               and "a temperature jump of a 250th of the difference across one such element" in text for text in said)
     assert supported(study(joint()), mesh)["thermal"]["inhouse"].status == "yes"
+
+
+#: On the card the solve is a factorisation in single precision refined to a relative residual of 1e-10, and what that
+#: leaves differs from run to run. Each limit is ten times the largest of what two runs gave.
+GPU_SAME_ANSWER = 2e-10  # K, the temperatures of the card against the CPU's: measured 1.5e-11 and 1.6e-11
+GPU_HEAT_RTOL = 1.2e-10  # the heat that crosses against the power, and the jump against flux / conductance: measured 2.8e-12 to 1.2e-11
+GPU_FACE_RTOL = 5e-13  # the far face against the closed form: measured 2.5e-14 and 3.2e-14
+
+
+@pytest.mark.gpu
+def test_a_thermal_study_with_a_contact_is_solved_on_the_gpu_as_on_the_cpu():
+    """Two slabs 100 x 100 x 10 mm, 32 x 32 cells against 28 x 28, bonded where they touch: 52 318 unknowns, enough for the
+    solver on the card. Its matrix is assembled on the card and gets the interface term, with the conductance of perfect
+    contact (3.75e6 W/(m^2 K)) in it. Measured: the card's temperatures are the CPU's to 1.6e-11 K, the far face is the
+    closed form of slabs in series to 3.2e-14, and all 200 W cross (to 1.1e-11). 7 s on the card, 4 to 7 s on the CPU."""
+    width, layer = 0.1, 0.01
+    a, b = box_mesh((width, width, layer), (32, 32, 3)), box_mesh((width, width, layer), (28, 28, 3), (0.0, 0.0, layer), 2)
+    two = Mesh(nodes=np.vstack([a.nodes, b.nodes]), tets=np.vstack([a.tets, b.tets + a.n_nodes]), tet_body=np.r_[a.tet_body, b.tet_body],
+               tris=np.vstack([a.tris, b.tris + a.n_nodes]), tri_face=np.r_[a.tri_face, b.tri_face + 6],
+               tri_tet=np.r_[a.tri_tet, b.tri_tet + a.n_tets], tri_local=np.r_[a.tri_local, b.tri_local])
+    assert two.n_nodes == 52_318
+    gpu, cpu = (run_study(two, study(joint(), solver=SolverOptions(device=device)), MATERIALS, confidence=False) for device in ("gpu", "cpu"))
+    assert (gpu.provenance.backend, gpu.provenance.linear_solver) == ("inhouse-gpu", "cudss")
+    assert gpu.provenance.assembly_device.startswith("cuda") and gpu.provenance.solve_device.startswith("cuda")
+    assert (cpu.provenance.backend, cpu.provenance.solve_device) == ("inhouse-cpu", "cpu")
+    T = gpu.steps[0].node_fields["temperature"]
+    np.testing.assert_allclose(T, cpu.steps[0].node_fields["temperature"], rtol=0.0, atol=GPU_SAME_ANSWER)
+    row, = gpu.steps[0].meta["contacts"]
+    assert row["basis"] == "perfect contact" and row["conductance"] == pytest.approx(250.0 * STEEL.conductivity / (layer / 3), rel=AREA_RTOL)
+    assert row["heat"] == pytest.approx(-FLUX * width**2, rel=GPU_HEAT_RTOL)
+    assert row["temperature_b"] - row["temperature_a"] == pytest.approx(FLUX / row["conductance"], rel=GPU_HEAT_RTOL)
+    rise = FLUX * (layer / STEEL.conductivity + 1.0 / row["conductance"] + layer / ALUMINIUM.conductivity)
+    assert T[two.face_nodes([TOP])] == pytest.approx(T_FIXED + rise, rel=GPU_FACE_RTOL)
+    assert checks(gpu) == checks(cpu) == {"solver_residual": "pass", "thermal_balance": "pass", "thermal_contact": "pass", "separate_parts": "pass"}
 
 
 def test_a_contact_that_can_part_runs_with_its_conductance(mesh):
@@ -123,14 +163,26 @@ def test_a_contact_that_can_part_runs_with_its_conductance(mesh):
 
 
 def test_in_time_every_step_lists_the_heat_that_crosses(mesh):
-    """Both slabs start at 300 K, the flux warms the upper one, and heat crosses down into the lower one: more with every
-    step, and never more than the 50 W that enter. Measured: 0, 9.1, 16.7, 22.4 and 26.9 W at 0, 10, 20, 30 and 40 s."""
+    """Both slabs start at 300 K, the flux warms the upper one, and heat crosses down into the lower one. The upper slab
+    has the 50 W of the flux and the joint and nothing else, so in a backward-Euler step the heat that crosses at the
+    end of the step is the 50 W less what the slab stored over the step. That holds the size of the heat listed and the
+    time it belongs to. Measured: 9.12, 16.69, 22.38 and 26.86 W at 10, 20, 30 and 40 s, each to 5.3e-13 of the 50 W,
+    and 2.8e-13 W at the start, where both slabs are at one temperature."""
+    from fea.fem.thermal import assemble_capacity
+
+    dt = 10.0
     spec = study(joint(conductance=CONDUCTANCE), thermal_options=ThermalOptions(transient=True, initial_temperature=T_FIXED),
-                 transient=TransientOptions(duration=40.0, initial_increment=10.0))
+                 transient=TransientOptions(duration=4 * dt, initial_increment=dt))
     result = run_study(mesh, spec, MATERIALS, confidence=False)
     crossed = [-step.meta["contacts"][0]["heat"] for step in result.steps]
-    assert len(crossed) == 5 and crossed[0] == pytest.approx(0.0, abs=1e-9)
-    assert all(a < b for a, b in zip(crossed, crossed[1:], strict=False)) and crossed[-1] < FLUX * WIDTH**2
+    assert len(crossed) == 5 and crossed[0] == pytest.approx(0.0, abs=START_ATOL)
+    capacity, upper = assemble_capacity(mesh, MATERIALS), np.unique(mesh.tets[mesh.tet_body == 2])
+    stored = [float((capacity[upper] @ (b.node_fields["temperature"] - a.node_fields["temperature"])).sum()) / dt
+              for a, b in zip(result.steps, result.steps[1:], strict=False)]
+    power = FLUX * WIDTH**2
+    assert crossed[1:] == pytest.approx([power - s for s in stored], rel=0.0, abs=STORED_RTOL * power)
+    assert crossed[1:] == pytest.approx([9.12, 16.69, 22.38, 26.86], abs=0.005)  # the figures themselves, to what is printed
+    assert [step.value for step in result.steps] == pytest.approx([0.0, 10.0, 20.0, 30.0, 40.0])
     assert checks(result)["thermal_contact"] == "pass"
     assert "at the end of the run" in next(c for c in result.checks if c.name == "thermal_contact").message
 
@@ -151,6 +203,10 @@ def test_parts_that_touch_with_no_contact_exchange_no_heat_and_the_result_says_s
     said = [a.text for a in result.assumptions if a.topic == "contact"]
     assert found.message in said and "face 6 and face 11 (25 cm^2)" in found.message and "No heat crosses there." in found.message
     assert not any("conduct heat perfectly" in text for text in said)
+    # the rule for what lies against what is named, and what was found against it: the two faces are in one plane
+    assert found.message.endswith("closer than 0.1 of an element size, measured along the normal.")
+    assert found.details["gap_limit_share"] == 0.1 and 0.0 <= pair["largest_gap"] < IN_PLANE and "apart" not in found.message
+    assert "cavity" not in found.message  # no fluid cools these parts, so a cavity between them changes nothing
     # with the contact the heat goes down into the held slab (the hottest point is 11.3 K above it, not 400 K), and the
     # general remark stands again
     joined = run_study(mesh, study(joint(), thermal=[*study().thermal, film]), MATERIALS, confidence=False)
