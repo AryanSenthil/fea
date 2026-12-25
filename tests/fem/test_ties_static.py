@@ -328,8 +328,11 @@ def test_a_linear_traction_passes_a_mortar_joint_to_first_order(bending_errors):
 
 
 def test_a_linear_traction_is_passed_worse_when_the_coarser_side_follows(bending_errors):
-    """What ``tie_dependent`` costs when it names the coarser side: 13 to 23 times the error, pinned as measured."""
-    assert bending_errors["mortar", "a"] == pytest.approx([5.728e-2, 5.313e-2, 2.687e-2], rel=MEASURED)
+    """What ``tie_dependent`` costs when it names the coarser side: 13 to 23 times the error, pinned as measured (closer than
+    the others: a change of one percent in the weights moves these numbers by 0.5 to 2 %)."""
+    coarser, finer = bending_errors["mortar", "a"], bending_errors["mortar", "auto"]
+    assert all(worse >= 10.0 * better for worse, better in zip(coarser, finer, strict=True))
+    assert coarser == pytest.approx([5.728e-2, 5.313e-2, 2.687e-2], rel=0.5 * MEASURED)
 
 
 def test_a_linear_traction_does_not_converge_with_collocation(bending_errors):

@@ -40,13 +40,21 @@ Only flat faces are tied in this version, but a facet may have curved edges insi
 rim of a round face or of a hole meshed with curved elements. Such a facet is cut in small flat triangles to find what
 lies on what: ``CURVED_DIVISIONS`` along each edge, and those with a side on a curved edge again and again, until
 ``CURVED_DIVISIONS * 2**RIM_HALVINGS`` straight parts follow that edge (fewer where it is curved only a little, see
-``SLIGHT_CURVE``). The integrals use the true curved facets on both sides: the points of the rule are mapped with the
+``SLIGHT_CURVE``). The small triangles of a dependent facet that the outline of the other side crosses are cut as finely
+(``_finer_at_outline``). The integrals use the true curved facets on both sides: the points of the rule are mapped with the
 quadratic map and found on the other facet by Newton's method, and the facet has a dual matrix of its own. What the
 flat triangles miss of the true shapes is the error of such a joint. Measured against an independent calculation on
 round faces whose rims are divided differently: the weights are off by 5e-5 at rims of 8 and 12 edges and by 1e-5 or
-less from 16 edges on, and the covered share of a facet by 5e-5 and 1.3e-5. ``TieReport.transfer_defect`` says for
-each joint what this costs at most. An edge that is curved so strongly that its facet is nearly folded over is refused
+less from 16 edges on, and the covered share of a facet by 5e-5 and 1.3e-5. Where the outlines cross facets, on round
+faces moved against each other by up to 3 % of their radius, the weights are off by up to 1.8e-4 at rims of 8 and 12 edges
+and 5e-5 at 16 and 24, and the shares by up to 9e-5. ``TieReport.transfer_defect`` gives an estimate for each joint of what
+this costs, which is no bound. An edge that is curved so strongly that its facet is nearly folded over is refused
 (``FOLD_MIN``). The refusals carry the codes ``tie_*``.
+
+Why curved faces are refused although they could be built: measured on two concentric rings with curved elements, stress and
+displacement under pressure come out right, but the two sides are not the same surface, so a tied pair that is free to
+move resists its rotations (7e-7 to 1e-5 of the seventh eigenvalue with 32 and 48 elements around, where the limit is
+1e-10). The default position tolerance does not reach over coarse curved facets either. See tests/fem/test_ties_curved.py.
 
 ``tie_pairing`` gives the integration points of a joint with their place on both sides and their weights, for
 integrals of any other field over the joint.
@@ -144,13 +152,16 @@ OUT_OF_PLANE_TOL = 1e-6
 FACE_NORMAL_TOL = 1e-5
 #: A facet with curved edges is cut in this many parts along each edge to find what it lies on (a multiple of 8: the
 #: report measures a joint a second time with half as many, and ``SLIGHT_CURVE`` takes a quarter). Where facets of the
-#: other side meet inside such a facet, the error of the weights falls with the fourth power of this number.
+#: other side meet inside such a facet, the error of the weights falls with the fourth power of this number; where the
+#: outline of the other side crosses it, with the square (measured from 4 to 16 parts: 14 to 23 times smaller).
 CURVED_DIVISIONS = 8
 #: Every small triangle of such a facet that has a side on a curved edge is halved this many times at that side, so a
 #: curved edge is followed by ``CURVED_DIVISIONS * 2**RIM_HALVINGS`` straight parts. Where two curved rims lie on each
 #: other, the error of the weights and of the cover falls with the square of that number. Measured on round faces with
 #: rims of 8 and 12 edges: weights off by 2.5e-3 without any halving and by 5e-5 with three; with 16 and 24 edges by
-#: 6.4e-4 and 8e-6.
+#: 6.4e-4 and 8e-6. A tile of the dependent side that the outline of the other side crosses is cut in four up to this many
+#: times as well, until it puts the outline as near to its place as those straight parts follow a curved edge. Without
+#: that the weights were off by up to 8e-4 on round faces moved against each other.
 RIM_HALVINGS = 3
 #: A facet whose mid-side nodes are no farther from the middle of their edges than this share of the edge (a round rim
 #: of 40 edges or more) is cut in half as many parts, and one at a quarter of this in a quarter as many: the less an
@@ -537,17 +548,23 @@ def _tile_pattern(divisions: int, halvings: int, curved: tuple[bool, bool, bool]
     return out
 
 
-def _tiles(mesh: Mesh, tris: np.ndarray, divisions: int, halvings: int) -> _Tiles:
+def _cutting(mesh: Mesh, tris: np.ndarray, divisions: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """How six-node facets (n, 6) are cut: which of their edges are curved (n, 3), the largest distance of a mid-side
+    node from the middle of a curved edge as a share of that edge (n,), and the parts along each edge (n,)."""
     off, out = _mid_node_offsets(mesh.nodes, tris)
     flat = (out <= OUT_OF_PLANE_TOL).all(axis=1)  # a facet that bulges is refused later, so it is not worth cutting up
     bent_edges = (off > MID_NODE_TOL) & flat[:, None]
-    code = bent_edges @ np.array([1, 2, 4])
     # the less a facet is curved, the fewer parts it needs for the same error (see SLIGHT_CURVE)
     worst = np.where(bent_edges, off, 0.0).max(axis=1, initial=0.0)
     parts = np.full(len(tris), divisions, dtype=np.int64)
     for limit in (SLIGHT_CURVE, 0.25 * SLIGHT_CURVE):
         parts[worst <= limit] //= 2
-    parts = np.maximum(parts, 1)
+    return bent_edges, worst, np.maximum(parts, 1)
+
+
+def _tiles(mesh: Mesh, tris: np.ndarray, divisions: int, halvings: int) -> _Tiles:
+    bent_edges, _, parts = _cutting(mesh, tris, divisions)
+    code = bent_edges @ np.array([1, 2, 4])
     straight = np.flatnonzero(code == 0)
     facet, ref, corners = [straight], [np.broadcast_to(_WHOLE_FACET, (straight.size, 3, 2))], [mesh.nodes[tris[straight, :3]]]
     for value, count in np.unique(np.column_stack([code, parts])[code > 0], axis=0).tolist():
@@ -576,6 +593,123 @@ def _positions(poly: np.ndarray, r: np.ndarray, s: np.ndarray) -> np.ndarray:
 def _slopes(poly: np.ndarray, r: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """The derivatives of ``_positions`` by ``r`` and by ``s``."""
     return poly[1] + 2.0 * r * poly[3] + s * poly[4], poly[2] + r * poly[4] + 2.0 * s * poly[5]
+
+
+def _tile_areas(mesh: Mesh, tris: np.ndarray, tiles: _Tiles, flat: np.ndarray) -> np.ndarray:
+    """The areas (t,) of the parts of the facets that the tiles stand for, m^2: ``flat``, those of the tiles, where the
+    facet has straight edges. They add up to the area of the facet whichever of its tiles are cut further."""
+    out, mine = flat.copy(), np.flatnonzero(tiles.curved[tiles.facet])
+    if mine.size:
+        points, weights = tri_rule_degree(2)  # the degree of the area per unit of reference area
+        a, b, c = (tiles.ref[mine][:, None, k] for k in range(3))
+        at = a + points[None, :, :1] * (b - a) + points[None, :, 1:] * (c - a)
+        out[mine] = _stretch(_as_polynomials(mesh.nodes[tris])[:, tiles.facet[mine]], at) @ weights * _signed_twice_area(tiles.ref[mine])
+    return out
+
+
+def _outline(mesh: Mesh, tris: np.ndarray, divisions: int, halvings: int) -> np.ndarray:
+    """The outline of a side as straight segments (s, 2, 3), m: the edges that only one of its six-node facets (n, 6) has,
+    and those where two facets that are not parallel meet. A curved edge is followed by as many segments as ``_tiles``
+    gives it, through the same points."""
+    bent_edges, _, parts = _cutting(mesh, tris, divisions)
+    ends = np.sort(tris[:, np.array(_TRI6_EDGES)].reshape(-1, 2), axis=1)
+    _, which, count = np.unique(ends, axis=0, return_inverse=True, return_counts=True)
+    which = which.reshape(-1)
+    normal = np.repeat(_frames(mesh.nodes[tris[:, :3]])[3], 3, axis=0)
+    mean = np.zeros((count.size, 3))
+    np.add.at(mean, which, normal)
+    apart = np.linalg.norm(normal - (mean / count[:, None])[which], axis=1)
+    rim = np.flatnonzero((count[which] == 1) | (apart > FACET_ANGLE_TOL))
+    facet, edge = np.divmod(rim, 3)
+    first, second = np.array(_TRI6_EDGES)[edge].T
+    x0, x1, mid = mesh.nodes[tris[facet, first]], mesh.nodes[tris[facet, second]], mesh.nodes[tris[facet, 3 + edge]]
+    pieces = np.where(bent_edges[facet, edge], parts[facet] * 2**halvings, 1)
+    out = [np.zeros((0, 2, 3))]
+    for value in np.unique(pieces).tolist():
+        mine = pieces == value
+        t = (np.arange(value + 1) / value)[None, :, None]
+        a, b, m = x0[mine][:, None], x1[mine][:, None], x0[mine][:, None] if value == 1 else mid[mine][:, None]
+        line = (1.0 - t) * (1.0 - 2.0 * t) * a + t * (2.0 * t - 1.0) * b + 4.0 * t * (1.0 - t) * m
+        out.append(np.stack([line[:, :-1], line[:, 1:]], axis=2).reshape(-1, 2, 3))
+    return np.concatenate(out)
+
+
+def _finer_at_outline(mesh: Mesh, tris: np.ndarray, tiles: _Tiles, outline: np.ndarray, reach: float, divisions: int,
+                      halvings: int) -> _Tiles:
+    """The tiles of the dependent side, cut further where the outline of the other side (``_outline``) crosses them.
+
+    A tile lies on its curved facet at its corners only. Between them its points are up to an eighth of the facet's
+    second derivative times its size squared from where they belong, so an outline that crosses it is put in the
+    wrong place by as much, and with it the end of the tied part. Where that is more than the arc over one of the
+    ``parts * 2**halvings`` straight parts of a curved edge, the tile is cut in four, up to ``halvings`` times. The
+    tiles of a facet fill its reference triangle whichever of them are cut, so nothing is counted twice or left out."""
+    if not tiles.curved.any() or not len(outline):
+        return tiles
+    _, worst, parts = _cutting(mesh, tris, divisions)
+    x = mesh.nodes[tris]
+    edge = np.linalg.norm(x[:, [1, 2, 0]] - x[:, [0, 1, 2]], axis=2).max(axis=1)
+    allowed = worst * edge / (parts * 2.0**halvings) ** 2 * (1.0 + 1e-9)
+    poly = _as_polynomials(x)
+    middle, half = outline.mean(axis=1), 0.5 * np.linalg.norm(outline[:, 1] - outline[:, 0], axis=1)
+    facet, ref, corners = [], [], []
+    here = tiles.curved[tiles.facet]
+    left = (tiles.facet[~here], tiles.ref[~here], tiles.corners[~here])
+    now = (tiles.facet[here], tiles.ref[here], tiles.corners[here])
+    for _ in range(halvings):
+        wrong = _outline_error(poly, *now, outline, middle, half, reach)
+        crossed = wrong > allowed[now[0]]
+        for total, part in zip((facet, ref, corners), now, strict=True):
+            total.append(part[~crossed])
+        if not crossed.any():
+            now = tuple(part[:0] for part in now)
+            break
+        a, b, c = (now[1][crossed][:, k] for k in range(3))
+        ab, bc, ca = 0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)
+        small = np.stack([np.stack(corner, axis=1) for corner in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))], axis=1).reshape(-1, 3, 2)
+        owner = np.repeat(now[0][crossed], 4)
+        now = (owner, small, _positions(poly[:, owner, None], small[:, :, :1], small[:, :, 1:]))
+    return _Tiles(tiles.curved, *(np.concatenate([first, *total, last]) for first, total, last in zip(left, (facet, ref, corners), now, strict=True)))
+
+
+def _outline_error(poly: np.ndarray, facet: np.ndarray, ref: np.ndarray, corners: np.ndarray, outline: np.ndarray, middle: np.ndarray,
+                   half: np.ndarray, reach: float) -> np.ndarray:
+    """How far (m) each tile puts the outline segments that cross it from their true place, at right angles to them (t,);
+    zero where none does. ``middle`` and ``half`` are the middles of the segments and half their lengths."""
+    out = np.zeros(facet.size)
+    origin, g1, g2, normal, _ = _frames(corners)
+    centre = corners.mean(axis=1)
+    tile, line = _candidate_pairs(centre, np.linalg.norm(corners - centre[:, None], axis=2).max(axis=1), middle, half, reach)
+    if not tile.size:
+        return out
+
+    def missed(of: np.ndarray, r: np.ndarray, s: np.ndarray) -> np.ndarray:
+        """The point of the facet less the point of the tile at reference coordinates ``r``, ``s`` (n, q) of the tile."""
+        mine, x = ref[of], corners[of]
+        share = np.stack([1.0 - r - s, r, s], axis=2)
+        at = share @ mine
+        return _positions(poly[:, facet[of], None], at[:, :, :1], at[:, :, 1:]) - share @ x
+
+    # the tile is taken wider by what it misses of its facet, so that an outline between two tiles is not overlooked
+    every = np.arange(facet.size)
+    side = missed(every, np.tile([0.5, 0.5, 0.0], (facet.size, 1)), np.tile([0.0, 0.5, 0.5], (facet.size, 1)))
+    wide = np.maximum(np.abs(np.einsum("tqi,ti->tq", side, g1)), np.abs(np.einsum("tqi,ti->tq", side, g2))).max(axis=1)[tile]
+    rel = outline[line] - origin[tile][:, None]
+    r, s = np.einsum("pci,pi->pc", rel, g1[tile]), np.einsum("pci,pi->pc", rel, g2[tile])
+    begin, end = np.zeros(tile.size), np.ones(tile.size)
+    for value in (r + wide[:, None], s + wide[:, None], 1.0 - r - s + 2.0 * wide[:, None]):
+        change = value[:, 1] - value[:, 0]
+        where = -value[:, 0] / np.where(change != 0.0, change, 1.0)
+        begin = np.where(change > 0.0, np.maximum(begin, where), begin)
+        end = np.where(change < 0.0, np.minimum(end, where), end)
+        end = np.where((change == 0.0) & (value[:, 0] < 0.0), -1.0, end)
+    hit = np.flatnonzero(end > begin)
+    tile, along = tile[hit], outline[line[hit], 1] - outline[line[hit], 0]
+    t = np.stack([begin[hit], 0.5 * (begin[hit] + end[hit]), end[hit]], axis=1)
+    off = missed(tile, r[hit, :1] + t * (r[hit, 1:] - r[hit, :1]), s[hit, :1] + t * (s[hit, 1:] - s[hit, :1]))
+    across = np.cross(normal[tile], along)
+    across /= np.maximum(np.linalg.norm(across, axis=1), np.finfo(np.float64).tiny)[:, None]
+    np.maximum.at(out, tile, np.abs(np.einsum("pqi,pi->pq", off, across)).max(axis=1))
+    return out
 
 
 def _least_stretch(nodes: np.ndarray, tris: np.ndarray) -> np.ndarray:
@@ -643,7 +777,7 @@ class _Interface:
     tolerance: float  # m
     round_off: float  # one round-off unit of this joint (see ROUND_OFF_FACTOR)
     round_off_length: float  # m: machine precision times the largest coordinate
-    area_dep: np.ndarray  # (n_dep_tris,) m^2 (of the tiles of a facet with curved edges)
+    area_dep: np.ndarray  # (n_dep_tris,) m^2
     curved_dep: np.ndarray  # (n_dep_tris,) the facet has curved edges
     curved_ind: np.ndarray  # (n_ind_tris,)
     pair_dep: np.ndarray  # (p,) position in dep.tris
@@ -683,12 +817,16 @@ def _interface(mesh: Mesh, dep: _Side, ind: _Side, tolerance: float, divisions: 
     divisions = CURVED_DIVISIONS if divisions is None else divisions
     tiles_dep = _tiles(mesh, mesh.tris[dep.tris], divisions, RIM_HALVINGS)
     tiles_ind = _tiles(mesh, mesh.tris[ind.tris], divisions, RIM_HALVINGS)
+    if tiles_dep.curved.any():
+        tiles_dep = _finer_at_outline(mesh, mesh.tris[dep.tris], tiles_dep, _outline(mesh, mesh.tris[ind.tris], divisions, RIM_HALVINGS),
+                                      2.0 * tolerance, divisions, RIM_HALVINGS)
     corner_dep, corner_ind = tiles_dep.corners, tiles_ind.corners
     origin_dep, g1, g2, normal_dep, area_dep = _frames(corner_dep)
     _, _, _, normal_ind, area_ind = _frames(corner_ind)
-    facet_area = np.bincount(tiles_dep.facet, weights=area_dep, minlength=dep.tris.size)
+    true_area = _tile_areas(mesh, mesh.tris[dep.tris], tiles_dep, area_dep)
+    facet_area = np.bincount(tiles_dep.facet, weights=true_area, minlength=dep.tris.size)
     facet_area_ind = np.bincount(tiles_ind.facet, weights=area_ind, minlength=ind.tris.size)
-    part = area_dep / facet_area[tiles_dep.facet]  # of a tile in its facet
+    part = true_area / facet_area[tiles_dep.facet]  # of a tile in its facet
     centre_dep, centre_ind = corner_dep.mean(axis=1), corner_ind.mean(axis=1)
     radius_dep = np.linalg.norm(corner_dep - centre_dep[:, None], axis=2).max(axis=1)
     radius_ind = np.linalg.norm(corner_ind - centre_ind[:, None], axis=2).max(axis=1)
@@ -1264,8 +1402,8 @@ def collocation_weights(mesh: Mesh, plan: TiePlan) -> NodeRelation:
     each node's own share of the dependent side, ``shift`` the position of the node minus that of its point. On
     meshes that do not match, a uniform pressure is not handed over exactly: see ``TieReport.transfer_defect``.
     ``nodal_from_area_basis`` is given when every node of the side is tied. Otherwise it is None: the areas are then
-    those of a part of the functions. ``fea.fem.mpc.joint_conductance`` refuses both kinds by name: the weights do not
-    hand a uniform flux over (``exact_transfer`` is False).
+    those of a part of the functions. ``fea.fem.mpc.joint_conductance`` refuses both kinds by name: the second for the
+    missing basis, the first because the weights do not hand a uniform flux over (``exact_transfer`` is False).
     """
     geo = _geometry(plan, "collocation")
     points = plan.points if plan.points is not None else _node_points(mesh, geo)
@@ -1338,7 +1476,9 @@ def tie_pairing(mesh: Mesh, plan: TiePlan, degree: int = 4) -> TiePairing:
     area within 2e-5 of it at rims of 8 and 12 edges. But the facets of the other side are told apart by their tiles,
     so beside an edge between two of them a point can be counted for the neighbour: its coordinates then lie outside
     the reference triangle, by up to 4e-3 at a rim of 8 edges and 6e-4 at one of 12, and the functions of that facet
-    are meant as they continue there. The covered shares are not touched by this and are right to 5e-5.
+    are meant as they continue there. Giving each such point to the facet it lies on was measured to change the mortar
+    weights by 1e-5 at rims of 8 and 12 edges and by 5e-7 at 16 and 24, less than what the outline of the tiles costs. The
+    covered shares are not touched by this and are right to 1e-4.
     """
     geo = _geometry(plan)
     if not isinstance(degree, (int, np.integer)) or isinstance(degree, bool) or not 1 <= degree <= 8:
@@ -1349,12 +1489,13 @@ def tie_pairing(mesh: Mesh, plan: TiePlan, degree: int = 4) -> TiePairing:
         parts.append((np.repeat(pair, measure.shape[1]), on_dep.reshape(-1, 2), on_ind.reshape(-1, 2), measure.ravel()))
     pair, at_dep, at_ind, weight = (np.concatenate([part[k] for part in parts]) for k in range(4))
     facet_dep, facet_ind = geo.pair_dep[pair], geo.pair_ind[pair]
-    cover_dep = np.bincount(facet_dep, weights=weight, minlength=geo.dep.tris.size) / _facet_areas(mesh, geo.dep.tris, geo.curved_dep)
     if geo.curved[geo.near].any():
+        # the shares of the plan are nearer to the truth than those of its flat pieces, and
         # points counted for a neighbour (see above) would spoil the shares of the other side: they are found as those
         # of the dependent side are in a plan, with the two sides the other way round
-        cover_ind = _interface(mesh, geo.ind, geo.dep, geo.tolerance).cover
+        cover_dep, cover_ind = geo.cover.copy(), _interface(mesh, geo.ind, geo.dep, geo.tolerance).cover
     else:
+        cover_dep = np.bincount(facet_dep, weights=weight, minlength=geo.dep.tris.size) / _facet_areas(mesh, geo.dep.tris, geo.curved_dep)
         cover_ind = np.bincount(facet_ind, weights=weight, minlength=geo.ind.tris.size) / _facet_areas(mesh, geo.ind.tris, geo.curved_ind)
     return TiePairing(
         index=plan.index, dependent=plan.dependent, tris_dependent=geo.dep.tris.copy(), tris_independent=geo.ind.tris.copy(),
@@ -1383,8 +1524,8 @@ class TieReport:
     #: How far a uniform pressure on the part where the two sides lie on each other is from being handed over exactly: the
     #: largest error of a nodal force on the other side, as a share of the largest nodal force there. For mortar it is
     #: round-off where all edges are straight. Where an edge is curved the integrals of the weights are not exact, and
-    #: this says what that costs at most, from a second, coarser integration of the joint (see ``tie_report``): 1e-7
-    #: to 5e-4 on round rims of 8 edges and more.
+    #: this is an estimate of what that costs, from a second, coarser integration of the joint (see ``tie_report``): 1e-7
+    #: to 5e-4 on round rims of 8 edges and more. It is no bound, though it was above the true error wherever measured.
     transfer_defect: float
     weights_per_row: tuple[int, int]  # fewest and most nodes one tied node follows
     largest_weight: float  # by magnitude
@@ -1412,12 +1553,12 @@ def tie_report(mesh: Mesh, plan: TiePlan, relation: NodeRelation) -> TieReport:
 
     The last is ``transfer_defect``. For collocation, and for mortar on a joint whose edges are all straight, it is
     measured with the integrals of the joint as they are. Mortar weights on a joint with a curved edge are measured
-    with a second integration of the joint that uses half the divisions, and what it shows is given as it is. That is
-    at least the error of the weights' own integration whenever halving the divisions at least doubles the error; where
-    the error falls with the square of the divisions it is three times too large, with the fourth power fifteen times.
-    Measured against an independent calculation on round faces, bosses and holes with 8 to 40 edges around: 2.4 to 17
-    times the true error; with one mid-side node inside the joint a tenth of its edge off the middle: 1.07 to 10 times.
-    It was below the true error on no joint measured.
+    with a second integration of the joint that uses half the divisions, and what it shows is given as it is. That is an
+    estimate and no bound: it is at least the error of the weights' own integration only when halving the divisions at
+    least doubles the error. Where the error falls with the square of the divisions it is about three times too large, with
+    the fourth power fifteen times. Measured against independent calculations: 2.4 to 17 times the true error on round
+    faces, bosses and holes with 8 to 40 edges around; 1.07 to 10 times with one mid-side node inside the joint a tenth of
+    its edge off the middle; 1.17 to 27 times on 236 joints whose outlines cross facets or whose inner edges are bent.
     """
     geo = _geometry(plan)
     weights = relation.weights

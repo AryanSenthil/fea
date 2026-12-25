@@ -321,6 +321,32 @@ def round_pads(rim_a: int, rim_b: int, *, curved: bool) -> Mesh:
     return rounded(rounded(mesh, CONE_A, 1.0), CONE_B, 1.0) if curved else mesh
 
 
+def shifted_pads(rim_a: int, rim_b: int, shift: float, angle: float, *, curved: bool = True) -> Mesh:
+    """``round_pads`` with the second face moved sideways by ``shift`` in the direction ``angle``: its outline then crosses
+    the facets of the first one and the other way round."""
+    mesh = round_pads(rim_a, rim_b, curved=curved)
+    return moved(mesh, offset=(shift * math.cos(angle), shift * math.sin(angle), 0.0), nodes=np.unique(mesh.tets[mesh.tet_body == 2]))
+
+
+def bent_under_a_rim(share: float) -> Mesh:
+    """Two round faces with straight rims of 8 and 12 edges. On every rim facet of the first one a mid-side node inside the
+    face is moved off the middle of its edge by ``share`` of it, in the plane: straight edges of the second outline cross
+    facets whose only curved edges are inside the face."""
+    mesh = round_pads(8, 12, curved=False)
+    nodes, tris = mesh.nodes.copy(), side_tris(mesh, [CONE_A])
+    mids, count = np.unique(tris[:, 3:], return_counts=True)
+    on_rim, done = np.isin(tris[:, 3:], mids[count == 1]), set()
+    for tri, rim in zip(tris, on_rim, strict=True):
+        if rim.any():
+            k = (int(np.argmax(rim)) + 1) % 3
+            if int(tri[3 + k]) not in done and not rim[k]:
+                done.add(int(tri[3 + k]))
+                edge = nodes[tri[(k + 1) % 3]] - nodes[tri[k]]
+                nodes[tri[3 + k]] += share * np.array([edge[1], -edge[0], 0.0])
+    assert done
+    return dataclasses.replace(mesh, nodes=nodes, meta=dict(mesh.meta))
+
+
 def round_boss(rim: int, *, curved: bool) -> Mesh:
     """A round face of radius 1 (``CONE_B``) in the middle of a square plate of side 4 (``CONE_A``)."""
     mesh = cone_pair(*grid(6, 4.0), *disc(rim, 3))

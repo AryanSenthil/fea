@@ -949,7 +949,8 @@ def joint_conductance(relation: NodeRelation, h, *, lumped: bool = False) -> sp.
         raise NotSupportedError(
             "the relation does not say which functions its areas are the integrals of, so a uniform flux would not cross the joint exactly",
             code="joint_basis_missing",
-            hint="give the relation its nodal_from_area_basis, or pass lumped=True to join each node by its own area",
+            hint="build the relation with mortar weights (option tie_method 'mortar'), give it its nodal_from_area_basis, or pass "
+                 "lumped=True to join each node by its own area",
         )
     if not relation.exact_transfer and not lumped:
         raise NotSupportedError(

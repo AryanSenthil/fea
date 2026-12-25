@@ -576,6 +576,66 @@ def test_round_faces_with_curved_rims(rims, dependent):
     assert relation.area.sum() <= smaller * (1.0 + PAD_GATES[rims] / 3.0)
 
 
+#: Joints where the outline of one side crosses curved facets of the other. name -> (mesh, side that follows -> what weights,
+#: areas and cover may be off by). Measured, the largest of the three: 3.8e-5 and 2.5e-5, 2.7e-5 and 2.4e-5, 8.4e-5 and
+#: 4.3e-5, 1.6e-5. Without the finer cutting along the outline 1.1e-4 and 6.0e-5, 2.6e-4 and 7.7e-5, 2.6e-4 and 1.1e-4, 5.1e-4.
+CROSSED = {
+    "16/24 moved by 0.004": (lambda: tc.shifted_pads(16, 24, 0.004, 1.1), {"a": 1e-4, "b": 5e-5}),
+    "16/24 moved by 0.012": (lambda: tc.shifted_pads(16, 24, 0.012, 1.1), {"a": 7e-5, "b": 6e-5}),
+    "12/16 moved by 0.004": (lambda: tc.shifted_pads(12, 16, 0.004, 0.3), {"a": 2e-4, "b": 1e-4}),
+    "inner edges bent": (lambda: tc.bent_under_a_rim(0.03), {"a": 4e-5}),
+}
+CROSSED_CASES = [pytest.param(name, side, id=f"{name}, {side}") for name, (_, gates) in CROSSED.items() for side in gates]
+
+
+@functools.cache
+def crossed_reference(name: str, dependent: str):
+    mesh = CROSSED[name][0]()
+    faces = (tc.CONE_A, tc.CONE_B) if dependent == "a" else (tc.CONE_B, tc.CONE_A)
+    return mesh, oracle.curved_mortar_reference(mesh.nodes, *(tc.side_tris(mesh, [face]) for face in faces))
+
+
+@pytest.mark.parametrize("name, dependent", CROSSED_CASES)
+def test_an_outline_that_crosses_curved_facets(name, dependent):
+    """Two round faces that do not lie quite on each other. A small flat triangle of a curved facet misses the facet between
+    its corners, so it puts an outline that crosses it in the wrong place unless it is small enough there. The error the
+    report gives was 0.75 (16/24 moved by 0.004, a) and 0.37 (inner edges bent) of the true one before; now 2.2 to 8.7 times."""
+    mesh, reference = crossed_reference(name, dependent)
+    gate = CROSSED[name][1][dependent]
+    plan, relation, report = tc.build_tie(mesh, CONES, tie_dependent=dependent)
+    assert ties.COVER_FLOOR <= plan.least_cover < 0.99 and any("same outline" in note for note in report.notes)
+    assert row_sum_error(relation) <= 1e-13 and linear_error(mesh, relation) <= 1e-12
+    tc.assert_as_the_reference(relation, report, reference, gate)
+    areas = oracle.facet_areas(mesh.nodes, sides(mesh, plan)[0])
+    assert np.abs(plan.geometry.area_dep / areas - 1.0).max() <= 1e-12  # the pieces of a facet fill it, however it is cut
+    for cover in (plan.geometry.cover, ties.tie_pairing(mesh, plan).cover_dependent):
+        assert np.abs(cover - reference.covered / areas).max() <= gate
+
+
+@pytest.mark.parametrize("name, dependent", [("12/16 moved by 0.004", "a"), ("12/16 moved by 0.004", "b"), ("inner edges bent", "a")])
+def test_the_error_at_a_crossed_facet_falls_with_the_square_of_the_divisions(name, dependent, monkeypatch):
+    """From 4 to 16 divisions the error of the weights falls 15.7, 15.9 and 23 times. To first order it would be 4 times."""
+    mesh, reference = crossed_reference(name, dependent)
+    errors = []
+    for divisions in (4, 16):
+        monkeypatch.setattr(ties, "CURVED_DIVISIONS", divisions)
+        relation = tc.build_tie(mesh, CONES, tie_dependent=dependent)[1]
+        errors.append(np.abs(relation.weights.toarray() - reference.weights).max())
+    assert errors[1] <= errors[0] / 12.0
+
+
+def test_the_outline_of_a_side():
+    """The rim of a face, and an edge where two faces that are not parallel meet, once for each of them."""
+    mesh = tc.two_blocks()  # the lower block has 2 x 2 x 1 cells
+    top, corner = (tc.side_tris(mesh, faces) for faces in ([tc.LOWER_TOP], [tc.LOWER_TOP, 2]))
+    line = ties._outline(mesh, top, 8, 3)
+    assert line.shape == (8, 2, 3) and np.linalg.norm(line[:, 1] - line[:, 0], axis=1).sum() == pytest.approx(4.0 * SIDE)
+    assert len(ties._outline(mesh, corner, 8, 3)) == 8 + 6
+    pad = tc.round_pads(12, 16, curved=True)
+    line = ties._outline(pad, tc.side_tris(pad, [tc.CONE_A]), 8, 3)
+    assert len(line) == 12 * 64 and np.abs(np.linalg.norm(line, axis=2) - 1.0).max() <= 1e-3
+
+
 def test_the_side_that_follows_on_curved_rims_is_chosen_by_the_true_cover():
     """Rims of 8 and 12 curved edges: the finer side is covered to 0.9970 only, the coarser one to 0.9999, so the coarser
     one follows. With 16 and 24 edges the finer side is covered to 0.9998 and follows; tiles that did not follow the
@@ -876,7 +936,7 @@ def test_the_pairing_takes_the_degree_of_its_rule_and_refuses_what_it_cannot_mak
 @pytest.mark.parametrize("rims, dependent", [((8, 12), "a"), ((16, 24), "b")])
 def test_the_pairing_of_round_faces_with_curved_rims(rims, dependent):
     """Measured against the reference: the common area to 1.8e-6 and 3.3e-6, the nodal forces of a pressure to 2.7e-5 and
-    1.4e-5 of the largest, the covered shares to 4.7e-5 and 1.4e-5. A point may be counted for the facet beside the one it
+    1.4e-5 of the largest, the covered shares to 7e-6 and 1.4e-5. A point may be counted for the facet beside the one it
     lies on (see ``tie_pairing``): by 3.6e-3 of a facet at the rim of 8 edges."""
     mesh, reference = pads_reference(rims, dependent)
     gate = PAD_GATES[rims]
@@ -892,6 +952,6 @@ def test_the_pairing_of_round_faces_with_curved_rims(rims, dependent):
     for mine, expected in zip(pairing_loads(mesh, pairing), (reference.load_dep, reference.load_ind), strict=True):
         assert np.abs(mine - expected).max() <= gate * expected.max()
     assert np.abs(pairing.cover_dependent - reference.covered / oracle.facet_areas(mesh.nodes, dep)).max() <= gate
-    assert abs(pairing.cover_dependent.min() - plan.least_cover) <= gate
+    assert np.array_equal(pairing.cover_dependent, plan.geometry.cover)  # the plan says the same
     other = pads_reference(rims, "b" if dependent == "a" else "a")[1]
     assert np.abs(pairing.cover_independent - other.covered / oracle.facet_areas(mesh.nodes, ind)).max() <= gate

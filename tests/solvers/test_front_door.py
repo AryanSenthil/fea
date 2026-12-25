@@ -284,10 +284,6 @@ def test_warm_up_runs_on_the_gpu():
 
 def test_warm_up_in_a_process_with_the_gpu_switched_off_loads_nothing():
     """``FEA_GPU_DEVICE=none`` in a child process: ``warm_up()`` returns an empty dict and no GPU library is loaded."""
-    from fea.core import gpu as core_gpu
-
-    if not hasattr(core_gpu, "gpu_allowed"):
-        pytest.skip("fea.core.gpu has no gpu_allowed(): the off switch has not landed")
     code = textwrap.dedent(
         """
         import json, sys

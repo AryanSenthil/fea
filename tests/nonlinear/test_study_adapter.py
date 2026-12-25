@@ -299,10 +299,7 @@ def test_the_same_study_through_calculix(large, tmp_path):
     mesh = box_mesh((2.0, 1.0, 1.0), (4, 2, 2))
     study = _bar_study(1.2 * SY, large=large, increment=0.25)
     ours = run_nonlinear_study(mesh, study, {1: HARDENING})
-    try:
-        theirs = solve.run_ccx_study(mesh, study, {1: HARDENING}, workdir=tmp_path)
-    except NotSupportedError as exc:  # the CalculiX path does not cover this study yet
-        pytest.skip(f"run_ccx_study does not cover this study: {exc.message}")
+    theirs = solve.run_ccx_study(mesh, study, {1: HARDENING}, workdir=tmp_path)
     assert theirs.summary.get("completed", True) is True
     u_ours = ours.steps[-1].node_fields["displacement"]
     u_ccx = theirs.steps[-1].node_fields["displacement"]

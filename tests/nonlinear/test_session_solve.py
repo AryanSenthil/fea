@@ -231,9 +231,8 @@ def test_a_wrong_answer_in_a_very_soft_part_is_not_good_enough():
 
 def test_gpu_switched_off_for_the_process_means_the_cpu_chain(monkeypatch):
     """``fea.core.gpu.gpu_allowed()`` false (``gpu_device`` none): no GPU is touched, and an explicit ask is noted."""
-    gpu = pytest.importorskip("fea.core.gpu")
-    if not hasattr(gpu, "gpu_allowed"):
-        pytest.skip("this core has no GPU off switch")
+    from fea.core import gpu
+
     monkeypatch.setattr(gpu, "gpu_allowed", lambda: False)
     ok, why = gpu_usable()
     assert ok is False and "switched off" in why

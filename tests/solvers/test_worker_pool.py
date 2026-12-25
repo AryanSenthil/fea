@@ -698,10 +698,6 @@ def test_a_gpu_request_with_the_switch_off_falls_back_and_says_why(gpu_off, bloc
 def test_the_environment_variable_switches_the_gpu_off_in_a_fresh_process():
     """``FEA_GPU_DEVICE=none`` in a child process: no cuDSS in the chain, the reason in ``available_backends``,
     a cuDSS request answered on the CPU, and no GPU library loaded along the way."""
-    from fea.core import gpu as core_gpu
-
-    if not hasattr(core_gpu, "gpu_allowed"):
-        pytest.skip("fea.core.gpu has no gpu_allowed(): the off switch has not landed")
     code = textwrap.dedent(
         """
         import json, sys
