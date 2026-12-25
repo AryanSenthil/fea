@@ -67,6 +67,12 @@ FACTOR_STATS_KEPT = ("nnz_factor", "fill_ratio", "ordering", "factorization", "m
 #: their notes differ only in the numbers. The rest are counted.
 SOLVER_NOTES_KEPT = 3
 
+#: Transient heat: equal time steps unless ``solver.extra["adaptive_time_step"]`` asks for steps that follow the solution.
+ADAPTIVE_TIME_STEP = False
+#: Transient heat with adaptive steps: error one step may add, as a fraction of the largest temperature change so far
+#: (the same number as ``fea.fem.thermal.ADAPTIVE_TOLERANCE``; a test holds the two together).
+TIME_STEP_TOLERANCE = 1e-3
+
 #: Options read from ``SolverOptions.extra``, with their defaults. Unknown keys belong to other engines.
 EXTRA_DEFAULTS: dict[str, Any] = {
     "small_system_dofs": SMALL_SYSTEM_DOFS,
@@ -74,6 +80,8 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "gpu_assembly_min_elements": GPU_ASSEMBLY_MIN_ELEMENTS,
     "error_estimate": ERROR_ESTIMATE,
     "buckling_negative_modes": BUCKLING_NEGATIVE_MODES,
+    "adaptive_time_step": ADAPTIVE_TIME_STEP,
+    "time_step_tolerance": TIME_STEP_TOLERANCE,
 }
 
 #: The options that are sizes: whole numbers, zero or more.
@@ -84,6 +92,9 @@ def option_problem(name: str, value: Any) -> str:
     """Why ``value`` cannot be used for the option ``name`` of ``EXTRA_DEFAULTS``; empty when it can."""
     if isinstance(EXTRA_DEFAULTS[name], bool):
         return "" if isinstance(value, bool) else f"solver.extra['{name}'] must be true or false, got {value!r}"
+    if isinstance(EXTRA_DEFAULTS[name], float):  # a fraction
+        ok = not isinstance(value, bool) and isinstance(value, (int, float)) and 0.0 < value < 1.0
+        return "" if ok else f"solver.extra['{name}'] must be a number between 0 and 1, got {value!r}"
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return f"solver.extra['{name}'] must be a whole number, zero or more, got {value!r}"
     return ""

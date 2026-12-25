@@ -86,6 +86,27 @@ def _check_transient(study: Any) -> None:
         )
 
 
+def _adaptive_tolerance(run: Run) -> float | None:
+    """The tolerance of a time step that adapts, or None for equal steps (``solver.extra["adaptive_time_step"]``)."""
+    if not run.option("adaptive_time_step"):
+        return None
+    tolerance = float(run.option("time_step_tolerance"))
+    run.note(f"the time step adapts: a step may add an error of {tolerance:g} of the largest temperature change so far; "
+             "the scheme is backward Euler, first order, so a tighter tolerance costs steps as the square root does")
+    return tolerance
+
+
+def _adaptive_summary(result: Any) -> dict[str, Any]:
+    """What a run with an adaptive step adds to the summary; ``time_step`` there is its last step."""
+    if result.steps is None:
+        return {}
+    stats = result.stats
+    return {"adaptive_time_step": True, "time_step_tolerance": float(stats["tolerance"]),
+            "shortest_time_step": float(stats["shortest_step"]), "longest_time_step": float(stats["longest_step"]),
+            "time_steps_taken_again": int(stats["rejected_steps"]),
+            "time_steps_over_tolerance": int(stats["steps_over_tolerance"])}
+
+
 def _fields(run: Run, thermal: Any, system: Any, temperature: np.ndarray, reaction: np.ndarray | None) -> dict[str, np.ndarray]:
     fields = {
         "temperature": temperature,
@@ -145,13 +166,24 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
     options = study.transient
     dt, n_steps = thermal.transient_steps(options.duration, options.initial_increment)
     every = 1 if options.output_interval is None else max(1, int(round(options.output_interval / dt)))
-    keep_all = (n_steps + 1) * mesh.n_nodes <= TRANSIENT_HISTORY_VALUES
-    run.stage(0.2, f"time stepping: {n_steps} steps of {dt:.6g} s")
+    tolerance = _adaptive_tolerance(run)
+    keep_all = tolerance is None and (n_steps + 1) * mesh.n_nodes <= TRANSIENT_HISTORY_VALUES
+    if tolerance is None:
+        run.stage(0.2, f"time stepping: {n_steps} steps of {dt:.6g} s")
+    else:
+        run.stage(0.2, f"time stepping: the step adapts, from {dt:.6g} s")
     with run.timed("solve"):
-        result = thermal.solve_transient(
-            system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
-            dt=options.initial_increment, output_every=1 if keep_all else every, solve=solver.solve,
-        )
+        if tolerance is None:
+            result = thermal.solve_transient(
+                system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
+                dt=options.initial_increment, output_every=1 if keep_all else every, solve=solver.solve,
+            )
+        else:
+            result = thermal.solve_transient_adaptive(
+                system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
+                first_step=options.initial_increment, output_interval=options.output_interval, tolerance=tolerance,
+                solve=solver.solve, max_stored_values=TRANSIENT_HISTORY_VALUES,
+            )
     solver.close()
     stored = len(result.times)
     if keep_all:  # every step is in memory: hand back the times that were asked for
@@ -166,12 +198,13 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
             temperature = result.temperatures[k]
             reaction = result.reaction_heat(k) if result.fixed is not None and result.fixed_heat is not None else None
             time_value = float(result.times[k])
+            own = result.dt if result.steps is None or k == 0 else result.steps[k]  # adaptive: the step that ended here
             steps.append(ResultStep(index=len(steps), kind="time", value=time_value, label=f"time {time_value:.6g} s",
                                     node_fields=_fields(run, thermal, system, temperature, reaction),
-                                    meta={"time_step": float(result.dt)}))
+                                    meta={"time_step": float(own)}))
         last = result.temperatures[-1]
-        if keep_all and stored >= 2:
-            rate = (last - result.temperatures[-2]) / result.dt
+        if result.final_rate is not None or (keep_all and stored >= 2):
+            rate = result.final_rate if result.final_rate is not None else (last - result.temperatures[-2]) / result.dt
             balance = thermal.heat_balance(system, last, capacity=capacity, rate=rate, time=float(result.times[-1]))
             check = heat_balance_check(system, last, balance)
             extra = _balance_summary(balance)
@@ -186,14 +219,15 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
         run.note(f"thermal transient: {text}")
     run.info["transient"] = {
         "scheme": "backward_euler", "time_step": float(result.dt), "n_steps": int(result.n_steps),
-        "output_every": every, **{k: v for k, v in result.stats.items() if isinstance(v, (bool, int, float))},
+        "output_every": every if tolerance is None else None, "adaptive_time_step": tolerance is not None,
+        **{k: v for k, v in result.stats.items() if isinstance(v, (bool, int, float))},
     }
     used = used_nodes(run.mesh)
     temperatures = np.stack([s.node_fields["temperature"] for s in steps])[:, used]
     summary = {
         **_temperature_summary(run.mesh, last, steps[-1].node_fields["heat_flux"]), **extra,
         "transient": True, "time_step": float(result.dt), "n_steps": int(result.n_steps),
-        "times": [float(s.value) for s in steps], "end_time": float(result.times[-1]),
+        "times": [float(s.value) for s in steps], "end_time": float(result.times[-1]), **_adaptive_summary(result),
     }
     put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
     put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
@@ -246,13 +280,16 @@ def run_transient_thermal_stress(run: Run) -> Output:
                                       "thermal_load": points}
     dt, n_steps = thermal.transient_steps(options.duration, options.initial_increment)
     every = 1 if options.output_interval is None else max(1, int(round(options.output_interval / dt)))
-    keep_all = (n_steps + 1) * mesh.n_nodes <= TRANSIENT_HISTORY_VALUES
-    run.stage(0.0, f"time stepping: {n_steps} steps of {dt:.6g} s, then the stress of every kept time")
+    tolerance = _adaptive_tolerance(run)
+    keep_all = tolerance is None and (n_steps + 1) * mesh.n_nodes <= TRANSIENT_HISTORY_VALUES
+    how = f"{n_steps} steps of {dt:.6g} s" if tolerance is None else f"the step adapts, from {dt:.6g} s"
+    run.stage(0.0, f"time stepping: {how}, then the stress of every kept time")
     solver = StudySolver(run)
     try:
         with run.timed("chain"):
             solution = solve_transient_thermal_stress(
                 mesh, study, run.materials, solve=solver.solve, output_every=every, keep_all_temperatures=keep_all,
+                time_tolerance=tolerance, max_stored_values=TRANSIENT_HISTORY_VALUES,
                 rule_points=points, conductivity_points=conductivity, capacity_points=capacity,
                 surface_degree=run.load_degrees["surface"], loads=partial(load_vector, run))
     finally:
@@ -288,7 +325,7 @@ def run_transient_thermal_stress(run: Run) -> Output:
         **_reaction_summary(run, last.load, last.reaction_force, last.constraints),
         "temperature_source": "solved", "stress_error_relative": relative_error, "n_free": last.constraints.n_free,
         "transient": True, "response": "static", "time_step": float(solution.dt), "n_steps": int(solution.n_steps),
-        "times": times, "end_time": times[-1],
+        "times": times, "end_time": times[-1], **_adaptive_summary(heat),
     }
     used = used_nodes(mesh)
     put_peak(summary, "min_temperature", last.temperature, used=used, what="the temperature", lowest=True)
@@ -296,8 +333,8 @@ def run_transient_thermal_stress(run: Run) -> Output:
     temperatures = np.stack([s.temperature for s in states])[:, used]
     put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
     put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
-    if keep_all and len(heat.times) >= 2:
-        rate = (heat.temperatures[-1] - heat.temperatures[-2]) / heat.dt
+    if heat.final_rate is not None or (keep_all and len(heat.times) >= 2):
+        rate = heat.final_rate if heat.final_rate is not None else (heat.temperatures[-1] - heat.temperatures[-2]) / heat.dt
         balance = thermal.heat_balance(solution.thermal_system, last.temperature, capacity=solution.capacity, rate=rate,
                                        time=times[-1])
         checks.append(heat_balance_check(solution.thermal_system, last.temperature, balance))
@@ -310,7 +347,8 @@ def run_transient_thermal_stress(run: Run) -> Output:
         ))
     run.info["transient"] = {
         "scheme": "backward_euler", "response": "static", "time_step": float(solution.dt),
-        "n_steps": int(solution.n_steps), "output_every": every,
+        "n_steps": int(solution.n_steps), "output_every": every if tolerance is None else None,
+        "adaptive_time_step": tolerance is not None,
         **{k: v for k, v in heat.stats.items() if isinstance(v, (bool, int, float))},
     }
     return Output(steps, checks, summary, solver, mesh.n_dof)
