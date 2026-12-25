@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from fea.core.errors import FeaError, InputError, MeshError, SolverError
+from fea.core.errors import FeaError, InputError, MeshError, NotSupportedError, SolverError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.fem.shape import tet10_grad, tet_rule
@@ -41,6 +41,26 @@ ELEMENT_DEVICES = ("auto", "cpu", "gpu")
 GPU_MIN_ELEMENTS = 1_000
 #: Tangents a Newton run holds on the card at a time: the converged state's, the iteration's and one spare.
 LIVE_TANGENTS = 3
+#: Stored values a sub-matrix on the card may have: its row pointers are 32-bit there.
+MAX_DEVICE_ENTRIES = 2**31 - 1
+
+
+def int32_pointers(indptr: np.ndarray) -> np.ndarray:
+    """Row pointers of a CSR matrix as 32-bit integers, as the matrices on the card take them.
+
+    A matrix with more stored values than a 32-bit pointer can count is refused by name; cast without this check,
+    its pointers would wrap around and the matrix would be read wrongly without a word.
+    """
+    indptr = np.asarray(indptr)
+    entries = int(indptr[-1]) if indptr.size else 0
+    if entries > MAX_DEVICE_ENTRIES:
+        raise NotSupportedError(
+            f"a matrix of the tangent holds {entries:,} values, more than the 32-bit row pointers of a matrix on the GPU can count",
+            code="tangent_pattern_too_large",
+            hint="use a coarser mesh",
+            details={"entries": entries, "limit": MAX_DEVICE_ENTRIES},
+        )
+    return indptr.astype(np.int32)
 
 
 class DeviceState(IntegrationState):
@@ -156,7 +176,7 @@ class DeviceBlocks:
         def make() -> tuple[Any, Any, Any]:
             component, block = np.divmod(sub.source, self.layout.n_blocks)
             positions = self.layout.positions(block, component // 3, component % 3)
-            return cp.asarray(positions), cp.asarray(sub.indptr.astype(np.int32)), cp.asarray(sub.indices.astype(np.int32))
+            return cp.asarray(positions), cp.asarray(int32_pointers(sub.indptr)), cp.asarray(sub.indices.astype(np.int32))
 
         return self.layout.keep(sub, make)
 

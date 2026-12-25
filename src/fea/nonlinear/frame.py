@@ -20,18 +20,20 @@ than the sparse products ``T^T K T``. Reactions live on the held local direction
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
 
 from fea.core.errors import InputError, NotSupportedError
-from fea.fem.mpc import TiedConstraints
+from fea.fem.mpc import NodeRelation, TiedConstraints
 from fea.nonlinear.assembly import TangentPattern
 
 #: The local axes of a node must be orthonormal to this (largest entry of Q^T Q - I).
 ORTHONORMAL_TOL = 1.0e-10
+#: The ``T`` of a composed map must be the composition of its own parts to this share of its largest entry.
+COMPOSED_TOL = 1.0e-12
 
 
 def _complement(t: np.ndarray) -> np.ndarray:
@@ -102,7 +104,12 @@ class Supports:
     fixed: np.ndarray  # held degrees of freedom (sorted), in local axes where ``frame`` rotates a node
     values: np.ndarray  # their prescribed displacement at load factor 1, m
     frame: NodalFrame | None  # None when no support is oblique
-    n_free: int
+    n_free: int  # degrees of freedom the supports leave free; with a tie, those that follow others are among them
+    #: The degree of freedom of the driver behind each column of the supports' map ``T``, in the order of its columns.
+    unknowns: np.ndarray | None = None
+    #: The composed map (``fea.fem.mpc.TiedConstraints``) when the tie builder put ties on top of these supports,
+    #: else None. ``fea.nonlinear.reduction.TieReduction.from_supports`` makes the driver's reduction from it.
+    tied: Any = None
 
 
 def _coupled() -> NotSupportedError:
@@ -111,7 +118,8 @@ def _coupled() -> NotSupportedError:
         "these constraints couple the displacements of different nodes",
         code="multi_point_constraints",
         hint="the in-house nonlinear solver takes supports that act on one node at a time (fixed, prescribed, "
-             "frictionless on a plane)",
+             "frictionless on a plane), and on top of them the ties that fea.fem.ties.build_tied_constraints builds "
+             "from the bonded contacts of a study",
     )
 
 
@@ -131,16 +139,43 @@ def _selected(t: Any) -> np.ndarray | None:
     return rows
 
 
+def _from_the_tie_builder(constraints: TiedConstraints) -> bool:
+    """Whether a composed map is what ``fea.fem.ties.build_tied_constraints`` makes.
+
+    That is: every relation in it is a tie between nodes and comes with the report of the tie builder, which
+    judged its gap and its weights, and ``T`` is still the composition of the parts the map holds.
+    """
+    from fea.fem.ties import TieReport  # here, so that a run without a tie does not load the tie builder
+
+    ties, reports = tuple(constraints.ties), tuple(constraints.reports)
+    if not ties or len(reports) != len(ties):
+        return False
+    if not all(isinstance(tie, NodeRelation) for tie in ties) or not all(isinstance(report, TieReport) for report in reports):
+        return False
+    given = sp.csr_array(constraints.T)
+    made = sp.csr_array(constraints.F_k + constraints.B @ constraints.F_k)
+    if made.shape != given.shape:
+        return False
+    apart = abs(made - given)
+    return not apart.nnz or float(apart.max()) <= COMPOSED_TOL * float(abs(given).max())
+
+
 def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
     """Read a ``fea.fem.constraints.Constraints`` map as single-dof supports in rotated nodal axes.
 
     A map that couples nodes raises ``NotSupportedError`` (``multi_point_constraints``), whether its supports
-    are oblique or not; so does every map with ties (``fea.fem.mpc.TiedConstraints``).
+    are oblique or not. One coupling map is taken: the one ``fea.fem.ties.build_tied_constraints`` composes from
+    the supports and the bonded contacts of a study. Its supports are read as above and the map itself comes back
+    in ``Supports.tied``, for the reduction of the driver (``fea.nonlinear.reduction``); the degrees of freedom
+    that follow others are among the free ones. A composed map from anywhere else (relations made by hand, a map
+    changed afterwards) is refused like every other coupling.
     """
     if int(constraints.n_dof) != n_dof:
         raise InputError(f"the constraints are for {constraints.n_dof} degrees of freedom, the mesh has {n_dof}")
     if isinstance(constraints, TiedConstraints):
-        raise _coupled()
+        if not _from_the_tie_builder(constraints):
+            raise _coupled()
+        return replace(supports_from_constraints(constraints.supports, n_dof), tied=constraints)
     u0 = np.asarray(constraints.u0, dtype=np.float64).reshape(-1)
     general = np.asarray(constraints.general_nodes, dtype=np.int64)
     # nodes in no element are not unknowns of the map either: they are held at zero
@@ -163,7 +198,7 @@ def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
                              f"{n_dof - fixed.size} free")
         if np.any(held[unknowns]):
             raise InputError("the unknowns of the constraint map are not the degrees of freedom that the supports leave free")
-        return Supports(fixed, u0[fixed], None, n_dof - fixed.size)
+        return Supports(fixed, u0[fixed], None, n_dof - fixed.size, unknowns)
 
     n_nodes = n_dof // 3
     t = sp.csc_array(constraints.T)
@@ -203,4 +238,5 @@ def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
     fixed = np.flatnonzero(held)
     if n_dof - fixed.size != n_free:
         raise InputError(f"the constraint map has {n_free} unknowns but the supports leave {n_dof - fixed.size} free")
-    return Supports(fixed, frame.to_local(u0)[fixed], frame, n_free)
+    # the columns of T run node by node and, at a node, along its free local directions in rising order
+    return Supports(fixed, frame.to_local(u0)[fixed], frame, n_free, np.flatnonzero(~held))

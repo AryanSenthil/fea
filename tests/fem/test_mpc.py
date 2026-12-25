@@ -415,6 +415,72 @@ def test_two_ties_in_a_chain_each_get_their_own_force(seed):
     assert np.abs(at_nodes - want_resultants[0]).max() > 1e-3 * np.abs(want_resultants).max()
 
 
+@pytest.mark.parametrize("seed", [5, 6])
+def test_the_force_of_a_tie_that_is_given_as_a_relation_between_dofs(seed):
+    """A tie may be rows between single dofs, with offsets, beside a tie between nodes. Its force is the sum of the
+    multipliers of its own rows in the saddle-point solve, each counted for the direction its dof has at its node. One
+    of its dofs follows a dependent dof of the other tie, and a support holds one dependent dof of each."""
+    rng = np.random.default_rng(seed)
+    n_nodes = 20
+    n = 3 * n_nodes
+    a = rng.standard_normal((n, n))
+    K, f = a @ a.T + n * np.eye(n), rng.standard_normal(n)
+    order = rng.permutation(n_nodes)
+    first, second, others = order[:3], order[3:6], order[6:]
+    W1 = np.zeros((3, n_nodes))
+    for i in range(3):
+        weights = rng.random(2) + 0.2
+        W1[i, rng.choice(others, 2, replace=False)] = weights / weights.sum()
+    one = NodeRelation(n_nodes, first, sp.csr_array(W1), np.ones(3), np.zeros((3, 3)))
+    # five dofs of three nodes: x and z of the first, y of the second, x and y of the third
+    dofs = np.array([3 * second[0], 3 * second[0] + 2, 3 * second[1] + 1, 3 * second[2], 3 * second[2] + 1])
+    kept = (3 * others[:, None] + np.arange(3)[None, :]).ravel()
+    W2 = np.zeros((5, n))
+    for i in range(5):
+        W2[i, rng.choice(kept, 3, replace=False)] = rng.standard_normal(3)  # any direction of any other node
+    W2[1, 3 * first[0] + 1] = 0.6
+    offset = rng.standard_normal(5)
+    two = DofRelation(n, dofs, sp.csr_array(W2), offset)
+    fixed = np.r_[3 * others[0] + np.arange(3), 3 * first[1] + 1, dofs[3]]
+    supports = plain_supports(n, fixed, rng.standard_normal(fixed.size))
+    tied = compose(supports, [one, two])
+    assert len(tied.ties) == 2 and tied.ties[1] is two and tied.n_tied_dofs == (9 - 1) + (5 - 1)
+
+    Ks = sp.csr_array(K)
+    u = reduced_solve(tied, Ks, f)
+    held = set(fixed.tolist())
+    support_rows = np.eye(n)[np.sort(fixed)]
+    dofs_one = (3 * first[:, None] + np.arange(3)[None, :]).ravel()
+    rows_one, values_one = relation_rows(n, dofs_one, np.kron(W1, np.eye(3)), np.zeros(9), held)
+    rows_two, values_two = relation_rows(n, dofs, W2, offset, held)
+    assert (len(rows_one), len(rows_two)) == (8, 4) and np.abs(values_two).min() > 0.0
+    want, force, _ = saddle(K, f, np.vstack([support_rows, rows_one, rows_two]),
+                            np.concatenate([supports.fixed_values, values_one, values_two]))
+    assert np.abs(u - want).max() <= ORACLE_TOL * np.abs(want).max()
+    assert np.abs(two.residual(u)[[0, 1, 2, 4]]).max() <= 1e-12 * np.abs(u).max()  # the offsets are met
+    n_s = len(support_rows)
+    along = [[dof % 3 for dof in block.tolist() if dof not in held] for block in (dofs_one, dofs)]
+    want_resultants = np.array([np.bincount(along[0], weights=force[n_s : n_s + 8], minlength=3),
+                                np.bincount(along[1], weights=force[n_s + 8 :], minlength=3)])
+    resultants = tied.tie_resultants(Ks, u, f)
+    assert resultants.shape == (2, 3)
+    assert np.abs(resultants - want_resultants).max() <= ORACLE_TOL * np.abs(want_resultants).max()
+    # its entry in the summary counts dofs, that of the tie between nodes counts nodes
+    told = tied.summary()["ties"]
+    assert told[1] == {"n_dependent_dofs": 5} and told[0]["n_dependent_nodes"] == 3 and "n_dependent_dofs" not in told[0]
+    # the first tie written out between dofs is the same tie: the same map, the same force
+    again = compose(supports, [DofRelation.from_nodes(one), two])
+    assert abs(again.T - tied.T).max() == 0.0 and np.array_equal(again.u0, tied.u0)
+    assert np.abs(again.tie_resultants(Ks, u, f) - resultants).max() <= 1e-12 * np.abs(resultants).max()
+    assert again.summary()["ties"][0] == {"n_dependent_dofs": 9}
+    # and alone it has the force of its own rows
+    alone = compose(supports, two)
+    u_alone = reduced_solve(alone, Ks, f)
+    _, force, _ = saddle(K, f, np.vstack([support_rows, rows_two]), np.concatenate([supports.fixed_values, values_two]))
+    want_alone = np.bincount(along[1], weights=force[n_s:], minlength=3)
+    assert np.abs(alone.tie_resultants(Ks, u_alone, f) - want_alone[None, :]).max() <= ORACLE_TOL * np.abs(want_alone).max()
+
+
 def test_compose_refuses_what_it_cannot_take():
     n = 12
     supports = plain_supports(n, [0, 1, 2], [0.0, 0.0, 0.0])
@@ -974,6 +1040,94 @@ def test_scalar_reduction_lets_a_held_value_win_and_follows_held_nodes():
         with pytest.raises(InputError) as err:
             bad()
         assert err.value.code == "bad_vector"
+
+
+def test_scalar_reduction_carries_the_offsets_of_a_relation_in_closed_form():
+    """The chain of plan test 6, with node 2 held to the mean of nodes 1 and 3 plus ``c`` kelvin. The conductances beside
+    node 2 then see half the difference T1 - T3 less ``c`` and plus ``c``; with q the flow through the chain,
+    T1 - T3 = (4 q - 2 (k2 - k1) c) / (k1 + k2), and the drops along the chain add up to the difference of the ends."""
+    k = np.array([2.0, 3.0, 5.0, 7.0, 11.0])
+    hot, cold, c = 400.0, 300.0, 6.0
+    A = chain_matrix(k)
+    mean = sp.csr_array(np.array([[0.0, 0.5, 0.0, 0.5, 0.0, 0.0]]))
+    red = ScalarReduction(DofRelation(6, [2], mean, [c]), [0, 5], [hot, cold])
+    assert red.free.tolist() == [1, 3, 4] and red.fixed.tolist() == [0, 5] and red.dependent.tolist() == [2]
+    assert red.start().tolist() == [hot, 0.0, c, 0.0, 0.0, cold]  # every unknown at zero: the held values and the offset
+    A_ff = red.reduce_matrix(A)
+    rhs = red.rhs(A, np.zeros(6))
+    T = red.expand(np.linalg.solve(A_ff.toarray(), rhs))
+    flow = (hot - cold + 2.0 * (k[2] - k[1]) * c / (k[1] + k[2])) / (1.0 / k[0] + 4.0 / (k[1] + k[2]) + 1.0 / k[3] + 1.0 / k[4])
+    T1 = hot - flow / k[0]
+    T3 = T1 - (4.0 * flow - 2.0 * (k[2] - k[1]) * c) / (k[1] + k[2])
+    want = np.array([hot, T1, 0.5 * (T1 + T3) + c, T3, T3 - flow / k[3], cold])
+    assert np.abs(T - want).max() <= 1e-13 * hot
+    assert abs(k[3] * (T[3] - T[4]) - flow) <= 1e-12 * flow and abs(k[4] * (T[4] - T[5]) - flow) <= 1e-12 * flow
+    # the offset changes the start and the right-hand side, not the matrix
+    plain = ScalarReduction(DofRelation(6, [2], mean, [0.0]), [0, 5], [hot, cold])
+    assert abs(A_ff - plain.reduce_matrix(A)).max() == 0.0
+    assert np.abs(rhs - plain.rhs(A, np.zeros(6)) - np.array([0.5 * (k[1] - k[2]) * c, 0.5 * (k[2] - k[1]) * c, 0.0])).max() <= 1e-12 * hot
+    assert np.abs(T - plain.expand(np.linalg.solve(A_ff.toarray(), plain.rhs(A, np.zeros(6))))).max() > 1.0  # and it matters
+    # held values that change in time: the offset stays
+    later = [hot + 50.0, cold]
+    assert red.start(later).tolist() == [hot + 50.0, 0.0, c, 0.0, 0.0, cold]
+    rows = np.zeros((3, 6))
+    rows[[0, 1], [0, 5]] = 1.0
+    rows[2, [1, 2, 3]] = -0.5, 1.0, -0.5
+    want, _, _ = saddle(A.toarray(), np.zeros(6), rows, np.array([hot + 50.0, cold, c]))
+    assert np.abs(red.expand(np.linalg.solve(A_ff.toarray(), red.rhs(A, np.zeros(6), later)), later) - want).max() <= 1e-12 * hot
+
+
+def test_scalar_reduction_with_offsets_along_a_chain_and_beside_held_nodes():
+    """Against multipliers: rows for the held values and for the relation, each with its value."""
+    k = np.array([2.0, 3.0, 5.0, 7.0, 11.0])
+    A = chain_matrix(k)
+    b = np.array([0.0, 3.0, -2.0, 0.0, 5.0, 0.0])  # heat sources, one of them at a node that follows
+    c, e = 6.0, -4.0
+    weights = np.zeros((2, 6))
+    weights[0, [1, 3]] = 0.5  # node 2 follows nodes 1 and 3
+    weights[1, 2] = 1.0  # and node 4 follows node 2
+    both = DofRelation(6, [2, 4], sp.csr_array(weights), [c, e])
+
+    def solved(red: ScalarReduction) -> np.ndarray:
+        return red.expand(np.linalg.solve(red.reduce_matrix(A).toarray(), red.rhs(A, b)))
+
+    def by_multipliers(held: dict, relations: dict) -> np.ndarray:
+        rows, values = [], []
+        for node, value in held.items():
+            rows.append(np.eye(6)[node])
+            values.append(value)
+        for node, (row, value) in relations.items():
+            rows.append(np.eye(6)[node] - row)
+            values.append(value)
+        return saddle(A.toarray(), b, np.array(rows), np.array(values))[0]
+
+    # a chain: node 4 is c + e above the mean of nodes 1 and 3
+    red = ScalarReduction(both, [0, 5], [400.0, 300.0])
+    assert red.free.tolist() == [1, 3] and red.dependent.tolist() == [2, 4]
+    assert red.start().tolist() == [400.0, 0.0, c, 0.0, c + e, 300.0]
+    T = solved(red)
+    assert abs(T[2] - 0.5 * (T[1] + T[3]) - c) <= 1e-12 * 400.0 and abs(T[4] - T[2] - e) <= 1e-12 * 400.0
+    want = by_multipliers({0: 400.0, 5: 300.0}, {2: (weights[0], c), 4: (weights[1], e)})
+    assert np.abs(T - want).max() <= 1e-12 * 400.0
+    # a node that the tied node follows is held: the tied node follows the held value, with the offset
+    red = ScalarReduction(both, [0, 1, 5], [400.0, 350.0, 300.0])
+    assert red.start().tolist() == [400.0, 350.0, 175.0 + c, 0.0, 175.0 + c + e, 300.0]
+    T = solved(red)
+    assert T[1] == 350.0 and T[2] == pytest.approx(0.5 * (350.0 + T[3]) + c, rel=1e-14)
+    want = by_multipliers({0: 400.0, 1: 350.0, 5: 300.0}, {2: (weights[0], c), 4: (weights[1], e)})
+    assert np.abs(T - want).max() <= 1e-12 * 400.0
+    # the tied node itself is held: its row and its offset are dropped, the node that follows it keeps its own
+    red = ScalarReduction(both, [0, 2, 5], [400.0, 380.0, 300.0])
+    assert red.dependent.tolist() == [4] and red.start().tolist() == [400.0, 0.0, 380.0, 0.0, 380.0 + e, 300.0]
+    T = solved(red)
+    want = by_multipliers({0: 400.0, 2: 380.0, 5: 300.0}, {4: (weights[1], e)})
+    assert np.abs(T - want).max() <= 1e-12 * 400.0 and T[4] == pytest.approx(380.0 + e, rel=1e-14)
+    # a relation between nodes and one between dofs, in a list: the first has no offset, the second keeps its own
+    mean = NodeRelation(6, [2], sp.csr_array(weights[:1]), [1.0], np.zeros((1, 3)))
+    red = ScalarReduction([mean, DofRelation(6, [4], sp.csr_array(weights[1:]), [e])], [0, 5], [400.0, 300.0])
+    assert red.dependent.tolist() == [2, 4] and red.start().tolist() == [400.0, 0.0, 0.0, 0.0, e, 300.0]
+    want = by_multipliers({0: 400.0, 5: 300.0}, {2: (weights[0], 0.0), 4: (weights[1], e)})
+    assert np.abs(solved(red) - want).max() <= 1e-12 * 400.0
 
 
 def test_joint_conductance_is_a_conductance_in_series():

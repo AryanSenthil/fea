@@ -95,6 +95,12 @@ def test_tie_options_defaults_and_table():
     assert set(ties.EXTRA_OPTIONS) == {"tie_method", "tie_dependent", "tie_position_tolerance"}
     assert [ties.EXTRA_OPTIONS[key][0] for key in ("tie_method", "tie_dependent", "tie_position_tolerance")] == ["mortar", "auto", None]
     assert all(isinstance(text, str) and text for _, text in ties.EXTRA_OPTIONS.values())
+    # each text is one entry of a list of options: short, one paragraph, plain characters, and it names its choices
+    for _, text in ties.EXTRA_OPTIONS.values():
+        assert len(text) < 260 and text.isascii() and "\n" not in text and text == text.strip() and text.endswith(".")
+    assert all(method in ties.EXTRA_OPTIONS["tie_method"][1] for method in ties.METHODS)
+    assert all(f"{choice}," in ties.EXTRA_OPTIONS["tie_dependent"][1] or f"{choice} (" in ties.EXTRA_OPTIONS["tie_dependent"][1]
+               for choice in ties.DEPENDENT_CHOICES)
     assert ties.EXTRA_PREFIX == "tie_"
 
 
@@ -335,6 +341,26 @@ def test_a_side_without_faces_is_an_input_error():
     with pytest.raises(InputError) as caught:
         ties.plan_ties(tc.two_blocks(), tc.tie_study([contact]))
     assert caught.value.code == "no_faces" and "faces_a" in caught.value.message
+    assert "at least one face" in caught.value.hint  # the plan is asked directly here, and still says what to do
+
+
+def test_a_face_the_mesh_does_not_have_is_answered_with_the_faces_it_has():
+    mesh = tc.two_blocks()
+    with pytest.raises(MeshError) as caught:
+        ties.plan_ties(mesh, tc.tie_study([tc.bonded((tc.LOWER_TOP,), (99,))]))
+    error = caught.value
+    assert error.code == "unknown_face" and "99" in error.message
+    assert "bonded contact 0" in error.hint and str(list(range(1, 13))) in error.hint and "more" not in error.hint
+    # a mesh with many faces is not listed in full
+    many = dataclasses.replace(mesh, tri_face=np.arange(1, len(mesh.tris) + 1), meta=dict(mesh.meta))
+    with pytest.raises(MeshError) as caught:
+        ties.plan_ties(many, tc.tie_study([tc.bonded((1,), (10_000,))]))
+    assert str(list(range(1, 21))) in caught.value.hint and f"and {len(mesh.tris) - 20} more" in caught.value.hint
+    # the same from the build, and from the question that comes before it
+    study = tc.tie_study([tc.bonded((tc.LOWER_TOP,), (99,))])
+    with pytest.raises(MeshError) as caught:
+        ties.build_tied_constraints(mesh, study)
+    assert caught.value.hint == error.hint == ties.unsupported(study, mesh).hint
 
 
 def moved_node(mesh, node: int, by) -> object:
@@ -357,23 +383,111 @@ def test_tie_curved_interface_for_one_mid_node_out_of_the_face(face):
         assert error.details["curved_facets"] >= 1 and "conformal_interfaces" in error.hint
     # round-off on a mid-side node is not a curve
     tc.build_tie(moved_node(mesh, int(facet[3]), 1e-9 * off))
+    # the limit itself is a millionth of the edge: just inside it the joint is tied, just outside it is refused, and the
+    # facets counted are those of the face that have the edge
+    with_the_edge = int((tc.side_tris(mesh, [face])[:, 3:] == facet[3]).any(axis=1).sum())
+    for method in ("mortar", "collocation"):
+        assert tc.build_tie(moved_node(mesh, int(facet[3]), 0.9e-6 * off), tie_method=method)[2].n_tied == 49
+        error = refused("tie_curved_interface", moved_node(mesh, int(facet[3]), 1.1e-6 * off), tie_method=method)
+        assert error.details == {"curved_facets": with_the_edge, "curved_faces": [], "tilted_pairs": 0, "folded_facets": 0}
+    assert ties.OUT_OF_PLANE_TOL == 1e-6
+
+
+def test_tie_curved_interface_for_a_face_folded_by_two_hundred_thousandths():
+    """The joint is folded along the line through its middle, which is an edge of both meshes, so every facet stays flat
+    and each half turns by half the fold from the mean of its face. The limit is ``FACE_NORMAL_TOL`` for that half."""
+    flat = tc.two_blocks(lower=(2, 2, 1), upper=(4, 4, 1))
+    beyond = np.flatnonzero(flat.nodes[:, 0] > SIDE / 2 + 1e-12)
+    hinge = np.array([SIDE / 2, 0.0, 0.01])
+    for fold, built in ((1.8e-5, True), (2.2e-5, False)):
+        turn = tc.rotation((0.0, 1.0, 0.0), fold)
+        mesh = tc.moved(flat, turn, hinge - turn @ hinge, nodes=beyond)
+        for method in ("mortar", "collocation"):
+            if built:
+                assert tc.build_tie(mesh, tie_method=method)[2].n_tied == 81
+            else:
+                error = refused("tie_curved_interface", mesh, tie_method=method)
+                assert error.details == {"curved_facets": 0, "curved_faces": [tc.LOWER_TOP, tc.UPPER_BOTTOM], "tilted_pairs": 0,
+                                         "folded_facets": 0}
+                assert "do not lie in one plane" in error.message and "conformal_interfaces" in error.hint
+    assert ties.FACE_NORMAL_TOL == 1e-5
+
+
+#: share of the edge that the mid-side node is moved by -> what the weights and the areas may be off by, for a joint
+#: that stays covered and for one whose dependent side reaches past the curved rim of the other. Measured: weights
+#: 7.9e-7 and 1.2e-6 on the covered joints, with a true error of the hand-over of 4.2e-8 and 1.8e-6; past the rim the
+#: areas are off by 5.6e-6 and 2.7e-5 of the largest and the cover by 8e-6 and 3.8e-5.
+MID_NODE_GATES = {1e-3: (3e-6, 2e-5), 0.02: (1e-5, 8e-5)}
 
 
 @pytest.mark.parametrize("face", [tc.UPPER_BOTTOM, tc.LOWER_TOP])
 @pytest.mark.parametrize("dependent", ["a", "b"])
 def test_one_mid_node_off_its_chord_inside_the_face_leaves_the_joint_flat(face, dependent):
-    """The edge is curved, but every node of the joint still lies in its plane: it is tied, and a linear field is exact."""
+    """The edge is curved, but every node of the joint still lies in its plane: it is tied, and a linear field is exact.
+    The weights are those of an independent calculation, and the report says at least the true error of the hand-over."""
     mesh = tc.two_blocks()
     facet = tc.side_tris(mesh, [face])[0]
     chord = mesh.nodes[facet[1]] - mesh.nodes[facet[0]]
-    for share in (1e-3, 0.02):
+    past_the_rim = (face, dependent) == (tc.LOWER_TOP, "b")  # the edge is on the rim of side a, and bulges inwards
+    for share, gates in MID_NODE_GATES.items():
         curved = moved_node(mesh, int(facet[3]), share * np.cross([0.0, 0.0, 1.0], chord))
         for method in ("mortar", "collocation"):
-            _, relation, report = tc.build_tie(curved, tie_method=method, tie_dependent=dependent)
+            plan, relation, report = tc.build_tie(curved, tie_method=method, tie_dependent=dependent)
             if method == "mortar":
-                assert report.n_tied == report.n_total and report.transfer_defect <= 1e-12
+                assert report.n_tied == report.n_total
+                dep, ind = (tc.side_tris(curved, faces) for faces in (plan.faces_dependent, plan.faces_independent))
+                reference = oracle.curved_mortar_reference(curved.nodes, dep, ind)
+                tc.assert_as_the_reference(relation, report, reference, gates[past_the_rim])
+                cover = float((reference.covered / oracle.facet_areas(curved.nodes, dep)).min())
+                assert abs(plan.least_cover - cover) <= gates[past_the_rim] and (cover < 0.999) == past_the_rim
             assert np.abs(relation.weights @ curved.nodes - curved.nodes[relation.dependent]).max() <= 1e-13 * SIDE
             assert report.max_shift <= 1e-13 * SIDE
+
+
+@pytest.mark.parametrize("face", [tc.UPPER_BOTTOM, tc.LOWER_TOP])
+def test_tie_curved_interface_for_an_edge_curved_until_its_facet_nearly_folds(face):
+    """A mid-side node inside the joint is pushed off its edge, in the plane of the joint. On the facet it is pushed into,
+    the area per unit of reference area falls to 1 - 4 share of its largest value; ``FOLD_MIN``, 0.2, is the least allowed."""
+    mesh = tc.two_blocks()
+    tris = tc.side_tris(mesh, [face])
+    mids, count = np.unique(tris[:, 3:], return_counts=True)
+    inner = int(mids[count == 2][0])  # on an edge that two facets of the face share
+    row, col = np.argwhere(tris[:, 3:] == inner)[0]
+    chord = mesh.nodes[tris[row, (col + 1) % 3]] - mesh.nodes[tris[row, col]]
+    grid = np.array([(i / 40, j / 40) for i in range(41) for j in range(41 - i)])
+    for share, built in ((0.1, True), (0.19, True), (0.22, False)):
+        for sign in (1.0, -1.0):
+            curved = moved_node(mesh, inner, sign * share * np.cross([0.0, 0.0, 1.0], chord))
+            # the same number from the slopes of the shape functions on a fine grid of every facet
+            slope = np.einsum("qkj,fki->fqij", oracle.shape_slopes(grid), curved.nodes[tris][:, :, :2])
+            area = np.abs(slope[..., 0, 0] * slope[..., 1, 1] - slope[..., 0, 1] * slope[..., 1, 0])
+            least = float((area.min(axis=1) / area.max(axis=1)).min())
+            assert abs(least - (1.0 - 4.0 * share)) <= 1e-12 and (least >= 0.2) == built
+            for method in ("mortar", "collocation"):
+                for dependent in ("a", "b"):
+                    if not built:
+                        error = refused("tie_curved_interface", curved, tie_method=method, tie_dependent=dependent)
+                        assert error.details == {"curved_facets": 0, "curved_faces": [], "tilted_pairs": 0, "folded_facets": 1}
+                        assert "mesh.curved" in error.hint and "folded over" in error.message
+                        continue
+                    plan, relation, report = tc.build_tie(curved, tie_method=method, tie_dependent=dependent)
+                    assert report.n_tied == report.n_total and np.abs(relation.weights.sum(axis=1) - 1.0).max() <= 1e-13
+                    assert np.abs(relation.weights @ curved.nodes - curved.nodes[relation.dependent]).max() <= 1e-13 * SIDE
+                    if method == "collocation":
+                        continue
+                    # the joint is covered whatever its inner edges do, and its area is that of the square
+                    assert abs(plan.least_cover - 1.0) <= 1e-12 and abs(relation.area.sum() - SIDE**2) <= 1e-13 * SIDE**2
+                    assert 0.0 < report.transfer_defect <= 2e-3 and report.largest_weight <= 1.2
+                    if share > 0.1:
+                        continue  # the independent calculation is not sure of itself on an edge curved this much
+                    # measured at a tenth of the edge: weights off by 1.8e-5, the hand-over by 2.7e-5, and the report says
+                    # 1.07 to 10 times the true error
+                    dep, ind = (tc.side_tris(curved, faces) for faces in (plan.faces_dependent, plan.faces_independent))
+                    reference = oracle.curved_mortar_reference(curved.nodes, dep, ind)
+                    assert np.abs(relation.weights.toarray() - reference.weights).max() <= 6e-5
+                    true = tc.true_hand_over_error(relation, reference)
+                    assert 0.0 < true <= 8e-5 and true <= report.transfer_defect <= 30.0 * true
+    assert ties.FOLD_MIN == 0.2
 
 
 @pytest.mark.parametrize("radius, lower, upper", [(0.2, 40, 60), (0.2, 20, 30), (0.1, 80, 120), (5.0, 40, 60)])
@@ -457,6 +571,56 @@ def test_tie_bad_weights_on_a_large_corner_cut(monkeypatch):
     assert caught.value.code == "tie_partial_overlap" and caught.value.hint
 
 
+def test_the_largest_weight_and_the_worst_condition_that_are_still_built(monkeypatch):
+    """One facet with a corner that is not covered, the cover limit out of the way: the cut grows until first the largest
+    weight and then the condition of the facet's own mass matrix pass their limits. Both numbers are worked out again
+    here, the weights by the oracle and the matrix by its rule. The limits are 3 and 1000."""
+    limits = (ties.WEIGHT_MAX, ties.CONDITION_MAX)
+    monkeypatch.setattr(ties, "COVER_FLOOR", 0.3)
+
+    def largest(cover: float) -> float:
+        mesh = corner_cut(cover)
+        return float(np.abs(oracle.mortar_weights(mesh.nodes, tc.side_tris(mesh, [tc.CONE_A]), tc.side_tris(mesh, [tc.CONE_B]), own=True)[1]).max())
+
+    def condition(cover: float) -> float:
+        size = math.sqrt(1.0 - cover)  # the part with r + s below this is not covered
+        parts = ([(size, 0.0), (1.0, 0.0), (0.0, 1.0)], [(size, 0.0), (0.0, 1.0), (0.0, size)])
+        return float(np.linalg.cond(sum(oracle.integrate(lambda p: oracle.modified(p)[:, :, None] * oracle.modified(p)[:, None, :], np.array(part))
+                                        for part in parts)))
+
+    assert 2.92 < largest(0.80) < 3.0 < largest(0.79) < 3.13
+    _, _, report = tc.build_tie(corner_cut(0.80), CONES, tie_dependent="a")
+    assert abs(report.largest_weight - largest(0.80)) <= 1e-9
+    error = refused("tie_bad_weights", corner_cut(0.79), CONES, tie_dependent="a")
+    assert abs(error.details["largest_weight"] - largest(0.79)) <= 1e-9 and "condition" not in error.details
+    assert abs(error.details["least_cover"] - 0.79) <= 1e-12 and "collocation" in error.hint
+    # where the weight passes its limit the condition is 130: far from its own, which only shows without the other
+    assert 120.0 < condition(0.79) < 140.0
+    monkeypatch.setattr(ties, "WEIGHT_MAX", 1e6)
+    assert 940.0 < condition(0.60) < 1e3 < condition(0.59) < 1060.0
+    _, _, report = tc.build_tie(corner_cut(0.60), CONES, tie_dependent="a")
+    assert abs(report.largest_weight - largest(0.60)) <= 1e-8 and report.largest_weight > 9.0
+    error = refused("tie_bad_weights", corner_cut(0.59), CONES, tie_dependent="a")
+    assert abs(error.details["condition"] - condition(0.59)) <= 1e-6 * condition(0.59) and "largest_weight" not in error.details
+    assert "condition" in error.message and "collocation" in error.hint
+    assert limits == (3.0, 1e3)
+
+
+def test_a_node_counts_as_on_a_facet_up_to_a_billionth_outside_it():
+    """Collocation: one corner of the small facet lies outside the large one, by ``outside`` in the reference
+    coordinates of that facet. Inside ``INSIDE_TOL`` it is tied like the rest; beyond it, it is left out and named."""
+    large = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])  # its reference coordinates are x and y
+    for outside, tied in ((0.5e-9, 6), (2e-9, 5)):
+        small = np.array([[0.3, -outside], [0.5, 0.2], [0.2, 0.3]])
+        mesh = tc.cone_pair(large, [[0, 1, 2]], small, [[0, 1, 2]])
+        _, relation, report = tc.build_tie(mesh, CONES, tie_method="collocation", tie_dependent="b")
+        assert (report.n_tied, report.n_total) == (tied, 6) and relation.dependent.size == tied
+        left_out = np.setdiff1d(np.unique(tc.side_tris(mesh, [tc.CONE_B])), relation.dependent)
+        assert (left_out.size == 0) if tied == 6 else (mesh.nodes[left_out, 1].tolist() == [-outside])
+        assert any("5 of 6" in note for note in report.notes) == (tied == 5)
+    assert ties.INSIDE_TOL == 1e-9
+
+
 def test_the_side_that_is_covered_well_enough_follows_when_neither_is_covered_fully():
     # rims of 12 and 20 straight edges: a facet of the finer side is covered to 0.83 only, every one of the coarser side to 0.996
     plan, _, report = tc.build_tie(tc.round_pads(12, 20, curved=False), CONES)
@@ -469,9 +633,11 @@ def test_the_side_that_is_covered_well_enough_follows_when_neither_is_covered_fu
     assert (plan.dependent, plan.reason, plan.swapped) == ("b", "finer mesh", False)
 
 
-@pytest.mark.parametrize("make, contacts", [
-    (tc.two_blocks, None), (lambda: tc.round_pads(16, 24, curved=False), CONES), (lambda: tc.round_boss(12, curved=True), CONES)])
-def test_a_joint_that_conducts_can_be_made_of_every_mortar_tie(make, contacts):
+@pytest.mark.parametrize("make, contacts, gate", [
+    (tc.two_blocks, None, 1e-12), (lambda: tc.round_pads(16, 24, curved=False), CONES, 1e-12),
+    # curved rims: the flows are those of the weights, which are not exact there. Measured: 8.1e-7 and 1.0e-5
+    (lambda: tc.round_boss(12, curved=True), CONES, 3e-6), (lambda: tc.round_pads(16, 24, curved=True), CONES, 3e-5)])
+def test_a_joint_that_conducts_can_be_made_of_every_mortar_tie(make, contacts, gate):
     """A uniform jump of the temperature gives the nodal heat flows of a uniform flux on both sides."""
     mesh = make()
     for dependent in ("a", "b") if contacts is None else (tc.build_tie(mesh, contacts)[0].dependent,):
@@ -482,14 +648,17 @@ def test_a_joint_that_conducts_can_be_made_of_every_mortar_tie(make, contacts):
         flow = joint_conductance(relation, 1000.0) @ jump
         assert abs(flow.sum()) <= 1e-12 * np.abs(flow).sum()
         assert abs(flow[relation.dependent].sum() - 1000.0 * relation.area.sum()) <= 1e-12 * 1000.0 * relation.area.sum()
+        curved = bool(plan.geometry.curved_dep.any() or plan.geometry.curved_ind.any())
+        assert curved == (gate > 1e-12)
         if contacts is None:
             expected = 1000.0 * (oracle.pressure_loads(mesh.nodes, dep) - oracle.pressure_loads(mesh.nodes, ind))
-        elif not plan.geometry.curved_dep.any():
+        elif not curved:
             own, other = oracle.overlap_loads(mesh.nodes, dep, ind)
             expected = 1000.0 * (own - other)
         else:
-            continue
-        assert np.abs(flow - expected).max() <= 1e-12 * np.abs(expected).max()
+            reference = oracle.curved_mortar_reference(mesh.nodes, dep, ind)
+            expected = 1000.0 * (reference.load_dep - reference.load_ind)
+        assert np.abs(flow - expected).max() <= gate * np.abs(expected).max()
 
 
 def test_the_change_of_basis_goes_with_every_relation_that_has_whole_areas():

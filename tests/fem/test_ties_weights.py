@@ -3,13 +3,16 @@
 What is compared with what: closed forms where there are any (integrals of the modified functions, the
 reproduction of fields of degree 2, the areas, a uniform pressure), SciPy's own integration (QUADPACK) for the
 dual basis, and ``tie_oracle`` for the weights themselves. The oracle shares no code with ``fea.fem.ties``: its
-facets are cut by Qhull and integrated by a Gauss-Legendre rule.
+facets are cut by Qhull and integrated by a Gauss-Legendre rule. Joints with curved rims are compared with its
+``curved_mortar_reference``, within gates of two to four times what was measured.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
+import time
 
 import numpy as np
 import pytest
@@ -17,7 +20,7 @@ import tie_cases as tc
 import tie_oracle as oracle
 from scipy.integrate import dblquad
 
-from fea.core.errors import NotSupportedError
+from fea.core.errors import InputError, NotSupportedError
 from fea.fem import ties
 from fea.fem.mpc import NodeRelation
 from fea.fem.shape import tri6_shape
@@ -539,24 +542,72 @@ def test_round_faces_with_straight_rims_that_do_not_cover_each_other(rims, depen
     assert np.abs(relation.area - dual_area).max() <= 1e-12 * dual_area.max() and abs(relation.area.sum() - covered.sum()) <= 1e-12
 
 
-@pytest.mark.parametrize("rims", [(8, 12), (16, 24), (24, 40)])
+@functools.cache
+def pads_reference(rims: tuple[int, int], dependent: str):
+    """Two round faces with curved rims: the mesh and the reference for one dependent side (kept: it takes seconds)."""
+    mesh = tc.round_pads(*rims, curved=True)
+    faces = ((tc.CONE_A,), (tc.CONE_B,)) if dependent == "a" else ((tc.CONE_B,), (tc.CONE_A,))
+    return mesh, oracle.curved_mortar_reference(mesh.nodes, *(tc.side_tris(mesh, side) for side in faces))
+
+
+#: rims -> what the weights, the areas and the cover may be off by. Measured: 5.2e-5, 8.2e-6 and 3.3e-6 for the weights,
+#: 5.9e-5, 1.1e-5 and 2.2e-6 for the areas, 4.6e-5, 1.3e-5 and 4.8e-6 for the cover. With four divisions in place of
+#: eight they are 3.9e-4, 3.5e-5 and 2.2e-5, and without the halvings at the rim 2.5e-3, 6.5e-4 and 5.6e-4.
+PAD_GATES = {(8, 12): 1.5e-4, (16, 24): 2.5e-5, (24, 40): 1e-5}
+
+
+@pytest.mark.parametrize("rims", PAD_GATES)
 @pytest.mark.parametrize("dependent", ["a", "b"])
 def test_round_faces_with_curved_rims(rims, dependent):
-    mesh = tc.round_pads(*rims, curved=True)
+    """Both rims are curved and divided differently, so curved edges cross curved edges all around."""
+    mesh, reference = pads_reference(rims, dependent)
     plan, relation, report = tc.build_tie(mesh, CONES, tie_dependent=dependent)
-    assert plan.least_cover >= 0.98 and report.n_tied == report.n_total
+    assert report.n_tied == report.n_total and report.largest_weight <= 1.5 and not report.shift_varies
     assert row_sum_error(relation) <= 1e-13 and linear_error(mesh, relation) <= 1e-12
-    assert report.transfer_defect <= 1e-12 and report.largest_weight <= 1.5 and not report.shift_varies
-    # the tied part is what the two outlines have in common: at most the smaller of the two, and little less
+    tc.assert_as_the_reference(relation, report, reference, PAD_GATES[rims])
+    # the cover of the plan is the true one: that of the outlines as they are, curved
+    cover = reference.covered / oracle.facet_areas(mesh.nodes, sides(mesh, plan)[0])
+    assert abs(plan.least_cover - cover.min()) <= PAD_GATES[rims] and cover.min() >= 0.9969
+    assert any("same outline" in note for note in report.notes) == (cover.min() < ties.COVER_MIN - PAD_GATES[rims])
+    # the tied part is what the two outlines have in common: at most the smaller of the two. The reference keeps to
+    # that; the tie is within its gate of the reference (above) and so at most that much over: measured 8e-7 at most
     smaller = min(tc.circle_area(rim, 1.0, curved=True) for rim in rims)
-    assert 0.997 * smaller <= relation.area.sum() <= smaller * (1.0 + 1e-12)
+    assert 0.9999 * smaller <= reference.covered.sum() <= smaller * (1.0 + 1e-8)
+    assert relation.area.sum() <= smaller * (1.0 + PAD_GATES[rims] / 3.0)
 
 
+def test_the_side_that_follows_on_curved_rims_is_chosen_by_the_true_cover():
+    """Rims of 8 and 12 curved edges: the finer side is covered to 0.9970 only, the coarser one to 0.9999, so the coarser
+    one follows. With 16 and 24 edges the finer side is covered to 0.9998 and follows; tiles that did not follow the
+    rims gave 0.9989 there, below ``COVER_MIN``, and the sides were swapped for no reason."""
+    plan, _, report = tc.build_tie(tc.round_pads(8, 12, curved=True), CONES)
+    assert (plan.dependent, plan.swapped) == ("a", True) and "follows instead" in report.notes[0]
+    covers = {side: float((ref.covered / oracle.facet_areas(mesh.nodes, tc.side_tris(mesh, [face]))).min())
+              for side, face in (("a", tc.CONE_A), ("b", tc.CONE_B)) for mesh, ref in [pads_reference((8, 12), side)]}
+    assert covers["b"] < ties.COVER_MIN - 1e-3 < ties.COVER_MIN + 5e-4 < covers["a"]
+    assert abs(plan.least_cover - covers["a"]) <= PAD_GATES[8, 12] and f"{covers['b']:.4f}" in plan.reason
+    plan, _, report = tc.build_tie(tc.round_pads(16, 24, curved=True), CONES)
+    assert (plan.dependent, plan.reason, plan.swapped, report.notes) == ("b", "finer mesh", False, ())
+    mesh, reference = pads_reference((16, 24), "b")
+    cover = float((reference.covered / oracle.facet_areas(mesh.nodes, tc.side_tris(mesh, [tc.CONE_B]))).min())
+    assert cover >= ties.COVER_MIN + 5e-4 and abs(plan.least_cover - cover) <= PAD_GATES[16, 24]
+
+
+#: name -> (mesh, area of the joint, what the weights may be off by where the rim is curved). Measured: 4.6e-6, 1.6e-6
+#: and 5.3e-7; with four divisions in place of eight 1.4e-5 for the first and 1.1e-5 for the last.
 ROUND_JOINTS = {
-    "boss 12": (lambda curved: tc.round_boss(12, curved=curved), lambda curved: tc.circle_area(12, 1.0, curved=curved)),
-    "boss 16": (lambda curved: tc.round_boss(16, curved=curved), lambda curved: tc.circle_area(16, 1.0, curved=curved)),
-    "hole 12": (lambda curved: tc.plate_with_hole(12, curved=curved), lambda curved: 16.0 - tc.circle_area(12, 0.6, curved=curved)),
+    "boss 12": (lambda curved: tc.round_boss(12, curved=curved), lambda curved: tc.circle_area(12, 1.0, curved=curved), 1e-5),
+    "boss 16": (lambda curved: tc.round_boss(16, curved=curved), lambda curved: tc.circle_area(16, 1.0, curved=curved), 5e-6),
+    "hole 12": (lambda curved: tc.plate_with_hole(12, curved=curved), lambda curved: 16.0 - tc.circle_area(12, 0.6, curved=curved), 2e-6),
 }
+
+
+@functools.cache
+def round_reference(name: str):
+    """The reference for a joint of ``ROUND_JOINTS`` with a curved rim, in the plane it is made in."""
+    mesh = ROUND_JOINTS[name][0](True)
+    faces = ((tc.CONE_A,), (tc.CONE_B,)) if name.startswith("hole") else ((tc.CONE_B,), (tc.CONE_A,))
+    return oracle.curved_mortar_reference(mesh.nodes, *(tc.side_tris(mesh, side) for side in faces))
 
 
 @pytest.mark.parametrize("name", ROUND_JOINTS)
@@ -564,7 +615,7 @@ ROUND_JOINTS = {
 @pytest.mark.parametrize("turned", [False, True])
 def test_a_round_outline_on_a_plain_plate(name, curved, turned):
     """A boss on a plate and a plate with a hole: flat joints whose outline has an arc, by both methods."""
-    make, area = ROUND_JOINTS[name]
+    make, area, gate = ROUND_JOINTS[name]
     mesh = make(curved)
     if turned:
         mesh = tc.moved(mesh, TURN, OFFSET)
@@ -572,7 +623,11 @@ def test_a_round_outline_on_a_plain_plate(name, curved, turned):
     assert plan.dependent == ("a" if name.startswith("hole") else "b") and plan.least_cover >= 1.0 - 1e-12
     assert row_sum_error(relation) <= 1e-13 and linear_error(mesh, relation) <= 1e-12
     assert abs(relation.area.sum() - area(curved)) <= 1e-12 * area(curved)
-    assert report.transfer_defect <= 1e-12 and report.largest_weight <= 1.5 and report.notes == ()
+    assert report.largest_weight <= 1.5 and report.notes == ()
+    if curved:  # turning the joint changes neither the weights nor the nodal forces of a pressure
+        tc.assert_as_the_reference(relation, report, round_reference(name), gate)
+    else:
+        assert report.transfer_defect <= 1e-12
     if not curved and not turned:
         assert oracle_error(mesh, plan, relation) <= 1e-11
     plan, relation, report = tc.build_tie(mesh, CONES, tie_method="collocation", tie_dependent=plan.dependent)
@@ -596,11 +651,13 @@ def test_collocation_onto_a_facet_with_curved_edges():
 def test_mortar_weights_with_curved_edges_against_brute_force():
     """The mortar integrals over a boss with a curved rim, done again by a dense sum over every facet: the points are
     mapped with the quadratic map and looked up on the plate one by one. The sum has the error of its step where a point
-    crosses from one facet of the plate to the next. Weights made with straight chords are wrong by a hundredfold more."""
+    crosses from one facet of the plate to the next: measured against the reference of ``tie_oracle``, 1.1e-5 with 40
+    steps along an edge and 7e-7 with the 80 taken here. The weights are 3.9e-6 from the sum (1.4e-5 with four
+    divisions in place of eight). Weights made with straight chords are wrong by 0.12."""
     mesh = tc.round_boss(12, curved=True)
     plan, relation, _ = tc.build_tie(mesh, CONES)
     dep, ind = sides(mesh, plan)
-    x, n = mesh.nodes[:, :2], 40
+    x, n = mesh.nodes[:, :2], 80
     small, weight = oracle.gauss_triangle(3)
     corners = np.array([[(i, j), (i + 1, j), (i, j + 1)] for i in range(n) for j in range(n - i)]
                        + [[(i + 1, j + 1), (i, j + 1), (i + 1, j)] for i in range(n - 1) for j in range(n - 1 - i)]) / n
@@ -628,4 +685,213 @@ def test_mortar_weights_with_curved_edges_against_brute_force():
     expected = basis @ (mortar / mortar.sum(axis=1)[:, None])
     error = np.abs(relation.weights.toarray() - expected).max()
     straight = tc.build_tie(tc.round_boss(12, curved=False), CONES)[1]
-    assert error <= 2e-4 and np.abs(straight.weights.toarray() - expected).max() >= 100.0 * error
+    assert error <= 1e-5 and np.abs(straight.weights.toarray() - expected).max() >= 0.1
+    assert np.abs(expected - round_reference("boss 12").weights).max() <= 2e-6  # the two independent calculations agree
+
+
+# ------------------------------------------------------------------- how finely a curved facet is cut, and the cost
+#: rims of two slices of a round face of 0.6 rad -> the cutting their facets get. The mid-side nodes of the rims are
+#: 0.019 and 0.013 of an edge off the middle (half the divisions), and 0.0047 and 0.0031 (a quarter of them).
+SLICES = {(4, 6): "half", (16, 24): "quarter"}
+
+
+@pytest.mark.parametrize("rims", SLICES)
+@pytest.mark.parametrize("dependent", ["a", "b"])
+def test_edges_that_are_curved_only_a_little_are_cut_in_fewer_parts_and_as_well(rims, dependent):
+    """Measured: the weights are off by 2.6e-6 at most on the first pair of slices and by 1.1e-6 on the second."""
+    mesh = tc.round_sectors(*rims, 0.6)
+    plan, relation, report = tc.build_tie(mesh, CONES, tie_dependent=dependent)
+    for face in (tc.CONE_A, tc.CONE_B):
+        tris = tc.side_tris(mesh, [face])
+        corners, mid = mesh.nodes[tris[:, [0, 1, 2]]], mesh.nodes[tris[:, 3:]]
+        off = np.linalg.norm(mid - 0.5 * (corners + corners[:, [1, 2, 0]]), axis=2) / np.linalg.norm(corners[:, [1, 2, 0]] - corners, axis=2)
+        low, high = {"half": (0.005, 0.02), "quarter": (0.0, 0.005)}[SLICES[rims]]  # SLIGHT_CURVE and a quarter of it
+        assert low < off.max() < 0.95 * high
+    reference = oracle.curved_mortar_reference(mesh.nodes, *sides(mesh, plan))
+    tc.assert_as_the_reference(relation, report, reference, 1e-5)
+    assert row_sum_error(relation) <= 1e-13 and linear_error(mesh, relation) <= 1e-12
+
+
+@pytest.mark.parametrize("share, tiles, chords", [(0.0201, 120, 64), (0.0199, 44, 32), (0.00503, 44, 32), (0.00497, 18, 16)])
+def test_how_many_tiles_a_facet_with_one_curved_edge_is_cut_in(share, tiles, chords):
+    """A facet cut in n parts along each edge has n squared cells; each of the n cells on the curved edge is halved
+    ``RIM_HALVINGS`` times there (3). n is ``CURVED_DIVISIONS`` (8), half of it where the mid-side node is no more than
+    ``SLIGHT_CURVE`` (0.02) of the edge off the middle, and a quarter of it at a quarter of that."""
+    mesh = tc.two_blocks()
+    tris = tc.side_tris(mesh, [tc.UPPER_BOTTOM])[:1]
+    edge = mesh.nodes[tris[0, 1]] - mesh.nodes[tris[0, 0]]
+    curved = tc.moved_node(mesh, int(tris[0, 3]), share * np.array([-edge[1], edge[0], 0.0]))  # the first edge, in the plane
+    nodes = curved.nodes
+    cut = ties._tiles(curved, tris, ties.CURVED_DIVISIONS, ties.RIM_HALVINGS)
+    assert cut.curved.all() and len(cut.ref) == len(cut.corners) == tiles and not cut.facet.any()
+    assert ((cut.ref[:, :, 1] == 0.0).sum(axis=1) == 2).sum() == chords  # tiles with a side on the curved edge
+    e1, e2 = cut.ref[:, 1] - cut.ref[:, 0], cut.ref[:, 2] - cut.ref[:, 0]
+    assert abs(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum() - 1.0) <= 1e-14  # they fill the reference triangle
+    assert np.abs(cut.corners - np.einsum("tck,ki->tci", oracle.shape(cut.ref), nodes[tris[0]])).max() <= 1e-16  # and lie on the facet
+    # a straight facet stays one tile
+    whole = ties._tiles(mesh, tris, ties.CURVED_DIVISIONS, ties.RIM_HALVINGS)
+    assert not whole.curved.any() and len(whole.ref) == 1
+    assert (ties.CURVED_DIVISIONS, ties.RIM_HALVINGS, ties.SLIGHT_CURVE) == (8, 3, 0.02)
+
+
+def test_a_joint_of_rims_only_is_built_in_seconds():
+    """Two rings of 360 and 250 curved edges, one row of facets wide: every one of the 1220 facets has a curved edge on a
+    rim. The time is that of the processor, which other programs do not lengthen: measured 5.2 s, and 23 s before the
+    facets were cut by their curvature, integrated once and searched from a near start. One slow run is run again."""
+    mesh = tc.round_rings(360, 250)
+    for _ in range(2):
+        start = time.process_time()
+        plan, relation, report = tc.build_tie(mesh, CONES)
+        spent = time.process_time() - start
+        if spent <= 15.0:
+            break
+    assert spent <= 15.0
+    geo = plan.geometry
+    assert geo.curved_dep.all() and geo.curved_ind.all() and geo.curved_dep.size + geo.curved_ind.size == 1220
+    assert row_sum_error(relation) <= 1e-13 and linear_error(mesh, relation) <= 1e-12
+    # the two rings have the same area, and what they have in common is 1.3e-6 less: their rims are not the same curves
+    area = tc.circle_area(360, 1.0, curved=True) - tc.circle_area(360, 0.9, curved=True)
+    assert abs(tc.circle_area(250, 1.0, curved=True) - tc.circle_area(250, 0.9, curved=True) - area) <= 1e-8 * area
+    assert -4e-6 * area <= relation.area.sum() - area <= 0.0
+    assert plan.least_cover >= 1.0 - 1e-5 and 0.0 < report.transfer_defect <= 2e-6 and report.largest_weight <= 1.5
+
+
+# --------------------------------------------------------------------------------------------- pairing
+def pairing_points(mesh, pairing) -> tuple[np.ndarray, np.ndarray]:
+    """The integration points of a pairing in space, once on the dependent side and once on the other."""
+    return tuple(np.einsum("nk,nki->ni", oracle.shape(at), mesh.nodes[mesh.tris[facet]])
+                 for at, facet in ((pairing.at_dependent, pairing.facet_dependent), (pairing.at_independent, pairing.facet_independent)))
+
+
+def pairing_loads(mesh, pairing) -> tuple[np.ndarray, np.ndarray]:
+    """Nodal forces of a unit pressure on the paired part, spread over the nodes of either side."""
+    return tuple(np.bincount(mesh.tris[facet].ravel(), weights=(pairing.weight[:, None] * oracle.shape(at)).ravel(), minlength=mesh.n_nodes)
+                 for at, facet in ((pairing.at_dependent, pairing.facet_dependent), (pairing.at_independent, pairing.facet_independent)))
+
+
+def covered_areas(mesh, first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """Area of each flat facet of ``first`` that lies on facets of ``second``, both in a plane z = const: cut by Qhull."""
+    out = np.zeros(len(first))
+    for k, facet in enumerate(first):
+        for other in second:
+            corners = oracle.overlap(mesh.nodes[facet[:3], :2], mesh.nodes[other[:3], :2])
+            if corners is not None:
+                out[k] += 0.5 * abs(corners[:, 0] @ np.roll(corners[:, 1], -1) - corners[:, 1] @ np.roll(corners[:, 0], -1))
+    return out
+
+
+@pytest.mark.parametrize("gap", [0.0, 1e-4 * SIDE])
+@pytest.mark.parametrize("turned", [False, True])
+@pytest.mark.parametrize("method", ["mortar", "collocation"])
+def test_the_pairing_of_two_blocks(gap, turned, method):
+    flat = tc.two_blocks(gap=gap)
+    mesh = tc.moved(flat, TURN, OFFSET) if turned else flat
+    plan = ties.plan_ties(mesh, tc.tie_study(extra={"tie_method": method}))[0]
+    pairing = ties.tie_pairing(mesh, plan)
+    assert isinstance(pairing, ties.TiePairing) and (pairing.index, pairing.dependent) == (0, "b")
+    n = pairing.weight.size
+    assert pairing.at_dependent.shape == pairing.at_independent.shape == (n, 2)
+    assert pairing.facet_dependent.shape == pairing.facet_independent.shape == (n,)
+    assert np.array_equal(pairing.tris_dependent, mesh.face_tris([tc.UPPER_BOTTOM]))
+    assert np.array_equal(pairing.tris_independent, mesh.face_tris([tc.LOWER_TOP]))
+    assert np.isin(pairing.facet_dependent, pairing.tris_dependent).all() and np.isin(pairing.facet_independent, pairing.tris_independent).all()
+    for at in (pairing.at_dependent, pairing.at_independent):  # every point lies on its facet
+        assert min(at.min(), (1.0 - at.sum(axis=1)).min()) >= -1e-13
+    # the weights are areas and add up to the area the two sides have in common
+    assert pairing.weight.min() > 0.0 and abs(pairing.weight.sum() - SIDE**2) <= 1e-13 * SIDE**2
+    # the two points of a pair are one place, seen from either side: apart by the gap, along the normal of the joint
+    on_dep, on_ind = pairing_points(mesh, pairing)
+    normal = TURN @ [0.0, 0.0, 1.0] if turned else np.array([0.0, 0.0, 1.0])
+    assert np.abs(on_dep - on_ind - gap * normal).max() <= 1e-13 * SIDE
+    assert np.abs(pairing.cover_dependent - 1.0).max() <= 1e-12 and np.abs(pairing.cover_independent - 1.0).max() <= 1e-12
+    assert pairing.cover_dependent.shape == pairing.tris_dependent.shape and pairing.cover_independent.shape == pairing.tris_independent.shape
+    # nothing in it is about displacements: the product of any field of one side and any field of the other is integrated,
+    # here two fields of degree 2 in the plane of the joint, against a Gauss-Legendre rule on the square
+    def first(x):
+        return 1.0 + 2.0 * x[..., 0] - x[..., 1] + 3.0 * x[..., 0] * x[..., 1] + x[..., 0] ** 2
+
+    def second(x):
+        return 0.5 - x[..., 0] + 2.0 * x[..., 1] ** 2 - x[..., 0] * x[..., 1]
+
+    u, v = first(flat.nodes / SIDE), second(flat.nodes / SIDE)
+    value = pairing.weight @ (np.einsum("nk,nk->n", oracle.shape(pairing.at_dependent), u[mesh.tris[pairing.facet_dependent]])
+                              * np.einsum("nk,nk->n", oracle.shape(pairing.at_independent), v[mesh.tris[pairing.facet_independent]]))
+    at, weight = np.polynomial.legendre.leggauss(4)
+    grid = np.stack(np.meshgrid(0.5 * (at + 1.0), 0.5 * (at + 1.0), indexing="ij"), axis=-1)
+    exact = SIDE**2 * np.einsum("i,j,ij->", 0.5 * weight, 0.5 * weight, first(grid) * second(grid))
+    assert abs(value - exact) <= 1e-13 * abs(exact)
+    # the nodal forces of a pressure come out of it as well
+    for load, face in zip(pairing_loads(mesh, pairing), (tc.UPPER_BOTTOM, tc.LOWER_TOP), strict=True):
+        direct = oracle.pressure_loads(mesh.nodes, tc.side_tris(mesh, [face]))
+        assert np.abs(load - direct).max() <= 1e-13 * direct.max()
+
+
+def test_the_pairing_of_a_joint_that_is_covered_in_part():
+    """The upper block is shifted by 0.4 of a side: 0.6 of either side lies on the other, and facets of both sides are
+    cut by the rim of the other. A mortar tie is refused for it; the pairing is made from a plan for collocation."""
+    mesh = tc.two_blocks(shift=(0.4 * SIDE, 0.0))
+    plan = ties.plan_ties(mesh, tc.tie_study(extra={"tie_method": "collocation"}))[0]
+    pairing = ties.tie_pairing(mesh, plan)
+    dep, ind = sides(mesh, plan)
+    assert abs(pairing.weight.sum() - 0.6 * SIDE**2) <= 1e-13 * SIDE**2
+    on_dep, on_ind = pairing_points(mesh, pairing)
+    assert np.abs(on_dep - on_ind).max() <= 1e-13 * SIDE
+    assert on_dep[:, 0].min() >= 0.4 * SIDE and on_dep[:, 0].max() <= SIDE
+    for cover, own, other in ((pairing.cover_dependent, dep, ind), (pairing.cover_independent, ind, dep)):
+        expected = covered_areas(mesh, own, other) / oracle.facet_areas(mesh.nodes, own)
+        assert np.abs(cover - expected).max() <= 1e-12
+        assert (expected >= 1.0 - 1e-12).any() and ((expected > 0.01) & (expected < 0.99)).any()
+    assert (pairing.cover_dependent == 0.0).any() or (pairing.cover_independent == 0.0).any()  # facets beyond the rim
+    load, direct = oracle.overlap_loads(mesh.nodes, dep, ind)
+    for mine, expected in zip(pairing_loads(mesh, pairing), (load, direct), strict=True):
+        assert np.abs(mine - expected).max() <= 1e-13 * expected.max()
+
+
+def test_the_pairing_takes_the_degree_of_its_rule_and_refuses_what_it_cannot_make():
+    mesh = tc.two_blocks()
+    plan = ties.plan_ties(mesh, tc.tie_study())[0]
+    field = (mesh.nodes[:, 0] / SIDE) ** 2
+    exact = SIDE**2 / 5.0  # of the fourth power of x over the square
+
+    def fourth_power(pairing) -> float:
+        return float(pairing.weight @ (np.einsum("nk,nk->n", oracle.shape(pairing.at_dependent), field[mesh.tris[pairing.facet_dependent]])
+                                       * np.einsum("nk,nk->n", oracle.shape(pairing.at_independent), field[mesh.tris[pairing.facet_independent]])))
+
+    sizes = {degree: ties.tie_pairing(mesh, plan, degree).weight.size for degree in (1, 2, 4, 8)}
+    assert sizes[1] <= sizes[2] < sizes[4] < sizes[8] and ties.tie_pairing(mesh, plan).weight.size == sizes[4]
+    for degree in (1, 2, 4, 8):
+        pairing = ties.tie_pairing(mesh, plan, degree)
+        assert abs(pairing.weight.sum() - SIDE**2) <= 1e-13 * SIDE**2
+        assert (abs(fourth_power(pairing) - exact) <= 1e-13 * exact) == (degree >= 4)
+    for degree in (0, 9, 2.0, True, "4"):
+        with pytest.raises(InputError) as caught:
+            ties.tie_pairing(mesh, plan, degree)
+        assert caught.value.code == "bad_tie_degree" and caught.value.hint
+    welded = tc.welded(tc.two_blocks(lower=(2, 2, 1), upper=(2, 2, 1)))
+    with pytest.raises(InputError) as caught:
+        ties.tie_pairing(welded, ties.plan_ties(welded, tc.tie_study())[0])
+    assert caught.value.code == "bad_tie_plan" and caught.value.hint
+
+
+@pytest.mark.parametrize("rims, dependent", [((8, 12), "a"), ((16, 24), "b")])
+def test_the_pairing_of_round_faces_with_curved_rims(rims, dependent):
+    """Measured against the reference: the common area to 1.8e-6 and 3.3e-6, the nodal forces of a pressure to 2.7e-5 and
+    1.4e-5 of the largest, the covered shares to 4.7e-5 and 1.4e-5. A point may be counted for the facet beside the one it
+    lies on (see ``tie_pairing``): by 3.6e-3 of a facet at the rim of 8 edges."""
+    mesh, reference = pads_reference(rims, dependent)
+    gate = PAD_GATES[rims]
+    plan = ties.plan_ties(mesh, tc.tie_study(CONES, extra={"tie_dependent": dependent}))[0]
+    pairing = ties.tie_pairing(mesh, plan)
+    dep, ind = sides(mesh, plan)
+    assert pairing.weight.min() > 0.0
+    assert abs(pairing.weight.sum() - reference.covered.sum()) <= gate / 3.0 * reference.covered.sum()
+    on_dep, on_ind = pairing_points(mesh, pairing)
+    assert np.abs(on_dep - on_ind).max() <= 1e-13
+    assert min(pairing.at_dependent.min(), (1.0 - pairing.at_dependent.sum(axis=1)).min()) >= -1e-13
+    assert min(pairing.at_independent.min(), (1.0 - pairing.at_independent.sum(axis=1)).min()) >= -6e-3
+    for mine, expected in zip(pairing_loads(mesh, pairing), (reference.load_dep, reference.load_ind), strict=True):
+        assert np.abs(mine - expected).max() <= gate * expected.max()
+    assert np.abs(pairing.cover_dependent - reference.covered / oracle.facet_areas(mesh.nodes, dep)).max() <= gate
+    assert abs(pairing.cover_dependent.min() - plan.least_cover) <= gate
+    other = pads_reference(rims, "b" if dependent == "a" else "a")[1]
+    assert np.abs(pairing.cover_independent - other.covered / oracle.facet_areas(mesh.nodes, ind)).max() <= gate

@@ -3,6 +3,8 @@
 This table is the one place these defaults are written: ``fea.nonlinear.driver`` takes its constants from it, and
 the unknown-key check and the descriptions read it. It imports nothing, so reading it costs nothing. Its keys act in
 ``nonlinear_static`` studies on the in-house path only; a key that starts with ``nl_`` and is not here is refused.
+The ``nl_tie_`` keys are not controls of the driver: the tie builder (``fea.fem.ties``) reads them, and only a study
+that gives ``nl_tie_method`` has its bonded contacts between separate meshes tied here.
 """
 
 from __future__ import annotations
@@ -11,6 +13,10 @@ from typing import Any
 
 #: The key that names the stored result of a stopped run to go on from (``fea.nonlinear.study``).
 RESTART_OPTION = "nl_restart_from"
+#: The key that asks this solver to tie bonded contacts between separate meshes, and the start of every tie key
+#: (``fea.fem.ties.NONLINEAR_PREFIX``). Without ``TIE_OPTION`` such a contact is refused and the other tie keys do nothing.
+TIE_OPTION = "nl_tie_method"
+TIE_PREFIX = "nl_tie_"
 
 #: key -> (default, what it does). ``None``: the text says what happens when it is not given.
 EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
@@ -41,6 +47,13 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "nl_output_every": (1, "Keep a result step for every n-th converged increment; the last one is always kept."),
     RESTART_OPTION: (None, "Go on from the last converged state of a stopped run of this study on this mesh: the absolute path of the folder of its stored result "
                            "(<workspace>/results/<result id>). Not given: the run starts at no load."),
+    # ties between separate meshes (fea.fem.ties): only with nl_tie_method
+    TIE_OPTION: (None, "Tie bonded contacts between separate meshes in this solver: mortar (a uniform stress passes exactly) or collocation "
+                       "(as CalculiX *TIE; the stress at the joint can be off by tens of percent). Not given: such a contact is refused here."),
+    "nl_tie_dependent": ("auto", "Tie (with nl_tie_method): which side of a bonded contact follows the other: a, b, or auto (the side without "
+                                 "supports, else the finer mesh, else the smaller area)."),
+    "nl_tie_position_tolerance": (None, "Tie (with nl_tie_method): largest distance in m between the two sides of a bonded contact that still "
+                                        "counts as touching. Not given: 2.5 % of the element edge length of the dependent side."),
     # arc length: only with nonlinear.arc_length
     "nl_arc_length_initial": (None, "Arc length: first arc in m (norm of the displacement change of all nodes). Not given: what nonlinear.initial_increment would make it."),
     "nl_arc_length_max": (None, "Arc length: largest arc in m. Not given: only nonlinear.max_increment limits it."),

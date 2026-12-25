@@ -51,6 +51,18 @@ so and why. Limit points and the plateau need no count.
 
 The state a trace ends in gets no further increment, so its tangent is factorised once more at the end of the run, for
 this check alone: a trace that ends just past a buckling point reports it.
+
+Across a tie between separate meshes (``fea.nonlinear.reduction``) the unknowns are the kept degrees of freedom ``q``
+and the free ones are ``Tc q``. Every vector here stays on the free degrees of freedom: the driver's solves take a force
+there and return the move ``Tc dq``, so the predictor, both corrector directions and the buckling mode are moves that
+the tie allows, and the arc is still the length of the displacement increment of all nodes. What is measured on the
+unknowns: the out-of-balance force (``Tc^T r``; the residual at a node that follows is the force of the tie, not an
+imbalance), the size of the load in the stiffness parameter (``Tc^T q``), and the count of negative pivots, which is
+that of the reduced tangent ``Tc^T K Tc``. The inverse iteration for the buckling mode then repeats
+``(Tc^T K Tc) y_new = Tc^T Tc y``: it finds the softest move that the tie allows, with its length taken over all
+free degrees of freedom, and the stiffness of that mode is ``mode^T K mode`` with the free-free tangent. Nodes that
+follow a face with a prescribed displacement would move with the load factor by themselves; that case is refused by
+name (``TIE_MOVED_MASTER``), as is a starting state that does not meet the tie (``TIE_STATE_OFF``).
 """
 
 from __future__ import annotations
@@ -63,7 +75,7 @@ from typing import Any
 
 import numpy as np
 
-from fea.core.errors import ConvergenceError, InputError, JobCancelled, SolverError
+from fea.core.errors import ConvergenceError, InputError, JobCancelled, NotSupportedError, SolverError
 from fea.core.results import ResultStep
 from fea.nonlinear.driver import (
     _LOAD_EPS,
@@ -99,6 +111,22 @@ MODE_ITERATIONS = 8
 #: Branch switching: the arc is doubled this many times when the step along the mode does not converge.
 SWITCH_TRIES = 3
 SWITCH_GROWTH = 2.0
+#: Code of the refusal of a tie whose following nodes move with the load factor by themselves (the face they follow has a
+#: prescribed displacement): the arc-length constraint is written for increments that the tie allows as they are.
+TIE_MOVED_MASTER = "tie_arc_length_moved_master"
+#: Code of the refusal of a starting state whose following nodes are not where the tie puts them.
+TIE_STATE_OFF = "tie_arc_length_state_off_tie"
+#: A starting state meets a tie when no following node is farther from its place than this share of the largest displacement.
+TIE_STATE_TOL = 1.0e-9
+
+
+def moved_master_refusal() -> NotSupportedError:
+    """The refusal of a tie with ``Reduction.moved_masters``: of a run here, and of ``fea.nonlinear.study.supported`` before it."""
+    return NotSupportedError(
+        "arc-length continuation across a tie whose following nodes move with the load factor by themselves is "
+        "not built: the face they follow has a prescribed displacement", code=TIE_MOVED_MASTER,
+        hint="run under load control (nonlinear.arc_length false), or hold the face that the tied nodes follow at "
+             "zero displacement and load the model with forces")
 
 
 @dataclass
@@ -151,6 +179,14 @@ class ArcLength:
         c = s.controls
         if not s.free.size:
             raise InputError("arc-length continuation needs at least one free degree of freedom")
+        if s.reduction.moved_masters:
+            raise moved_master_refusal()
+        short = s.reduction.held_shift(s.u, 0.0)  # None without a tie
+        if short is not None and float(np.abs(short).max(initial=0.0)) > TIE_STATE_TOL * float(np.abs(s.u).max(initial=0.0)):
+            raise InputError(
+                "arc-length continuation across a tie starts from a state that meets the tie, and in the initial_state "
+                "the nodes that follow are not where the tie puts them", code=TIE_STATE_OFF,
+                hint="start from no displacement, or from the state of a run with the same tie")
         if c.load_points:
             raise InputError("arc-length continuation cannot be combined with load_points",
                              hint="load_points are turning points of a load history; the arc-length method finds the load factor itself")
@@ -224,7 +260,8 @@ class ArcLength:
         clock = _clock()
         ref = s.reference
         q = self.tangent_load(s.u, lam, ref, clock)
-        qq = float(q @ q)
+        felt = s.reduction.restrict(q)  # the load as the unknowns feel it; ``q`` itself without a tie
+        qq = float(felt @ felt)
         if not qq > 0.0:
             raise InputError("arc-length continuation needs a load: the load of a unit load factor is zero")
         ut = self.solve(ref, q, clock)
@@ -283,7 +320,7 @@ class ArcLength:
             f_ext = lam * self.load
             r = s.residual(ev, f_ext, lam)[free]
             scale = s.force_scale(f_ext, ev, lam)
-            rel = float(np.linalg.norm(r)) / scale
+            rel = s.unbalanced(r) / scale  # on the unknowns: across a tie the residual of a node that follows is the tie force
             residuals.append(rel)
             if iterations >= 2:
                 corrections.append(float(np.linalg.norm(delta)) / dl)
@@ -336,7 +373,8 @@ class ArcLength:
     def buckling_mode(self, clock: dict[str, float]) -> np.ndarray | None:
         """Unit vector of the tangent's eigenvalue closest to zero at the converged state (inverse iteration).
 
-        Called right after the predictor, whose factorisation of that tangent is reused.
+        Called right after the predictor, whose factorisation of that tangent is reused. On the free degrees of
+        freedom; across a tie every iterate after the first is a move the tie allows (``Tc y``), see the module text.
         """
         s = self.s
         x = np.random.default_rng(0).standard_normal(s.free.size)
@@ -403,6 +441,7 @@ class ArcLength:
         self.bifurcations.append(point)
         mode = self.buckling_mode(pred.clock)
         if mode is not None:
+            # with the free-free tangent: across a tie the mode is ``Tc y``, so this is ``y^T (Tc^T K Tc) y``
             here = float(mode @ (s.k_ff.matrix(s.reference.blocks) @ mode))
             if here < 0.0:  # the mode found is the one that lost its stiffness
                 self.mode = mode

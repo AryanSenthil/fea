@@ -12,7 +12,10 @@ state to go on from is in that result.
   the run would have tried next when it ran out of increments (none when an increment did not converge; the
   continuation starts with the smaller of it and its own ``nonlinear.initial_increment``), its force scale, the material model, the
   integration points per element and one mark for each group of inputs that a continuation must share with it
-  (``INPUT_GROUPS``).
+  (``INPUT_GROUPS``). Where the run tied bonded contacts between separate meshes (``nl_tie_method``), the mark of the
+  contacts also holds the tie plan (``tie_marks``: which nodes follow, and a hash of their weights), so a continuation
+  with another tie method or another dependent side, or with a position tolerance that ties other nodes, is refused as
+  one with other contacts.
 * ``read_state`` opens such a folder for a study that names it in ``solver.extra["nl_restart_from"]`` and returns the
   ``NonlinearState`` for ``solve_nonlinear(..., resume=True)``. It refuses by name what does not fit: a folder without
   a result, a result of another kind of run, a run that reached its end, a run under arc-length control, another
@@ -24,6 +27,7 @@ stopped one to about seven digits, and ``read_state`` says which of the two it f
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -57,24 +61,63 @@ STATE_DAMAGED = "restart_state_damaged"
 WITH_ARC_LENGTH = "restart_with_arc_length"
 #: Code of the refusal of a value of the option that is no folder name (``fea.nonlinear.study``).
 BAD_FOLDER = "restart_folder_not_given"
+#: The weights of a tie are of order 1 and go into the mark of the contacts rounded to this, so that their last digits,
+#: which another machine may compute differently, do not make another tie of the same one. Mortar and collocation
+#: weights of one joint differ by tenths. The step is a power of two (about 1e-6): the weights of regular meshes are
+#: often fractions such as 7/128, which lie exactly between two steps of a decimal size and on a step of this one.
+TIE_WEIGHT_STEP = 2.0**-20
 #: A state at or above this load factor has nothing left to do.
 _FULL_LOAD = 1.0 - 1.0e-12
 _FROM_THE_START = f"take {RESTART_OPTION} out of solver.extra to run the study from the start"
 
 
-def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules: Mapping[str, Any]) -> dict[str, str]:
+def tie_marks(constraints: Any) -> list[dict[str, Any]] | None:
+    """The tie plan of a run, for ``input_marks``: for every tie which nodes follow and a hash of their weights.
+
+    ``constraints`` is the map the run holds its supports with. ``None`` when it holds no tie (a plain
+    ``Constraints``, or the map of ``fea.fem.ties.build_tied_constraints`` for contacts that all share their nodes).
+    Each entry names the contact, the method and the side that follows (from the report of the tie builder), the
+    number of nodes that follow, a hash of their ids and a hash of the weights rounded to ``TIE_WEIGHT_STEP``.
+    """
+    ties = getattr(constraints, "ties", None)
+    if not ties:
+        return None
+    reports = tuple(getattr(constraints, "reports", None) or ())
+    out = []
+    for k, tie in enumerate(ties):
+        report = reports[k] if k < len(reports) else None
+        weights = tie.weights  # CSR with one row per node that follows
+        nodes = np.asarray(tie.dependent, dtype="<i8")
+        row = np.repeat(np.arange(nodes.size, dtype="<i8"), np.diff(weights.indptr))
+        steps = np.rint(np.asarray(weights.data, dtype=np.float64) / TIE_WEIGHT_STEP).astype("<i8")
+        kept = steps != 0  # a weight that rounds to nothing is no part of the plan
+        mark = hashlib.sha256()
+        for part in (row[kept], np.asarray(weights.indices, dtype="<i8")[kept], steps[kept]):
+            mark.update(part.tobytes())
+        out.append({
+            "contact": int(getattr(report, "index", k)), "method": str(getattr(report, "method", "")),
+            "dependent": str(getattr(report, "dependent", "")), "n_nodes": int(nodes.size),
+            "nodes": hashlib.sha256(nodes.tobytes()).hexdigest(), "weights": mark.hexdigest(),
+        })
+    return out
+
+
+def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules: Mapping[str, Any],
+                ties: list[dict[str, Any]] | None = None) -> dict[str, str]:
     """One short hash for each group of ``INPUT_GROUPS``, of the inputs as the solver takes them.
 
     ``load_rules`` is what the adapter decides about the loads beyond their definition (what a pressure and a moment
     do when the part deforms, the stress-free temperature of a temperature field, the rules of the load integrals); it
-    counts with the loads. ``materials`` are the materials given to the run, by body. Increments, tolerances, output
-    and solver settings are in no group: a continuation may change them.
+    counts with the loads. ``materials`` are the materials given to the run, by body. ``ties`` is the tie plan of a run
+    that ties bonded contacts between separate meshes (``tie_marks``); it counts with the contacts, and a run
+    without a tie has the mark it had before ties existed. Increments, tolerances, output and solver settings are in
+    no group: a continuation may change them.
     """
     data = study.model_dump(mode="json")
     parts = {
         "loads": [data["loads"], dict(load_rules)],
         "supports": data["supports"],
-        "contacts": data["contacts"],
+        "contacts": [data["contacts"], list(ties)] if ties else data["contacts"],
         "materials": {str(int(body)): material.model_dump(mode="json") for body, material in sorted(materials.items())},
     }
     return {name: content_id(name, parts[name]) for name in INPUT_GROUPS}

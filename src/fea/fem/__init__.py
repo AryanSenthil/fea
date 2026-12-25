@@ -29,6 +29,7 @@ __getattr__, __dir__, __all__ = lazy(__name__, {
     "TieOptions": "ties", "TiePlan": "ties", "TieProblem": "ties", "TieReport": "ties",
     "build_tied_constraints": "ties", "collocation_weights": "ties", "mortar_weights": "ties",
     "plan_ties": "ties", "tie_options": "ties", "tie_relation": "ties", "tie_report": "ties",
+    "TiePairing": "ties", "tie_pairing": "ties",
     # stress recovery and error estimate
     "BodyNodalField": "recovery", "element_strain_energy": "recovery", "extrapolate_by_body": "recovery",
     "extrapolate_to_nodes": "recovery", "nodal_stress": "recovery", "patch_recover": "recovery",

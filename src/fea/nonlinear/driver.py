@@ -13,6 +13,10 @@ tangent. Convergence needs both (norms are Euclidean, over the free degrees of f
 * correction: ``||du|| <= correction_tolerance * ||u - u_start_of_increment||``; this second test is
   waived when the residual is already ``linear_bypass`` times below its tolerance.
 
+Where meshes are tied (below), the residual and the forces of the force scale are taken as the unknowns feel
+them (``Tc^T r``: the force of a tie on a node that follows is not out of balance), and ``du`` is the move of
+all free degrees of freedom that a step of the unknowns makes (``Tc dq``).
+
 A failed increment (no convergence, divergence, an inverted element, a singular tangent) is retried
 from the last converged state at ``cut_factor`` times the size; quick convergence grows the next one.
 
@@ -20,6 +24,13 @@ Supports are single fixed or prescribed degrees of freedom (``fixed_dofs``), or 
 of ``fea.fem.constraints.build_constraints`` (``constraints``): sliding on an oblique plane, symmetry
 planes, prescribed displacements scaled by the load factor. The second form runs in rotated nodal axes
 (``fea.nonlinear.frame``) and gives the reduction of the linear path, ``u = u0 + T u_f``.
+
+Ties between separate meshes come with the constraints too, when ``fea.fem.ties.build_tied_constraints`` built
+them: some free degrees of freedom then follow others, ``u_free = Tc q + e`` (``fea.nonlinear.reduction``). The
+linear solve works on the unknowns ``q`` with the tangent ``Tc^T K Tc``, put together on the host; a node that
+follows a node with a prescribed displacement moves with the load factor like that one; and the reaction of a
+support includes the tie forces of the nodes that follow its nodes. Without a tie nothing of this is in the way:
+the unknowns are the free degrees of freedom.
 
 Loads beyond the dead load ``f_ext``: loads whose force depends on the displacement and whose load stiffness
 joins the tangent (``fea.nonlinear.follower``: pressure; ``fea.nonlinear.moment``: a moment that keeps its direction
@@ -71,6 +82,7 @@ from fea.nonlinear.kernels import ElementKernel, Evaluation, IntegrationState
 from fea.nonlinear.linsolve import LinearSolve, SessionSolve
 from fea.nonlinear.models import AUTO, PLASTIC_MODELS, has_yield_data, resolve_model
 from fea.nonlinear.recovery import to_nodes
+from fea.nonlinear.reduction import Reduction, make_reduction
 from fea.results.yield_limit import limit_to_yield
 
 log = logging.getLogger(__name__)
@@ -289,6 +301,7 @@ class _Solver:
         #: Rotated nodal axes for oblique supports; ``None`` when every support is a single degree of freedom.
         #: With a frame, ``self.u``, forces and the tangent are all in local axes; results are rotated back.
         self.frame: NodalFrame | None = None
+        supports = None
         if constraints is not None:
             if (fixed_dofs is not None and np.size(fixed_dofs)) or fixed_values is not None:
                 raise InputError("give either constraints or fixed_dofs with fixed_values, not both",
@@ -312,6 +325,8 @@ class _Solver:
         mask = np.ones(n, dtype=bool)
         mask[self.fixed] = False
         self.free = np.flatnonzero(mask)
+        #: The unknowns of the linear solve: the free degrees of freedom, or fewer of them where meshes are tied.
+        self.reduction: Reduction = make_reduction(self.free, self.fixed, supports)
 
         self._materials = materials
         solver_device = getattr(linear_solve, "device", None)  # "cpu" or a card's index when the caller's solver names one
@@ -325,6 +340,12 @@ class _Solver:
             self.frame.bind(self.pattern)
         self.k_ff = self.pattern.submatrix(self.free, self.free)
         self.k_fc = self.pattern.submatrix(self.free, self.fixed)
+        if self.reduction.tied:
+            try:
+                self.reduction.bind(self.pattern, self.k_ff)
+            except BaseException:  # a tangent too large for its indices: the kernel made above is not left running
+                self.kernel.close()
+                raise
         self.followers = [] if follower is None else (list(follower) if isinstance(follower, (list, tuple)) else [follower])
         for load in self.followers:
             bind = getattr(load, "bind", None)
@@ -377,7 +398,7 @@ class _Solver:
         load.evaluate(self._global(self.u), blocks=blocks, scale=1.0)
         if self.frame is not None:
             self.frame.rotate_blocks(blocks)
-        k = self.k_ff.matrix(blocks)
+        k = self.host_tangent(blocks)
         size = abs(k).max() if k.nnz else 0.0
         return float(abs(k - k.T).max() / size) if size > 0.0 else 0.0
 
@@ -474,8 +495,19 @@ class _Solver:
         if ev.blocks is not None and ev.blocks is not self.reference.blocks:
             self._spare, ev.blocks = ev.blocks, None
 
+    def host_tangent(self, blocks: Any) -> Any:
+        """The tangent on the unknowns as SciPy CSR on the host: the free-free tangent, or ``Tc^T K Tc`` with a tie."""
+        if self.reduction.tied:
+            return self.reduction.tangent(blocks)
+        return self.k_ff.matrix(blocks)
+
     def free_tangent(self, blocks: Any) -> Any:
-        """The free-free tangent: on the card when it is there and the linear solver works on that card, else SciPy CSR."""
+        """The tangent on the unknowns: on the card when it is there and the linear solver works on that card, else SciPy CSR.
+
+        With a tie it is reduced on the host from gathers of the blocks, wherever these are.
+        """
+        if self.reduction.tied:
+            return self.host_tangent(blocks)
         if isinstance(blocks, DeviceBlocks):
             takes = getattr(self.linear_solve, "takes_matrix_on", None)
             if callable(takes) and takes(blocks.device, self.free.size):
@@ -506,6 +538,15 @@ class _Solver:
             force = force + u[self.free] @ (v[self.fixed].T @ duc)
         return force
 
+    def shift_coupling(self, ev: Evaluation, shift: np.ndarray) -> np.ndarray:
+        """Force on the free degrees of freedom from a move ``shift`` (on the free set) of those that follow others,
+        by the tangent of ``ev``: ``K_ff e`` of ``fea.nonlinear.reduction``."""
+        force = self.reduction.shift_force(ev.blocks, shift)
+        if ev.low_rank is not None:
+            u, v = ev.low_rank
+            force = force + u[self.free] @ (v[self.free].T @ shift)
+        return force
+
     def solve_info(self) -> dict[str, Any]:
         """What the linear solver said about its last factorisation. With a load stiffness outside the matrix its count
         of negative pivots is not that of the whole tangent, so it is not passed on."""
@@ -515,44 +556,61 @@ class _Solver:
         return info
 
     def solve(self, ev: Evaluation, rhs: np.ndarray, clock: dict[str, float], *, shift: float = 0.0) -> np.ndarray:
-        """Solve with the tangent of ``ev``; ``shift`` times its largest diagonal entry is added to the diagonal."""
+        """Solve with the tangent of ``ev``; ``shift`` times its largest diagonal entry is added to the diagonal.
+
+        ``rhs`` is a force on the free degrees of freedom and the answer is their move. With a tie the system solved
+        is the one of the unknowns, ``(Tc^T K Tc) dq = Tc^T rhs``, and the answer is ``Tc dq``.
+        """
         t0 = time.perf_counter()
         self._update = None
+        reduction = self.reduction
         a = self.free_tangent(ev.blocks)
         if shift:
             if self._diagonal is None:
-                k = self.k_ff
-                self._diagonal = np.flatnonzero(np.repeat(np.arange(k.shape[0]), np.diff(k.indptr)) == k.indices)
+                if reduction.tied:
+                    self._diagonal = reduction.diagonal
+                else:
+                    k = self.k_ff
+                    self._diagonal = np.flatnonzero(np.repeat(np.arange(k.shape[0]), np.diff(k.indptr)) == k.indices)
             a.data[self._diagonal] += shift * float(abs(a.data[self._diagonal]).max())
+        rhs = reduction.restrict(rhs)
         try:
             x = self._checked(self.linear_solve(a, rhs), rhs)
             if ev.low_rank is None:
-                return x
-            u, v = (part[self.free] for part in ev.low_rank)
+                return reduction.expand(x)
+            u, v = (reduction.restrict(part[self.free]) for part in ev.low_rank)
             again = getattr(self.linear_solve, "again", None)
             z = np.stack([self._checked(again(c) if callable(again) else self.linear_solve(a, c), c)
                           for c in np.ascontiguousarray(u.T)], axis=1)
             self._update = (z, v, np.eye(z.shape[1]) + v.T @ z)
-            return self._checked(self._updated(x), rhs)
+            return reduction.expand(self._checked(self._updated(x), rhs))
         except np.linalg.LinAlgError as exc:
             raise SolverError("the tangent stiffness with the stiffness of the moment load is singular", code="singular_tangent") from exc
         finally:
             clock["solve"] += time.perf_counter() - t0
 
     def solve_again(self, ev: Evaluation, rhs: np.ndarray, clock: dict[str, float]) -> np.ndarray:
-        """Another right-hand side for the tangent of the last ``solve``; its factor is reused when the solver can."""
+        """Another right-hand side for the tangent of the last ``solve``; its factor is reused when the solver can.
+
+        As in ``solve``: a force on the free degrees of freedom in, their move out.
+        """
         again = getattr(self.linear_solve, "again", None)
         if not callable(again):
             return self.solve(ev, rhs, clock)
         t0 = time.perf_counter()
-        x = self._updated(self._checked(again(rhs), rhs))
+        rhs = self.reduction.restrict(rhs)
+        x = self.reduction.expand(self._updated(self._checked(again(rhs), rhs)))
         clock["solve"] += time.perf_counter() - t0
         return x
 
+    def unbalanced(self, r_free: np.ndarray) -> float:
+        """Norm of an out-of-balance force on the free degrees of freedom as the unknowns feel it (``Tc^T r`` with a tie)."""
+        return float(np.linalg.norm(self.reduction.restrict(r_free)))
+
     def force_scale(self, f_ext: np.ndarray, ev: Evaluation, lam: float) -> float:
         load = f_ext if ev.f_follower is None else f_ext + lam * ev.f_follower
-        applied = float(np.linalg.norm(load[self.free]))
-        reaction = float(np.linalg.norm(ev.f_int[self.fixed])) if self.fixed.size else 0.0
+        applied = self.unbalanced(load[self.free])
+        reaction = float(np.linalg.norm(self.reduction.support_force(ev.f_int))) if self.fixed.size else 0.0
         return max(applied, reaction, self.peak_force, self.force_floor)
 
     # ----------------------------------------------------------- line search
@@ -605,6 +663,7 @@ class _Solver:
     def attempt(self, lam_new: float, step: float, index: int):
         """Try to reach ``lam_new`` from the last converged state. Returns (report, evaluation or None, u)."""
         c, free, fixed = self.controls, self.free, self.fixed
+        unknowns = self.reduction.n_unknowns  # the free degrees of freedom, less those that follow others across a tie
         t_start = time.perf_counter()
         clock = {"kernel": 0.0, "assembly": 0.0, "solve": 0.0}
         f_ext = self.f_ext(lam_new)
@@ -617,8 +676,12 @@ class _Solver:
         duc = uc - self.u[fixed]
         if fixed.size and np.any(duc != 0.0) and free.size:
             rhs = rhs - self.fixed_coupling(ref, duc)
+        # across a tie: what the nodes that follow are short of their place at the new load factor (None without a tie)
+        follow = self.reduction.held_shift(self.u, lam_new)
+        if follow is not None and follow.any():
+            rhs = rhs - self.shift_coupling(ref, follow)
         scale = self.force_scale(f_ext, start if start.ok else ref, lam_new)
-        residuals = [float(np.linalg.norm(rhs)) / scale]
+        residuals = [self.unbalanced(rhs) / scale]
         corrections: list[float] = []
         info: dict[str, Any] = {}
         ls_steps = 0
@@ -644,7 +707,7 @@ class _Solver:
             reason = "the thermal strain of this increment inverts an element or gives a stress that is not finite"
             return report(False), None, u
         du = np.zeros(free.size)
-        if free.size:
+        if unknowns:
             try:
                 du = self.solve(ref, rhs, clock)
             except SolverError as exc:
@@ -655,6 +718,8 @@ class _Solver:
             energy = float(du @ rhs)
             sign = 1 if energy > 0.0 else (-1 if energy < 0.0 else 0)
             u[free] += du
+        if follow is not None:
+            u[free] += follow
         u[fixed] = uc
         u_prev, s0 = self.u, 0.0
 
@@ -674,14 +739,14 @@ class _Solver:
             if len(residuals) == 1:  # the starting imbalance is reported against the scale the predictor produced
                 residuals[0] *= scale / new_scale
             scale = new_scale
-            rel = float(np.linalg.norm(r_free)) / scale
+            rel = self.unbalanced(r_free) / scale
             residuals.append(rel)
             if iterations >= 2:
                 moved = float(np.linalg.norm(u - self.u))
                 corrections.append(float(np.linalg.norm(du)) / moved if moved > 0.0 else 0.0)
             small_correction = iterations >= 2 and corrections[-1] <= c.correction_tolerance
             tolerance = max(c.residual_tolerance, self.force_floor / scale)  # below the floor a force counts as zero
-            if rel <= tolerance and (small_correction or rel <= tolerance * c.linear_bypass or not free.size):
+            if rel <= tolerance and (small_correction or rel <= tolerance * c.linear_bypass or not unknowns):
                 return report(True), ev, u
             if not np.isfinite(rel) or rel > c.divergence_factor * max(1.0, residuals[0]):
                 reason = f"the residual diverged (relative residual {rel:.3e})"
@@ -795,7 +860,8 @@ class _Solver:
                      cut_backs: int) -> ResultStep:
         mesh = self.mesh
         reaction = np.zeros(mesh.n_dof)
-        reaction[self.fixed] = self.residual(ev, f_ext, lam)[self.fixed]  # zero along every free direction
+        # zero along every free direction; across a tie the supports also carry the tie forces of the nodes that follow theirs
+        reaction[self.fixed] = self.reduction.support_force(self.residual(ev, f_ext, lam))
         reaction = self._global(reaction)
         peeq = to_nodes(mesh, ev.state.peeq)
         if CLIP_NEGATIVE_NODAL_PEEQ:
@@ -847,7 +913,7 @@ class _Solver:
             "increments_at_iteration_limit": [r.index for r in good if r.iterations >= self.controls.max_iterations],
             "iterations": int(sum(r.iterations for r in reports)),
             "n_dof": int(self.mesh.n_dof),
-            "n_free": int(self.free.size),
+            "n_free": int(self.reduction.n_unknowns),  # the unknowns of the linear solve
             "n_elements": int(self.mesh.n_tets),
             "integration_points": int(self.kernel.n_ip),
             "threads": int(self.kernel.threads),
@@ -867,6 +933,7 @@ class _Solver:
             "wall_time": float(wall),
             "timings": {k: float(v) for k, v in self.timings.items()},
             "arc_length": bool(self.controls.arc_length),
+            **self.reduction.summary(),  # with a tie: the key "tie", which says that the tangent was put together on the host
             **self.path,
         }
 

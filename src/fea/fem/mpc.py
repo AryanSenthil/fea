@@ -154,6 +154,9 @@ class NodeRelation:
     #: Only ``joint_conductance`` needs it. A row is either the plain 1 of its own node or its own share plus shares of
     #: nodes with such a plain row.
     nodal_from_area_basis: sp.csr_array | None = None
+    #: The weights hand a uniform flux or pressure over exactly, as mortar weights do. The tie builder sets it to False
+    #: for collocation, and ``joint_conductance`` then refuses the relation.
+    exact_transfer: bool = True
 
     def __post_init__(self) -> None:
         self.n_nodes = int(self.n_nodes)
@@ -925,6 +928,10 @@ def joint_conductance(relation: NodeRelation, h, *, lumped: bool = False) -> sp.
     ``joint_basis_missing``. With ``lumped=True`` such a relation is taken with ``G = I``, each node with its
     area for itself: right for single nodes joined one to one, but on six-node facets the flux through the joint
     was measured wrong by up to 6 percent.
+
+    A relation whose weights do not hand a uniform flux over (``exact_transfer`` False: a tie by collocation) raises
+    ``joint_needs_mortar`` unless ``lumped=True``. On blocks of 2 and 3 facets per side the change of basis alone leaves
+    the total heat wrong by up to 0.6 percent, the flux beside the joint by up to 29 percent and the jump by up to 13.
     """
     if not isinstance(relation, NodeRelation):
         raise _bad_relation("joint_conductance takes a NodeRelation")
@@ -943,6 +950,14 @@ def joint_conductance(relation: NodeRelation, h, *, lumped: bool = False) -> sp.
             "the relation does not say which functions its areas are the integrals of, so a uniform flux would not cross the joint exactly",
             code="joint_basis_missing",
             hint="give the relation its nodal_from_area_basis, or pass lumped=True to join each node by its own area",
+        )
+    if not relation.exact_transfer and not lumped:
+        raise NotSupportedError(
+            "the weights of the relation do not hand a uniform flux over (a tie by collocation), so the flux through the joint and the "
+            "jump across it would be wrong on meshes that do not match",
+            code="joint_needs_mortar",
+            hint="build the relation with mortar weights (option tie_method 'mortar'), or pass lumped=True to join each node by "
+                 "its own area and accept the error",
         )
     jump = sp.csr_array((np.ones(m), (np.arange(m), relation.dependent)), shape=(m, n)) - relation.weights
     if basis is not None and not lumped:

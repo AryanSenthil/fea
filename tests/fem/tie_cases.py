@@ -221,6 +221,38 @@ def side_tris(mesh: Mesh, face_ids) -> np.ndarray:
     return mesh.tris[mesh.face_tris(list(face_ids))]
 
 
+def moved_node(mesh: Mesh, node: int, by) -> Mesh:
+    """The same mesh with one node moved by ``by`` (3,) m."""
+    nodes = mesh.nodes.copy()
+    nodes[node] += np.asarray(by, dtype=np.float64)
+    return dataclasses.replace(mesh, nodes=nodes, meta=dict(mesh.meta))
+
+
+# ------------------------------------------------------- a tie with curved edges against a reference
+def true_hand_over_error(relation, reference) -> float:
+    """A unit pressure on the part where the two sides lie on each other, as ``reference`` (from
+    ``tie_oracle.curved_mortar_reference``) spreads it over the nodes of either side, handed over by the weights of
+    ``relation``: the largest error of a nodal force on the other side as a share of the largest force there. This is
+    what ``TieReport.transfer_defect`` stands for."""
+    handed = relation.weights.T @ reference.load_dep[relation.dependent]
+    return float(np.abs(handed - reference.load_ind).max() / np.abs(reference.load_ind).max())
+
+
+def assert_as_the_reference(relation, report, reference, gate: float) -> float:
+    """The weights and the areas of a tie with curved edges against ``reference`` within ``gate`` (the sum of the areas
+    within a third of it, the true error of the hand-over within half of it), and the error of the hand-over that the
+    report gives against the true one: never below it, and never more than 30 times above (measured: 2.4 to 17
+    times). Gives back the true error."""
+    assert np.array_equal(reference.dependent, relation.dependent)
+    assert np.abs(relation.weights.toarray() - reference.weights).max() <= gate
+    assert np.abs(relation.area - reference.dual_area).max() <= gate * reference.dual_area.max()
+    assert abs(relation.area.sum() - reference.covered.sum()) <= gate / 3.0 * reference.covered.sum()
+    true = true_hand_over_error(relation, reference)
+    assert 0.0 < true <= gate / 2.0
+    assert true <= report.transfer_defect <= 30.0 * true
+    return true
+
+
 # ----------------------------------------------------------------------------------- flat triangulations
 def jittered_square(rng: np.random.Generator, cells: int, jitter: float = 0.3) -> tuple[np.ndarray, np.ndarray]:
     """A triangulation of the unit square: a grid of ``cells`` by ``cells`` whose inner points are moved at random by
@@ -299,6 +331,48 @@ def plate_with_hole(rim: int, *, curved: bool) -> Mesh:
     """A square plate of side 4 with a hole of radius 0.6 (``CONE_A``) on one without (``CONE_B``)."""
     mesh = cone_pair(*grid_with_hole(4, 4.0, 0.6, rim), *grid(5, 4.0))
     return rounded(mesh, CONE_A, 0.6) if curved else mesh
+
+
+def sector(rim: int, rings: int, angle: float, radius: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """A triangulation of the slice of a round face between the directions 0 and ``angle`` (below pi): ``rim`` straight
+    edges on the circle, ``rings`` rings of points inside it."""
+    points = [np.zeros((1, 2))]
+    for ring in range(1, rings + 1):
+        n = max(1, round(rim * ring / rings))
+        at = angle * np.arange(n + 1) / n
+        points.append(radius * ring / rings * np.column_stack([np.cos(at), np.sin(at)]))
+    points = np.vstack(points)
+    triangles = Delaunay(points).simplices
+    p = points[triangles]
+    twice = (p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1]) - (p[:, 1, 1] - p[:, 0, 1]) * (p[:, 2, 0] - p[:, 0, 0])
+    return points, triangles[np.abs(twice) > 1e-9 * radius**2]
+
+
+def round_sectors(rim_a: int, rim_b: int, angle: float, *, curved: bool = True) -> Mesh:
+    """Two slices of a round face of radius 1 on each other (``CONE_A`` under ``CONE_B``), their arcs divided
+    differently. The more edges an arc of a given angle has, the less each of them is curved."""
+    mesh = cone_pair(*sector(rim_a, 3, angle), *sector(rim_b, 4, angle))
+    return rounded(rounded(mesh, CONE_A, 1.0), CONE_B, 1.0) if curved else mesh
+
+
+def ring(rim: int, inner: float, outer: float) -> tuple[np.ndarray, np.ndarray]:
+    """A triangulation of a round face with a round hole, one row of triangles wide: ``rim`` straight edges on each of
+    the two circles, so every triangle has an edge on a rim."""
+    angle = 2.0 * np.pi * np.arange(rim) / rim
+    points = np.vstack([inner * np.column_stack([np.cos(angle), np.sin(angle)]),
+                        outer * np.column_stack([np.cos(angle + np.pi / rim), np.sin(angle + np.pi / rim)])])
+    k = np.arange(rim)
+    following = (k + 1) % rim
+    return points, np.vstack([np.column_stack([k, rim + k, following]), np.column_stack([following, rim + k, rim + following])])
+
+
+def round_rings(rim_a: int, rim_b: int, inner: float = 0.9, outer: float = 1.0, *, curved: bool = True) -> Mesh:
+    """Two rings on each other (``CONE_A`` under ``CONE_B``) whose rims are divided differently: a joint of rims only."""
+    mesh = cone_pair(*ring(rim_a, inner, outer), *ring(rim_b, inner, outer))
+    if curved:
+        for face in (CONE_A, CONE_B):
+            mesh = rounded(rounded(mesh, face, inner), face, outer)
+    return mesh
 
 
 def circle_area(edges: int, radius: float, *, curved: bool) -> float:

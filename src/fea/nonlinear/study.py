@@ -10,6 +10,13 @@ refuses rather than approximates. ``run_nonlinear_study`` maps the contract onto
   ``LinearTemperature`` and ``TemperatureFromResult`` are thermal strains inside the element kernels. Every load and every prescribed displacement
   grows together with the load factor, from 0 to 1;
 * supports: ``fea.fem.constraints.build_constraints`` (fixed, prescribed, frictionless on any plane, edges);
+* contacts: a bonded contact between faces that share their nodes needs nothing. One between separate meshes is refused,
+  unless the study gives ``solver.extra["nl_tie_method"]`` ("mortar" or "collocation"): then the faces are tied
+  (``fea.fem.ties.build_tied_constraints``, with ``nl_tie_dependent`` and ``nl_tie_position_tolerance``) and the driver
+  solves on fewer unknowns (``fea.nonlinear.reduction``). Whether a tie can be built is asked of the tie builder alone
+  (``fea.fem.ties.unsupported``); what it refuses keeps its own code when it is all that stands in the way. A gap that
+  varies over the joint is refused where the bodies can turn far (``tie_shift_large_rotation``). The summary then holds
+  ``ties`` (one entry per tie, measured by the tie builder) and ``tie`` (the unknowns and the tangent of the driver);
 * increments, tolerances and method: ``NonlinearOptions`` (the increments, ``large_deformation``, ``plasticity``,
   ``residual_tolerance``, ``correction_tolerance``, ``max_iterations``, ``arc_length``, ``pressure``,
   ``load_stiffness``). The last six may also come as ``solver.extra["nl_<name>"]`` (older studies), not both ways;
@@ -106,13 +113,13 @@ from fea.nonlinear.driver import (
     resumed_increment,
     solve_nonlinear,
 )
-from fea.nonlinear.extras import EXTRA_OPTIONS, RESTART_OPTION
+from fea.nonlinear.extras import EXTRA_OPTIONS, RESTART_OPTION, TIE_OPTION, TIE_PREFIX
 from fea.nonlinear.follower import LOAD_STIFFNESS, LOAD_STIFFNESS_MODES, FollowerPressure
 from fea.nonlinear.gpu_element import ELEMENT_DEVICES
 from fea.nonlinear.linsolve import GPU_PRECISIONS, REFUSED_BACKENDS, SESSION_BACKENDS, SessionSolve
 from fea.nonlinear.models import AUTO, FINITE_MODELS, MODELS, PLASTIC_MODELS, has_yield_data, resolve_model
 from fea.nonlinear.moment import FaceMoment
-from fea.nonlinear.restart import BAD_FOLDER, WITH_ARC_LENGTH, input_marks, keep_state, read_state
+from fea.nonlinear.restart import BAD_FOLDER, WITH_ARC_LENGTH, input_marks, keep_state, read_state, tie_marks
 from fea.results.yield_limit import limit_text, perfectly_plastic_text, small_strain_check, summary_entries
 
 log = logging.getLogger(__name__)
@@ -135,6 +142,8 @@ CHECK_RESTRAINT = "rigid_body_restraint"
 _WHOLE_NUMBER_FIELDS = frozenset({"arc_increments"})
 #: Name of the gate that says whether the run reached the requested load (``fea.studies.gates.NL_CONVERGED``).
 GATE_CONVERGED = "nonlinear_converged"
+#: Code with which the tie builder refuses a gap that varies over a joint of bodies that turn (``fea.fem.ties``).
+TIE_LARGE_ROTATION = "tie_shift_large_rotation"
 _SUPPORT_KINDS = (Fixed, Displacement, Frictionless, EdgeDisplacement)
 _LOAD_KINDS = (ForceLoad, PressureLoad, MomentLoad, Gravity, TemperatureChange, *TEMPERATURE_FIELD_LOADS)
 #: Inputs of ``fea.core.study.added_inputs`` that this path uses. Any other one is refused by name, never left out.
@@ -157,6 +166,8 @@ class Plan:
     restart_from: str | None = None  # folder of the stored result of a stopped run to go on from (``nl_restart_from``)
     continues: bool = False  # the study has ``nl_restart_from``, whatever its value: no other solver may take it over
     restart_error: FeaError | None = None  # what is wrong with that request itself; its message is in ``problems`` too
+    ties: bool = False  # the study gives ``nl_tie_method``: bonded contacts between separate meshes are tied here
+    tie_error: FeaError | None = None  # why they cannot be tied, or not under arc-length control (``_contact_problems``)
     notes: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)  # why the study cannot run; empty when it can
     typed: set[str] = dataclasses.field(default_factory=set)  # controls that came as fields of ``NonlinearOptions``
@@ -235,6 +246,7 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
 
     known = set(option_names())
     changes: dict[str, Any] = {}
+    tie_given: dict[str, Any] = {}
     options = dict(study.solver.extra)
     for name in NONLINEAR_CONTROLS:  # the typed fields go through the same checks as the older keys
         value = getattr(study.nonlinear, name)
@@ -253,6 +265,9 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
             continue  # another engine's option, named in the notes
         if key not in known:
             plan.problems.append(f"unknown option '{key}' in solver.extra (known: {', '.join(sorted(known))})")
+            continue
+        if str(key).startswith(TIE_PREFIX):
+            tie_given[str(key)] = value  # the tie builder reads and checks these, once the study asks for a tie (below)
             continue
         name = str(key)[len(OPTION_PREFIX):]
         key = plan.called(name)
@@ -319,6 +334,12 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
         given = sorted(OPTION_PREFIX + name for name in changes if name.startswith("arc_"))
         if given:
             plan.problems.append(f"{', '.join(given)} only apply to arc-length continuation: set nonlinear.arc_length to true")
+    plan.ties = TIE_OPTION in tie_given
+    if not plan.ties:  # a tie key at its default says nothing; any other value would be left unread
+        idle = sorted(key for key, value in tie_given.items() if value != EXTRA_OPTIONS[key][0])
+        if idle:
+            plan.problems.append(f"{', '.join(idle)} {'applies' if len(idle) == 1 else 'apply'} only with {TIE_OPTION}: set "
+                                 f"{TIE_OPTION} to 'mortar' or 'collocation' to tie bonded contacts between separate meshes in this solver")
 
     has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
     if plan.model in MODELS and has_pressure and plan.pressure == PRESSURE_FOLLOWER and plan.model not in FINITE_MODELS:
@@ -331,14 +352,23 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
 
 
 # --------------------------------------------------------------------------------------- what can run
-def _contact_problems(study: StudySpec, mesh: Mesh | None) -> list[str]:
-    """Contacts the solver cannot honour. A bonded contact between faces that share their nodes needs nothing."""
+def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = None) -> list[str]:
+    """Contacts the solver cannot honour. A bonded contact between faces that share their nodes needs nothing.
+
+    A bonded contact between separate meshes is refused, unless the plan says that the study asks for ties
+    (``nl_tie_method``). Then the tie builder is asked whether it can tie the contacts
+    (``fea.fem.ties.unsupported``, the rule that ``build_tied_constraints`` follows too): its answer is one problem,
+    with its hint, and the error it stands for is kept in ``plan.tie_error``. Without the mesh, or with a selector
+    that is not resolved to ids, the tie builder judges the options alone, and the contacts when the study runs.
+    Ties that can be built are then judged for arc-length control (``_moved_master``), which takes the mesh too.
+    """
+    tying = plan is not None and plan.ties and StudyType(study.type) is StudyType.NONLINEAR_STATIC
     out = []
     for index, contact in enumerate(study.contacts):
         if contact.kind != "bonded":
             out.append(f"contact {index} is {contact.kind}: the in-house nonlinear solver has no contact")
             continue
-        if mesh is None or getattr(contact.faces_a, "by", "") != "id" or getattr(contact.faces_b, "by", "") != "id":
+        if tying or mesh is None or getattr(contact.faces_a, "by", "") != "id" or getattr(contact.faces_b, "by", "") != "id":
             continue  # judged again with the mesh when the study runs
         a = mesh.face_nodes(list(contact.faces_a.ids))
         b = mesh.face_nodes(list(contact.faces_b.ids))
@@ -346,7 +376,66 @@ def _contact_problems(study: StudySpec, mesh: Mesh | None) -> list[str]:
         if common < smaller:
             out.append(f"bonded contact {index} joins faces that do not share their nodes ({common} of {smaller} are "
                        "common): the in-house nonlinear solver has no tie between separate meshes")
+    if not tying:
+        return out
+    from fea.fem import ties as tie_builder  # loaded only for a study that asks for a tie
+
+    # a contact that is not bonded was refused above, in the words of this path; the tie options are judged all the same
+    asked, named = _tie_study(study.model_copy(update={"contacts": []}) if out else study, plan)
+    problem = tie_builder.unsupported(asked, mesh if is_resolved(asked) else None)
+    if problem is not None:
+        if named and problem.code == TIE_LARGE_ROTATION:  # the builder's hint names the field that is off already
+            problem = dataclasses.replace(problem, hint=(
+                f"make the two faces parallel in the CAD model, or use a small-deformation model ({OPTION_PREFIX}model 'linear_elastic' or "
+                f"'j2_small') if the rotations are small: {OPTION_PREFIX}model '{plan.model}' follows large rotations also with "
+                "nonlinear.large_deformation false"))
+        plan.tie_error = problem.error()
+        out.append(f"{problem.reason} ({problem.hint})")
+    elif not out and plan.controls.arc_length and mesh is not None and is_resolved(asked):
+        refusal = _moved_master(asked, mesh)
+        if refusal is not None:
+            plan.tie_error = refusal
+            out.append(f"{refusal.message} ({refusal.hint})")
     return out
+
+
+def _moved_master(asked: StudySpec, mesh: Mesh) -> FeaError | None:
+    """The refusal of ``fea.nonlinear.arclength`` for a tie whose following nodes a prescribed displacement moves, or None.
+
+    ``asked`` is the study as the tie builder reads it (``_tie_study``), which can tie it. The answer comes from the
+    reduction that the run itself would make, so the two cannot differ.
+    """
+    if all(isinstance(support, (Fixed, Frictionless)) for support in asked.supports):
+        return None  # these hold at zero displacement: nothing moves with the load factor by itself
+    from fea.fem.ties import build_tied_constraints
+    from fea.nonlinear.arclength import moved_master_refusal
+    from fea.nonlinear.frame import supports_from_constraints
+    from fea.nonlinear.reduction import TieReduction
+
+    try:
+        supports = supports_from_constraints(build_tied_constraints(mesh, asked, require_restraint=False), mesh.n_dof)
+    except FeaError:
+        return None  # the supports are wrong by themselves; the run, which builds them again, says so
+    if supports.tied is None or not TieReduction.from_supports(supports).moved_masters:
+        return None
+    return moved_master_refusal()
+
+
+def _tie_study(study: StudySpec, plan: Plan) -> tuple[StudySpec, bool]:
+    """The study as the tie builder is to read it, and whether large rotations were switched on in it for that.
+
+    The tie builder takes large rotations from ``nonlinear.large_deformation``. A finite-deformation model named in
+    ``nl_model`` follows them with that field off as well, and only this adapter knows the model of the run. The
+    builder then reads the field as on, so its one rule about a gap that varies over a joint judges such a run too.
+    A tie key that is not an option is left out: ``plan_study`` has named it as an unknown option already.
+    """
+    extra = {key: value for key, value in study.solver.extra.items() if not str(key).startswith(TIE_PREFIX) or key in EXTRA_OPTIONS}
+    if len(extra) != len(study.solver.extra):
+        study = study.model_copy(update={"solver": study.solver.model_copy(update={"extra": extra})})
+    named = plan.model in FINITE_MODELS and not study.nonlinear.large_deformation
+    if named:
+        study = study.model_copy(update={"nonlinear": study.nonlinear.model_copy(update={"large_deformation": True})})
+    return study, named
 
 
 def _problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Material] | None,
@@ -356,7 +445,7 @@ def _problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Mater
     if StudyType(study.type) is not StudyType.NONLINEAR_STATIC:
         out.append(f"it runs nonlinear_static studies and this is a {StudyType(study.type).value} study")
     out += [f"it cannot use {text}" for name, text in added_inputs(study).items() if name not in HANDLED]
-    out += _contact_problems(study, mesh)
+    out += _contact_problems(study, mesh, plan)
     for index, support in enumerate(study.supports):
         if not isinstance(support, _SUPPORT_KINDS):
             out.append(f"support {index} of kind '{getattr(support, 'kind', type(support).__name__)}' is not available")
@@ -414,10 +503,14 @@ def _heated_bodies(study: StudySpec, bodies: list[int]) -> list[int]:
 
 
 def _refusal(problems: list[str], plan: Plan) -> FeaError:
-    """The error of a study this path cannot run; a wrong request to continue a stopped run keeps its own type and code."""
+    """The error of a study this path cannot run; a wrong request to continue a stopped run keeps its own type and code,
+    and so does a tie that cannot be built when it is all that stands in the way."""
     if plan.restart_error is not None:
         plan.restart_error.details["reasons"] = problems
         return plan.restart_error
+    if plan.tie_error is not None and len(problems) == 1:  # the one problem is the tie's
+        plan.tie_error.details["reasons"] = problems
+        return plan.tie_error
     way_out = (f"no other solver can go on from a stopped run of this one, so take {RESTART_OPTION} out of solver.extra to run "
                "the study from the start on another" if plan.continues else "use backend 'ccx'")
     return NotSupportedError(
@@ -432,7 +525,10 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
 
     With the study alone the answer covers what the study itself says. ``mesh`` and ``materials`` add what
     only they can tell (a bonded contact between faces that do not share nodes, a body without a material or
-    without a thermal expansion coefficient); ``run_nonlinear_study`` asks again with both.
+    without a thermal expansion coefficient); ``run_nonlinear_study`` asks again with both. A bonded contact between
+    separate meshes is a "no" unless the study gives ``nl_tie_method``; with it the answer is that of the tie builder
+    for this mesh (``fea.fem.ties.unsupported``), which builds the ties to give it and keeps them for the run. Under
+    arc-length control it is also a "no" when the tied nodes follow a face with a prescribed displacement.
 
     A study that asks to go on from a stopped run (``nl_restart_from``) and cannot is not answered but refused, with the
     error of the run: to a "no" backend 'auto' would answer with CalculiX, which would run the study again from no load.
@@ -751,11 +847,52 @@ class _Run:
         self.start = 0.0
         self.continued: dict[str, Any] | None = None
 
+    def hold(self) -> Any:
+        """The map of the supports, built once; with the ties of the study when it asks for them (``nl_tie_method``)."""
+        if self.constraints is None:
+            if self.plan.ties:
+                from fea.fem.ties import build_tied_constraints
+
+                # the builder hands back the plain map when no contact needs a tie
+                self.constraints = build_tied_constraints(self.mesh, _tie_study(self.study, self.plan)[0], require_restraint=True)
+            else:
+                from fea.fem.constraints import build_constraints
+
+                self.constraints = build_constraints(self.mesh, self.study, require_restraint=True)
+        return self.constraints
+
+    def tie_reports(self) -> list[Any]:
+        """The reports of the tie builder, one per tie that was built; empty without a tie."""
+        return list(getattr(self.constraints, "reports", None) or ())
+
+    def contact_notes(self) -> list[str]:
+        """What became of the bonded contacts of the study, for the notes of the run."""
+        reports = self.tie_reports()
+        shared = len(self.study.contacts) - len(reports)
+        out = []
+        if shared:
+            out.append(f"{shared} bonded contact(s) join faces that share their nodes: the bodies are "
+                       "already one mesh there, so nothing was added")
+        for report in reports:
+            other = "a" if report.dependent == "b" else "b"
+            out.append(
+                f"bonded contact {report.index} joins separate meshes and was tied by {report.method} ({TIE_OPTION}): "
+                f"{report.n_tied} of the {report.n_total} nodes of side {report.dependent} follow side {other} ({report.reason}); "
+                f"the largest distance a node bridges is {report.max_shift:.3g} m (position tolerance {report.tolerance:.3g} m)")
+        if reports:
+            out += [f"tie: {text}" for text in self.constraints.summary().get("tie_notes", [])]
+        elif self.plan.ties:
+            out.append(f"{TIE_OPTION} is set and no bonded contact of the study joins separate meshes: nothing was tied")
+        return out
+
     def marks(self) -> dict[str, str]:
-        """The marks of the inputs that a run going on from this one must share (``fea.nonlinear.restart``)."""
+        """The marks of the inputs that a run going on from this one must share (``fea.nonlinear.restart``).
+
+        A run that ties bonded contacts has its tie plan among them, so its map is built here if it was not yet.
+        """
         bodies = {int(b) for b in self.mesh.body_ids()}
         return input_marks(self.study, {b: m for b, m in self.materials.items() if int(b) in bodies},
-                           _load_rules(self.study, self.plan))
+                           _load_rules(self.study, self.plan), tie_marks(self.hold()) if self.plan.ties else None)
 
     def continue_from(self, where: str) -> NonlinearState:
         """Read the state of the stopped run stored in the folder ``where`` and note that this run goes on from it."""
@@ -845,6 +982,12 @@ class _Run:
         }
         if self.continued is not None:
             summary["continued_from"] = dict(self.continued)
+        if plan.ties:  # one entry per tie, as the tie builder measured it; empty when no contact needed one
+            summary["ties"] = list(self.constraints.summary().get("ties", [])) if self.constraints is not None else []
+            reduced = nl.summary.get("tie")  # what the driver made of them: its unknowns and its tangent
+            if reduced:
+                summary["tie"] = dict(reduced)
+                self.notes.append(f"tie: {reduced['note']}")
         if not completed:
             summary.update({"stop_reason": stop_reason, "reached": reached, "reached_quantity": "load factor"})
             # the state to go on from: on the last step, and where on the load path it is in the summary
@@ -972,6 +1115,12 @@ def run_nonlinear_study(
     With ``solver.extra["nl_restart_from"]`` the run goes on from the state of a stopped run of this study on this
     mesh, read from the folder of its stored result; a result that is not there or does not fit is refused with one of
     the codes of ``fea.nonlinear.restart`` before anything is solved.
+
+    With ``solver.extra["nl_tie_method"]`` bonded contacts between separate meshes are tied
+    (``fea.fem.ties.build_tied_constraints``). A tie that cannot be built is raised with the code of the tie builder
+    (``tie_faces_apart``, ``tie_shift_large_rotation``, ``tie_option_invalid`` and the others) when it is all that
+    stands in the way; ``summary["ties"]`` holds what was tied. The tie plan is one of the inputs a continued run must
+    share with the run it goes on from.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)
@@ -981,19 +1130,21 @@ def run_nonlinear_study(
     problems, plan = _problems(study, mesh, materials, controls)
     if problems:
         raise _refusal(problems, plan)
-    from fea.fem.constraints import build_constraints
 
     run = _Run(mesh, study, materials, plan)
-    if study.contacts:
-        run.notes.append(f"{len(study.contacts)} bonded contact(s) join faces that share their nodes: the bodies are "
-                         "already one mesh there, so nothing was added")
+    t_ties = 0.0
+    if plan.ties:  # the tie plan is one of the inputs a continued run must share: the map is built before a state is read
+        t0 = time.perf_counter()
+        run.hold()
+        t_ties = time.perf_counter() - t0
+    run.notes += run.contact_notes()
     state = run.continue_from(plan.restart_from) if plan.restart_from is not None else None
     if progress is not None:
         progress(0.0, "assembling loads and supports")
     t0 = time.perf_counter()
     run.loads = _loads(mesh, study, materials, plan, temperatures)
-    run.constraints = build_constraints(mesh, study, require_restraint=True)
-    run.timings["setup"] = time.perf_counter() - t0
+    run.hold()
+    run.timings["setup"] = time.perf_counter() - t0 + t_ties
 
     own_solver = linear_solve is None
     solver = linear_solve
