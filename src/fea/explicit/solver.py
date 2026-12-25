@@ -16,6 +16,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Sequence
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -33,11 +34,12 @@ from fea.explicit.options import (
     ContactSetup,
     ExplicitOptions,
     ExplicitResult,
+    FacePressure,
     NodalLoad,
     PrescribedMotion,
 )
 from fea.explicit.setup import build_reference
-from fea.fem.shape import tet10_grad, tet_rule
+from fea.fem.shape import tet10_grad, tet_rule, tri6_grad, tri6_shape, tri_rule_degree
 from fea.results.yield_limit import limit_to_yield
 
 log = logging.getLogger(__name__)
@@ -69,6 +71,10 @@ BODY_BLOCK = 256
 
 #: Seconds between two calls of the progress callback.
 PROGRESS_PERIOD = 0.25
+
+#: Degree of the triangle rule of a pressure that follows the surface (6 points): its integrand on a deformed
+#: six-node triangle is a polynomial of degree 4, so the rule is exact. The same as ``fea.nonlinear.follower``.
+FOLLOWER_QUAD_DEGREE = 4
 
 NOTES = (
     "No contact: bodies pass through each other and through themselves.",
@@ -161,6 +167,46 @@ def _loads(f_ext, n_nodes: int):
     return patterns, amplitudes, general
 
 
+def _pressures(mesh: Mesh, pressure) -> dict | None:
+    """The triangles under pressures that follow the surface, and the fixed list that sums their forces at the nodes.
+
+    Returns None without such a pressure; else ``tri`` (nt, 6) node numbers, ``xrel`` (nt, 6, 3) reference positions
+    relative to the first node of each triangle, ``p`` (nt,) pascals at amplitude 1, ``hist`` (nt,) the load of each
+    triangle, ``amplitudes`` one per load, the rule (``shape`` times weights, ``dr``, ``ds``, each (nq, 6)) and the
+    gather list ``node``, ``off``, ``slot`` (slot = 6 * triangle + corner). A triangle under two loads appears twice.
+    """
+    if pressure is None:
+        return None
+    items = (pressure,) if isinstance(pressure, FacePressure) else tuple(pressure)
+    if not items:
+        return None
+    tris, values, hist, amplitudes = [], [], [], []
+    for k, item in enumerate(items):
+        if not isinstance(item, FacePressure):
+            raise InputError(f"pressure must be FacePressure records, got {type(item).__name__}")
+        if not math.isfinite(float(item.magnitude)):
+            raise InputError("a pressure must be finite")
+        idx = mesh.face_tris(np.unique(np.atleast_1d(np.asarray(item.faces, dtype=np.int64))))
+        if idx.size == 0:
+            raise InputError("a pressure selects no faces", code="no_faces")
+        tris.append(mesh.tris[idx])
+        values.append(np.full(idx.size, float(item.magnitude)))
+        hist.append(np.full(idx.size, k, dtype=np.int32))
+        amplitudes.append(item.amplitude)
+    tri = np.concatenate(tris).astype(np.int32)
+    nodes = np.asarray(mesh.nodes, dtype=np.float64)[tri]
+    points, weights = tri_rule_degree(FOLLOWER_QUAD_DEGREE)
+    grad = tri6_grad(points)
+    flat = tri.reshape(-1)
+    order = np.argsort(flat, kind="stable")  # position in ``flat`` = 6 * triangle + corner
+    node, count = np.unique(flat, return_counts=True)
+    return {
+        "tri": tri, "xrel": nodes - nodes[:, :1], "p": np.concatenate(values), "hist": np.concatenate(hist), "amplitudes": amplitudes,
+        "shape": weights[:, None] * tri6_shape(points), "dr": grad[:, :, 0], "ds": grad[:, :, 1],
+        "node": node.astype(np.int32), "off": np.concatenate([[0], np.cumsum(count)]).astype(np.int32), "slot": order.astype(np.int32),
+    }
+
+
 def _constraints(n_nodes: int, fixed_dofs, prescribed):
     """Bit mask, amplitude index and scale of every constrained dof."""
     mask = np.zeros(n_nodes, np.int32)
@@ -244,7 +290,8 @@ def _body_blocks(wp, mesh: Mesh, materials: dict[int, Material], bodies: list[in
 class _Run:
     """Device state of one explicit run and the operations the time loop needs."""
 
-    def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None):
+    def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None,
+                 pressure=None):
         wp, self.dev = _resolve_device(device)
         self.wp = wp
         self.k = K.kernels(dtype)
@@ -313,6 +360,20 @@ class _Run:
         self.amp_load = wp.zeros((rows, max(self.n_load, 1)), dtype=S, device=dev)
         self.amp_bc = wp.zeros((rows, max(self.n_bc, 1)), dtype=wp.float64, device=dev)
         self.grav = wp.zeros(rows, dtype=V, device=dev)
+        # pressures that follow the surface: evaluated on the deformed faces at every step (``_launch_forces``)
+        faces = _pressures(mesh, pressure)
+        self.press = None
+        self.press_amplitudes = [] if faces is None else faces["amplitudes"]
+        self.n_press = len(self.press_amplitudes)
+        self.fol = wp.zeros(nn if faces is not None else 1, dtype=V, device=dev)
+        self.amp_press = wp.zeros((rows, max(self.n_press, 1)), dtype=S, device=dev)
+        if faces is not None:
+            self.press = SimpleNamespace(
+                tri=arr(faces["tri"], wp.int32), xrel=arr(faces["xrel"].astype(npf), V), p=arr(faces["p"].astype(npf), S),
+                hist=arr(faces["hist"], wp.int32), shape=arr(faces["shape"].astype(npf), S), dr=arr(faces["dr"].astype(npf), S),
+                ds=arr(faces["ds"].astype(npf), S), node=arr(faces["node"], wp.int32), off=arr(faces["off"], wp.int32),
+                slot=arr(faces["slot"], wp.int32), ploc=wp.zeros((len(faces["tri"]), 6), dtype=V, device=dev))
+            self.n_press_tris, self.n_press_nodes = len(faces["tri"]), len(faces["node"])
 
         u0 = np.zeros((nn, 3))
         for kk, amplitude in enumerate(self.bc_amplitudes):  # start on the prescribed path
@@ -371,11 +432,16 @@ class _Run:
         if self.contact is not None:
             # here u is u(n+1) and v the half-step velocity; the element kernel has left its step bound in scal[2]
             self.contact.step(self.u, self.v, self.scal)
+        if self.press is not None:  # on u(n+1), with the amplitudes of t(n+1): the same instant as the element forces
+            p = self.press
+            wp.launch(k.pressure_faces, dim=self.n_press_tris, device=dev,
+                      inputs=[p.tri, p.xrel, p.p, p.hist, self.amp_press, p.shape, p.dr, p.ds, self.u, self.cnt, p.ploc])
+            wp.launch(k.pressure_gather, dim=self.n_press_nodes, device=dev, inputs=[p.node, p.off, p.slot, p.ploc, self.fol])
         wp.launch(
             k.gather_update, dim=self.nn, device=dev,
             inputs=[self.adj_off, self.adj_slot, self.floc, self.mass, self.load_pat, self.amp_load, self.load_free,
                     self.grav, self.bc_mask, self.vel, self.v, self.acc, self.fint, self.fext, self.work, self.scal, self.cnt,
-                    self.damping, self.fcon, int(self.contact is not None)],
+                    self.damping, self.fcon, int(self.contact is not None), self.fol, int(self.press is not None)],
         )
 
     def _launch_step(self) -> None:
@@ -396,6 +462,11 @@ class _Run:
             for kk, amplitude in enumerate(self.load_amplitudes):
                 table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
             self.amp_load.assign(table.astype(self.npf))
+        if self.n_press:
+            table = np.zeros((self.max_chunk, self.n_press))
+            for kk, amplitude in enumerate(self.press_amplitudes):
+                table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
+            self.amp_press.assign(table.astype(self.npf))
         if self.n_bc:
             table = np.zeros((self.max_chunk, self.n_bc))
             for kk, amplitude in enumerate(self.bc_amplitudes):
@@ -409,9 +480,9 @@ class _Run:
         if self.general_load is not None:
             self.load_free.assign(_node_vectors(self.general_load(float(times[0])), self.nn, "f_ext(t)").astype(self.npf))
 
-    def initial_forces(self) -> float:
-        """Evaluate forces and accelerations at t = 0. Returns the stable-step bound of the start configuration."""
-        self._tables(np.array([0.0]))
+    def initial_forces(self, t: float = 0.0) -> float:
+        """Evaluate forces and accelerations at the start (loads at time ``t``). Returns the stable-step bound of the start configuration."""
+        self._tables(np.array([float(t)]))
         self.scal.assign(np.array([0.0, 0.0, K.DT_UNSET, K.DT_UNSET]))
         self.cnt.assign(np.array([0], np.int32))
         if self.contact is not None:
@@ -567,6 +638,30 @@ def internal_forces(
     return run.fint.numpy().astype(np.float64), node["stress"]
 
 
+def pressure_forces(
+    mesh: Mesh,
+    materials: dict[int, Material],
+    pressure: FacePressure | Sequence[FacePressure],
+    displacement: np.ndarray,
+    *,
+    time: float = 0.0,
+    device: int | str | None = None,
+    dtype: str = "float64",
+    options: ExplicitOptions = ExplicitOptions(),
+) -> np.ndarray:
+    """Nodal forces (n_nodes, 3) in newtons of pressures that follow the surface, on the shape moved by ``displacement``
+    and with their amplitudes at ``time``.
+
+    One evaluation of the kernels of the time loop with no time stepping, for checks against ``fea.nonlinear.follower``.
+    """
+    run = _Run(mesh, materials, None, None, None, None, device, dtype, options, None, pressure)
+    if run.press is None:
+        raise InputError("no pressure was given")
+    run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
+    run.initial_forces(time)
+    return run.fol.numpy().astype(np.float64)
+
+
 def _check_inputs(duration: float, output_interval: float, dtype: str, options: ExplicitOptions) -> None:
     if not (duration > 0.0 and math.isfinite(duration)):
         raise InputError("duration must be a positive time in seconds")
@@ -672,8 +767,15 @@ def run_explicit(
     progress: Callable[[float, str], None] | None = None,
     cancel: Callable[[], bool] | None = None,
     contact: ContactSetup | None = None,
+    pressure: FacePressure | Sequence[FacePressure] | None = None,
 ) -> ExplicitResult:
     """Integrate the motion of a TET10 mesh from rest or ``initial_velocity`` for ``duration`` seconds.
+
+    ``pressure``: ``FacePressure`` records, pressures that follow the surface. Their force is worked out at every
+    step on the deformed faces (normal to them, on their deformed area) and is part of the external force and of
+    the external work. A pressure that keeps its first direction and area is a nodal force in ``f_ext``.
+    What the turning of the faces adds to the stiffness (the load stiffness) is not in the estimate of the stable
+    step: it is to the material's stiffness as the pressure is to the modulus.
 
     ``contact``: surface pairs and rigid walls for the contact module (``ContactSetup``). Its forces enter every
     step, its energies join the energy record (``CONTACT_ENERGY_KEYS``) and ``ExplicitResult.contact`` keeps
@@ -693,7 +795,7 @@ def run_explicit(
     """
     _check_inputs(duration, output_interval, dtype, options)
     t_setup = time.perf_counter()
-    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact)
+    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure)
     wp, opts = run.wp, options
     bound = run.initial_forces()
     if not (math.isfinite(bound) and bound > 0.0):

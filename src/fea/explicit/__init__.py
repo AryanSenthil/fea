@@ -13,8 +13,9 @@ from fea._lazy import lazy
 
 __getattr__, __dir__, __all__ = lazy(__name__, {
     # the engine
-    "run_explicit": "solver", "internal_forces": "solver", "lumped_mass": "setup", "stable_time_step": "setup",
+    "run_explicit": "solver", "internal_forces": "solver", "pressure_forces": "solver", "lumped_mass": "setup", "stable_time_step": "setup",
     "ExplicitOptions": "options", "ExplicitResult": "options", "NodalLoad": "options", "PrescribedMotion": "options",
+    "FacePressure": "options",
     "ENERGY_KEYS": "options", "CONTACT_ENERGY_KEYS": "options",
     # contact
     "ContactSetup": "options", "SurfacePair": "contact", "RigidWall": "contact", "ContactOptions": "contact",

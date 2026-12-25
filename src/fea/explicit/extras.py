@@ -17,7 +17,7 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "explicit_initial_velocity": (None, "Start velocity [vx, vy, vz] in m/s of every body, or a mapping of body id to one (older name of initial_velocity). Not given: at rest."),
     "explicit_rigid_walls": (None, "Rigid planes to hit, each {point, normal} with optional friction (0), velocity, faces, name and penalty (older name of rigid_walls, which has no faces and penalty). Not given: none."),
     "explicit_general_contact": (None, "true, or {friction (0), bodies}: every outer face can touch every other one (older name of general_contact). Not given: only named contacts act."),
-    "explicit_pressure": (None, "dead: accept a pressure that keeps its first direction and area although large deformation is on (older name of nonlinear.pressure). Not given: such a study is refused."),
+    "explicit_pressure": (None, "dead: a pressure keeps its first direction and area although large deformation is on; follower: it follows the deformed surface (older name of nonlinear.pressure). Not given: follower with large deformation, dead without."),
     # material, mass and loads
     "explicit_material_model": ("auto", "Material model by name (linear, neo_hookean, svk, j2), for all bodies or per body id; auto takes it from large_deformation, plasticity and the materials."),
     "explicit_mass_scaling_dt": (None, "Raise the mass of small elements until they allow this time step, in s. Not given: no mass is added in a dynamic event; in a quasi-static one duration / explicit_quasi_static_steps."),

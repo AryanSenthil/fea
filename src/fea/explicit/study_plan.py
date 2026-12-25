@@ -26,8 +26,10 @@ Everything the study contract cannot say is read from ``study.solver.extra`` und
     every body like gravity (a force per unit mass), each with its own history. They add to the gravity loads.
     For a part on a shaken base, in the frame of the base, give minus the acceleration of the base.
 ``explicit_pressure``
-    ``"dead"`` accepts pressure loads that keep their original direction and area although large deformation is
-    on. Default: not set, and such a study is refused (the engine has no follower pressure).
+    Older name of ``nonlinear.pressure``. Not set (``"auto"``): with large deformation a pressure follows the
+    surface (it stays normal to the deformed faces and acts on their deformed area), without it the pressure is a
+    dead load. ``"dead"`` keeps the original direction and area although large deformation is on. ``"follower"``
+    is the default of large deformation said aloud; without large deformation it is refused.
 ``explicit_dt_safety``, ``explicit_bulk_viscosity`` (``[linear, quadratic]``), ``explicit_energy_balance_limit``,
 ``explicit_energy_interval`` (s), ``explicit_store_ip_fields``, ``explicit_max_chunk_steps``
     The fields of ``ExplicitOptions`` with the same names. Without ``explicit_energy_interval`` the energies are
@@ -72,6 +74,7 @@ from fea.explicit.extras import EXTRA_OPTIONS, default_of
 from fea.explicit.options import (
     MATERIAL_MODELS,
     ExplicitOptions,
+    FacePressure,
     NodalLoad,
     PrescribedMotion,
 )
@@ -89,7 +92,13 @@ from fea.explicit.study_contact import (
     study_notes,
     study_problems,
 )
-from fea.fem.loads import amplitude_factor, assemble_loads, find_amplitude, initial_velocity_field
+from fea.fem.loads import (
+    amplitude_factor,
+    assemble_loads,
+    find_amplitude,
+    initial_velocity_field,
+    selector_ids,
+)
 
 log = logging.getLogger(__name__)
 
@@ -159,7 +168,7 @@ class Plan:
     mass_scaling_dt: float | None = None  # s
     dtype: str = "float32"
     device: str | None = None  # None: the configured card (Warp's CPU device when GPU use is switched off)
-    pressure: str = PRESSURE_DEAD
+    pressure: str = PRESSURE_DEAD  # what a pressure load does: "follower" (it follows the deformed surface) or "dead"
     models: dict[int, str] | None = None  # body id -> material model; known once the materials are
     fixed_dofs: np.ndarray | None = None  # known once the mesh is
     prescribed: list[PrescribedMotion] | None = None
@@ -367,18 +376,12 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
                                "set nonlinear.large_deformation to false if the part turns little, or turn it with prescribed displacements"))
         elif not isinstance(load, (*SURFACE_LOADS, Gravity)):
             out.append(Problem("load_not_supported", f"load {index} of kind '{getattr(load, 'kind', type(load).__name__)}' is not available"))
-    large = bool(study.nonlinear.large_deformation)
-    if has_pressure and options["explicit_pressure"] == PRESSURE_FOLLOWER:
+    if has_pressure and options["explicit_pressure"] == PRESSURE_FOLLOWER and not study.nonlinear.large_deformation:
         out.append(Problem("follower_pressure_not_supported",
                            f"{given_as(study, 'nonlinear.pressure', PRESSURE_KEY)} = '{PRESSURE_FOLLOWER}' asks for a pressure that follows the "
-                           "deformed surface: the explicit engine applies loads to the undeformed surface only",
-                           f"set nonlinear.pressure to '{PRESSURE_DEAD}'"))
-    elif has_pressure and large and options["explicit_pressure"] != PRESSURE_DEAD:
-        out.append(Problem("follower_pressure_not_supported",
-                           "with large deformation on, a pressure follows the deformed surface, and the explicit engine applies loads "
-                           "to the undeformed surface only",
-                           f"set nonlinear.pressure to '{PRESSURE_DEAD}' to accept a pressure that keeps its original "
-                           "direction and area, or set nonlinear.large_deformation to false"))
+                           "deformed surface, and large deformation is off: without it the engine keeps the undeformed shape, on which a "
+                           "pressure cannot turn",
+                           f"set nonlinear.pressure to '{PRESSURE_DEAD}', or nonlinear.large_deformation to true"))
     if study.thermal:
         out.append(Problem("thermal_not_supported", "the study has heat conditions (study.thermal), which the explicit engine does not use",
                            "remove them from this study"))
@@ -593,6 +596,8 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
     if study.solver.linear_solver:
         plan.notes.append(f"solver.linear_solver '{study.solver.linear_solver}' is not used: an explicit run solves no linear system")
     has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
+    if study.nonlinear.large_deformation and options["explicit_pressure"] != PRESSURE_DEAD:
+        plan.pressure = PRESSURE_FOLLOWER
     if has_pressure and study.nonlinear.large_deformation and options["explicit_pressure"] == PRESSURE_DEAD:
         plan.notes.append(f"pressure loads keep their original direction and area (dead loads) although large deformation is on: "
                           f"the owner set {given_as(study, 'nonlinear.pressure', PRESSURE_KEY)} = '{PRESSURE_DEAD}'")
@@ -608,6 +613,7 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
             problems += [Problem(*found) for found in mesh_problems(study, mesh, options, node_part)]
             plan.fixed_dofs, plan.prescribed, found = _supports(mesh, study, ramp)
             problems += found
+            problems += _pressure_problems(mesh, study, plan)
             if not study.initial_velocity:
                 plan.initial_velocity, found = _initial_velocity(mesh, options[VELOCITY_KEY])
                 problems += found
@@ -634,19 +640,47 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
     return plan
 
 
+def _pressure_problems(mesh: Mesh, study: StudySpec, plan: Plan) -> list[Problem]:
+    """A pressure that follows the surface on a body whose model keeps the undeformed shape: the two contradict each other."""
+    if plan.pressure != PRESSURE_FOLLOWER or not plan.models:
+        return []
+    out = []
+    for index, load in enumerate(study.loads):
+        if isinstance(load, PressureLoad):
+            tris = mesh.face_tris(selector_ids(load.faces, f"load {index} (pressure)"))
+            bodies = sorted({int(b) for b in mesh.tet_body[mesh.tri_tet[tris]] if plan.models.get(int(b)) == "linear"})
+            if bodies:
+                out.append(Problem(
+                    "follower_pressure_not_supported",
+                    f"load {index} is a pressure that follows the deformed surface, on body id(s) {bodies} with the 'linear' model "
+                    f"(solver.extra['{OPTION_PREFIX}material_model']): that model keeps the undeformed shape, on which a pressure cannot turn",
+                    f"set nonlinear.pressure to '{PRESSURE_DEAD}', or leave the model of the body to nonlinear.large_deformation"))
+    return out
+
+
 # ------------------------------------------------------------------------------------------ engine inputs
 def nodal_loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan) -> list[NodalLoad]:
-    """The study's forces, moments and pressures as one load pattern per history, from ``fea.fem.loads.assemble_loads``."""
+    """The study's dead loads as one load pattern per history, from ``fea.fem.loads.assemble_loads``: forces and moments,
+    and pressures unless they follow the surface (``face_pressures`` then)."""
     ramp = plan.duration if plan.quasi_static else None
     groups: dict[str | None, list] = {}
     for load in study.loads:
-        if isinstance(load, SURFACE_LOADS):
+        if isinstance(load, SURFACE_LOADS) and not (plan.pressure == PRESSURE_FOLLOWER and isinstance(load, PressureLoad)):
             groups.setdefault(load.amplitude, []).append(load)
     out = []
     for name, loads in groups.items():
         pattern = assemble_loads(mesh, study.model_copy(update={"loads": loads}), materials)  # the full loads: no time given
         out.append(NodalLoad(pattern.reshape(-1, 3), _history(study, name, ramp)))
     return out
+
+
+def face_pressures(study: StudySpec, plan: Plan) -> list[FacePressure]:
+    """The study's pressures when they follow the surface (large deformation, and not set to 'dead'): one record per load."""
+    if plan.pressure != PRESSURE_FOLLOWER:
+        return []
+    ramp = plan.duration if plan.quasi_static else None
+    return [FacePressure(selector_ids(load.faces, f"load {index} (pressure)"), float(load.magnitude), _history(study, load.amplitude, ramp))
+            for index, load in enumerate(study.loads) if isinstance(load, PressureLoad)]
 
 
 def body_acceleration(study: StudySpec, plan: Plan):

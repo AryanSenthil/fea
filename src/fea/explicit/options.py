@@ -54,6 +54,16 @@ class NodalLoad:
 
 
 @dataclass(frozen=True, eq=False)
+class FacePressure:
+    """A pressure ``amplitude(t) * magnitude`` in pascals on the CAD faces ``faces`` that follows the surface: it stays
+    normal to the deformed faces and acts on their deformed area. Positive pushes into the body."""
+
+    faces: Sequence[int] | np.ndarray
+    magnitude: float
+    amplitude: Amplitude | None = None  # None: constant in time
+
+
+@dataclass(frozen=True, eq=False)
 class PrescribedMotion:
     """Displacement ``amplitude(t) * scale`` in metres on ``dofs`` (dof = 3 * node + component)."""
 
