@@ -682,6 +682,12 @@ class Output:
     #: The stress error estimate of the run (``fea.fem.error.zz_estimate``), kept for the confidence card so
     #: that it is not computed a second time there (4.2 s at 300k nodes). None when none was made.
     estimate: Any = None
+    #: What the runner itself assumed and only knows after it ran (``fea.core.results.Assumption``): added to the
+    #: study's own list on the result.
+    assumptions: list[Any] = field(default_factory=list)
+    #: Keys of ``fea.studies.assumptions.ENGINE_ASSUMPTIONS`` that the runner found untrue of this run: left out of the
+    #: result's list. What holds instead is in ``assumptions``.
+    withdrawn: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------------------------------

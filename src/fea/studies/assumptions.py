@@ -160,7 +160,7 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
     E("penalty_contact", "contact", "Sliding contact uses a penalty method: a small penetration is allowed, and "
       "friction follows Coulomb's law with a constant coefficient.", NONLINEAR, when="has_sliding_contact"),
     E("perfect_thermal_contact", "contact", "Touching bodies conduct heat perfectly: no contact resistance.",
-      THERMAL, when="multi_body"),
+      THERMAL, when="multi_body", unless="contact_conductance"),  # with one given, the solver says what each contact passes
     # mesh
     E("discretization_error", "mesh", "The answer carries a discretization error that shrinks as the mesh is refined; "
       "the confidence card states the band.", ALL),
@@ -431,6 +431,7 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         has_displacement=any(isinstance(s, Displacement) for s in study.supports),
         has_bonded_contact=any(c.kind == "bonded" for c in study.contacts),
         has_sliding_contact=any(c.kind != "bonded" for c in study.contacts),
+        contact_conductance=any(c.conductance is not None for c in study.contacts),
         cooling_environment=env is not None,
         cooling_weightless=env is not None and not any(env.gravity),
         moving_air=moving_air(env),
