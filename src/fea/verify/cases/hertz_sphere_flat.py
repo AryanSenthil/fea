@@ -143,6 +143,6 @@ def case() -> BenchmarkCase:
             "The ball's cut top carries a uniform traction. It is far enough away not to matter at the contact.",
             "The peak pressure is far above yield for ordinary steel; the case is elastic on purpose.",
         ],
-        notes=["The two-dimensional line-contact variant was left out: its published check (Ansys VM191) could not be "
-               "reproduced from the formula within 4.4 %."],
+        notes=["The two-dimensional line-contact variant is not a case yet. Against its published check (Ansys VM191) "
+               "the formula gives the same contact half-width and an approach of the two axes that is 4.4 % smaller."],
     )

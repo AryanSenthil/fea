@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -279,16 +278,17 @@ def test_the_contracts_requests_give_a_reason_when_there_is_nothing_to_read(mesh
 def test_a_waiting_case_joins_with_its_waiting_targets(mesh):
     """An impact case brings numbers with a request on the result, and numbers no rule can read yet."""
     from fea.verify.cases import get_case
-    from fea.verify.cases.waiting import WaitingTarget
+    from fea.verify.cases.waiting import WaitingCase, WaitingTarget
 
     case = get_case("patch_uniaxial")
     assert with_waiting_targets(case) is case  # an ordinary case is left alone
     speed = {"unit": "m/s", "tolerances": [Tolerance(kind="fail", relative=0.05)], "citation": CITE, "formula": "3 t"}
-    waiting = SimpleNamespace(case=case, waiting_targets=[
+    waiting = WaitingCase(case=case, waiting_targets=[
         WaitingTarget(name="mean_speed", quantity="speed", value=0.3, needs=["body_mean"],
                       request=BodyMean(field="velocity", component="x"), **speed),
         WaitingTarget(name="touch_time", quantity="time", value=0.1, needs=["contact_force", "event_time"], **speed)])
     joined = with_waiting_targets(waiting)
+    assert waiting.id == case.id
     assert [t.name for t in joined.targets] == [*(t.name for t in case.targets), "mean_speed", "touch_time"]
     assert len(case.targets) == len(joined.targets) - 2  # the case itself is not changed
     view = view_of(mesh, moving(mesh, [0.0, 0.1]))
@@ -361,6 +361,79 @@ def test_summary_counts_at_the_finest_level_that_was_solved():
     assert worst[0].relative_error == pytest.approx(0.12) and worst[0].band_ratio == pytest.approx(12.0 / 5.0)
     assert worst[1].relative_error is None and worst[1].severity == pytest.approx(0.005)
     assert worst[1].band_ratio == pytest.approx(50.0)
+
+
+def test_levels_that_were_not_solved_are_listed_while_a_coarser_one_counts():
+    s = small_report().summary
+    # in-house solved the coarse mesh only; CalculiX solved none, which the 'not run' list says already
+    assert [(x.case, x.level, x.variant, x.status, x.reason) for x in s.unsolved_levels] == [
+        ("demo", "fine", "inhouse:standard", "skipped", "budget")]
+    page = markdown(small_report())
+    assert "## Mesh levels not solved" in page and "| demo | fine | inhouse:standard | skipped: budget |" in page
+
+
+def test_an_unconfirmed_reference_judges_nothing():
+    t = target("s", TotalMass(), 10.0, fail=0.01)
+    t.status = "unconfirmed"
+    for value in (10.0, 20.0, math.nan, None):  # inside, outside, no number, no value
+        assert judge(value, t).verdict == "unconfirmed"
+    assert judge(20.0, t).relative_error == pytest.approx(1.0) and judge(20.0, t).fail_band == pytest.approx(0.1)
+
+    def report(status, verdict):
+        case = CaseReport(
+            id="demo", title="Demo", study_type="static", tier="T0",
+            targets=[TargetInfo(name="a", quantity="a", unit="Pa", reference=100.0, fail_band=5.0),
+                     TargetInfo(name="b", quantity="b", unit="Pa", reference=10.0, fail_band=0.1, status=status)],
+            runs=[RunRecord(level="coarse", variant="ccx", backend="ccx", status="ran"),
+                  RunRecord(level="coarse", variant="other", backend="other", status="refused", reason="no")],
+            results=[TargetResult(target="a", level="coarse", variant="ccx", value=100.0, reference=100.0, verdict="pass"),
+                     TargetResult(target="b", level="coarse", variant="ccx", value=20.0, reference=10.0, error=10.0,
+                                  relative_error=1.0, fail_band=0.1, verdict=verdict)])
+        return VerificationReport(variants=["ccx", "other"], levels=["coarse"], cases=[case],
+                                  summary=summarize([case], ["ccx", "other"], ["coarse"]))
+
+    counted, left_out = report("confirmed", "miss"), report("unconfirmed", "unconfirmed")
+    assert (counted.summary.per_variant["ccx"].total, counted.summary.per_variant["ccx"].missed) == (2, 1)
+    c = left_out.summary.per_variant["ccx"]
+    assert (c.total, c.passed, c.missed, c.not_run) == (1, 1, 0, 0) and left_out.summary.worst_misses == []
+    assert left_out.summary.per_variant["other"].not_run == 1  # the unconfirmed one is not asked for there either
+    assert left_out.summary.unconfirmed == ["demo.b [ccx, coarse]: 20 against 10"]
+    assert "## Unconfirmed references" in markdown(left_out) and "no verdict" in markdown(left_out)
+    assert "Unconfirmed references" not in markdown(counted)
+
+
+def test_the_written_report_holds_no_path_of_the_machine(tmp_path):
+    """Files of the run are named from the report's folder, known folders by a word, any other file by its name."""
+    from pathlib import Path
+
+    from fea.core.config import project_root
+    from fea.verify.harness_report import portable
+
+    folder = tmp_path / "out"
+    report = small_report()
+    inside = folder / "runs" / "demo" / "job.log"
+    said = {
+        f"see the log at {inside}": "see the log at .\\runs\\demo\\job.log",
+        f"in {inside.as_posix()}, line 3": "in ./runs/demo/job.log, line 3",
+        f"FileNotFoundError: {str(inside)!r}": "FileNotFoundError: '.\\\\runs\\\\demo\\\\job.log'",
+        f"no program at {project_root() / 'tools' / 'x.exe'}": "no program at <project folder>\\tools\\x.exe",
+        f"{Path.home() / 'other' / 'a.txt'} is missing": "<user folder>\\other\\a.txt is missing",
+        "read D:\\data\\ann\\part.step": "read <path>/part.step",
+        "read \\\\server\\share\\part.step": "read <path>/part.step",
+        "a stress of 3 N/m^2 and 1/2; see https://example.org/a/b": "a stress of 3 N/m^2 and 1/2; see https://example.org/a/b",
+    }
+    report.notes = list(said)
+    report.cases[0].runs[0].notes = list(said)
+    report.environment = {"nested": {"list": list(said)}}
+    assert write_reports(report, folder) == {"json": "report.json", "markdown": "report.md"}
+    again = VerificationReport.model_validate_json((folder / "report.json").read_text(encoding="utf-8"))
+    assert again.notes == again.cases[0].runs[0].notes == again.environment["nested"]["list"] == list(said.values())
+    assert portable(again, folder) == again  # nothing left to change
+    user = Path.home().name
+    for name in ("report.json", "report.md"):
+        text = (folder / name).read_text(encoding="utf-8")
+        assert "job.log" in text and str(tmp_path) not in text and tmp_path.as_posix() not in text
+        assert f"Users\\{user}" not in text and f"Users/{user}" not in text and "ann" not in text.replace("cannot", "")
 
 
 def test_a_coarse_miss_stays_visible_beside_a_fine_pass():

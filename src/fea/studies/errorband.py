@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -47,7 +47,7 @@ from fea.studies.gates import DEFAULTS, GateDefaults, about_percent_text, percen
 
 __all__ = [
     "NOT_COVERED", "CalibrationPair", "ErrorBand", "QuickCalibration", "beside_one_mesh", "calibrated_band", "combine_bands",
-    "convergence_band", "estimator_bands", "leaving_out", "mode_band", "representative_size", "solver_agreement_band",
+    "convergence_band", "estimator_bands", "higher_modes_band", "leaving_out", "mode_band", "representative_size", "solver_agreement_band",
     "stated_band", "temperature_band", "unknown_band",
 ]
 
@@ -70,8 +70,9 @@ METHOD_TEXT: dict[str, str] = {
     "none": "no evidence",
 }
 
-#: What to do when one mesh cannot give the band, in words that name real steps: no command does a series by itself.
-FINER_MESH = "mesh the same geometry with smaller elements, run this study on that mesh and compare the two results"
+#: What to do when one mesh cannot give the band, in words that name real steps (study.mesh_series does them in one job).
+FINER_MESH = ("mesh the same geometry with smaller elements, run this study on that mesh and compare the two results "
+              "(study.mesh_series does this in one job)")
 #: What settles a band of two meshes that is wider than the estimate on the finer of them: the same route, once more.
 THIRD_MESH = ("mesh the same geometry with smaller elements once more and run this study on that mesh: three meshes show how "
               "fast the value settles, and the band then rests on that instead of on an assumed order")
@@ -111,6 +112,7 @@ class ErrorBand(BaseModel):
     members: list[str] = Field(default_factory=list)  # combined bands: the methods combined
     #: Mesh series: the two figures the band is the larger of, ``grid_convergence_index`` and
     #: ``least_squares`` (relative), and ``fit_extrapolated``, the converged value the fit gives.
+    #: The band of the higher modes: the band of each mode by its name.
     parts: dict[str, float] = Field(default_factory=dict)
     #: Sources of error that are not in the number and must be read with it (``ConfidenceCard.other_errors``).
     #: Each entry is JSON-safe: ``source`` (a short name), ``text`` (a plain phrase) and, when the source was
@@ -604,6 +606,37 @@ def mode_band(quantity: str, estimate: float | None, elements_through: float | N
                      detail=f"It is {d.mode_error_safety:g} times the estimated error, {percent_text(x)}: the square of "
                             "the energy-norm error of the mode shape (Zienkiewicz-Zhu). It is for the lowest "
                             f"{name} only; higher modes are less exact.")
+
+
+def higher_modes_band(quantity: str, bands: Mapping[str, ErrorBand]) -> ErrorBand:
+    """One band for several modes, from the band of each (by the mode's name): that of the worst.
+
+    A mode without a band leaves the whole without one, and the reason names it: a figure for "the higher modes" that
+    holds for some of them only would mislead. ``parts`` holds the band of each mode that has one.
+    """
+    if not bands:
+        raise InputError("the band of the higher modes needs at least one mode")
+    known = {name: float(b.band) for name, b in bands.items() if b.band is not None}
+    lacking = {name: b for name, b in bands.items() if b.band is None}
+    first = next(iter(bands.values()))
+    if lacking:
+        settles = all(b.convergence != "divergent" for b in lacking.values())
+        named = next((name for name, b in lacking.items() if settles or b.convergence == "divergent"))
+        same = not known and len({b.how for b in lacking.values()}) == 1
+        others = f"; {len(lacking) - 1} more of them has no band either" if len(lacking) == 2 else f"; {len(lacking) - 1} more of them have no band either"
+        reason = lacking[named].how if same else f"{named}: {lacking[named].how}{others if len(lacking) > 1 else ''}"
+        out = unknown_band(quantity, reason, method=first.method, convergence=None if settles else "divergent")
+        return out.model_copy(update={"parts": known})
+    worst = max(known, key=lambda name: known[name])
+    top = bands[worst]
+    how = top.how or METHOD_TEXT[top.method]
+    if len(bands) > 1:
+        how += f"; the worst of {len(bands)}, {worst}"
+    each = ", ".join(f"{name} {about_percent_text(x)}" for name, x in known.items())
+    return top.model_copy(update={
+        "quantity": quantity, "how": how, "summary": _known_sentence(quantity, known[worst], how), "parts": known,
+        "warnings": list(dict.fromkeys(w for b in bands.values() for w in b.warnings)),
+        "detail": f"{top.detail.split('It is for the lowest')[0].strip()} Mode by mode (estimates, not bands: the band is the worst of them): {each}.".strip()})
 
 
 #: What a temperature band is for when the highest temperature is one the study sets.

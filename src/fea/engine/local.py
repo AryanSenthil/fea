@@ -20,7 +20,9 @@ What it promises:
   card's turn first (``gpu_turn``) and stays ``queued`` while it waits: Warp cannot capture a graph on one card
   from several threads at once.
 
-Lanes, pinning, memory caps and exclusive jobs belong to the engine service; here every job shares one thread pool.
+Lanes, pinning, time and memory limits and exclusive jobs belong to the engine service; here every job shares one
+thread pool. A graphics card that is lost under a command stays lost for this process: the job ends with ``gpu_lost``
+and is not run again.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from fea.core.errors import FeaError, InputError, JobCancelled, NotFoundError
+from fea.core.errors import FeaError, InputError, JobCancelled, NotFoundError, NotSupportedError
 from fea.core.workspace import Workspace
 from fea.engine.api import JobEvent, JobRecord, JobState, check_idempotency_key, new_job_id
 from fea.engine.registry import (
@@ -83,6 +85,20 @@ def gpu_turn(card: int | None = None) -> threading.RLock:
         card = settings().gpu_device
     with _GPU_TURNS_GUARD:
         return _GPU_TURNS.setdefault(card, threading.RLock())
+
+
+@contextmanager
+def lost_gpu_named() -> Iterator[None]:
+    """Turn an error that means the graphics card was lost into ``gpu_lost``, for commands that run in this process."""
+    from fea.engine.gpu_loss import lost_gpu_error
+
+    try:
+        yield
+    except Exception as exc:
+        lost = lost_gpu_error(exc, in_process=True)
+        if lost is None:
+            raise
+        raise lost from exc
 
 
 def _now() -> str:
@@ -304,7 +320,7 @@ class LocalEngine:
                 job.state, job.started, job.lane = "running", _now(), "local"
                 self._inputs.pop(job_id, None)
                 self._add_event(job_id, "state", message="running")
-            with IDLE_SOLVERS.command():
+            with lost_gpu_named(), IDLE_SOLVERS.command():
                 out = spec.handler(_JobContext(self, job_id, cancel), model)
             state, fields = "succeeded", {"result": result_json(spec, out), "progress": 1.0}
         except JobCancelled:
@@ -330,11 +346,20 @@ class LocalEngine:
         if not spec.needs_gpu(model):
             with IDLE_SOLVERS.command():
                 return check_output(spec, spec.handler(LocalContext(self.workspace), model))
-        with gpu_turn(), IDLE_SOLVERS.command():
+        with lost_gpu_named(), gpu_turn(), IDLE_SOLVERS.command():
             return check_output(spec, spec.handler(LocalContext(self.workspace), model))
 
-    def submit(self, command: str, args: BaseModel | dict[str, Any], *, idempotency_key: str | None = None) -> JobRecord:
-        """Queue a command as a job. The same ``idempotency_key`` returns the job it was first used for."""
+    def submit(self, command: str, args: BaseModel | dict[str, Any], *, idempotency_key: str | None = None,
+               time_limit_s: float | None = None, memory_limit_gb: float | None = None) -> JobRecord:
+        """Queue a command as a job. The same ``idempotency_key`` returns the job it was first used for.
+
+        A limit is refused: a thread can neither be stopped at a time nor held to an amount of memory. 0 means none.
+        """
+        from fea.engine.limits import check_memory_limit, check_time_limit
+
+        if check_time_limit(time_limit_s) or check_memory_limit(memory_limit_gb):
+            raise NotSupportedError("a job that runs in this process cannot have a time or memory limit", code="job_limits_need_engine",
+                                    hint="start the engine (`fea serve`) and run it there without --local, or leave the limit out")
         spec = get_command(command)
         key = check_idempotency_key(idempotency_key)
         model = validate_args(spec, args)

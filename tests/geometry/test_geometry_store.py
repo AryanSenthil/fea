@@ -336,21 +336,21 @@ def test_default_options_use_the_helper_process(files, workspace):
 
 def test_card_and_tessellation_read_the_model(files, workspace):
     """The engines downstream read the stored model as it is."""
-    surface = pytest.importorskip("fea.mesh.surface")
+    from fea.mesh import surface
     model = store.import_step(files["bracket"], workspace, gate_options=INLINE)
     tess = surface.tessellate_model(model)
     assert tess.n_faces == len(model.faces)
     checks = surface.surface_checks(tess)
     assert checks["closed"] and checks["bodies"][0]["volume_rel_error"] < 0.01
 
-    gates = pytest.importorskip("fea.studies.gates")
+    from fea.studies import gates
     asked = store.import_step(files["gapped"], workspace, heal="apply", gate_options=INLINE, heal_options=HealOptions(sew=True))
     card = gates.geometry_gates(asked.gate, asked.healing)
     assert any(c.status == "fail" for c in card)
 
 
 def test_catalogue_through_the_store(workspace, tmp_path):
-    fixtures = pytest.importorskip("fea.geometry.fixtures")
+    from fea.geometry import fixtures
     for name, spec in fixtures.catalog().items():
         if spec.kind != "good":
             continue

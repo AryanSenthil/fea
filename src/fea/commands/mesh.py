@@ -85,6 +85,7 @@ from fea.core.errors import FeaError, InputError, MeshError, NotSupportedError, 
 from fea.core.geometry import FacesById, FaceSelector, GeometryModel
 from fea.core.units import Length, Point, Time
 from fea.core.workspace import content_id
+from fea.engine.limits import check_memory_limit
 from fea.engine.registry import Context, ImageOutput, command
 
 if TYPE_CHECKING:
@@ -382,6 +383,8 @@ def _elements(n: float) -> str:
 # ------------------------------------------------------------------------------------------ generate
 class GenerateArgs(RecipeArgs):
     timeout: Time = Field(DEFAULT_TIMEOUT, gt=0, description="Stop after this time: s, or text such as '5 min'. It covers the fallback too. Default 1 hour.")
+    memory_limit_gb: float | None = Field(None, gt=0, description=(
+        "Stop the mesher when it needs more memory than this, GB. Default: no limit of its own; the limit of the job counts all the same."))
     reuse: bool = Field(True, description="Return a stored mesh made with exactly the same settings. False: make it again.")
     owner_accepts_failed_geometry: bool = Field(False, description=(
         "Mesh a part that failed its geometry check. True only when the owner has seen why it failed and said yes. Never set it on your own judgement. "
@@ -409,6 +412,7 @@ def generate(ctx: Context, args: GenerateArgs) -> GenerateOutput:
     from fea.mesh.recipes import resolve_recipe
 
     began = time.perf_counter()
+    memory = check_memory_limit(args.memory_limit_gb)  # more than the machine has is refused before anything runs
     geometry = open_geometry(ctx.workspace, args.geometry_id)
     m = geometry.model
     accepted = _check_gate(m, args.owner_accepts_failed_geometry)
@@ -425,7 +429,7 @@ def generate(ctx: Context, args: GenerateArgs) -> GenerateOutput:
     mesh, reused, fallback = None, False, None
     if args.mesher != "tetwild":
         try:
-            mesh, reused = make.run_gmsh(ctx, m, recipe, timeout=args.timeout, reuse=args.reuse, end=0.93)
+            mesh, reused = make.run_gmsh(ctx, m, recipe, timeout=args.timeout, reuse=args.reuse, end=0.93, memory_limit_bytes=memory)
         except MeshError as exc:
             told = make.explain(exc, m, resolved, mesher=GMSH, timeout=args.timeout, recipe=recipe)
             left = args.timeout - (time.perf_counter() - began)
@@ -438,7 +442,8 @@ def generate(ctx: Context, args: GenerateArgs) -> GenerateOutput:
     if mesh is None:
         left = args.timeout - (time.perf_counter() - began)
         try:
-            mesh, reused = make.run_tetwild(ctx, m, recipe, resolved, envelope=args.envelope, timeout=left, reuse=args.reuse, start=0.31 if fallback else 0.02)
+            mesh, reused = make.run_tetwild(ctx, m, recipe, resolved, envelope=args.envelope, timeout=left, reuse=args.reuse, start=0.31 if fallback else 0.02,
+                                            memory_limit_bytes=memory)
         except MeshError as exc:
             told = make.explain(exc, m, resolved, mesher=FTETWILD, timeout=args.timeout, recipe=recipe)
             raise (make.both_failed(failure, told) if fallback else told) from exc

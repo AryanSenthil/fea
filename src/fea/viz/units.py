@@ -112,7 +112,7 @@ _LADDERS: dict[str, _Ladder] = {
 }
 #: Quantities written like their SI unit.
 _QUANTITIES = {
-    "force": "N", "power": "W", "heat_flux": "W/m^2", "frequency": "Hz", "temperature": "K", "temperature_delta": "K_delta",
+    "force": "N", "moment": "N*m", "power": "W", "heat_flux": "W/m^2", "frequency": "Hz", "temperature": "K", "temperature_delta": "K_delta",
     "dimensionless": "",
 }
 _OWN_LADDER = ("length", "area", "volume", "pressure", "stress", "acceleration", "mass", "film_coefficient", "time")
@@ -169,7 +169,7 @@ def format_vector(values: Any, si_unit: str) -> str:
 def format_quantity(value: float, quantity: str) -> str:
     """An SI value of a named quantity, e.g. ``1500.0, "force"`` -> ``"1.50 kN"``. An unknown quantity is an error.
 
-    Quantities: length, area, volume, force, pressure, stress, acceleration, mass, power, heat_flux, film_coefficient,
+    Quantities: length, area, volume, force, moment, pressure, stress, acceleration, mass, power, heat_flux, film_coefficient,
     temperature (kelvin in, degrees Celsius out), temperature_delta, time, frequency, dimensionless.
     """
     if quantity not in _QUANTITIES and quantity not in _OWN_LADDER:

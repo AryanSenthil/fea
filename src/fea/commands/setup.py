@@ -1,7 +1,7 @@
 """The set-up picture: a study drawn on the meshed part, for the owner to confirm before it runs.
 
 Supports, loads, thermal conditions and contacts are drawn on the faces they act on and listed with their values, with the
-start velocities and rigid walls of an event.
+start velocities, rigid walls and general contact of an event.
 The picture is drawn by the render helper (``fea.viz.run_picture``), so the engine service never loads VTK; this is a
 short command, called on the engine's own thread. Pictures go to ``studies/<study id>/renders/`` under a name made
 from the arguments, so the same picture asked again replaces the file.
@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from fea.commands import _studyio as store
 from fea.commands._geometryio import clip, counted
 from fea.commands._resultio import listed
-from fea.core.errors import InputError, SelectionError
+from fea.core.errors import InputError
 from fea.core.study import StudyType
 from fea.core.workspace import content_id
 from fea.engine.registry import Context, ImageOutput, command
@@ -74,18 +74,16 @@ class SetupPicture(BaseModel):
     net_load: str = Field(description="What the loads add up to.")
     held: str = Field(description="Whether the supports hold the part against every rigid motion.")
     hidden: list[str] = Field(description="Conditions on faces that no picture here shows; another view shows them.")
-    notes: list[str] = Field(description="Warnings, and in words what is not on the pictures, such as general contact.")
+    notes: list[str] = Field(description="Warnings, and in words what is not on the pictures, such as a wall far away.")
     confirm: str = Field(description="What to ask the owner before the study is run.")
 
 
-def _settled(spec: Any, model: Any) -> Any:
-    """The study with every rule settled from the stored geometry record; OpenCascade is not loaded here."""
+def _settled(spec: Any, model: Any, check_cancelled: Any) -> Any:
+    """The study with every rule settled from the stored geometry record. A rule that needs the CAD shape is settled in a
+    process of its own; OpenCascade is not loaded here."""
     found = store.resolve(spec, model)
     if found.waiting:
-        raise SelectionError(
-            f"the rule at {listed(found.waiting, 8)} can only be settled on the CAD shape, which this short command does not load",
-            code="needs_cad_shape", hint="geometry.highlight with the same rule is a job that returns the face ids; put them into the study with "
-                                         "study.update ({'by': 'id', 'ids': [...]}), then draw again. study.run settles such a rule itself")
+        found = store.resolve_apart(spec, model, check_cancelled=check_cancelled)
     return store.require_resolved(found)
 
 
@@ -104,7 +102,7 @@ def render(ctx: Context, args: RenderArgs) -> SetupPicture:
     if mesh_record.geometry_id != spec.geometry_id:
         raise InputError(f"mesh '{mesh_record.id}' was made from geometry '{mesh_record.geometry_id}', and the study is on '{spec.geometry_id}'",
                          code="mesh_of_other_geometry", hint=f"mesh.list with geometry_id='{spec.geometry_id}' shows the meshes of the study's part")
-    study = _settled(spec.model_copy(update={"mesh": type(spec.mesh)()}), model)  # its own mesh settings play no part in the picture
+    study = _settled(spec.model_copy(update={"mesh": type(spec.mesh)()}), model, ctx.check_cancelled)  # its own mesh settings play no part in the picture
     ctx.check_cancelled()
 
     from fea.core.mesh import Mesh

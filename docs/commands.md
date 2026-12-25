@@ -2,7 +2,7 @@
 
 <!-- Written by scripts/write_reference.py from the program itself. Do not edit: change the command and run the script. -->
 
-One registry of 61 commands is behind the command line, the HTTP API and the MCP server. The same name is written in
+One registry of 65 commands is behind the command line, the HTTP API and the MCP server. The same name is written in
 three ways, for example `study.run`:
 
 | Command line | HTTP | MCP tool |
@@ -31,10 +31,17 @@ An argument in **bold** must be given.
 | `geometry.faces` | The faces of a geometry, or those a rule picks: id, name, kind, area, position and direction. | reads | **`geometry_id`**, `select`, `surface_type`, `body`, `expect`, `order`, `limit`, `offset` |
 | `geometry.gate` | Full report of the geometry check: every check with its value, limit and faces, and the repairs. | reads | **`geometry_id`**, `only_problems` |
 | `geometry.highlight` | Show the faces a rule picks in red on the grey part, to confirm them before loads or supports. | job, writes | **`geometry_id`**, `width`, `height`, `select`, `check`, `expect`, `view`, `caption` |
-| `geometry.import` | Import a STEP file and check it: says first whether the part may be simulated, and why not. | job, writes | **`path`**, `name`, `rename`, `expect_bodies`, `heal`, `sew`, `sew_tolerance`, `limits`, `owner_approved_limits`, `repair_even_if_passed` |
+| `geometry.import` | Import a STEP file and check it: says first whether the part may be simulated, and why not. | job, writes | **`path`**, `name`, `rename`, `expect_bodies`, `heal`, `sew`, `sew_tolerance`, `limits`, `face_rules`, `owner_approved_limits`, `repair_even_if_passed` |
 | `geometry.info` | Overview of a geometry: check verdict, units, size, bodies, hole sizes, face names, repairs. | reads | **`geometry_id`** |
 | `geometry.list` | List the imported geometries, newest first, each with the verdict of its geometry check. | reads | `limit`, `offset` |
 | `geometry.render` | Picture of the part with its face ids written on the faces, as a sheet of four views or one view. | job, writes | **`geometry_id`**, `width`, `height`, `view`, `bodies`, `max_labels` |
+
+### job
+
+| Command | What it does | Kind | Arguments |
+| --- | --- | --- | --- |
+| `job.limit` | Give one waiting or running job a time limit or a memory limit, or take its limit away. | writes | **`job_id`**, `time_limit`, `memory_limit_gb` |
+| `job.remove` | Permanently remove finished jobs: their records, events, logs and working folders. Studies, meshes and results stay. | writes | `job_ids`, `finished_before` |
 
 ### materials
 
@@ -49,7 +56,7 @@ An argument in **bold** must be given.
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
 | `mesh.delete` | Permanently delete one stored mesh with its pictures. | writes | **`mesh_id`** |
-| `mesh.generate` | Mesh a part and say first whether the mesh can be used: size, certified quality, match with the CAD part, joined bodies. | job, writes | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher`, `timeout`, `reuse`, `owner_accepts_failed_geometry`, `accept_large_mesh` |
+| `mesh.generate` | Mesh a part and say first whether the mesh can be used: size, certified quality, match with the CAD part, joined bodies. | job, writes | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher`, `timeout`, `memory_limit_gb`, `reuse`, `owner_accepts_failed_geometry`, `accept_large_mesh` |
 | `mesh.info` | Everything about one stored mesh: verdict, size, quality, match with the CAD part, joined bodies, settings. | reads | **`mesh_id`** |
 | `mesh.list` | List the stored meshes, newest first, each with its verdict, size and mesher. | reads | `geometry_id`, `limit`, `offset` |
 | `mesh.plan` | Say what a mesh recipe would do for a part, without meshing: element sizes, every automatic choice, node count and time. | reads | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher` |
@@ -61,10 +68,11 @@ An argument in **bold** must be given.
 
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
-| `render.field` | Picture of a field on the deformed part, with the range, the extremes and a description in words. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `view`, `direction`, `camera` |
-| `render.modes` | Animate mode or buckling shapes: a GIF, an animated PNG and the single frames for each. | job, writes | **`result_id`**, `steps`, `n_frames`, `view`, `width`, `height` |
-| `render.vectors` | Picture of a vector field as arrows on the surface: reaction forces, heat flux, displacement, velocity or acceleration. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, **`field`**, `view`, `max_arrows` |
-| `render.views` | One sheet with up to four views of a field, sharing one colour legend. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `views` |
+| `render.animation` | Animate a field over the time or load steps of a result: a GIF, an animated PNG and the single frames. | job, writes | **`result_id`**, **`field`**, `steps`, `max_frames`, `frame_ms`, `view`, `width`, `height`, `title`, `value_range`, `colormap`, `bands`, `deformation_scale`, `faces`, `bodies`, `show_edges` |
+| `render.field` | Picture of a field on the deformed part, with the range, the extremes and a description in words. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `view`, `direction`, `camera` |
+| `render.modes` | Animate mode or buckling shapes: a GIF, an animated PNG and the single frames for each. | job, writes | **`result_id`**, `steps`, `n_frames`, `view`, `width`, `height`, `colormap`, `bands` |
+| `render.vectors` | Picture of a vector field as arrows on the surface: reaction forces, heat flux, displacement, velocity or acceleration. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `view`, `max_arrows` |
+| `render.views` | One sheet with up to four views of a field, sharing one colour legend. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `views` |
 
 ### results
 
@@ -103,7 +111,8 @@ An argument in **bold** must be given.
 | `study.diff` | Say in words what differs between two revisions of a study, or between two studies. | reads | **`study_id`**, `revision`, `with_revision`, `with_study_id` |
 | `study.get` | Show one study as stored: every piece, its revisions and the results made from it. | reads | **`study_id`**, `revision`, `part`, `offset` |
 | `study.list` | List the stored studies, the one changed last first: name, type, geometry and what each holds. | reads | `geometry_id`, `type`, `limit`, `offset` |
-| `study.run` | Run a study on a mesh as a job and store the result with its confidence card. | job, writes | **`study_id`**, `mesh_id`, `owner_accepts_failed_geometry`, `owner_accepts_mesh`, `owner_accepts_mesh_warnings`, `override_checks`, `note` |
+| `study.mesh_series` | Run a study on several meshes, coarse to fine, so that its error bands rest on how the numbers settle. | job, writes | **`study_id`**, `levels`, `ratio`, `finest_size`, `max_elements`, `owner_accepts_failed_geometry`, `owner_accepts_mesh`, `override_checks`, `note` |
+| `study.run` | Run a study on a mesh as a job and store the result with its confidence card. | job, writes | **`study_id`**, `mesh_id`, `owner_accepts_failed_geometry`, `owner_accepts_mesh`, `owner_accepts_mesh_warnings`, `override_checks`, `compare_solvers`, `note` |
 | `study.update` | Change a study in typed pieces: materials, supports, loads, heat, contacts, start velocities, walls and options. | writes | **`study_id`**, `expect_revision`, `name`, `type`, `geometry_id`, `add`, `replace`, `remove`, `solver`, `modal`, `buckling`, `nonlinear`, `transient`, `thermal_options`, `environment`, `mesh`, `reference_temperature`, `temperature_from`, `note` |
 
 ### system
@@ -124,7 +133,7 @@ An argument in **bold** must be given.
 | --- | --- | --- | --- |
 | `verify.list` | List the benchmark cases and their targets (reference values and tolerances for one case). | reads | `study_type`, `tier`, `case` |
 | `verify.report` | Summary and file paths of the last verification run (or a named one); one case in detail on request. | reads | `run`, `case` |
-| `verify.run` | Run benchmark cases through the in-house solvers and CalculiX and compare every target with its reference. | job, writes | `cases`, `study_types`, `tiers`, `backends`, `levels`, `integration`, `max_nodes`, `threads`, `solve_timeout`, `name` |
+| `verify.run` | Run benchmark cases through the in-house solvers and CalculiX and compare every target with its reference. | job, writes | `cases`, `study_types`, `tiers`, `backends`, `levels`, `integration`, `max_nodes`, `threads`, `solve_timeout`, `device`, `name`, `reuse` |
 
 ## Only on the command line
 
@@ -160,7 +169,8 @@ the user profile. The full description is at `/openapi.json`.
 
 A command takes its arguments as one JSON object: `POST /api/commands/<name>`. A command that is a job answers 202 with
 the job record; `?wait=<seconds>` waits for the result, and the header `Idempotency-Key` makes a repeated request return
-the same job. An error answers with `error.code`, `error.message` and `error.hint`.
+the same job. `?job_time_limit_s=<seconds>` and `?job_memory_limit_gb=<GB>` limit this one job, as `--job-time-limit` and
+`--job-memory-limit` do on the command line. An error answers with `error.code`, `error.message` and `error.hint`.
 
 | Request | What it does | Parameters |
 | --- | --- | --- |

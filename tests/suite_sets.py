@@ -21,22 +21,33 @@ import sys
 SMOKE_BY_PACKAGE: dict[str, tuple[str, ...]] = {
     "ccx": ("tests/ccx/test_solve_linear.py",),
     "commands": ("tests/commands/test_materials_commands.py",
-                 "tests/commands/test_pipeline_cases.py::test_static_cantilever_from_a_step_file_to_a_checked_result"),
+                 "tests/commands/test_pipeline_cases.py::test_static_cantilever_from_a_step_file_to_a_checked_result",
+                 "tests/commands/test_job_commands.py",
+                 "tests/commands/test_render_animation.py::test_what_it_refuses_by_name",
+                 "tests/commands/test_render_colours.py::test_the_names_and_limits_are_those_of_the_renderer",
+                 "tests/commands/test_render_colours.py::test_an_unknown_map_is_refused_with_the_known_ones",
+                 "tests/commands/test_study_mesh_series.py::test_registered_as_a_job_with_limits_in_its_schema"),
     "cooling": ("tests/cooling/test_cooling_correlations.py", "tests/cooling/test_cooling_study.py"),
     "core": ("tests/core/test_contracts.py", "tests/core/test_exports.py", "tests/core/test_seams.py"),
-    "engine": ("tests/engine/test_registry.py", "tests/engine/test_local_engine.py"),
+    "engine": ("tests/engine/test_registry.py", "tests/engine/test_local_engine.py",
+               "tests/engine/test_gpu_loss.py::test_the_errors_of_the_cuda_layers"),
     "explicit": ("tests/explicit/test_explicit_setup.py", "tests/explicit/test_contact_search.py"),
     "fem": ("tests/fem/test_elasticity.py", "tests/fem/test_constraints_patch.py"),
-    "geometry": ("tests/geometry/test_importer.py",),
+    "geometry": ("tests/geometry/test_importer.py", "tests/geometry/test_face_name_rules.py"),
     "interfaces": ("tests/interfaces/test_http_schema.py", "tests/interfaces/test_mcp_support.py"),
     "mesh": ("tests/mesh/test_gmsh_mesh.py",),
     "nonlinear": ("tests/nonlinear/test_linear_limit.py",),
     "results": ("tests/results/test_store.py",),
     "solvers": ("tests/solvers/test_cpu_solvers.py::test_contract_types",
                 "tests/solvers/test_cpu_solvers.py::test_superlu_and_amg_reach_tolerance_and_agree"),
-    "studies": ("tests/studies/test_run_static.py",),
+    "studies": ("tests/studies/test_run_static.py",
+                "tests/studies/test_card_measured_gates.py::test_the_planes_of_symmetry_are_found_from_the_part_and_everything_on_it",
+                "tests/studies/test_card_measured_gates.py::test_a_symmetric_answer_passes_and_a_load_on_the_wrong_side_is_found"),
     "verify": ("tests/verify/test_convergence.py",),
-    "viz": ("tests/viz/test_render.py", "tests/viz/test_units.py"),
+    "viz": ("tests/viz/test_render.py", "tests/viz/test_units.py",
+            "tests/viz/test_setup_symbols.py::test_a_moment_stands_on_its_face_and_points_along_its_axis",
+            "tests/viz/test_setup_symbols.py::test_the_curved_arrow_turns_by_the_right_hand_rule",
+            "tests/viz/test_render_steps.py::test_each_frame_has_the_colour_and_the_shape_of_its_step"),
 }
 
 SMOKE: tuple[str, ...] = (
@@ -62,7 +73,8 @@ T0_CASES: tuple[str, ...] = (
 )
 
 #: What the plan puts in T0: patch tests, manufactured solutions on coarse meshes, a small CalculiX set, the ten
-#: analytic cases, the schema and contract tests, and the invariants (rigid motion, symmetry, balance).
+#: analytic cases, the schema and contract tests, and the invariants (rigid motion, symmetry, balance),
+#: with the gates of the confidence card that rest on them.
 T0: tuple[str, ...] = (
     "tests/test_suite_rules.py::test_a_t0_case_meets_its_targets",
     "tests/verify/test_cases.py",
@@ -70,6 +82,12 @@ T0: tuple[str, ...] = (
     "tests/verify/test_convergence.py",
     "tests/verify/test_mms.py",
     "tests/verify/test_verify_harness_logic.py",
+    "tests/verify/test_harness_reuse.py",
+    "tests/verify/test_tier.py",
+    "tests/studies/test_card_measured_gates.py",
+    "tests/commands/test_study_mesh_series.py::test_three_meshes_give_the_finest_result_the_bands_of_a_series_that_hold_the_truth",
+    "tests/commands/test_study_mesh_series.py::test_meshes_that_come_out_too_alike_are_refused_before_a_solve",
+    "tests/commands/test_study_mesh_series.py::test_a_run_that_fails_on_a_finer_mesh_keeps_and_names_the_results_before_it",
     "tests/fem/test_constraints_patch.py",
     "tests/fem/test_elasticity.py",
     "tests/fem/test_error_fe.py",

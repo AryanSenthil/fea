@@ -9,8 +9,9 @@ changes the volume by more than ``VOLUME_CHANGE_NEEDS_APPROVAL_REL``, even when 
 
 OCP 8.0.1 cannot return ShapeFix's own message texts, so the report is built from the comparison of
 the shape before and after, which is independent of what ShapeFix says about itself. A face that
-ShapeFix rebuilt without any measurable difference is not reported, and when nothing measurable
-changed the input shape itself is returned.
+ShapeFix rebuilt without any measurable difference is no change of its own: when something else changed, the
+result lists it under ``rewritten_faces``; when it is all that happened and it made an invalid shape valid, it is
+the change ``rewrite_face``; when nothing measurable changed otherwise the input shape itself is returned.
 """
 
 from __future__ import annotations
@@ -123,6 +124,7 @@ class HealResult:
     before: dict[str, Any]  # counts, validity, volume (also of each body), area, largest tolerance, free edges (shape units)
     after: dict[str, Any]
     changes: list[_Change] = field(default_factory=list)
+    rewritten_faces: list[int] = field(default_factory=list)  # input ids: made anew, with no measurable difference
 
     def records(self, numbering: Numbering = "healed") -> list[HealingRecord]:
         """The changes as records; face ids are those of the healed shape or of the input shape."""
@@ -246,7 +248,7 @@ def heal_shape_detailed(shape: TopoDS_Shape, options: HealOptions | None = None)
         current, made_from = _solids_from_closed_shells(current)
 
     after = _stats(current)
-    face_map, body_map, found = _compare(work, current, stages, before, after, options)
+    face_map, body_map, found, rewritten = _compare(work, current, stages, before, after, options)
     new_map = shape_map(current, TopAbs_FACE)
     if made_from:
         ids = sorted({new_map.FindIndex(f) for shell in made_from for f in items(shape_map(shell, TopAbs_FACE))} - {0})
@@ -262,11 +264,22 @@ def heal_shape_detailed(shape: TopoDS_Shape, options: HealOptions | None = None)
         moved = [c.deviation for c in found if c.operation in ("rebuild_face", "raise_tolerance")]
         sew_change.deviation = None if any(d is None for d in moved) else max((d for d in moved if d is not None), default=0.0)
     changes += found
+    if not changes and after["valid"] and not before["valid"]:
+        # a repair that no figure of the faces shows, such as an edge whose curve on a surface was worked out again
+        touched = rewritten or [i for i, f in enumerate(items(shape_map(work, TopAbs_FACE)), start=1) if not BRepCheck_Analyzer(f, True).IsValid()]
+        changes.append(
+            _Change(
+                "rewrite_face",
+                f"{len(touched)} face(s) were made anew with no measurable difference: {{faces}}. The shape was not valid before and is now. No surface moved.",
+                old_faces=touched, new_faces=sorted({j for i in touched for j in face_map.get(i, [])}),
+            )  # fmt: skip
+        )
+        rewritten = []
     if not changes:
         identity_faces = {i: [i] for i in range(1, before["counts"]["faces"] + 1)}
         identity_bodies = {i: [i] for i in range(1, before["counts"]["solids"] + 1)}
         return HealResult(shape, False, identity_faces, identity_bodies, options, before, before)
-    return HealResult(current, True, face_map, body_map, options, before, after, changes)
+    return HealResult(current, True, face_map, body_map, options, before, after, changes, rewritten)
 
 
 def remap_names(names: dict[int, str], id_map: dict[int, list[int]]) -> dict[int, str]:
@@ -276,6 +289,35 @@ def remap_names(names: dict[int, str], id_map: dict[int, list[int]]) -> dict[int
         for new in id_map.get(old, []):
             out.setdefault(new, name)
     return dict(sorted(out.items()))
+
+
+def changed_names(names: dict[int, str], id_map: dict[int, list[int]]) -> dict[str, dict[str, Any]]:
+    """The face names that no longer stand for the faces they were given to, each with what happened, in plain words.
+
+    A name is listed when a face it was on is gone, or was joined with a face that did not carry it. A face that was
+    only split, turned or numbered anew keeps its name on the same surface and is not listed.
+    """
+    carriers: dict[int, list[int]] = {}
+    for old, new_ids in id_map.items():
+        for new in new_ids:
+            carriers.setdefault(new, []).append(old)
+    after = remap_names(names, id_map)
+    out: dict[str, dict[str, Any]] = {}
+    for name in sorted(set(names.values())):
+        before = sorted(i for i, n in names.items() if n == name)
+        now = sorted(i for i, n in after.items() if n == name)
+        gone = [i for i in before if not id_map.get(i)]
+        reached = sorted({j for i in before for j in id_map.get(i, [])})
+        joined = [j for j in reached if any(names.get(i) != name for i in carriers[j])]
+        said = []
+        if gone:
+            said.append(f"{len(gone)} of the {len(before)} face(s) that carried it {'is' if len(gone) == 1 else 'are'} gone")
+        if joined:
+            others = sorted({names[i] for j in joined for i in carriers[j] if names.get(i, name) != name})
+            said.append("its face was joined with " + (f"the one named {', '.join(repr(o) for o in others)}" if others else "a face without that name"))
+        if said:
+            out[name] = {"what": " and ".join(said), "faces_before": before, "faces_after": now}
+    return out
 
 
 def reader_repair_records(
@@ -531,8 +573,8 @@ def _compare(
     before: dict[str, Any],
     after: dict[str, Any],
     options: HealOptions,
-) -> tuple[dict[int, list[int]], dict[int, list[int]], list[_Change]]:
-    """Follow every face through the healing steps and describe what happened to it."""
+) -> tuple[dict[int, list[int]], dict[int, list[int]], list[_Change], list[int]]:
+    """Follow every face through the healing steps and describe what happened to it; last, the faces made anew unchanged."""
     scale = options.unit_scale_to_m
     old_faces = items(shape_map(old_shape, TopAbs_FACE))
     new_map = shape_map(new_shape, TopAbs_FACE)
@@ -620,6 +662,7 @@ def _compare(
     flipped: list[tuple[int, int]] = []
     reversed_boundary: list[tuple[int, int, float | None]] = []
     rebuilt: list[tuple[int, list[int], float | None, str]] = []
+    rewritten: list[int] = []
     for i, ids in face_map.items():
         if not ids:
             continue
@@ -635,6 +678,8 @@ def _compare(
             if _same_geometry(f0, f1, size):  # rebuilt, but nothing measurable differs
                 if targets[0].Orientation() != old.Orientation() and i not in turned_faces:
                     flipped.append((i, ids[0]))
+                else:
+                    rewritten.append(i)
                 continue
             if f0[0] * f1[0] < 0.0 and abs(f0[0] + f1[0]) <= 1e-6 * max(abs(f0[0]), abs(f1[0])):
                 reversed_boundary.append((i, ids[0], _boundary_deviation(old, targets[0], options)))
@@ -650,6 +695,7 @@ def _compare(
         if abs(a1 - a0) > 1e-9 * max(abs(a0), abs(a1), 1e-300):
             notes.append(f"area {a0 * scale**2:.6g} -> {a1 * scale**2:.6g} m^2")
         if not notes and deviation is not None and deviation <= negligible:
+            rewritten.append(i)
             continue
         rebuilt.append((i, ids, deviation, ", ".join(notes)))
 
@@ -737,7 +783,7 @@ def _compare(
                 old_faces=list(renumbered), new_faces=list(renumbered.values()),
             )  # fmt: skip
         )
-    return face_map, body_map, changes
+    return face_map, body_map, changes, rewritten
 
 
 def _width(shape: TopoDS_Shape) -> float:

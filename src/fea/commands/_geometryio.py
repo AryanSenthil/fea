@@ -101,7 +101,8 @@ _SEVERITY_RANK = {"info": 0, "warn": 1, "fail": 2}
 CHECK_UNITS: dict[str, str] = {
     **dict.fromkeys(
         ("no_solid", "body_count_mismatch", "loose_faces", "invalid_shape", "not_closed", "free_edge", "non_manifold_edge",
-         "self_intersection", "surface_mesh", "face_area_mismatch", "step_transfer_failed", "reader_warnings"), "1"),
+         "self_intersection", "surface_mesh", "face_area_mismatch", "step_transfer_failed", "reader_warnings", "names_not_utf8",
+         "face_names_changed", "face_name_rule", "settled_measures"), "1"),
     **dict.fromkeys(
         ("scale_suspect", "tolerance_too_large", "tolerance_large", "tiny_edge", "small_edge", "sliver_face", "narrow_face",
          "file_uncertainty_large", "reader_repair", "healing", "healing_beyond_tolerance", "healing_needs_approval"), "m"),
@@ -156,6 +157,11 @@ class StoredGeometry:
     def options(self) -> dict[str, Any]:
         """The options the file was imported with: ``expect_bodies``, ``heal``, ``gate``, ``heal_options``."""
         return self.import_log.get("options") or {}
+
+    @property
+    def shown(self) -> GeometryModel:
+        """The record with the volumes and areas to show (``GeometryModel.measured``). Faces are picked and meshed with ``model``."""
+        return self.model.measured()
 
     @property
     def created(self) -> str:
@@ -482,7 +488,8 @@ def rule_text(select: Any, model: GeometryModel) -> str:
     if isinstance(select, FacesById):
         return "id"
     if isinstance(select, FacesByName):
-        return "name (" + listed([repr(n) for n in select.names], 5) + ")"
+        held = "" if select.rule is None else f", held against {rule_text(select.rule, model)}"
+        return "name (" + listed([repr(n) for n in select.names], 5) + ")" + held
     if isinstance(select, FacesNearest):
         return f"the rule 'nearest to the point ({', '.join(length(c) for c in select.point)})'"
     if isinstance(select, FacesByExtreme):

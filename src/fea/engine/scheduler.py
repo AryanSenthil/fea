@@ -7,8 +7,20 @@ first-in first-out per lane kind. The kind is decided per job when it is submitt
 CPU lane. A worker in a GPU lane is told its card (``FEA_GPU_DEVICE=<card>``); a worker in a CPU lane is
 told to leave the cards alone (``FEA_GPU_DEVICE=none``).
 
-Memory: a lane has no memory cap unless ``settings().lane_memory_gb`` gives one. A job may take what the
-machine has; several large jobs at once can exhaust it, which is what the exclusive mode is for.
+Memory: a lane has no memory cap unless ``settings().lane_memory_gb`` gives one, and a job may have a memory limit of
+its own, which goes before the lane's (``fea.engine.limits``). Without either a job may take what the machine has;
+several large jobs at once can exhaust it, which is what the exclusive mode is for.
+
+Time: a job has no time limit unless the machine's settings or the job itself give one. At its limit a job is stopped
+like a cancelled one (told first, killed after the grace period) and ends ``failed`` with ``job_time_limit``.
+
+At its memory limit Windows refuses the job more memory. The process that asked may be a program the command started, and
+the worker then lives on. So the scheduler tells the worker, and the job's events, what the job object reported
+(``_tell_refused``); a command that fails after that ends ``out_of_memory`` with its own error in the details.
+
+A lost card: when Windows resets the graphics card under a job (``fea.engine.gpu_loss``), the CUDA state of that worker
+is dead for good. The worker leaves with ``EXIT_GPU_LOST`` and the job is run once more, in the same lane, by a new
+worker with a new CUDA state. A second loss ends the job with ``gpu_lost``. The time limit counts both runs.
 
 Exclusive jobs (``CommandSpec.needs_exclusive(args)``): one job takes every lane. It runs unpinned with
 all physical cores as its thread budget and no memory cap, in the lane ``all``. The rule
@@ -42,11 +54,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, Literal
 
+from fea.engine import limits
 from fea.engine import worker as _worker
+from fea.engine.gpu_loss import GPU_LOST
 from fea.engine.store import Catalog
 
 log = logging.getLogger(__name__)
@@ -313,12 +327,18 @@ class _Worker:
     log_file: IO[bytes]
     created: float  # epoch seconds
     job_object: Any = None
-    stop_reason: str | None = None  # "cancel", "interrupt" or "memory"
+    began: float = 0.0  # monotonic time the job's first worker was started; the time limit counts from here
+    run: int = 1  # 2: the job is run again after its card was lost
+    memory_limit_bytes: int | None = None  # the cap this worker runs under
+    time_limit: float | None = None  # the limit it was stopped at (seconds), with the time it had taken
+    time_used: float = 0.0
+    stop_reason: str | None = None  # "cancel", "interrupt", "memory" or "time"
     stop_sent: float = 0.0  # monotonic
     killed: bool = False
     finished_seen: float | None = None  # monotonic time the catalog first showed a final state
     next_memory_check: float = 0.0
     memory_seen: int = 0
+    memory_told: bool = False  # the worker and the events know that the job object refused memory
     command: str = ""  # the job's command, for the line a job that waits for this lane gets
 
 
@@ -367,6 +387,7 @@ class Scheduler:
         python: str | None = None,
         on_change: Callable[[], None] | None = None,
         gpu_warm_up: bool | None = None,
+        time_limit_s: float | None = None,
     ):
         names = [lane.name for lane in lanes]
         if len(set(names)) != len(names) or EXCLUSIVE_LANE_NAME in names:
@@ -376,6 +397,8 @@ class Scheduler:
         self.catalog = catalog
         self.lanes: tuple[LaneSpec, ...] = tuple(lanes)
         self.cancel_grace_seconds = float(cancel_grace_seconds)
+        #: The time limit of a job that has none of its own (seconds); None for no limit.
+        self.time_limit_s = limits.check_time_limit(time_limit_s) or None
         self.python = python or sys.executable
         #: Whether workers in GPU lanes warm the GPU solver up while they start (``fea.engine.worker.GpuWarmUp``).
         self.gpu_warm_up = _worker.GPU_WARM_UP if gpu_warm_up is None else bool(gpu_warm_up)
@@ -426,6 +449,7 @@ class Scheduler:
         return {
             "running": self._thread is not None and self._thread.is_alive(),
             "cancel_grace_seconds": self.cancel_grace_seconds,
+            "job_time_limit_s": self.time_limit_s,
             "lanes": [
                 {**lane.to_dict(), "job": busy.get(lane.name, (None, None))[0], "pid": busy.get(lane.name, (None, None))[1]}
                 for lane in self.lanes
@@ -606,14 +630,14 @@ class Scheduler:
         module = getattr(spec.handler, "__module__", None) if spec is not None else None
         return module if module and module != "__main__" else None
 
-    def _launch(self, job: Any, lane: LaneSpec) -> None:
+    def _launch(self, job: Any, lane: LaneSpec, *, run: int = 1, began: float | None = None) -> None:
         """Start the worker of a job that was just claimed. Whatever goes wrong, the job ends and its lane comes back.
 
         Without this a failure between claiming a job and starting its worker left the job ``running`` for ever
         with nobody to run it, and the lane was never free again.
         """
         try:
-            self._spawn(job, lane)
+            self._spawn(job, lane, run, time.monotonic() if began is None else began)
         except Exception as exc:  # noqa: BLE001 - recorded on the job as an incident, with the traceback in the log
             from fea.engine.registry import error_json
 
@@ -631,11 +655,14 @@ class Scheduler:
                 self._kill(w)  # a half-started worker: reaped on the next tick, which frees the lane
             self._changed()
 
-    def _spawn(self, job: Any, lane: LaneSpec) -> None:
+    def _spawn(self, job: Any, lane: LaneSpec, run: int, began: float) -> None:
         workspace = self.catalog.workspace
         run_dir = workspace.run_dir(job.id)
         run_dir.mkdir(parents=True, exist_ok=True)
         log_path = run_dir / "worker.log"
+        own = self.catalog.runtime(job.id)
+        cap = limits.effective(own["memory_limit_bytes"], lane.memory_limit_bytes)
+        time_limit = limits.effective(own["time_limit_s"], self.time_limit_s)
         cmd = [
             self.python, "-m", "fea.engine.worker", "--workspace", str(workspace.root), "--job", job.id,
             "--lane", lane.name, "--lane-kind", lane.kind, "--threads", str(lane.threads), "--control-stdin",
@@ -644,6 +671,9 @@ class Scheduler:
             cmd += ["--gpu", str(lane.gpu)]
             if lane.kind == "gpu" and self.gpu_warm_up:
                 cmd.append("--gpu-warm-up")
+            cmd += ["--gpu-run", str(run)]
+        if cap:
+            cmd += ["--memory-limit", str(cap)]
         module = self._handler_module(job.command)
         if module:
             cmd += ["--import", module]
@@ -668,19 +698,22 @@ class Scheduler:
         except BaseException:
             log_file.close()
             raise
-        w = _Worker(job.id, lane, proc, log_path, log_file, created=time.time(), command=job.command)
+        w = _Worker(job.id, lane, proc, log_path, log_file, created=time.time(), command=job.command, began=began, run=run,
+                    memory_limit_bytes=cap)
         self._workers[job.id] = w
         notes: list[str] = []
         try:
             # The pid is recorded while the worker is still suspended and outside any job object: if the engine dies
             # in this moment, the next engine start finds the pid on the job and removes the stranded process.
             self.catalog.set_runtime(job.id, pid=proc.pid)
-            w.job_object = self._contain(proc.pid, lane, notes)
+            w.job_object = self._contain(proc.pid, replace(lane, memory_limit_bytes=cap), notes)
         finally:
             if _WINDOWS:
                 self._resume(w)
         w.next_memory_check = time.monotonic() + MEMORY_POLL_SECONDS
         gpu = f", GPU {lane.gpu}" if lane.gpu is not None else ", no GPU"
+        if time_limit:
+            notes.append(f"time limit {limits.time_text(time_limit)}")
         whole = "; exclusive: every lane is held until this job ends" if lane.exclusive else ""
         self.catalog.add_event(
             job.id, "log", f"lane {lane.name}: {lane.threads} threads{gpu}{whole}; worker pid {proc.pid}; " + "; ".join(notes),
@@ -690,7 +723,7 @@ class Scheduler:
     def _contain(self, pid: int, lane: LaneSpec, notes: list[str]) -> Any:
         """Put the suspended worker in a Job Object and on its cores; say what was possible."""
         job_object = None
-        cap = lane.memory_limit_bytes
+        cap = lane.memory_limit_bytes  # the cap of the job already took the place of the lane's
         cap_text = f"memory cap {cap / _GB:.1f} GB" if cap else "no memory cap"
         reason = ""
         try:
@@ -809,17 +842,33 @@ class Scheduler:
                     self._kill(w)
                 else:
                     self._send(w, "cancel")
-            if w.stop_reason == "cancel" and not w.killed and now - w.stop_sent >= self.cancel_grace_seconds:
+            self._check_time(w, fact, now)
+            if w.stop_reason in ("cancel", "time") and not w.killed and now - w.stop_sent >= self.cancel_grace_seconds:
                 self.catalog.add_event(
                     w.job_id, "log",
-                    f"the command did not stop within {self.cancel_grace_seconds:g} s of the cancel request: process tree killed",
+                    f"the command did not stop within {self.cancel_grace_seconds:g} s of the {'cancel request' if w.stop_reason == 'cancel' else 'time limit'}: "
+                    "process tree killed",
                 )
                 self._kill(w)
             self._check_memory(w, now)
+            self._tell_refused(w)
+
+    def _check_time(self, w: _Worker, fact: dict[str, Any], now: float) -> None:
+        """Stop a job that has reached its time limit. The limit is read each time, so ``job.limit`` can still move it."""
+        limit = limits.effective(fact["time_limit_s"], self.time_limit_s)
+        used = now - w.began
+        if limit is None or w.stop_reason is not None or w.killed or used < limit:
+            return
+        w.stop_reason, w.stop_sent, w.time_limit, w.time_used = "time", now, limit, used
+        self.catalog.add_event(w.job_id, "log", f"the job reached its time limit of {limits.time_text(limit)}: asked to stop")
+        if fact["handler_started"] is None:
+            self._kill(w)  # nothing of the command has run yet
+        else:
+            self._send(w, f"time_limit {limit} {used}")
 
     def _check_memory(self, w: _Worker, now: float) -> None:
         """The fallback memory cap: without a Job Object, measure the tree and kill it when it is over."""
-        cap = w.lane.memory_limit_bytes
+        cap = w.memory_limit_bytes
         if cap is None or w.job_object is not None or w.killed or now < w.next_memory_check:
             return
         w.next_memory_check = now + MEMORY_POLL_SECONDS
@@ -827,9 +876,20 @@ class Scheduler:
         if used > cap:
             w.stop_reason, w.memory_seen = "memory", used
             self.catalog.add_event(
-                w.job_id, "log", f"memory use {used / _GB:.2f} GB is over the lane's cap of {cap / _GB:.2f} GB: process tree killed"
+                w.job_id, "log", f"memory use {used / _GB:.2f} GB is over the job's cap of {cap / _GB:.2f} GB: process tree killed"
             )
             self._kill(w)
+
+    def _tell_refused(self, w: _Worker) -> None:
+        """Say once, in the events and to the worker, that a process of the job was refused memory at the job's cap."""
+        if w.job_object is None or w.memory_limit_bytes is None or w.memory_told or w.killed:
+            return
+        stats = w.job_object.stats()
+        if stats["memory_limit_hit"]:
+            w.memory_told = True
+            used = min(stats["peak_job_memory_bytes"], w.memory_limit_bytes)  # the peak counts the refused request too
+            self.catalog.add_event(w.job_id, "log", limits.refused_memory_text(w.memory_limit_bytes, used))
+            self._send(w, f"memory_limit {used}")
 
     def _reap(self) -> None:
         """Collect workers that exited: clean up their tree, record a final state if they left none, free the lane."""
@@ -857,6 +917,9 @@ class Scheduler:
                 except OSError:
                     pass
             self._release_pinning(w)
+            if self._run_again(w, code):
+                changed = True
+                continue
             try:
                 self._record_exit(w, code, stats)
             except Exception:  # noqa: BLE001
@@ -866,6 +929,23 @@ class Scheduler:
             changed = True
         if changed:
             self._changed()
+
+    def _run_again(self, w: _Worker, code: int) -> bool:
+        """Give a job whose card was lost its second and last run, in the same lane; False when there is none to give."""
+        if code != _worker.EXIT_GPU_LOST or w.run != 1 or w.stop_reason is not None or self._stopping.is_set():
+            return False
+        try:
+            job = self.catalog.get_job(w.job_id)
+            if job.done:
+                return False
+            # as before the first run: a cancel or a time limit that arrives while the new worker starts kills it at once
+            self.catalog.set_runtime(w.job_id, handler_started=None, worker_pid=None, pid=None)
+        except Exception:  # noqa: BLE001 - the job then ends with what is known
+            log.exception("job %s could not be run again", w.job_id)
+            return False
+        del self._workers[w.job_id]
+        self._launch(job, w.lane, run=2, began=w.began)
+        return True
 
     def _release_pinning(self, w: _Worker) -> None:
         """Close the handles ``apply_lane`` kept for a worker that has exited, and free the cores it had marked."""
@@ -885,18 +965,20 @@ class Scheduler:
         """Give a job whose worker left no final state the state that matches how it ended."""
         if self.catalog.get_job(w.job_id).done:
             return
-        cap = w.lane.memory_limit_bytes
+        where = {"lane": w.lane.name, "log": str(w.log_path)}
         if w.stop_reason == "cancel":
             self.catalog.finish_job(w.job_id, "cancelled")
         elif w.stop_reason == "interrupt":
             self.catalog.finish_job(w.job_id, "interrupted", error=_interrupted("the engine stopped while this job was running"))
         elif w.stop_reason == "memory" or (stats or {}).get("memory_limit_hit"):
-            used = w.memory_seen or (stats or {}).get("peak_job_memory_bytes") or 0
+            used = w.memory_seen or min((stats or {}).get("peak_job_memory_bytes") or 0, w.memory_limit_bytes or 0)
+            self.catalog.finish_job(w.job_id, "failed", error=limits.memory_error(w.memory_limit_bytes, used, **where))
+        elif w.stop_reason == "time":
+            self.catalog.finish_job(w.job_id, "failed", error=limits.time_error(w.time_limit or 0.0, w.time_used, **where))
+        elif code == _worker.EXIT_GPU_LOST:  # it could not be run again
             self.catalog.finish_job(w.job_id, "failed", error={
-                "code": "out_of_memory",
-                "message": f"the job went over its lane's memory cap of {(cap or 0) / _GB:.2f} GB and was stopped",
-                "hint": "use a coarser mesh or an iterative solver, or give the lane a larger cap",
-                "details": {"lane": w.lane.name, "memory_limit_bytes": cap, "memory_used_bytes": used, "log": str(w.log_path)},
+                "code": GPU_LOST, "message": "the GPU stopped answering while the job ran, and the job could not be run again",
+                "hint": "submit it again; system.doctor shows the state of the card", "details": where,
             })
         else:
             shown = f"{code} ({code & 0xFFFFFFFF:#010x})" if code < 0 or code > 0xFFFF else str(code)

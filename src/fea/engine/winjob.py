@@ -55,7 +55,7 @@ from fea.engine.affinity import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["JobObject", "ProcessExitedError", "spawn_in_job"]
+__all__ = ["JobObject", "ProcessExitedError", "own_job_memory", "spawn_in_job"]
 
 #: How long ``terminate`` waits for the processes to be gone (suggested default).
 TERMINATE_WAIT_S = 5.0
@@ -403,6 +403,21 @@ class JobObject:
             "memory_limit_hit": True if limit_seen else (False if self.memory_limit_bytes is None else None),
             "abnormal_exits": sum(1 for e in events if e["kind"] == "abnormal_exit_process"),
         }
+
+
+def own_job_memory() -> tuple[int, int] | None:
+    """The memory cap of the innermost job this process runs in, and the job's peak (bytes); None without a job or a cap.
+
+    Windows counts a request into the peak before it refuses it, so a peak above the cap says that a request was refused:
+    by this job, or by a smaller job inside it. Only the messages of this job (``stats``) tell the two apart.
+    """
+    _require_windows()
+    info = _EXTENDED_LIMIT_INFO()
+    if not _kernel32().QueryInformationJobObject(None, _INFO_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info), None):
+        return None
+    if not info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY:
+        return None
+    return int(info.JobMemoryLimit), int(info.PeakJobMemoryUsed)
 
 
 def _lane_env(env: Mapping[str, str] | None, lane: Lane | None) -> dict[str, str] | None:

@@ -108,7 +108,8 @@ _PATH = re.compile(r"([a-z_]+)(?:\[(\d+)\])?")
 STUDY_ID_DOC = "Study id, e.g. 'study_3f9a1c2b7d'. study.list shows the stored ones."
 RULE_DOC = ("Faces and bodies are picked by a rule, kept as written: {'by': 'id', 'ids': [3]}, {'by': 'name', 'names': ['load']}, "
             "{'by': 'extreme', 'direction': [0, 0, 1]}, {'by': 'plane', ...}, {'by': 'cylinder', ...}, {'by': 'box', ...}, {'by': 'nearest', ...}; "
-            "bodies also {'by': 'all'}. geometry.highlight shows what a rule picks.")
+            "bodies also {'by': 'all'}. A face name can carry 'rule', a rule by geometry that must pick the same faces, or the name is refused. "
+            "geometry.highlight shows what a rule picks.")
 
 
 class Args(BaseModel):
@@ -1229,6 +1230,9 @@ class RunArgs(StudyArgs):
     override_checks: list[str] = Field(default_factory=list, max_length=50, description=(
         "Names of failing checks (the 'code' in blocked_by of study.check) that the owner has read and decided to run past. "
         "Each is written into the result. Only where can_override is true there: a missing material, a part that is not held and a setting its solver refuses stop the run all the same."))
+    compare_solvers: bool = Field(False, description=(
+        "Solve the study a second time on the same mesh with the other solver (CalculiX, or the in-house one) and add the difference to the error bands. "
+        "It takes the time of both; when the other solver cannot run the study, the card says which and why. Default: false."))
     note: str = Field("", max_length=500, description="Why this run, in a few words; kept with the result.")
 
 
@@ -1292,7 +1296,7 @@ def _run_needs_gpu(args: RunArgs) -> bool:
             raise
         except Exception as exc:  # noqa: BLE001 - a fault in the checks must not keep a run out of the queue: the job makes them again
             log.warning("study %s could not be checked before it was queued: %s", args.study_id, exc)
-    return store.wants_gpu(args.study_id, args.mesh_id)
+    return store.wants_gpu(args.study_id, args.mesh_id, both_solvers=args.compare_solvers)
 
 
 @dataclass
@@ -1460,7 +1464,7 @@ def _refuse_checks(checks: Sequence[Any], overrides: Sequence[str]) -> list[Any]
 
 def _call_runner(mesh: Any, study: StudySpec, materials: dict[int, Any], *, progress: Callable[[float, str], None], cancel: Callable[[], None],
                  geometry: Any, temperature: Any, mesh_report: dict[str, Any], temperatures: dict[str, Any] | None = None,
-                 quality: Any = None, earlier: dict[str, Any] | None = None, mesh_asked: Any = None) -> Any:
+                 quality: Any = None, earlier: dict[str, Any] | None = None, mesh_asked: Any = None, compare_solvers: bool = False) -> Any:
     """``run_study`` with the keywords this version of it has. ``mesh_asked``: the mesh settings of the study as stored; ``study``
     carries the recipe of the mesh in their place, so only this tells the runner which of them the mesh was not made with."""
     from fea.studies.run import run_study
@@ -1477,6 +1481,8 @@ def _call_runner(mesh: Any, study: StudySpec, materials: dict[int, Any], *, prog
         wanted["earlier"] = earlier
     if mesh_asked is not None:
         wanted["mesh_asked"] = mesh_asked
+    if compare_solvers:
+        wanted["compare_solvers"] = True
     return run_study(mesh, study, materials, **{name: value for name, value in wanted.items() if name in known})
 
 
@@ -1600,7 +1606,7 @@ def run(ctx: Context, args: RunArgs) -> RunOutput:
     try:
         result = _call_runner(mesh, run_spec, materials, progress=progress, cancel=ctx.check_cancelled, geometry=model, temperature=temperature, temperatures=temperatures,
                               mesh_report=_mesh_report(ws, mesh_record), quality=_quality_report(mesh_record, mesh, settled), earlier=earlier,
-                              mesh_asked=_mesh_asked(spec, model, mesh_record))
+                              mesh_asked=_mesh_asked(spec, model, mesh_record), compare_solvers=args.compare_solvers)
     except JobCancelled:
         raise  # a cancelled run stores nothing, whatever it had reached
     except FeaError as exc:

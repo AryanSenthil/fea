@@ -40,7 +40,8 @@ from pydantic import BaseModel
 from fea.core.errors import FeaError, InputError, ToolMissingError
 from fea.core.workspace import Workspace
 from fea.engine.api import JobEvent, JobRecord, JobState, check_idempotency_key
-from fea.engine.local import IDLE_SOLVERS, close_pooled_solvers, gpu_turn
+from fea.engine.limits import check_memory_limit, check_time_limit, machine_time_limit
+from fea.engine.local import IDLE_SOLVERS, close_pooled_solvers, gpu_turn, lost_gpu_named
 from fea.engine.registry import CommandSpec, LocalContext, check_output, get_command, validate_args
 from fea.engine.scheduler import CANCEL_GRACE_SECONDS, STOP_GRACE_SECONDS, LaneSpec, Scheduler, default_lanes
 from fea.engine.store import Catalog
@@ -60,6 +61,8 @@ QUEUED_ON_RESTART: Literal["requeue", "interrupt"] = "requeue"
 HEAVY_PACKAGES = frozenset({"warp", "cupy", "vtk", "vtkmodules", "pyvista", "OCP", "gmsh", "nvmath"})
 #: Folders in ``<workspace>/runs`` that a crashed tool leaves behind; removed when the engine starts.
 RUN_LEFTOVER_PATTERNS: tuple[str, ...] = ("tetwild-*",)
+#: What ``job.remove`` calls the folder of a removed job until it is deleted; one that could not be deleted then goes at the next start.
+REMOVED_JOB_FOLDERS = ".job_*.deleting"
 #: Short commands (``call``) run on threads whose names start with this. Code that must know whether it is
 #: inside the engine service asks for it (the render helper does).
 CALL_THREAD_PREFIX = "fea-call"
@@ -193,6 +196,7 @@ class EngineService:
         call_threads: int = CALL_THREADS,
         load_commands: bool = True,
         gpu_warm_up: bool | None = None,
+        job_time_limit_s: float | None = None,
     ):
         if queued_on_restart not in ("requeue", "interrupt"):
             raise InputError(f"queued_on_restart must be 'requeue' or 'interrupt', not {queued_on_restart!r}")
@@ -205,6 +209,7 @@ class EngineService:
         self._scheduler = Scheduler(
             self.catalog, self.lanes, cancel_grace_seconds=cancel_grace_seconds, on_change=self._notify_waiters,
             gpu_warm_up=gpu_warm_up,  # None: the worker module's default
+            time_limit_s=machine_time_limit()[0] if job_time_limit_s is None else job_time_limit_s,  # 0: none, whatever the settings say
         )
         self._load_commands = load_commands
         self._call_threads = max(1, int(call_threads))
@@ -341,7 +346,8 @@ class EngineService:
             log.exception("cleaning partial results failed")
 
     def _clean_run_leftovers(self) -> int:
-        """Remove folders a crashed tool left in ``<workspace>/runs`` (``RUN_LEFTOVER_PATTERNS``); how many.
+        """Remove folders a crashed tool left in ``<workspace>/runs`` (``RUN_LEFTOVER_PATTERNS``) and
+        those of removed jobs that could not be deleted (``REMOVED_JOB_FOLDERS``); how many.
 
         The mesher fTetWild works in ``runs/tetwild-<id>`` and removes it itself; when the engine is killed, the
         worker dies with it and the folder stays. A folder that is in use (a process in this workspace that is
@@ -350,7 +356,7 @@ class EngineService:
         removed = 0
         runs = self.workspace.root / "runs"
         try:
-            folders = [p for pattern in RUN_LEFTOVER_PATTERNS for p in runs.glob(pattern) if p.is_dir()]
+            folders = [p for pattern in (*RUN_LEFTOVER_PATTERNS, REMOVED_JOB_FOLDERS) for p in runs.glob(pattern) if p.is_dir()]
         except OSError:
             return 0
         for folder in folders:
@@ -389,7 +395,7 @@ class EngineService:
         if not spec.needs_gpu(model):
             with IDLE_SOLVERS.command():  # solver processes it leaves idle here are closed after a quiet time
                 return check_output(spec, spec.handler(context, model))
-        with gpu_turn(), IDLE_SOLVERS.command():  # one command at a time on a card inside this process
+        with lost_gpu_named(), gpu_turn(), IDLE_SOLVERS.command():  # one command at a time on a card inside this process
             return check_output(spec, spec.handler(context, model))
 
     def call(self, command: str, args: BaseModel | dict[str, Any]) -> Any:
@@ -418,18 +424,23 @@ class EngineService:
         *,
         idempotency_key: str | None = None,
         exclusive: bool | None = None,
+        time_limit_s: float | None = None,
+        memory_limit_gb: float | None = None,
     ) -> JobRecord:
         """Queue a command as a durable job. The same ``idempotency_key`` returns the job it was first used for.
 
         The job is routed by its arguments: to a GPU lane when ``spec.needs_gpu(args)``, else to a CPU lane.
         It takes every lane when ``spec.needs_exclusive(args)``; ``exclusive=True`` or ``False`` overrides that
         for this job (see ``fea.engine.scheduler`` for what an exclusive job gets and when it starts).
+        ``time_limit_s`` and ``memory_limit_gb`` are this job's own limits (``fea.engine.limits``): None leaves the
+        machine's settings in force, 0 means none. More memory than the machine has is refused.
         """
         if not self._started:
             raise FeaError("the engine service is not running", code="engine_not_running", hint="call start() first")
         spec = get_command(command)
         key = check_idempotency_key(idempotency_key)
         model = validate_args(spec, args)
+        time_limit, memory_limit = check_time_limit(time_limit_s), check_memory_limit(memory_limit_gb)
         lane_kind = "gpu" if spec.needs_gpu(model) else "cpu"
         if not any(lane.kind == lane_kind for lane in self.lanes):
             raise ToolMissingError(
@@ -439,6 +450,7 @@ class EngineService:
         job, created = self.catalog.create_job(
             spec.name, model.model_dump(mode="json", by_alias=True), lane_kind=lane_kind,  # type: ignore[arg-type]
             idempotency_key=key, exclusive=spec.needs_exclusive(model) if exclusive is None else bool(exclusive),
+            time_limit_s=time_limit, memory_limit_bytes=memory_limit,
         )
         if created:
             self._scheduler.notify()

@@ -12,13 +12,13 @@ import difflib
 import logging
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from fea.core.errors import SelectionError
+from fea.core.errors import InputError, SelectionError
 from fea.core.geometry import (
     BodiesAll,
     BodiesById,
@@ -33,6 +33,7 @@ from fea.core.geometry import (
     FaceSelector,
     FacesInBox,
     FacesNearest,
+    GateCheck,
     GeometryModel,
 )
 from fea.core.results import Check
@@ -68,6 +69,11 @@ ARC_REL_TOL = 1e-3
 N_CLOSEST = 3
 #: Name of the check returned by ``cross_check``.
 CROSS_CHECK_NAME = "face_selection_cross_check"
+#: Check of an import that says a face name stands for other faces than in the file, because of a repair. Its ``details``
+#: hold ``{"names": {name: {"what", "faces_before", "faces_after"}}}``; such a name picks nothing until it is chosen anew.
+NAMES_CHANGED_CODE = "face_names_changed"
+#: Check of an import that holds one face name against the rule given for it (one check for each name).
+NAME_RULE_CODE = "face_name_rule"
 
 _FACE_ADAPTER: TypeAdapter[Any] = TypeAdapter(FaceSelector)
 _BODY_ADAPTER: TypeAdapter[Any] = TypeAdapter(BodySelector)
@@ -251,7 +257,24 @@ def _qualified_names(model: GeometryModel, face: FaceInfo) -> list[str]:
     return [q for q in (f"{face.name}@{ref}" for ref in refs if ref) if list(_readings(model, q)) == [want]]
 
 
+def _refuse_changed_name(model: GeometryModel, name: str, sel: Any) -> None:
+    """Stop at a name that a repair at the import took off its face or spread over another one."""
+    changed = next((c.details.get("names") or {} for c in model.gate.checks if c.code == NAMES_CHANGED_CODE and c.details), {})
+    # 'name@body' speaks of the same name, unless a face really carries the whole text
+    for known in (name, *(name[:k] for k, c in enumerate(name) if c == "@" and not any(f.name == name for f in model.faces))):
+        if known in changed:
+            now = changed[known].get("faces_after") or []
+            raise SelectionError(
+                f"the face name '{known}' no longer stands for the face it has in the STEP file: the repair at the import changed it "
+                f"({changed[known].get('what')}); it is now on " + (f"faces {now}" if now else "no face"),
+                code="face_name_changed",
+                hint="look at the part and select the face by a geometric rule or by its id; " + _GEOM_HINT,
+                details={"selector": _dump(sel), "name": known, **changed[known]},
+            )
+
+
 def _faces_named(model: GeometryModel, name: str, sel: Any) -> list[int]:
+    _refuse_changed_name(model, name, sel)
     readings = _readings(model, name)
     if not readings:
         names = sorted({f.name for f in model.faces if f.name})
@@ -294,6 +317,23 @@ def _by_name(model: GeometryModel, sel: FacesByName) -> list[int]:
     for name in sel.names:
         out.update(_faces_named(model, name, sel))
     return sorted(out)
+
+
+def _hold_against_rule(model: GeometryModel, sel: FacesByName, ids: list[int], shape: Any, load_shape: bool) -> None:
+    """Refuse a selection by name whose own rule picks other faces: the name may have moved after a design change."""
+    try:
+        picked = resolve_faces(model, sel.rule, shape=shape, load_shape=load_shape)
+    except SelectionError as exc:
+        if exc.code == NEEDS_SHAPE_CODE:
+            raise
+        raise SelectionError(f"the rule beside the face name(s) {sel.names} picks nothing definite: {exc.message}", code=NAME_RULE_CODE,
+                             hint=exc.hint, details={"selector": _dump(sel), "by_name": ids}) from exc
+    if picked != ids:
+        raise SelectionError(
+            f"the face name(s) {sel.names} pick faces {ids}, but the rule beside them picks {picked}; a name may have moved after a design change",
+            code=NAME_RULE_CODE, hint="look at both with geometry.highlight, then correct the names or the rule",
+            details={"selector": _dump(sel), "by_name": ids, "by_rule": picked},
+        )
 
 
 def _planes(model: GeometryModel) -> list[FaceInfo]:
@@ -678,6 +718,8 @@ def resolve_faces(
         ids = _by_id(model, sel)
     elif isinstance(sel, FacesByName):
         ids = _by_name(model, sel)
+        if sel.rule is not None:
+            _hold_against_rule(model, sel, ids, shape, load_shape)
     elif isinstance(sel, FacesByPlane):
         ids = _by_plane(model, sel, fmt)
     elif isinstance(sel, FacesByExtreme):
@@ -947,3 +989,44 @@ def cross_check(model: GeometryModel, by_name_selector: Any, by_rule_selector: A
         value=float(len(diff)),
         limit=0.0,
     )
+
+
+def name_rules(rules: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The rules that face names are held against, checked: each must go by geometry, or it could not vouch for a name."""
+    out: dict[str, Any] = {}
+    for name, rule in (rules or {}).items():
+        if not isinstance(name, str) or not name.strip():
+            raise InputError(f"a face rule needs the name of a face, got {name!r}", code="bad_face_rule", hint="give {'load_face': {'by': 'extreme', ...}}")
+        try:
+            sel = _face_selector(rule)
+        except SelectionError as exc:
+            raise InputError(f"the rule for the face name '{name}' cannot be read: {exc.message}", code="bad_face_rule", hint=exc.hint) from exc
+        if not isinstance(sel, _GEOMETRIC_TYPES):
+            raise InputError(f"the rule for the face name '{name}' goes by '{sel.by}', which cannot vouch for a name", code="bad_face_rule",
+                             hint="use a rule by geometry: plane, extreme, cylinder, box or nearest")  # fmt: skip
+        out[name] = sel
+    return out
+
+
+def check_name_rules(model: GeometryModel, rules: Mapping[str, Any], *, shape: Any = None) -> list[GateCheck]:
+    """``cross_check`` of each face name against its rule, as blocking checks of the import that name the face."""
+    out = []
+    for name, rule in name_rules(rules).items():
+        by_name = FacesByName(names=[name])
+        found = cross_check(model, by_name, rule, shape=shape)
+        ok = found.status == "pass"
+        picks: list[set[int]] = []
+        for sel in (by_name, rule):
+            try:
+                picks.append(set(resolve_faces(model, sel, shape=shape)))
+            except SelectionError:
+                picks.append(set())
+        where = sorted(picks[0] ^ picks[1]) if not ok else sorted(picks[0])
+        out.append(
+            GateCheck(
+                code=NAME_RULE_CODE, severity="fail", passed=ok, message=f"face name '{name}': {found.message}", where=where,
+                value=found.value, limit=found.limit,
+                details={"name": name, "rule": rule.model_dump(mode="json"), "by_name": sorted(picks[0]), "by_rule": sorted(picks[1])},
+            )  # fmt: skip
+        )
+    return out

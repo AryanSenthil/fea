@@ -7,10 +7,13 @@ from that summary, so the picture and the text never disagree. Every number show
 Visual language (colours from the validated ``dataviz`` palette; patterns and tags carry identity too):
 supports are blue (fixed, hatched ``///``), aqua (prescribed displacement, hatched ``\\\\``) and green
 (frictionless, dotted); forces and pressures are red arrows (forces long, in their true direction; pressures
-short, normal to the face, pointing into the body when positive); gravity is one dark arrow marked ``g``;
+short, normal to the face, pointing into the body when positive); a moment is one red double-headed arrow along its axis
+with a curved arrow around it that turns by the right-hand rule, standing on the loaded faces; gravity is one dark arrow
+marked ``g``; a support on an edge is a row of aqua dots on the nodes of the edge;
 fixed temperatures are magenta, heat inputs yellow, convection violet, radiation green; contact pairs are
 outlined in white with a dark casing, dashed dark where hidden. A start velocity is one violet arrow beside the
-part, a rigid wall near the part a hatched rectangle in its plane; general contact is in the legend only. A supported or loaded face that the view does
+part, a rigid wall near the part a hatched rectangle in its plane; general contact is a dark line that runs around the
+outside of its bodies at a small distance, like a second skin. A supported or loaded face that the view does
 not show is outlined with dashes in its colour, seen through the part, and its tag ends in an open dot, so no
 condition goes missing. Arrow length follows the model size, never the magnitude, so small loads stay visible.
 """
@@ -106,6 +109,12 @@ FORCE_ARROW_LENGTH = 0.16  # fraction of the model size
 PRESSURE_ARROW_LENGTH = 0.07
 GRAVITY_ARROW_LENGTH = 0.22
 DISPLACEMENT_ARROW_LENGTH = 0.09
+MOMENT_AXIS_LENGTH = 0.18  # the double-headed arrow along the axis of a moment
+MOMENT_RADIUS = 0.055  # of the curved arrow around that axis
+MOMENT_TUBE = 0.0045  # half the thickness of the curved arrow
+MOMENT_HEAD = 0.014  # half the width of its head
+MOMENT_TURN_DEG = (-250.0, -30.0, 25.0)  # where the curved arrow starts, where its head starts and where it ends; 0 faces the viewer
+CONTACT_SKIN_PX = (3.0, 5.0)  # the line of general contact lies between these distances from the outline of its bodies
 VELOCITY_ARROW_LENGTH = 0.18
 VELOCITY_ARROWS_MAX = 4  # start velocities with an arrow; more are in the legend only
 WALL_NEAR = 1.5  # a rigid wall further than this from the middle of the part, in model sizes, is in the legend only
@@ -502,7 +511,8 @@ def setup_summary(mesh: Mesh, study: StudySpec) -> dict[str, Any]:
     events += [{"tag": f"W{k}", "kind": "rigid_wall", "point": [float(c) for c in w.point], "normal": [float(c) for c in w.normal], "text": item_text(w)}
                for k, w in enumerate(study.rigid_walls, 1)]
     if study.general_contact is not None:
-        events.append({"tag": "G1", "kind": "general_contact", "text": item_text(study.general_contact)})
+        events.append({"tag": "G1", "kind": "general_contact", "friction": study.general_contact.friction,
+                       "bodies": _bodies_of(study.general_contact.bodies, all_bodies), "text": item_text(study.general_contact)})
 
     if study.type in STRUCTURAL_TYPES:
         rigid = _rigid_body(mesh, study, center, size)
@@ -593,6 +603,46 @@ def _arrows(tails: np.ndarray, dirs: np.ndarray, length: float, *, short: bool =
     return TriShape(np.concatenate(points), np.concatenate(tris))
 
 
+def _curved_arrow(axis: np.ndarray, front: np.ndarray, size: float) -> TriShape:
+    """An arrow bent around ``axis`` through the origin, turning by the right-hand rule. ``front`` is a unit vector across
+    the axis: the head lies there, so it is in sight from that side."""
+    start, neck, tip = np.radians(MOMENT_TURN_DEG)
+    head = np.linspace(neck, tip, 7)
+    angle = np.concatenate([[start], np.linspace(start, neck, 32), head])
+    radius = size * np.concatenate([[0.0], np.full(32, MOMENT_TUBE), MOMENT_HEAD * (tip - head) / (tip - neck)])
+    across = np.cross(axis, front)
+    out = np.cos(angle)[:, None] * front + np.sin(angle)[:, None] * across  # (rings, 3): from the axis to the middle of the tube
+    sides = 16
+    around = 2.0 * np.pi * np.arange(sides) / sides
+    points = (MOMENT_RADIUS * size * out[:, None] + radius[:, None, None] * (np.cos(around)[None, :, None] * out[:, None] - np.sin(around)[None, :, None] * axis))
+    k = np.arange(sides)
+    k1 = (k + 1) % sides
+    tris = [np.concatenate([np.column_stack([r * sides + k, r * sides + k1, (r + 1) * sides + k1]),
+                            np.column_stack([r * sides + k, (r + 1) * sides + k1, (r + 1) * sides + k])]) for r in range(len(angle) - 1)]
+    return TriShape(points.reshape(-1, 3), np.concatenate(tris))
+
+
+def _moment_symbol(point: np.ndarray, normal: np.ndarray, vector: np.ndarray, size: float, view_dir: np.ndarray) -> tuple[TriShape, np.ndarray]:
+    """The symbol of a moment, standing on the face at ``point``, and places on it where its tag may start.
+
+    It is moved out along the normal until all of it is clear of the face, whichever way the axis points.
+    """
+    axis = vector / np.linalg.norm(vector)
+    front = view_dir - (view_dir @ axis) * axis
+    if np.linalg.norm(front) < 1e-6:  # looking along the axis: every side is in sight
+        front = np.cross(axis, np.eye(3)[int(np.argmin(np.abs(axis)))])
+    front = front / np.linalg.norm(front)
+    L = MOMENT_AXIS_LENGTH * size
+    tail = -0.5 * L * axis
+    # two heads, as a moment vector is drawn, tell it from a force
+    parts = [_arrows(tail[None], axis[None], L), _arrows(tail[None], axis[None], 0.8 * L), _curved_arrow(axis, front, size)]
+    starts = np.cumsum([0] + [len(p.points) for p in parts[:-1]])
+    points = np.concatenate([p.points for p in parts])
+    middle = point + normal * (0.01 * size - float((points @ normal).min()))
+    shape = TriShape(middle + points, np.concatenate([p.tris + s for p, s in zip(parts, starts, strict=True)]))
+    return shape, middle + np.array([tail, -tail, MOMENT_RADIUS * size * front])
+
+
 def _vector_tails(points: np.ndarray, normals: np.ndarray, d: np.ndarray, length: float, size: float) -> np.ndarray:
     """Arrow tails for one direction on a face: tips touch the face where the arrow pushes into it, tails elsewhere.
 
@@ -634,7 +684,8 @@ def _wall_lines(mesh: Mesh, wall: dict, size: float, center: np.ndarray) -> list
 
 
 def _symbols(mesh: Mesh, summary: dict, size: float, center: np.ndarray, view_dir: np.ndarray):
-    """3D arrows for loads, start velocities and prescribed displacements: list of (tag, kind, shape, arrow tails (n, 3))."""
+    """3D arrows for loads, start velocities and prescribed displacements: list of (tag, kind, shape, places (n, 3) where the
+    tag may start: the arrow tails)."""
     out = []
     for ld in summary["loads"]:
         if ld["kind"] == "force" and ld["magnitude"] > 0:
@@ -651,6 +702,10 @@ def _symbols(mesh: Mesh, summary: dict, size: float, center: np.ndarray, view_di
             else:
                 tails, dirs = pts, nrm
             out.append((ld["tag"], "pressure", _arrows(tails, dirs, L, short=True), tails))
+        elif ld["kind"] == "moment" and ld["magnitude"] > 0:  # one symbol: a couple belongs to its faces together
+            pts, nrm = _sample_points(mesh, ld["faces"], 1)
+            shape, starts = _moment_symbol(pts[0], nrm[0], np.asarray(ld["vector"]), size, view_dir)
+            out.append((ld["tag"], "moment", shape, starts))
         elif ld["kind"] == "gravity":
             g = np.asarray(ld["acceleration"])
             if np.linalg.norm(g) == 0:
@@ -694,6 +749,20 @@ def _pattern(shape: tuple[int, int], kind: str) -> np.ndarray:
         return (xx - yy) % step < SUPERSAMPLE + 1
     r = SUPERSAMPLE + 1
     return ((xx % step - step // 2) ** 2 + (yy % step - step // 2) ** 2) <= r * r
+
+
+def _contact_skin(ids: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """The pixels of a line around everything these faces cover, at a small distance; it stops at the arrows in front of it."""
+    from scipy.ndimage import distance_transform_edt
+
+    on = np.isin(ids, faces)
+    if not on.any():
+        return on
+    near, far = (SUPERSAMPLE * d for d in CONTACT_SKIN_PX)
+    away = distance_transform_edt(~on)
+    line = (away > near) & (away <= far)
+    symbol = ids == SYMBOL_ID
+    return line & (distance_transform_edt(~symbol) > far) if symbol.any() else line
 
 
 def _outline_paths(mesh: Mesh, faces: list[int]) -> list[np.ndarray]:
@@ -779,6 +848,28 @@ def _arrow_icon(canvas: Canvas, sb, direction, color: str) -> None:
     canvas.arrow2d((cx - ux, cy - uy), (cx + ux, cy + uy), fill=color, width=2.2, head=7)
 
 
+def _turn_icon(canvas: Canvas, sb, direction, color: str) -> None:
+    """Legend symbol of a moment: a curved arrow that turns as on the picture, or the two-headed axis when that lies in it."""
+    cx, cy, r = 0.5 * (sb[0] + sb[2]), 0.5 * (sb[1] + sb[3]), 0.5 * (sb[2] - sb[0])
+    if direction is None:
+        return
+    x, y, toward = direction
+    if abs(toward) < 0.3:
+        n = math.hypot(x, y)
+        ux, uy = r * x / n, r * y / n
+        canvas.arrow2d((cx - ux, cy - uy), (cx + ux, cy + uy), fill=color, width=2.0, head=6)
+        canvas.arrow2d((cx - ux, cy - uy), (cx + 0.4 * ux, cy + 0.4 * uy), fill=color, width=2.0, head=6)
+        return
+    sense = 1.0 if toward > 0 else -1.0  # an axis towards the viewer turns counter-clockwise
+
+    def at(degrees: float) -> tuple[float, float]:
+        t = math.radians(90.0 + sense * degrees)
+        return cx + 0.85 * r * math.cos(t), cy - 0.85 * r * math.sin(t)
+
+    canvas.line([at(a) for a in range(-250, -29, 20)], fill=color, width=2.0)
+    canvas.arrow2d(at(-40.0), at(15.0), fill=color, width=2.0, head=7)
+
+
 def _legend(canvas: Canvas, box, entries: list[tuple], footer: list[str], px: int) -> list[str]:
     """Right-hand legend: (tag, text, colour, pattern-or-symbol, arrow direction) entries, then footer lines."""
     x0, y0, x1, y1 = box
@@ -814,6 +905,11 @@ def _legend(canvas: Canvas, box, entries: list[tuple], footer: list[str], px: in
             sb = (x0 + pad, y + 0.1 * lpx, x0 + pad + sw, y + 0.1 * lpx + sw)
             if mark == "arrow":
                 _arrow_icon(canvas, sb, direction, color)
+            elif mark == "turn":
+                _turn_icon(canvas, sb, direction, color)
+            elif mark == "skin":  # the part with the line around it
+                canvas.rect((sb[0] + 4, sb[1] + 4, sb[2] - 4, sb[3] - 4), fill=PART_GREY)
+                canvas.rect(sb, outline=color, width=1.6, radius=3.0)
             elif mark == "outline":  # a white line with a dark casing, as on the picture
                 canvas.rect(sb, outline=INK, width=4.0)
                 canvas.rect((sb[0] + 1.1, sb[1] + 1.1, sb[2] - 1.1, sb[3] - 1.1), outline=SURFACE, width=1.8)
@@ -888,6 +984,10 @@ def _tag_text(item: dict) -> str:
         return f"{item['tag']} {format_quantity(item['magnitude'], 'force')}"
     if k == "pressure":
         return f"{item['tag']} {format_quantity(item['magnitude'], 'pressure')}"
+    if k == "moment":
+        return f"{item['tag']} {format_quantity(item['magnitude'], 'moment')}"
+    if k == "general_contact":
+        return f"{item['tag']} contact" + (f", friction {item['friction']:.3g}" if item["friction"] else "")
     if k == "initial_velocity":
         return f"{item['tag']} {format_value(float(np.linalg.norm(item['velocity'])), 'm/s')}"
     if k == "gravity":
@@ -910,7 +1010,7 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
     ``view="auto"`` picks the view that shows the most supported and loaded faces. Conditions on faces the
     view does not show are drawn as dashed outlines and named in ``data["tags_hidden"]``; ``data["tags_drawn"]``
     lists every tag on the picture and ``data["tags_not_drawn"]`` those only in the legend (whole-body
-    conditions, general contact, a turning motion, a wall far away, or no room). ``data["note_lines"]`` are the last lines
+    conditions, a turning motion, a wall far away, or no room). ``data["note_lines"]`` are the last lines
     of ``legend``, which say what this view hides.
     """
     t0 = time.perf_counter()
@@ -950,6 +1050,15 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
         if m.any():
             blend(img, m & _pattern(m.shape, kind), INK, 0.6)
     blend(img, outline_mask(frame.ids), INK, 0.85)
+    skin_at: dict[str, tuple[float, float]] = {}  # general contact -> where its tag starts
+    for e in summary["events"]:
+        if e["kind"] == "general_contact":
+            skin = _contact_skin(frame.ids, np.unique(mesh.tri_face[np.isin(mesh.tet_body[mesh.tri_tet], e["bodies"])]))
+            blend(img, skin, COLORS["general_contact"], 1.0)
+            yy, xx = np.nonzero(skin)
+            if len(xx):
+                far = int(np.argmax(np.hypot(xx - xx.mean(), yy - yy.mean())))
+                skin_at[e["tag"]] = ((xx[far] + 0.5) / SUPERSAMPLE, (yy[far] + 0.5) / SUPERSAMPLE)
     canvas.paste(img, vx0, vy0)
     pix = frame.face_pixels()
     ids1 = frame.ids_out()
@@ -1020,6 +1129,9 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
             k = int(np.argmax(np.hypot(x - cam.project(surf.center)[0], y - cam.project(surf.center)[1])))
             put(item, text, (float(x[k]), float(y[k])), hollow=False)
             continue
+        if item["tag"] in skin_at:
+            put(item, text, skin_at[item["tag"]], hollow=False)
+            continue
         if "nodes" in item:
             on = mesh.nodes[item["nodes"]]
             x, y, _ = cam.project(on[np.argmin(np.linalg.norm(on - on.mean(axis=0), axis=1))])
@@ -1061,7 +1173,7 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
 
     def icon_direction(ld: dict):
         """Screen direction of a load's arrows (x right, y down, z toward the viewer); None if it varies over the faces."""
-        if ld["kind"] == "force":
+        if ld["kind"] in ("force", "moment"):
             v = np.asarray(ld["vector"])
         elif ld["kind"] in ("gravity", "initial_velocity"):
             v = np.asarray(ld["acceleration" if ld["kind"] == "gravity" else "velocity"])
@@ -1080,20 +1192,21 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
         entries.append((it["tag"], it["text"] + seen_note(it), "#{:02x}{:02x}{:02x}".format(*_mix(COLORS[it["kind"]], TINT_ALPHA[it["kind"]])),
                         PATTERNS[it["kind"]], None))
     for ld in summary["loads"]:
-        arrow = ld["kind"] in ("force", "pressure", "gravity")
-        entries.append((ld["tag"], ld["text"] + seen_note(ld), COLORS[ld["kind"]], "arrow" if arrow else "fill",
-                        icon_direction(ld) if arrow else None))
+        mark = {"force": "arrow", "pressure": "arrow", "gravity": "arrow", "moment": "turn"}.get(ld["kind"], "fill")
+        entries.append((ld["tag"], ld["text"] + seen_note(ld), COLORS[ld["kind"]], mark, icon_direction(ld) if mark != "fill" else None))
     for t in summary["thermal"]:
         entries.append((t["tag"], t["text"] + seen_note(t), COLORS[t["kind"]], "fill", None))
     for c in summary["contacts"]:
         entries.append((c["tag"], c["text"] + seen_note(c), COLORS["contact"], "outline", None))
-    drawn = {tag for tag, *_ in syms} | {tag for tag, lines in walls.items() if lines}
+    drawn = {tag for tag, *_ in syms} | {tag for tag, lines in walls.items() if lines} | set(skin_at)
     for e in summary["events"]:
         if e["tag"] not in drawn:
             why = ", too far from the part" if e["kind"] == "rigid_wall" else ""
             entries.append((e["tag"], f"{e['text']}; not drawn{why}", None, None, None))
         elif e["kind"] == "rigid_wall":
             entries.append((e["tag"], e["text"], SURFACE, "hatch", None))
+        elif e["kind"] == "general_contact":
+            entries.append((e["tag"], e["text"], COLORS[e["kind"]], "skin", None))
         else:
             entries.append((e["tag"], e["text"], COLORS[e["kind"]], "arrow", icon_direction(e)))
     footer = [summary["totals"]["text"], f"Supports: {summary['rigid_body']['text']}",

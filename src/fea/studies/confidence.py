@@ -56,7 +56,8 @@ __all__ = ["CardComparison", "attach", "band_check", "build_card", "card_from_re
            "compare_cards", "headline"]
 
 #: Order in which quantities are named on the card.
-QUANTITY_ORDER = ("stress", "displacement", "frequency", "buckling_factor", "temperature")
+QUANTITY_ORDER = ("stress", "displacement", "frequency", "higher_frequencies", "buckling_factor", "higher_buckling_factors",
+                  "temperature")
 #: Importance of failed or warned checks when picking the card's top facts (lower = first).
 CHECK_PRIORITY = {
     "geometry_gate": 0, "geometry_healing": 1, "mesh_validity": 2, "solver_residual": 3, "nonlinear_converged": 4,

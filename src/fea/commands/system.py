@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import fea
 from fea.core.config import RUNTIME_ENV, Settings, project_root, read_toml, settings
 from fea.core.errors import FeaError, InputError
+from fea.engine import limits
 from fea.engine.doctor import AREAS, DoctorReport, run_doctor
 from fea.engine.registry import REGISTRY, Context, command
 
@@ -52,8 +53,8 @@ SETTING_SOURCES = {
 }
 #: Settings that only shape the lanes of the engine service.
 _LANE_SETTINGS = ("gpu_lanes", "cpu_lanes", "lane_threads", "lane_memory_gb")
-#: What else machine.toml may hold: the doctor's expectations of this machine.
-_OTHER_TOML_KEYS = ("doctor",)
+#: What else machine.toml may hold: the doctor's expectations of this machine and the time limit of a job (``fea.engine.limits``).
+_OTHER_TOML_KEYS = ("doctor", limits.TIME_LIMIT_KEY)
 
 
 class _Input(BaseModel):
@@ -233,6 +234,7 @@ class SettingsOutput(BaseModel):
     cpu_lanes: int | None = Field(description="CPU jobs that may run at once. null: worked out from cores and memory.")
     lane_threads: int | None = Field(description="Threads of a CPU lane. null: cpu_threads.")
     lane_memory_gb: float | None = Field(description="Memory cap of a job. null or 0: no cap.")
+    job_time_limit_s: float | None = Field(description="Time limit of a job that has none of its own, s. null: no limit.")
     sources: dict[str, str] = Field(description=(
         "setting -> 'environment FEA_...', 'machine.toml' or 'default'; for gpu_device 'chosen by the engine' in place of 'default'; "
         "for the workspace also 'given when the engine was started', "
@@ -335,6 +337,16 @@ def show_settings(ctx: Context, args: NoArgs) -> SettingsOutput:
               for key in machine if key not in SETTING_SOURCES and key not in _OTHER_TOML_KEYS]
     notes += _changed_since_start(s, sources)
     lanes = getattr(ctx, "lanes", None)
+    time_limit, sources[limits.TIME_LIMIT_KEY] = limits.machine_time_limit()
+    try:
+        now = limits.machine_time_limit.__wrapped__()[0]
+    except FeaError as exc:
+        notes.append(f"{exc.message}: the next start will fail")
+    else:
+        if now != time_limit:
+            notes.append(f"{limits.TIME_LIMIT_KEY} is now {now}, but this engine started with {time_limit}: restart it to use the new value")
+    if lanes is None and time_limit:
+        notes.append(f"{limits.TIME_LIMIT_KEY} has no effect here: a job of --local runs in this process, which cannot stop it by force")
     job_gpus, job_gpus_from, about_cards = _cards_for_jobs(s, lanes, sources)
     notes += about_cards
     if os.environ.get("FEA_ROOT"):
@@ -355,7 +367,8 @@ def show_settings(ctx: Context, args: NoArgs) -> SettingsOutput:
         lanes=None if lanes is None else [LaneInfo(
             name=lane.name, kind=lane.kind, threads=lane.threads, gpu=lane.gpu,
             memory_limit_gb=None if lane.memory_limit_bytes is None else lane.memory_limit_bytes / 2**30) for lane in lanes],
-        cpu_threads=s.cpu_threads, cpu_lanes=s.cpu_lanes, lane_threads=s.lane_threads, lane_memory_gb=s.lane_memory_gb, sources=sources, machine_toml=str(toml_path) if toml_path.is_file() else None,
+        cpu_threads=s.cpu_threads, cpu_lanes=s.cpu_lanes, lane_threads=s.lane_threads, lane_memory_gb=s.lane_memory_gb,
+        job_time_limit_s=time_limit, sources=sources, machine_toml=str(toml_path) if toml_path.is_file() else None,
         runtime_env={k: os.environ.get(k) for k in keys}, notes=notes,
     )
 

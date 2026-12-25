@@ -34,10 +34,13 @@ LINEAR_OPTIONS: dict[str, tuple[Any, str]] = {
     "error_estimate": (True, "Estimate the stress error of a static or thermal stress study; false leaves out the error of every element in the result, "
                              "and the confidence card then gives no error band for stress and displacement."),
     "buckling_negative_modes": (0, "Buckling: also look for this many load factors of the reversed load."),
+    "eigen_repeat_max_dofs": (50_000, "Modal and buckling: up to this many unknowns the modes are computed twice and the confidence card compares the two runs, "
+                                      "which doubles the time of the eigen solve; 0 computes them once."),
 }
 
 _SIZES = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements")
-_LINEAR_ONLY = {"error_estimate": ("static", "thermal_stress"), "buckling_negative_modes": ("buckling",)}
+_LINEAR_ONLY = {"error_estimate": ("static", "thermal_stress"), "buckling_negative_modes": ("buckling",),
+                "eigen_repeat_max_dofs": ("modal", "buckling")}
 
 
 def option_tables() -> dict[str, Options]:

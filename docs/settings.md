@@ -28,6 +28,7 @@ was started in. Write paths with `/`, or with `\` inside single quotes. Save the
 | `cpu_lanes` | `FEA_CPU_LANES` | not set | CPU jobs that may run at the same time. Not set: worked out from cores and memory. |
 | `lane_threads` | `FEA_LANE_THREADS` | not set | Threads of each of those CPU jobs. Not set: `cpu_threads`. |
 | `lane_memory_gb` | `FEA_LANE_MEMORY_GB` | not set | Memory limit of one job in GB. Not set, or `0`: no limit. |
+| `job_time_limit_s` | `FEA_JOB_TIME_LIMIT_S` | not set | Time limit of one job in seconds, counted from its start. Not set, or `0`: no limit. `fea job limit` changes it for one job. |
 | `workspace` | `FEA_WORKSPACE` | `runs/workspace` | The folder with geometry, meshes, studies and results. `fea serve --workspace` goes first. |
 | `ccx_multisolver` | `FEA_CCX_EXE` | `tools/ccx-2.24-ms0.2/ccx.exe` | The CalculiX program that runs a study with CalculiX. |
 | `oracle_env` | `FEA_ORACLE_ENV` | `oracle/.pixi/envs/default` | The folder of the reference solvers that pixi installs from `oracle/pixi.lock`. |

@@ -329,8 +329,9 @@ class StudyFacts:
         self.materials_arg = dict(materials) if materials else None
         self._material_keys: dict[int, tuple[Material, str]] = {}  # by object id; the object is kept so the id stays its own
         self._faces: dict[int, FaceFacts] = {}
-        self._geo_faces = {f.id: f for f in geometry.faces} if geometry is not None else {}
-        self._geo_bodies = {b.id: b for b in geometry.bodies} if geometry is not None else {}
+        sizes = geometry.measured() if geometry is not None else None  # volumes and areas of freeform parts as they settled
+        self._geo_faces = {f.id: f for f in sizes.faces} if sizes is not None else {}
+        self._geo_bodies = {b.id: b for b in sizes.bodies} if sizes is not None else {}
 
     # ------------------------------------------------------------------ selectors
     def face_ids(self, selector) -> list[int] | None:
@@ -339,6 +340,14 @@ class StudyFacts:
         if by == "id":
             return sorted({int(i) for i in selector.ids})
         if by == "name" and self.geometry is not None:
+            if getattr(selector, "rule", None) is not None:  # the names count only while the rule beside them picks the same faces
+                from fea.core.errors import SelectionError
+                from fea.geometry.select import resolve_faces
+
+                try:
+                    return resolve_faces(self.geometry, selector, load_shape=False)
+                except SelectionError:
+                    return None
             names = set(selector.names)
             return sorted(f.id for f in self.geometry.faces if f.name in names)
         return None
@@ -679,7 +688,8 @@ def _selector_text(selector) -> str:
     if by == "nearest":
         return f"the face nearest {format_point(selector.point)}"
     if by == "name":
-        return "faces named " + ", ".join(f"'{n}'" for n in selector.names)
+        held = f" (held against the rule: {faces_text(None, None, selector.rule)})" if getattr(selector, "rule", None) is not None else ""
+        return "faces named " + ", ".join(f"'{n}'" for n in selector.names) + held
     return f"faces {list(selector.ids)}"
 
 

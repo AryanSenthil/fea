@@ -23,11 +23,28 @@ from fea.studies.preflight import blocking, check_study  # noqa: E402
 
 #: Case id -> the one check that blocks the study without its extension.
 INCOMPLETE = {
-    "nafems_le10": "rigid_body_free",  # an edge support holds the last motion
     "nafems_le11": "thermal_source_present",  # a prescribed temperature field
 }
 #: Reported to the coordinator: the first increment (0.1) is above the largest (0.05), which CalculiX input rejects.
 KNOWN_DEFECT = {"epp_thick_cylinder": "increment_options"}
+
+
+@pytest.mark.parametrize("edge, status", [("uz", "warn"), ("ux", "fail"), (None, "fail")])
+def test_an_edge_support_counts_without_a_mesh_only_where_it_could_hold(edge, status, tmp_path):
+    """LE10 is held along z by an edge alone, and where an edge runs only the mesh tells: a warning, but still a stop when no edge could help."""
+    case = registry.get_case("nafems_le10")
+    step = importer.read_step(case.geometry.build(tmp_path))
+    bodies, faces = inspect.describe_shape(step.shape, step.unit_scale_to_m, step.face_names, step.body_names)
+    model = GeometryModel(id="le10", name="le10", source_path=str(step.path), source_sha256="0", length_unit=step.length_unit,
+                          unit_scale_to_m=step.unit_scale_to_m, bodies=bodies, faces=faces, gate=GateReport(passed=True, checks=[]),
+                          brep_path="unused.brep", bbox=inspect.shape_bbox(step.shape, step.unit_scale_to_m))
+    supports = [s for s in case.study.supports if s.kind != "edge_displacement"]
+    if edge:
+        held = next(s for s in case.study.supports if s.kind == "edge_displacement")
+        supports.append(held.model_copy(update={"uz": None, edge: 0.0}))
+    study = resolve_study(case.study.model_copy(update={"supports": supports}), *select.resolver_for(model, shape=step.shape))
+    (found,) = [c for c in check_study(study, geometry=model) if c.name == "rigid_body_free"]
+    assert found.status == status and ("with the mesh decides" in found.message) == (status == "warn")
 
 
 @pytest.mark.parametrize("case_id", list(registry.all_cases()))

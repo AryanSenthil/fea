@@ -452,7 +452,8 @@ def test_cylinder_card_with_a_mesh_series_passes_with_both_bands(lame_series):
     card = card_of(mesh, lame_study(), solve_static(mesh, lame_study()),
                    bands=[lame_series["peak von Mises"].band, lame_series["bore displacement"].band])
     text = card_text(card)
-    assert card.status == "pass" and "Status: PASS. Passed 8 of 8 checks at accurate fidelity" in text
+    assert card.status == "pass" and "Status: PASS. Passed 9 of 9 checks at accurate fidelity" in text
+    assert by_name(card)["symmetry"].status == "pass"  # the ninth: the slice is the same on both sides of its middle plane
     # the card takes the larger of the series band and the one-mesh estimate, for each quantity
     assert card.error_band["stress"] == pytest.approx(lame_series["peak von Mises"].band.band)
     assert card.error_band["displacement"] == pytest.approx(0.0035, abs=0.0002)  # the estimate; the series gives 0.15 percent

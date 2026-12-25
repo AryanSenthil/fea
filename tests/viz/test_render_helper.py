@@ -85,7 +85,7 @@ def test_every_kind_of_picture_is_the_same_in_the_helper(shared, mesh, tmp_path)
         "render_setup": ((mesh, study), {"size": SMALL, "view": "auto"}),
         "render_mesh": ((mesh,), {"size": SMALL, "quality": np.linspace(0, 1, mesh.n_tets)}),
     }
-    assert {*requests, "render_mode_frames", "choose_views", "export_vtu"} == set(helper.PICTURE_FUNCTIONS)
+    assert {*requests, "render_mode_frames", "render_step_frames", "choose_views", "export_vtu"} == set(helper.PICTURE_FUNCTIONS)
     for name, (args, options) in requests.items():
         there, here = tmp_path / "there.png", tmp_path / "here.png"
         position = 2 if name in ("render_field", "render_views", "render_vectors", "highlight_faces", "render_setup") else 1

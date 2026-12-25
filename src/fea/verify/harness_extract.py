@@ -59,7 +59,7 @@ class ReadTarget:
 
 
 def with_waiting_targets(case: Any) -> Any:
-    """A benchmark case as it is; a waiting case as its benchmark case plus its waiting targets.
+    """A benchmark case as it is; a ``WaitingCase`` as its benchmark case plus its waiting targets.
 
     A waiting target that carries a request on the result (``ValueAtPoint``, ``BodyMean``) is read by it; one that
     does not stays "not run" with the rules it needs.
@@ -84,7 +84,7 @@ class Evaluated:
 class Judged:
     """A value against its bands."""
 
-    verdict: str  # "pass", "miss" or "not_run"
+    verdict: str  # "pass", "miss", "not_run" or "unconfirmed"
     warn: bool = False  # inside the fail band, outside a warn band
     error: float | None = None  # value - reference, in the target's unit
     relative_error: float | None = None  # signed, None when the reference is zero
@@ -117,17 +117,21 @@ class ResultView:
 
 # --------------------------------------------------------------------------------------- judging
 def judge(value: float | None, target: Target) -> Judged:
-    """Pass, miss or not run. A target misses when it is outside any of its fail bands."""
+    """Pass, miss or not run. A target misses when it is outside any of its fail bands. One whose reference is
+    unconfirmed gets no such verdict, with or without a value: it is no pass criterion."""
     fail = [t.band(target.value) for t in target.tolerances if t.kind == "fail"]
     warn = [t.band(target.value) for t in target.tolerances if t.kind == "warn"]
     fail_band = min(fail) if fail else None
     warn_band = min(warn) if warn else None
+    confirmed = target.status != "unconfirmed"
     if value is None:
-        return Judged(verdict="not_run", fail_band=fail_band, warn_band=warn_band)
+        return Judged(verdict="not_run" if confirmed else "unconfirmed", fail_band=fail_band, warn_band=warn_band)
     if not math.isfinite(value):
-        return Judged(verdict="miss", fail_band=fail_band, warn_band=warn_band)
+        return Judged(verdict="miss" if confirmed else "unconfirmed", fail_band=fail_band, warn_band=warn_band)
     error = value - target.value
     relative = error / abs(target.value) if target.value != 0 else None
+    if not confirmed:
+        return Judged(verdict="unconfirmed", error=error, relative_error=relative, fail_band=fail_band, warn_band=warn_band)
     missed = fail_band is not None and abs(error) > fail_band
     warned = warn_band is not None and abs(error) > warn_band
     return Judged(verdict="miss" if missed else "pass", warn=warned and not missed, error=error, relative_error=relative,

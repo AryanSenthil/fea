@@ -32,7 +32,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -97,6 +97,7 @@ _HINTS = {
     "invalid_elements": "use a smaller size or more elements_per_circle, or set curved=False (straight-sided elements)",
     "bodies_overlap": "fix the overlap in CAD, or set conformal_interfaces=False to mesh the bodies separately",
     "mesh_timeout": "raise the timeout or use a coarser recipe",
+    "mesh_out_of_memory": "use a coarser recipe, or allow more memory",
     "surface_mesh_intersects": "use a smaller size or more elements_per_circle, or state extra['wall_thickness'] so "
                                "thin walls get enough elements",
     "brep_missing": "import the geometry again so the .brep cache is rebuilt",
@@ -266,6 +267,8 @@ class _Run:
         self.error: dict[str, Any] | None = None
         self.pid: int | None = None
         self.first_event: float | None = None
+        self.memory: dict[str, Any] = {}  # the memory limit and the most the worker had, when it ran under one
+        self.memory_limit_hit = False
         self._last_call = 0.0
         self._fraction = 0.0
 
@@ -311,18 +314,38 @@ class _Run:
             self._report(start + (end - start) * min(int(match.group(1)), 100) / 100.0, text.split(":", 1)[-1].strip())
 
 
-def _run_worker(job_path: Path, threads: int, *, timeout: float | None, cancel: Any, progress: Progress | None) -> tuple[_Run, int, dict[str, float]]:
+def _start_worker(cmd: list[str], env: dict[str, str], cwd: Path, memory_limit_bytes: int | None, held: ExitStack) -> tuple[subprocess.Popen, Any]:
+    """Start the worker, on Windows inside a job object: it carries the memory cap and ends the worker with this process.
+
+    Returns the process and the job object (None elsewhere); ``held`` closes the job object."""
+    options: dict[str, Any] = {"env": env, "cwd": str(cwd), "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+    if sys.platform != "win32":
+        if memory_limit_bytes:
+            raise NotSupportedError("a memory limit for the Gmsh worker is built for Windows only", code="not_supported", hint="leave the memory limit out")
+        return subprocess.Popen(cmd, **options), None
+    from fea.engine.winjob import JobObject, spawn_in_job
+
+    job = held.enter_context(JobObject(memory_limit_bytes=memory_limit_bytes or None))
+    return spawn_in_job(cmd, job, creationflags=subprocess.CREATE_NO_WINDOW, **options), job
+
+
+def _run_worker(job_path: Path, threads: int, *, timeout: float | None, cancel: Any, progress: Progress | None,
+                memory_limit_bytes: int | None = None) -> tuple[_Run, int, dict[str, float]]:
     """Start the worker, follow it to the end, and return ``(run, exit code, timings)``; kill it on cancel or timeout."""
+    with ExitStack() as held:
+        return _follow_worker(job_path, threads, held, timeout=timeout, cancel=cancel, progress=progress, memory_limit_bytes=memory_limit_bytes)
+
+
+def _follow_worker(job_path: Path, threads: int, held: ExitStack, *, timeout: float | None, cancel: Any, progress: Progress | None,
+                   memory_limit_bytes: int | None) -> tuple[_Run, int, dict[str, float]]:
     run = _Run(progress)
     env = dict(os.environ)
     env["OMP_NUM_THREADS"] = str(threads)
     # -I: isolated (no PYTHONPATH, no script directory on sys.path), so nothing but the standard library,
     # NumPy, h5py and gmsh can load in the worker.
     cmd = [sys.executable, "-I", "-u", str(WORKER_PATH), str(job_path)]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     started = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            env=env, cwd=str(job_path.parent), creationflags=flags)
+    proc, job = _start_worker(cmd, env, job_path.parent, memory_limit_bytes, held)
     lines: queue.Queue[str | None] = queue.Queue()
 
     def read() -> None:
@@ -370,6 +393,10 @@ def _run_worker(job_path: Path, threads: int, *, timeout: float | None, cancel: 
     if run.first_event is not None:
         timings["worker_startup"] = round(run.first_event - started, 6)
     run.pid = proc.pid
+    if job is not None and memory_limit_bytes:
+        stats = job.stats()
+        run.memory = {"memory_limit_bytes": memory_limit_bytes, "memory_used_bytes": stats["peak_job_memory_bytes"]}
+        run.memory_limit_hit = bool(stats["memory_limit_hit"])
     return run, code, timings
 
 
@@ -580,6 +607,7 @@ def _gmsh_quality(report: dict[str, Any], unit_scale_to_m: float) -> dict[str, A
 
 def _cad_agreement(mesh: Mesh, model: GeometryModel) -> tuple[dict[str, Any], list[str]]:
     """Mesh volume and face areas against the CAD values of the geometry model, and plain-language warnings."""
+    model = model.measured()  # the settled sizes of freeform faces, not the estimate that the worker recognises them by
     areas, volumes = surface_measures(mesh)
     warnings: list[str] = []
     volume_cad = sum(b.volume for b in model.bodies)
@@ -823,7 +851,7 @@ def _raise_failure(run: _Run, code: int, report_path: Path, keep: Path | None, u
             error = {}
     if not error and run.error:
         error = run.error
-    details: dict[str, Any] = {"exit_code": code, "stage": run.stage, "log": run.tail()}
+    details: dict[str, Any] = {"exit_code": code, "stage": run.stage, "log": run.tail(), **run.memory}
     if error.get("details"):
         details["worker"] = error["details"]
         point = error["details"].get("point")
@@ -832,6 +860,9 @@ def _raise_failure(run: _Run, code: int, report_path: Path, keep: Path | None, u
         if error["details"].get("worst_points"):  # the same key as when the certified check refuses elements
             details["worst"] = [{"centroid": [float(v) * unit_scale_to_m for v in p]} for p in error["details"]["worst_points"]]
     _keep_log(run, keep, details)
+    if run.memory_limit_hit:  # whatever Gmsh made of the refused allocation, this is the reason
+        raise MeshError(f"Gmsh ran out of memory within its limit of {run.memory['memory_limit_bytes'] / 2**30:.3g} GB (stopped during '{run.stage}')",
+                        code="mesh_out_of_memory", hint=_HINTS["mesh_out_of_memory"], details=details)
     if error:
         raise MeshError(f"meshing failed: {error.get('message', 'unknown error')}", code=error.get("code", "mesh_failed"),
                         hint=_HINTS.get(error.get("code", ""), None), details=details)
@@ -850,6 +881,7 @@ def generate_mesh(
     cancel: Any = None,
     progress: Progress | None = None,
     use_cache: bool = True,
+    memory_limit_bytes: int | None = None,
 ) -> Mesh:
     """Mesh ``model`` to curved or straight TET10 with Gmsh, in a worker process.
 
@@ -858,6 +890,8 @@ def generate_mesh(
     ``meshes/<mesh_id>/`` and an identical request is answered from there. A stored file that cannot be read is
     replaced by a new mesh, and ``meta["replaced_unreadable"]`` of the returned mesh says what was wrong with it.
     One caller at a time writes a mesh id: an identical request made meanwhile waits and is then answered from the store.
+    There is no time limit and no memory limit unless given; ``memory_limit_bytes`` caps the worker process, and a mesh that
+    needs more fails with ``mesh_out_of_memory``.
     Raises ``MeshError`` (with the worker's log in ``details``) or ``JobCancelled``.
     """
     started = time.perf_counter()
@@ -867,14 +901,15 @@ def generate_mesh(
         raise MeshError(f"the cached .brep does not exist: {model.brep_path}", code="brep_missing", hint=_HINTS["brep_missing"])
     mesh_id = mesh_id_for(model, resolved)
     if workspace is None:
-        return _stored_or_new(model, recipe, resolved, mesh_id, None, None, timeout, cancel, progress, use_cache, started)
+        return _stored_or_new(model, recipe, resolved, mesh_id, None, None, timeout, cancel, progress, use_cache, started, memory_limit_bytes)
     folder = workspace.mesh_dir(mesh_id)
     with one_writer(folder, cancel=cancel, timeout=timeout, progress=progress):
-        return _stored_or_new(model, recipe, resolved, mesh_id, folder, workspace, timeout, cancel, progress, use_cache, started)
+        return _stored_or_new(model, recipe, resolved, mesh_id, folder, workspace, timeout, cancel, progress, use_cache, started, memory_limit_bytes)
 
 
 def _stored_or_new(model: GeometryModel, recipe: MeshRecipe, resolved: ResolvedRecipe, mesh_id: str, folder: Path | None, workspace: Workspace | None,
-                   timeout: float | None, cancel: Any, progress: Progress | None, use_cache: bool, started: float) -> Mesh:
+                   timeout: float | None, cancel: Any, progress: Progress | None, use_cache: bool, started: float,
+                   memory_limit_bytes: int | None = None) -> Mesh:
     """The stored mesh of this id when there is one and it may be used, else a new one; the caller is the only writer of ``folder``."""
     unreadable: str | None = None
     if folder is not None and use_cache and (folder / "mesh.json").is_file() and (folder / "mesh.h5").is_file():
@@ -898,7 +933,8 @@ def _stored_or_new(model: GeometryModel, recipe: MeshRecipe, resolved: ResolvedR
     try:
         job_path, raw_path, report_path = scratch / "job.json", scratch / "raw.h5", scratch / "report.json"
         job_path.write_text(json.dumps(_job(model, resolved, raw_path, report_path), indent=1), encoding="utf-8")
-        run, code, timings = _run_worker(job_path, resolved.threads, timeout=timeout, cancel=cancel, progress=progress)
+        run, code, timings = _run_worker(job_path, resolved.threads, timeout=timeout, cancel=cancel, progress=progress,
+                                         memory_limit_bytes=memory_limit_bytes)
         if code != 0 or not report_path.is_file() or not raw_path.is_file():
             keep_scratch = workspace is not None
             _raise_failure(run, code, report_path, scratch if keep_scratch else None, float(model.unit_scale_to_m))

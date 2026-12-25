@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,26 +34,39 @@ from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX
 from OCP.TopoDS import TopoDS, TopoDS_Shape
 
 from fea.core.errors import GateFailure, GeometryError, InputError, NotFoundError
-from fea.core.geometry import BodyInfo, FaceInfo, GateCheck, GateReport, GeometryModel, HealingRecord
+from fea.core.geometry import (
+    SETTLED_MEASURES_CODE,
+    BodyInfo,
+    FaceInfo,
+    GateCheck,
+    GateReport,
+    GeometryModel,
+    HealingRecord,
+)
 from fea.core.workspace import Workspace, content_id, file_sha256
 from fea.geometry.gate import (
     MAX_DETAIL_ITEMS,
     GateOptions,
+    area_of,
     failed_checks,
+    has_freeform,
     items,
     length_text,
     report_passes,
     run_gate,
+    volume_of,
 )
 from fea.geometry.heal import (
     VOLUME_CHANGE_NEEDS_APPROVAL_REL,
     HealOptions,
     HealResult,
+    changed_names,
     heal_shape_detailed,
     reader_repair_records,
     remap_names,
 )
 from fea.geometry.importer import ReaderMessage, StepData, read_step, shape_map
+from fea.geometry.select import NAMES_CHANGED_CODE, check_name_rules, name_rules
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +74,7 @@ HealMode = Literal["never", "report", "apply"]
 
 GEOMETRY_ID_PREFIX = "geo"
 #: Part of every geometry id: raise it when an import would store something different for the same input.
-IMPORT_VERSION = 2
+IMPORT_VERSION = 3
 SOURCE_NAME = "source.step"
 BREP_NAME = "model.brep"
 RECORD_NAME = "geometry.json"
@@ -71,6 +85,9 @@ BREP_ROUND_TRIP_REL_TOL = 1e-9
 MAX_LISTED_MESSAGES = 5
 #: A healed part's volume counts as changed when it moved by more than this fraction.
 VOLUME_CHANGE_REL_TOL = 1e-6
+#: The stored volume of a body and area of a face come from OpenCascade's plain rule, because the mesher recognises them by
+#: the same rule. On freeform faces the settled figure can differ; above this fraction it is stated in ``settled_measures``.
+SETTLED_MEASURE_REL_TOL = 1e-5
 #: Marks a healing record that describes a change which was worked out but not applied (with ``applied=False``).
 PROPOSED_PREFIX = "proposed:"
 
@@ -82,6 +99,7 @@ def geometry_id(
     heal: HealMode = "never",
     gate_options: GateOptions | None = None,
     heal_options: HealOptions | None = None,
+    face_rules: Mapping[str, Any] | None = None,
 ) -> str:
     """The id an import of these bytes with these options gets (the display name is not part of it)."""
     gate_options = gate_options or GateOptions()
@@ -98,6 +116,8 @@ def geometry_id(
         "gate": gate_options.model_dump(mode="json"),
         "heal_options": heal_part,
     }
+    if face_rules:  # left out otherwise, so that an import without rules keeps its id
+        options["face_rules"] = {name: rule.model_dump(mode="json") for name, rule in sorted(name_rules(face_rules).items())}
     return content_id(GEOMETRY_ID_PREFIX, source_sha256, options)
 
 
@@ -110,6 +130,7 @@ def import_step(
     heal: HealMode = "never",
     gate_options: GateOptions | None = None,
     heal_options: HealOptions | None = None,
+    face_rules: Mapping[str, Any] | None = None,
 ) -> GeometryModel:
     """Read, check and store a STEP file; returns the model whether or not the gate passed.
 
@@ -119,6 +140,11 @@ def import_step(
     applied only with ``approved_beyond_tolerance=True``, otherwise the raw shape is stored and the gate
     fails with ``healing_needs_approval``. Healing is not run
     on a part that already passes the gate unless ``heal_options.even_if_gate_passes`` asks for it.
+
+    ``face_rules`` maps a face name to the geometric rule that must pick the same faces. A name and its rule that
+    disagree, or either of them picking nothing, fails the gate with ``face_name_rule``: a name can move to another
+    face when the design changes, and a load would follow it. A name that a repair took off its face, or spread over
+    another one, is listed by ``face_names_changed``, and selecting by it is an error from then on.
     """
     path = Path(path)
     if heal not in ("never", "report", "apply"):
@@ -129,9 +155,10 @@ def import_step(
         raise NotFoundError(f"no STEP file at {path}", hint="check the path")
     gate_options = gate_options or GateOptions()
     heal_options = heal_options or HealOptions()
+    rules = name_rules(face_rules)
 
     sha = file_sha256(path)
-    gid = geometry_id(sha, expect_bodies=expect_bodies, heal=heal, gate_options=gate_options, heal_options=heal_options)
+    gid = geometry_id(sha, expect_bodies=expect_bodies, heal=heal, gate_options=gate_options, heal_options=heal_options, face_rules=rules)
     folder = workspace.geometry_dir(gid)
     cached = _cached(workspace, gid, sha)
     if cached is not None:
@@ -179,6 +206,10 @@ def import_step(
             records += healed
             healing_log["applied"] = True
             checks.append(_applied_check(healed, result, heal_options))
+            other_names = changed_names(data.face_names, result.face_map)
+            healing_log["changed_names"] = other_names
+            if other_names:
+                checks.append(_names_check(other_names))
         elif result.changed:
             proposed = [_as_proposed(r) for r in result.records("input")]
             records += proposed
@@ -212,6 +243,9 @@ def import_step(
     seconds["describe"] = time.perf_counter() - t
     if describe_check is not None:
         checks.append(describe_check)
+    settled = _settled_measures(stored, scale, bodies, faces)
+    if settled is not None:
+        checks.append(settled)
 
     all_checks = checks + gate_checks
     model = GeometryModel(
@@ -228,6 +262,9 @@ def import_step(
         brep_path=str(brep_path),
         bbox=_bbox_m(stored, scale),
     )
+    if rules:
+        all_checks = checks + check_name_rules(model, rules, shape=stored) + gate_checks
+        model = model.model_copy(update={"gate": GateReport(passed=report_passes(all_checks), checks=all_checks)})
     seconds["total"] = time.perf_counter() - started
     import_log = {
         "import_version": IMPORT_VERSION,
@@ -238,6 +275,7 @@ def import_step(
             "heal": heal,
             "gate": gate_options.model_dump(mode="json"),
             "heal_options": heal_options.model_dump(mode="json"),
+            **({"face_rules": {name: rule.model_dump(mode="json") for name, rule in rules.items()}} if rules else {}),
         },
         "reader": {
             "schema": data.schema,
@@ -245,6 +283,7 @@ def import_step(
             "unit_scale_to_m": scale,
             "unit_declared": data.unit_declared,
             "uncertainty_file_units": data.uncertainty,
+            "assumed_codepage": data.assumed_codepage,
             "fixes": data.repairs,
             "repaired_faces": data.repaired_faces,
             "messages": [{"stage": m.stage, "level": m.level, "text": m.text} for m in data.messages],
@@ -370,6 +409,41 @@ def _describe(
         return [], [], check
 
 
+def _names_check(changed: dict[str, dict[str, Any]]) -> GateCheck:
+    """Names that stand for other faces than in the file; ``fea.geometry.select`` refuses to select by them."""
+    said = [f"'{name}': {entry['what']}" for name, entry in list(changed.items())[:MAX_LISTED_MESSAGES]]
+    more = f" (and {len(changed) - MAX_LISTED_MESSAGES} more)" if len(changed) > MAX_LISTED_MESSAGES else ""
+    return GateCheck(
+        code=NAMES_CHANGED_CODE, severity="warn", passed=False, value=float(len(changed)),
+        message=f"the repair changed what {len(changed)} face name(s) stand for: {'; '.join(said)}{more}. Faces cannot be selected by these names",
+        where=sorted({i for entry in changed.values() for i in entry["faces_after"]}), details={"names": changed},
+    )  # fmt: skip
+
+
+def _settled_measures(shape: TopoDS_Shape, scale: float, bodies: list[BodyInfo], faces: list[FaceInfo]) -> GateCheck | None:
+    """Volumes and areas of a part with freeform faces, integrated until they settle, where the stored figure is off."""
+    if not faces or not has_freeform(shape):
+        return None
+
+    def off(stored: float, settled: float) -> float:
+        return abs(stored - settled) / max(abs(settled), 1e-300)
+
+    volumes = {b.id: abs(volume_of(s)) * scale**3 for b, s in zip(bodies, items(shape_map(shape, TopAbs_SOLID)), strict=True)}
+    areas = {f.id: math.copysign(area_of(s), f.area) * scale**2 for f, s in zip(faces, items(shape_map(shape, TopAbs_FACE)), strict=True)}
+    worst_volume = max((off(b.volume, volumes[b.id]) for b in bodies), default=0.0)
+    other = {f.id: areas[f.id] for f in faces if off(f.area, areas[f.id]) > SETTLED_MEASURE_REL_TOL}
+    if worst_volume <= SETTLED_MEASURE_REL_TOL and not other:
+        return None
+    message = (
+        "the part has freeform faces, whose size is only found by refining: the volume settles at "
+        f"{sum(volumes.values()):.6g} m^3, up to {worst_volume:.2g} of it away from the first estimate; {len(other)} face area(s) differ as well"
+    )
+    return GateCheck(
+        code=SETTLED_MEASURES_CODE, severity="info", passed=True, message=message, value=worst_volume,
+        details={"volumes_m3": {str(i): v for i, v in volumes.items()}, "areas_m2": {str(i): a for i, a in other.items()}},
+    )  # fmt: skip
+
+
 def _bbox_m(shape: TopoDS_Shape, scale: float) -> tuple[float, float, float, float, float, float]:
     """The bounding box in metres; from the vertices when the faces give no finite box."""
     box = Bnd_Box()
@@ -450,6 +524,18 @@ def _file_checks(
             details={"unit": data.length_unit},
         ),
     ]
+    if data.assumed_codepage:
+        given = sorted({*data.face_names.values(), *data.body_names.values()})
+        odd = [n for n in given if not n.isascii()]
+        listed = ", ".join(repr(n) for n in odd[:MAX_LISTED_MESSAGES]) or "none of a face or body"
+        checks.append(
+            GateCheck(
+                code="names_not_utf8", severity="warn", passed=False, value=float(len(odd)),
+                message=f"the file's text is not UTF-8, as STEP asks for, and was read as {data.assumed_codepage}. Names with other letters: {listed}. "
+                "Compare them with the CAD system before a face is selected by name",
+                details={"codepage": data.assumed_codepage, "names": odd[:MAX_DETAIL_ITEMS]},
+            )  # fmt: skip
+        )
     checks.append(_uncertainty_check(data, gate_options))
     if not reader_records:
         checks.append(
@@ -542,7 +628,13 @@ def _healing_details(records: list[HealingRecord], result: HealResult) -> dict[s
         "volume_before_m3": None if before is None else before * unit,
         "volume_after_m3": None if after is None else after * unit,
         "volume_within_limit": result.volume_within_limit,
+        **({"rewritten_faces": result.rewritten_faces} if result.rewritten_faces else {}),
     }
+
+
+def _rewritten_text(result: HealResult) -> str:
+    n = len(result.rewritten_faces)
+    return f" {n} more face(s) of the shape as read were made anew with no measurable difference." if n else ""
 
 
 def _applied_check(records: list[HealingRecord], result: HealResult, options: HealOptions) -> GateCheck:
@@ -552,7 +644,7 @@ def _applied_check(records: list[HealingRecord], result: HealResult, options: He
     if result.needs_approval:
         message = (
             f"healing was applied with the owner's approval: {len(records)} change(s) ({operations}), "
-            f"{_beyond_text(records, result, options)}.{_volume_text(result)}"
+            f"{_beyond_text(records, result, options)}.{_volume_text(result)}{_rewritten_text(result)}"
         )
         return GateCheck(
             code="healing_beyond_tolerance", severity="warn", passed=False, message=message,
@@ -560,7 +652,7 @@ def _applied_check(records: list[HealingRecord], result: HealResult, options: He
         )  # fmt: skip
     message = (
         f"healing was applied: {len(records)} change(s) ({operations}), {_moved_text(records)}, "
-        f"within the allowed {length_text(options.allowed_deviation)}.{_volume_text(result)}"
+        f"within the allowed {length_text(options.allowed_deviation)}.{_volume_text(result)}{_rewritten_text(result)}"
     )
     return GateCheck(
         code="healing", severity="info", passed=True, message=message,
@@ -573,7 +665,7 @@ def _proposed_check(
 ) -> GateCheck:
     details = {**_healing_details(proposed, result), "would_pass": would_pass}
     operations = ", ".join(sorted({r.operation.removeprefix(PROPOSED_PREFIX) for r in proposed}))
-    outcome = _volume_text(result)
+    outcome = _volume_text(result) + _rewritten_text(result)
     outcome += "" if would_pass is None else (" With them the geometry check would pass." if would_pass else " With them the geometry check would still fail.")
     beyond = [r for r in proposed if not r.within_tolerance]
     if heal == "apply":  # asked for, but beyond what may be done without the owner
@@ -603,4 +695,5 @@ def _healing_log(result: HealResult) -> dict[str, Any]:
         "after_shape_units": result.after,
         "face_map": {str(k): v for k, v in result.face_map.items() if v != [k]},
         "body_map": {str(k): v for k, v in result.body_map.items() if v != [k]},
+        "rewritten_faces": result.rewritten_faces,
     }

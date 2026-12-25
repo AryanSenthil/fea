@@ -4,18 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fea.core.study import MaterialAssignment, ModalOptions, StudySpec, StudyType
+from fea.core.study import EdgeDisplacement, MaterialAssignment, ModalOptions, StudySpec, StudyType
 from fea.verify import analytic
 
 from . import _parts
 from ._materials import elastic
 from ._sources import ABQ_FV52, NAFEMS_R0015
-from ._spec import recipe
+from ._spec import between, recipe
 from .base import (
     TOL_FREQUENCY,
     BenchmarkCase,
     Citation,
-    EdgeSupport,
     GeometryFacts,
     MeshGuidance,
     ModeFrequency,
@@ -80,6 +79,7 @@ def case() -> BenchmarkCase:
         name=CASE_ID,
         type=StudyType.MODAL,
         materials=[MaterialAssignment(material=MATERIAL)],
+        supports=[EdgeDisplacement(edges=between("bottom", NAMES[s]), uz=0.0) for s in ("x0", "x1", "y0", "y1")],
         modal=ModalOptions(n_modes=RIGID + SEARCH + 1),
         assumptions=["linear elastic", "undamped", "simple support as u_z = 0 on the four bottom edges only"],
     )
@@ -98,10 +98,9 @@ def case() -> BenchmarkCase:
         mesh=MeshGuidance(sizes=(1.0, 0.5, 0.35), min_layers=1,
                           notes="published solids use one or two quadratic elements through the thickness; finer meshes "
                           "do not converge to the thick-plate values (see traps)"),
-        extensions=[EdgeSupport(between=("bottom", NAMES[s]), uz=0.0) for s in ("x0", "x1", "y0", "y1")],
         traps=[
-            "The supports are edges, which StudySpec cannot select: they are in ``extensions``. Holding the whole "
-            "side faces or the whole bottom face is a different problem.",
+            "The supports are edges, each named by the two faces that meet there. Holding the whole side faces or the "
+            "whole bottom face is a different problem.",
             "A line support on a solid is singular. The bending frequencies keep dropping as the mesh is refined "
             "(published solids end 3 to 5 % below the target), so this case does not converge to its reference and "
             "must not be used for a convergence-order check.",

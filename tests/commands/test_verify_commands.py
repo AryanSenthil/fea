@@ -65,8 +65,9 @@ def test_list_names_every_case_and_one_case_in_detail(ws):
     assert out.n_cases == len(cases) and [c.id for c in out.cases] == list(cases)
     assert out.n_targets == sum(len(c.targets) for c in cases.values()) and out.case_targets is None
     assert out.targets_source.endswith("targets.yaml")
-    le10 = next(c for c in out.cases if c.id == "nafems_le10")
-    assert le10.targets == ["sigma_yy_D"] and le10.needs == ["edge support between 'outer_lower' and 'outer_upper'"]
+    le10, le11 = (next(c for c in out.cases if c.id == name) for name in ("nafems_le10", "nafems_le11"))
+    assert le10.targets == ["sigma_yy_D"] and le10.needs == []  # its edge support is in the study
+    assert len(le11.needs) == 1 and "temperature" in le11.needs[0]
 
     modal = checked(call("verify.list", {"study_type": "modal"}, LocalContext(ws)))
     assert modal.n_cases == sum(1 for c in cases.values() if c.study_type.value == "modal") > 0

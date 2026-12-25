@@ -252,9 +252,10 @@ class EngineClient:
         self.close()
 
     # ------------------------------------------------------------ Engine API
-    def _post_command(self, command: str, args: dict[str, Any], idempotency_key: str | None) -> httpx.Response:
+    def _post_command(self, command: str, args: dict[str, Any], idempotency_key: str | None, params: dict[str, Any] | None = None) -> httpx.Response:
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-        return self._request("POST", f"/api/commands/{quote(command, safe='')}", json=args, headers=headers, read_timeout=self.call_timeout)
+        return self._request("POST", f"/api/commands/{quote(command, safe='')}", json=args, headers=headers, params=params or None,
+                             read_timeout=self.call_timeout)
 
     def call(self, command: str, args: dict[str, Any]) -> Any:
         """Run a command and return its output (JSON). A long-running command is waited for."""
@@ -269,9 +270,15 @@ class EngineClient:
                            hint=f"follow it with `fea job wait {job.id}`")
         raise error_from_dict(job.error or {"code": f"job_{job.state}", "message": f"job {job.id} ended {job.state}"})
 
-    def submit(self, command: str, args: dict[str, Any], *, idempotency_key: str | None = None) -> JobRecord:
-        """Queue a command as a job. A short command, which the engine answers at once, comes back as a finished record."""
-        resp = self._post_command(command, args, idempotency_key)
+    def submit(self, command: str, args: dict[str, Any], *, idempotency_key: str | None = None,
+               time_limit_s: float | None = None, memory_limit_gb: float | None = None) -> JobRecord:
+        """Queue a command as a job. A short command, which the engine answers at once, comes back as a finished record.
+
+        ``time_limit_s`` and ``memory_limit_gb`` are this job's own limits: None leaves the machine's settings in force,
+        0 means none. The engine refuses them for a short command.
+        """
+        limits = {"job_time_limit_s": time_limit_s, "job_memory_limit_gb": memory_limit_gb}
+        resp = self._post_command(command, args, idempotency_key, {name: value for name, value in limits.items() if value is not None})
         if self._is_job(resp):
             return _model(JobRecord, self._json(resp))
         job = JobRecord(id=f"inline_{uuid.uuid4().hex[:10]}", command=command, args=args, state="succeeded", progress=1.0,

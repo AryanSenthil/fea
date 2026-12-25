@@ -90,7 +90,7 @@ def test_cantilever_frequencies_converge_to_the_beam():
         errors["y"].append(abs(first.value / beam_frequency("cantilever", "y") - 1.0))
         errors["z"].append(abs(second.value / beam_frequency("cantilever", "z") - 1.0))
         assert statuses(result) == {"rigid_body_restraint": "pass", "solver_residual": "pass", "eigen_residual": "pass",
-                                    "rigid_body_modes": "pass"}
+                                    "rigid_body_modes": "pass", "eigen_determinism": "pass"}
         assert result.summary["n_rigid_modes"] == 0
         assert not any(s.meta["rigid"] for s in result.steps)
     for direction in "yz":  # measured y: 1.66 %, 0.76 %; z: 1.03 %, 0.53 %

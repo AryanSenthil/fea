@@ -16,12 +16,16 @@ SCHEMA_VERSION = 1
 #: How many of the worst misses the summary lists.
 WORST_MISSES_LISTED = 10
 
-Verdict = Literal["pass", "miss", "not_run"]
+#: unconfirmed = the target's reference is not confirmed, so its value is shown and judges nothing.
+Verdict = Literal["pass", "miss", "not_run", "unconfirmed"]
 #: ran = solved to the end; partial = stopped early with converged results; refused = the runner does not
 #: support the study or is missing; failed = the runner raised an error while solving; skipped = the harness
 #: did not start it (mesh over the node budget, mesh failed, an extension that cannot be applied).
 RunStatus = Literal["ran", "partial", "refused", "failed", "skipped"]
 MeshStatus = Literal["meshed", "failed", "over_budget"]
+#: Codes of a run that was not started because something is broken, not because an engine does not support it.
+BROKEN_CODES = ("runner_missing", "mesh_failed", "geometry_failed", "case_setup_failed", "extension_not_confirmed",
+                "material_missing")
 
 
 def num(value: Any) -> float | None:
@@ -178,6 +182,9 @@ class CaseReport(_Record):
     headline_level: dict[str, str | None] = Field(default_factory=dict)  # variant -> that level
     versions: dict[str, str] = Field(default_factory=dict)  # mesher and solver versions seen in this case
     seconds: float | None = None
+    finished: str = ""  # ISO 8601, UTC
+    #: What the numbers depend on, by name (``fea.verify.harness_reuse``); a stored case is reused only when all match.
+    made_with: dict[str, str] = Field(default_factory=dict)
 
     def result(self, target: str, level: str, variant: str) -> TargetResult | None:
         for r in self.results:
@@ -231,16 +238,29 @@ class NotRunLine(_Record):
     reason: str = ""
 
 
+class LevelLine(_Record):
+    """A mesh level one variant was asked for and did not solve, while it solved another level of the case."""
+
+    case: str
+    level: str
+    variant: str
+    status: str
+    reason: str = ""
+
+
 class Summary(_Record):
     n_cases: int = 0
     n_targets: int = 0
     rule: str = ("each target is counted once per variant, at the finest mesh level that variant solved; "
                  "a target no level produced is 'not run'. Misses are ranked by |relative error| (for a zero "
-                 "reference: |error| over the largest reference of the case in the same unit)")
+                 "reference: |error| over the largest reference of the case in the same unit). A target whose "
+                 "reference is unconfirmed is listed and not counted")
     per_variant: dict[str, Counts] = Field(default_factory=dict)
     by_level: dict[str, dict[str, Counts]] = Field(default_factory=dict)  # variant -> level -> every target there
     worst_misses: list[Miss] = Field(default_factory=list)
     not_run: list[NotRunLine] = Field(default_factory=list)  # every 'not run' of the headline counts, by cause
+    unsolved_levels: list[LevelLine] = Field(default_factory=list)  # they only move the level that counts
+    unconfirmed: list[str] = Field(default_factory=list)  # values read against an unconfirmed reference
     cases: list[CaseLine] = Field(default_factory=list)
 
 
@@ -257,14 +277,17 @@ class VerificationReport(_Record):
     levels: list[str] = Field(default_factory=list)
     max_nodes: int | None = None
     threads: int | None = None
-    solve_timeout: float | None = None
+    solve_timeout: float | None = None  # seconds one solve may take, whatever the engine
+    device: str | None = None  # "cpu" or "gpu" when it was forced on every study; None = each study's own
+    reused: list[str] = Field(default_factory=list)  # cases read back from an earlier run in the folder
+    complete: bool = True  # False: the run was cancelled, or was still going when this was written
     targets_source: str = ""
     versions: dict[str, str] = Field(default_factory=dict)
     environment: dict[str, Any] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
     cases: list[CaseReport] = Field(default_factory=list)
     summary: Summary = Field(default_factory=Summary)
-    paths: dict[str, str] = Field(default_factory=dict)
+    paths: dict[str, str] = Field(default_factory=dict)  # the two report files, relative to the report's folder
 
     def case(self, case_id: str) -> CaseReport | None:
         for c in self.cases:
@@ -286,6 +309,8 @@ def headline_results(case: CaseReport, variant: str, level_order: list[str]) -> 
 
 
 def count(results: list[TargetResult]) -> Counts:
+    """Passed, missed and not run; a value against an unconfirmed reference is none of them and is left out."""
+    results = [r for r in results if r.verdict != "unconfirmed"]
     c = Counts(total=len(results))
     for r in results:
         if r.verdict == "pass":
@@ -332,6 +357,7 @@ def summarize(cases: list[CaseReport], variants: list[str], level_order: list[st
     for case in cases:
         line = CaseLine(id=case.id, study_type=case.study_type, n_targets=len(case.targets), status=case.status)
         case_misses: list[Miss] = []
+        n_judged = sum(t.status != "unconfirmed" for t in case.targets)
         case.headline, case.headline_level = {}, {}
         coarser: dict[str, set[str]] = {}
         for v in variants:
@@ -344,19 +370,19 @@ def summarize(cases: list[CaseReport], variants: list[str], level_order: list[st
                     coarser.setdefault(x, set()).update(
                         r.target for r in case.results if r.variant == v and r.level == x and r.verdict == "miss")
             if not results:  # the variant never reached this case: every target is not run
-                c = Counts(total=len(case.targets), not_run=len(case.targets))
+                c = Counts(total=n_judged, not_run=n_judged)
             else:
                 c = count(results)
             case.headline[v] = c
             case.headline_level[v] = level
-            if level is None and case.targets:  # the variant solved no level: say why, level by level if they differ
+            if level is None and n_judged:  # the variant solved no level: say why, level by level if they differ
                 whys: list[str] = []
                 for run in case.runs:
                     text = f"{run.status}: {run.reason}"
                     if run.variant == v and run.reason and text not in whys:
                         whys.append(text)
                 summary.not_run.append(NotRunLine(
-                    case=case.id, variant=v, targets=len(case.targets),
+                    case=case.id, variant=v, targets=n_judged,
                     reason=" | ".join(whys) or case.reason or "this variant was not run for the case"))
             elif level is not None:
                 causes: dict[str, int] = {}
@@ -365,6 +391,13 @@ def summarize(cases: list[CaseReport], variants: list[str], level_order: list[st
                         causes[r.reason or "no reason recorded"] = causes.get(r.reason or "no reason recorded", 0) + 1
                 summary.not_run += [NotRunLine(case=case.id, variant=v, level=level, targets=n, reason=why)
                                     for why, n in causes.items()]
+                summary.unsolved_levels += [
+                    LevelLine(case=case.id, level=r.level, variant=v, status=r.status, reason=r.reason or "")
+                    for r in case.runs if r.variant == v and r.status not in ("ran", "partial")]
+            summary.unconfirmed += [
+                f"{case.id}.{r.target} [{v}, {r.level}]: " + (
+                    f"no value: {r.reason}" if r.value is None else f"{r.value:.7g} against {r.reference:.7g}")
+                for r in results if r.verdict == "unconfirmed"]
             for name in ("passed", "missed", "not_run", "warned", "total"):
                 setattr(totals[v], name, getattr(totals[v], name) + getattr(c, name))
             where = f" @ {level}" if level else ""

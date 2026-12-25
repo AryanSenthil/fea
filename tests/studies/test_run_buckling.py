@@ -94,7 +94,7 @@ def test_clamped_free_column_converges_to_euler():
         assert factors == sorted(factors) and len(factors) == 3
         assert factors[1] == pytest.approx(factors[0], rel=0.01)  # a square section buckles alike both ways
         assert statuses(result) == {"rigid_body_restraint": "pass", "solver_residual": "pass", "equilibrium": "pass",
-                                    "eigen_residual": "pass"}
+                                    "eigen_residual": "pass", "eigen_determinism": "pass"}
     assert errors[0] > errors[1] > errors[2], errors
     assert errors[2] < CLAMPED_RTOL
 

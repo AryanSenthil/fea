@@ -31,6 +31,8 @@ WORST_SHOWN = 5
 RUNS_LISTED = 20
 #: Most not-run lines in an answer (the report files hold all of them).
 NOT_RUN_LISTED = 25
+#: Most lines about mesh levels that were not solved in an answer (the report files hold all of them).
+LEVELS_LISTED = 10
 #: Longest reason or note in an answer.
 TEXT_LIMIT = 240
 #: Largest answer, in characters of JSON: an MCP client drops the text copy above 20,000.
@@ -181,9 +183,12 @@ class RunArgs(_Args):
         None, min_length=1, description="in-house integration presets, each run as its own variant; default calculix and standard")
     max_nodes: int = Field(MAX_NODES_DEFAULT, ge=1, description="a mesh with more nodes is reported as not run")
     threads: int | None = Field(None, ge=1, description="solver threads per solve; default the machine setting")
-    solve_timeout: float | None = Field(SOLVE_TIMEOUT_DEFAULT_S, gt=0, description="seconds one CalculiX solve may take")
+    solve_timeout: float | None = Field(SOLVE_TIMEOUT_DEFAULT_S, gt=0, description=(
+        "seconds one solve may take, in either engine; one that takes longer is reported as not run"))
+    device: Literal["cpu", "gpu"] | None = Field(None, description="force the in-house solvers onto this device; default as each case asks")
     name: str | None = Field(None, pattern=RUN_NAME_PATTERN,
                              description="folder name of this run under <workspace>/verify; default run_<UTC time>")
+    reuse: bool = Field(False, description="continue the run called 'name': read back its cases whose definition, settings, code and machine are unchanged")
 
 
 class VariantCounts(BaseModel):
@@ -235,7 +240,12 @@ class ReportSummary(BaseModel):
         default_factory=dict, description="variant -> mesh level -> 'pass/miss/not run' over every target at that level")
     worst_misses: list[MissItem]
     not_run: list[NotRunItem] = Field(default_factory=list, description="targets with no value, by case and reason")
+    levels_not_solved: list[str] = Field(default_factory=list, description="mesh levels asked for and not solved, with the reason; "
+                                         "the counts use the finest level that was solved")
+    unconfirmed: list[str] = Field(default_factory=list, description="values read against an unconfirmed reference: not counted")
     cases: list[CaseRunItem] = Field(description="one line per case; with 'case' only that case")
+    reused: list[str] = Field(default_factory=list, description="cases read back from an earlier run in the folder, not solved again")
+    complete: bool = Field(True, description="false when the run was cancelled or had not finished")
     seconds: float | None = None
     json_path: str
     markdown_path: str
@@ -256,9 +266,20 @@ def _not_run(summary: Any) -> tuple[list[NotRunItem], list[str]]:
     return items[:NOT_RUN_LISTED], note
 
 
-def _summary(report: Any, name: str, paths: dict[str, str]) -> ReportSummary:
+def _levels(summary: Any) -> tuple[list[str], list[str]]:
+    """The levels that were not solved, merged over variants that share a reason, with a note beyond ``LEVELS_LISTED``."""
+    merged: dict[tuple[str, str, str], list[str]] = {}
+    for x in summary.unsolved_levels:
+        merged.setdefault((x.case, x.level, f"{x.status}: {x.reason}"), []).append(x.variant)
+    lines = [f"{case}, {level} [{', '.join(variants)}]: {_clip(why, SHORT_TEXT_LIMIT)}" for (case, level, why), variants in merged.items()]
+    return lines[:LEVELS_LISTED], ([f"{len(lines) - LEVELS_LISTED} more level(s) that were not solved are in the report files"]
+                                   if len(lines) > LEVELS_LISTED else [])
+
+
+def _summary(report: Any, name: str, folder: Path) -> ReportSummary:
     s = report.summary
     not_run, more = _not_run(s)
+    levels, more_levels = _levels(s)
     return ReportSummary(
         not_run=not_run,
         run=name, date=report.date, n_cases=s.n_cases, n_targets=s.n_targets, counting_rule=s.rule,
@@ -271,8 +292,10 @@ def _summary(report: Any, name: str, paths: dict[str, str]) -> ReportSummary:
                   for v, levels in s.by_level.items()},
         cases=[CaseRunItem(id=c.id, status=c.status, counts=c.per_variant, worst_miss=_clip(c.worst_miss),
                            coarser_misses=c.coarser_misses) for c in s.cases],
-        seconds=report.seconds, json_path=paths.get("json", ""), markdown_path=paths.get("markdown", ""),
-        notes=[*[_clip(n) or "" for n in report.notes], *more],
+        levels_not_solved=levels, unconfirmed=[_clip(x) or "" for x in s.unconfirmed[:NOT_RUN_LISTED]],
+        reused=report.reused, complete=report.complete,
+        seconds=report.seconds, json_path=str(folder / "report.json"), markdown_path=str(folder / "report.md"),
+        notes=[*[_clip(n) or "" for n in report.notes], *more, *more_levels],
     )
 
 
@@ -280,7 +303,7 @@ def _needs_gpu(args: RunArgs) -> bool:
     """In-house runs use the card where there is one; CalculiX alone does not. Without a card the job takes a CPU lane."""
     from fea.solvers.api import gpu_present
 
-    return "inhouse" in args.backends and gpu_present()
+    return "inhouse" in args.backends and args.device != "cpu" and gpu_present()
 
 
 def _runs_root(ctx: Context) -> Path:
@@ -297,7 +320,9 @@ def run(ctx: Context, args: RunArgs) -> ReportSummary:
     case it builds the geometry, meshes each level, solves with every variant, reads each target and judges it
     against the tolerance read at run time. Progress is reported per case; cancelling stops between solves and
     keeps the report of the cases already finished. A target outside its fail band is a miss; a solve that did
-    not happen is 'not run' with the reason. Returns the summary; the full tables are in the two report files
+    not happen, or that passed solve_timeout, is 'not run' with the reason. A run that was cancelled is continued with
+    its name and reuse=true: finished cases are read back when nothing they depend on has changed, and solved again
+    when something has. Returns the summary; the full tables are in the two report files
     (JSON and Markdown) under <workspace>/verify/<name>. Read it again later with verify.report. A selection that leaves
     no case is refused, with the study types and tiers there are: a run of no case has no miss, and is no pass."""
     from fea.verify.cases import all_cases
@@ -309,16 +334,20 @@ def run(ctx: Context, args: RunArgs) -> ReportSummary:
     if not select_cases(args.cases, study_types=args.study_types, tiers=args.tiers):  # an unknown case id is refused there, with the ids
         raise NotFoundError("the selection leaves no benchmark case to run: none of the cases given is of the study types and tiers given",
                             code="no_case_selected", hint="verify.list shows the study type and the tier of every case")
+    if args.reuse and args.name is None:
+        raise InputError("reuse needs the name of the run to continue", code="reuse_needs_a_name",
+                         hint="give name=...; verify.report lists the runs of this workspace")
     name = args.name or datetime.now(UTC).strftime("run_%Y%m%dT%H%M%SZ")
     workdir = _runs_root(ctx) / name
     report = run_all(
         args.cases, backends=list(args.backends), levels=args.levels, workdir=workdir, integration=args.integration,
         threads=args.threads, max_nodes=args.max_nodes, timeout=args.solve_timeout, study_types=args.study_types,
         tiers=args.tiers, progress=ctx.progress, cancel=ctx.check_cancelled,
+        device=args.device, reuse=args.reuse,
     )
     pointer = _runs_root(ctx) / LAST_POINTER
     pointer.write_text(json.dumps({"run": name, "finished": report.finished}), encoding="utf-8")
-    return _summary(report, name, report.paths)
+    return _summary(report, name, workdir)
 
 
 # ----------------------------------------------------------------------------------------- report
@@ -336,7 +365,7 @@ class TargetRow(BaseModel):
     reference: float
     unit: str
     relative_error: float | None
-    verdict: str = Field(description="pass, miss or not_run")
+    verdict: str = Field(description="pass, miss, not_run, or unconfirmed = no pass criterion")
     warn: bool
     reason: str | None = Field(None, description="why there is no value")
 
@@ -406,8 +435,7 @@ def report(ctx: Context, args: ReportArgs) -> ReportOutput:
         raise InputError(f"'{name}' is not a run name")
     folder = root / name
     loaded = load_report(folder / "report.json")
-    paths = {"json": str(folder / "report.json"), "markdown": str(folder / "report.md")}
-    out = ReportOutput(**_summary(loaded, name, paths).model_dump(),
+    out = ReportOutput(**_summary(loaded, name, folder).model_dump(),
                        earlier_runs=[n for n in names if n != name][:RUNS_LISTED])
     if args.case is not None:
         case = loaded.case(args.case)

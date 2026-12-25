@@ -324,14 +324,16 @@ def test_a_version_1_catalog_gains_the_exclusive_column(workspace):
     with Catalog(workspace) as cat:
         old = cat.create_job("c", {"n": 1}, idempotency_key="kept")[0]
     raw = sqlite3.connect(workspace.catalog_path)
-    raw.execute("ALTER TABLE jobs DROP COLUMN exclusive")  # the table as version 1 had it
+    for column in ("exclusive", "time_limit_s", "memory_limit_bytes"):
+        raw.execute(f"ALTER TABLE jobs DROP COLUMN {column}")  # the table as version 1 had it
     raw.execute("PRAGMA user_version = 1")
     raw.commit()
     assert "exclusive" not in {row[1] for row in raw.execute("PRAGMA table_info(jobs)")}
     raw.close()
-    assert store.SCHEMA_VERSION == 2 and set(store.MIGRATIONS) == {1}
+    assert store.SCHEMA_VERSION == 3 and set(store.MIGRATIONS) == {1, 2}
     with Catalog(workspace) as cat:
-        assert cat._read("PRAGMA user_version")[0][0] == 2
+        assert cat._read("PRAGMA user_version")[0][0] == 3
+        assert cat.runtime(old.id)["time_limit_s"] is None and cat.runtime(old.id)["memory_limit_bytes"] is None
         assert cat.get_job(old.id) == old and cat.create_job("c", {"n": 1}, idempotency_key="kept") == (old, False)
         assert cat.oldest_queued(exclusive=True) is None and cat.oldest_queued()["id"] == old.id
         whole = cat.create_job("c", {}, exclusive=True)[0]

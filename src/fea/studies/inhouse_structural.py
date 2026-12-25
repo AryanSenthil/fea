@@ -8,6 +8,8 @@ it), and every stage is timed under ``assemble``, ``constrain``, ``solve`` and `
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -15,7 +17,7 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from fea.core.errors import InputError
+from fea.core.errors import FeaError, InputError, JobCancelled
 from fea.core.results import Check, ResultStep, von_mises
 from fea.studies.inhouse import (
     CHECK_EIGEN,
@@ -308,6 +310,9 @@ def run_modal(run: Run) -> Output:
                                  directions=None)
     finally:
         solver.close()
+    difference = _run_twice(run, constraints.n_free, result, partial(
+        eigen.modal, K_ff, M_ff, options.n_modes, tol=EIGEN_TOLERANCE, min_frequency=options.min_frequency,
+        max_frequency=options.max_frequency, directions=None), near_nullspace=lambda: _near_nullspace(run, constraints))
     del K_ff, M_ff
 
     run.stage(0.85, "expanding the mode shapes")
@@ -344,7 +349,7 @@ def run_modal(run: Run) -> Output:
     n_rigid_found = int(np.count_nonzero(result.rigid)) if result.rigid is not None else 0
     expected = min(int(constraints.rigid_body_modes), options.n_modes) if options.min_frequency is None else None
     checks = [restraint_check(constraints), solver_check(solver)]
-    checks += eigen_gates(result.residuals, rigid_modes_found=n_rigid_found, rigid_modes_expected=expected, kind="modal")
+    checks += eigen_gates(result.residuals, difference, rigid_modes_found=n_rigid_found, rigid_modes_expected=expected, kind="modal")
     if not result.converged:
         checks.append(Check(name="eigen_converged", status="warn", value=None,
                             message="The eigen solver did not confirm every mode (see provenance notes)."))
@@ -358,6 +363,59 @@ def run_modal(run: Run) -> Output:
         "n_free": constraints.n_free,
     }
     return Output(steps, checks, summary, solver, mesh.n_dof)
+
+
+def _run_twice(run: Run, n_free: int, first: Any, solve: Callable[..., Any], *, near_nullspace: Any = None) -> float | None:
+    """The largest relative difference between the eigenvalues of two identical eigen solves, or None when no second one was made.
+
+    ``solve(solver=...)`` makes the second one, with a linear solver of its own: the matrix is factored afresh, so a
+    factorization that is not repeatable shows too. The matrices are the same ones. Rigid-body modes are left out (their
+    eigenvalue is round-off around zero); another number of modes is an infinite difference. What was done, or why it was
+    not, goes into the provenance (``eigen_repeat``), where the confidence card reads the reason.
+    """
+    limit = run.option("eigen_repeat_max_dofs")
+    if n_free > limit:
+        why = (f"the modes were computed once: the model has {n_free:,} unknowns, and solver.extra eigen_repeat_max_dofs = {limit} "
+               "asks for a second run up to that many") if limit else "the modes were computed once: solver.extra eigen_repeat_max_dofs = 0"
+        run.info["eigen_repeat"] = {"made": False, "reason": why}
+        return None
+    run.stage(0.8, "computing the modes a second time to compare")
+    second = StudySolver(run, near_nullspace=near_nullspace, precision=eigen_precision(run))
+    try:
+        with run.timed("repeat"):
+            again = solve(solver=second)
+    except JobCancelled:
+        raise
+    except FeaError as exc:  # the first solve stands: a second one that fails must not lose it
+        run.note(f"the second eigen solve, made to compare, failed: {exc.message}")
+        run.info["eigen_repeat"] = {"made": False, "reason": f"the second run failed: {exc.message.rstrip('.')}"}
+        return None
+    finally:
+        second.close()
+    difference = _eigen_difference(first, again)
+    if difference is None:
+        run.info["eigen_repeat"] = {"made": True, "reason": "the modes were computed twice, and there is no elastic mode to compare"}
+        return None
+    run.info["eigen_repeat"] = {"made": True, "difference": difference if math.isfinite(difference) else None}
+    return difference
+
+
+def _eigen_difference(first: Any, second: Any) -> float | None:
+    """The largest relative difference of the eigenvalues, mode by mode, reversed-load factors included; None without a mode."""
+    worst: float | None = None
+    for a, b in ((first, second), (getattr(first, "negative", None), getattr(second, "negative", None))):
+        if a is None and b is None:
+            continue
+        if a is None or b is None:
+            return math.inf
+        x, y = (np.asarray(r.eigenvalues, dtype=np.float64)[~(np.zeros(len(r.eigenvalues), bool) if r.rigid is None else np.asarray(r.rigid, bool))]
+                for r in (a, b))
+        if x.shape != y.shape:
+            return math.inf
+        if x.size:
+            found = float(np.max(np.abs(x - y) / np.maximum(np.maximum(np.abs(x), np.abs(y)), np.finfo(np.float64).tiny)))
+            worst = found if worst is None else max(worst, found)
+    return worst
 
 
 def _check_mode_count(n_modes: int, n_free: int) -> None:
@@ -422,6 +480,9 @@ def run_buckling(run: Run) -> Output:
                                     n_negative=n_negative)
     finally:
         static.solver.close()
+    difference = _run_twice(run, constraints.n_free, result, partial(
+        eigen.buckling, static.K_ff, Kg_ff, options.n_modes, tol=tolerance, n_negative=n_negative),
+        near_nullspace=lambda: _near_nullspace(run, constraints)) if result.n_modes or result.negative is not None else None
     del Kg_ff
 
     run.stage(0.9, "expanding the buckling modes")
@@ -449,7 +510,7 @@ def run_buckling(run: Run) -> Output:
     factors = [float(v) for v in result.eigenvalues]
     checks = [restraint_check(constraints), solver_check(static.solver), equilibrium_check(mesh, static.load, reaction)]
     if factors:
-        checks += eigen_gates(result.residuals, kind="buckling")
+        checks += eigen_gates(result.residuals, difference, kind="buckling")
         if not result.converged:
             checks.append(Check(name="eigen_converged", status="warn",
                                 message="The eigen solver did not confirm every buckling mode (see provenance notes)."))

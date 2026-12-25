@@ -134,8 +134,11 @@ def _shared_edges(built: Built, a: str, b: str) -> list:
 
 
 def test_edge_supports_name_faces_that_share_one_edge(built):
-    for s in (e for e in built.case.extensions if isinstance(e, EdgeSupport)):
-        assert len(_shared_edges(built, *s.between)) == 1, s.between
+    pairs = [e.between for e in built.case.extensions if isinstance(e, EdgeSupport)]
+    pairs += [(*s.edges.faces_a.names, *s.edges.faces_b.names) for s in built.case.study.supports
+              if s.kind == "edge_displacement"]
+    for pair in pairs:
+        assert len(_shared_edges(built, *pair)) == 1, pair
 
 
 # ------------------------------------------------------- boundary conditions
@@ -164,6 +167,11 @@ def _conditions(built: Built) -> dict[str, object]:
 
     study = built.case.study
     for s in study.supports:
+        if s.kind == "edge_displacement":
+            (a,), (b,) = each(s.edges.faces_a.names), each(s.edges.faces_b.names)
+            assert (s.ux, s.uy, s.uz) == (None, None, 0.0) and s.edges.near is None
+            out.setdefault("edges held", {})[f"{_place(a)} and {_place(b)}"] = "z"
+            continue
         for f in each(s.faces.names):
             if s.kind == "fixed":
                 held = "xyz"
@@ -215,13 +223,14 @@ CONDITIONS = {
     "macneal_harder_cylinder": {"held": {**OCTANT, "+z@10": "z"}, "pressure": {"curved@30": 1e6}},
     "nafems_le1": {"held": {**OCTANT, "+z@100": "z"}, "pressure": {"curved@3250": -10e6}},
     "nafems_le1_plane_stress_3d": {"held": OCTANT, "pressure": {"curved@3250": -10e6}},
-    "nafems_le10": {"held": {"-x@0": "x", "-y@0": "y", "curved@3250": "xy"}, "pressure": {"+z@300": 1e6}},
+    "nafems_le10": {"held": {"-x@0": "x", "-y@0": "y", "curved@3250": "xy"}, "pressure": {"+z@300": 1e6},
+                    "edges held": {"curved@3250 and curved@3250": "z"}},
     "euler_column": {"held": {"-x@0": "xyz"}, "force": {"+x@1000": (-1000, 0, 0)}},
     "plate_buckling_ss": {"held": {"-x@0": "z", "-y@0": "z", "+x@250": "x", "+y@250": "y"}, "pressure": {"-x@0": 1e6}},
     "free_free_block": {},
     "cantilever_modal": {"held": {"-x@0": "xyz"}},
     "nafems_fv32": {"held": {"-x@0": "xy", "-z@0": "z"}},
-    "nafems_fv52": {},
+    "nafems_fv52": {"edges held": {f"-z@-500 and {side}": "z" for side in ("-x@0", "+x@10000", "-y@0", "+y@10000")}},
     "slab_1d_convection": {"temperature": {"-x@0": 373.15}, "film": {"+x@100": (100, 293.15)}},
     "slab_1d_generation": {"temperature": {"-x@0": 293.15, "+x@100": 293.15}, "heat": 250},
     "pin_fin": {"temperature": {"-x@0": 373.15}, "film": {"curved@100": (25, 293.15)}},
@@ -328,6 +337,7 @@ def test_selectors_resolve_to_the_intended_faces(built):
     pairs = SimpleNamespace(count=0)
     for group in ("supports", "loads", "thermal", "contacts"):
         for raw, done in zip(getattr(study, group), getattr(resolved, group), strict=True):
+            raw, done = getattr(raw, "edges", raw), getattr(done, "edges", done)  # an edge is named by two faces
             for attr in ("faces", "faces_a", "faces_b"):
                 if not hasattr(raw, attr):
                     continue

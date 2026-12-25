@@ -35,7 +35,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -67,9 +67,11 @@ from fea.studies.errorband import (
     beside_one_mesh,
     convergence_band,
     estimator_bands,
+    higher_modes_band,
     leaving_out,
     mode_band,
     representative_size,
+    solver_agreement_band,
     temperature_band,
     unknown_band,
 )
@@ -86,6 +88,8 @@ from fea.studies.gates import (
     FINITE_VALUES,
     GEOMETRY,
     HEALING_APPROVED_CODE,
+    HIGHER_BUCKLING_FACTORS,
+    HIGHER_FREQUENCIES,
     MESH_QUALITY,
     MESH_SERIES,
     MESH_THICKNESS,
@@ -94,6 +98,7 @@ from fea.studies.gates import (
     RESIDUAL,
     RUN_COMPLETED,
     STRESS_PEAK,
+    SYMMETRY,
     TEMPERATURE_RANGE,
     THERMAL_BALANCE,
     GateDefaults,
@@ -112,6 +117,7 @@ from fea.studies.gates import (
     temperature_range_gate,
     thermal_balance_gate,
 )
+from fea.studies.symmetry import SymmetryEvidence, symmetry_evidence
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +170,12 @@ YIELDED_NO_BAND = ("the material has yielded at the peak, so the peak stress is 
 CUT_NO_BAND = ("the peak stress was cut back to the yield stress of the material, which it cannot pass, so it is capped by "
                "yielding and an error estimate of an elastic stress does not apply; judge the mesh by the plastic strain once "
                "there is some")
+#: Why a result with yielded material has no displacement band from one mesh either: the estimate knows elastic energy only.
+YIELDED_NO_DISPLACEMENT = ("the material has yielded, and the error estimate of one mesh is for elastic material: the plastic strain, "
+                           f"which adds to the displacement, is not in it; to get a band, {FINER_MESH}")
+#: Why a large-deformation result has no band from one mesh.
+LARGE_NO_BAND = ("the run follows large deformation, and the error estimate of one mesh is made for small displacement and small "
+                 f"strain; to get a band, {FINER_MESH}")
 #: Why run-twice determinism cannot be shown from one finished result.
 RUN_ONCE = "the modes were computed once; no second run was made to compare"
 #: Why a required band is unknown when one mesh gives no estimate for the quantity.
@@ -409,6 +421,10 @@ class PeakStressEvidence:
     peak_source: str = ""  # ``summary["peak_stress_source"]``, when ``at_yield``
     #: The largest nodal stress before the cut, when ``at_yield`` and the peak is a nodal value cut back to the yield stress.
     cut_from: float | None = None
+    #: Why the error estimate of this result makes no band of the stress, or of the displacement; empty where it does.
+    #: The estimate is for elastic material and small deformation (``_without_elastic_bands``).
+    no_stress_band: str = ""
+    no_displacement_band: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -453,27 +469,42 @@ class PeakStressEvidence:
         if eta is None or not math.isfinite(eta):
             return [refused] if self.singular or self.at_yield else []
         stress, displacement = estimator_bands(eta, peak_error=self.error_at_peak, defaults=defaults)
+        if self.no_stress_band:
+            stress = unknown_band("stress", self.no_stress_band, method="estimator")
+        if self.no_displacement_band:
+            displacement = unknown_band("displacement", self.no_displacement_band, method="estimator")
         return [refused if self.singular or self.at_yield else stress, displacement]
 
 
 @dataclass(frozen=True, kw_only=True)
 class ModeErrorEvidence:
-    """The estimated error of the lowest natural frequency or buckling factor, from the stress of its mode shape."""
+    """The estimated error of the natural frequencies or buckling factors, from the stress of their mode shapes."""
 
     quantity: str  # "frequency" or "buckling_factor"
     reason: str = ""
     value: float | None = None  # Hz, or the load factor
     estimate: float | None = None  # estimated relative error of the value; None when the wall refuses the band
     elements_through: float | None = None  # through the thinnest wall; None when it was not measured
+    #: The modes above the lowest, in order: ``name`` ("mode 2"), ``value`` and ``estimate``, as for the lowest.
+    higher: tuple[dict[str, Any], ...] = ()
+    higher_reason: str = ""  # why the higher modes have no estimate; empty when they have, or when there are none
 
     @property
     def available(self) -> bool:
         return not self.reason
 
+    def mode_bands(self, defaults: GateDefaults | None = None) -> dict[str, ErrorBand]:
+        """The one-mesh band of each mode above the lowest, by its name."""
+        if self.higher_reason:
+            return {m["name"]: unknown_band(HIGHER[self.quantity], f"no error estimate was made ({self.higher_reason})") for m in self.higher}
+        return {m["name"]: mode_band(HIGHER[self.quantity], m["estimate"], self.elements_through, value=m["value"], defaults=defaults)
+                for m in self.higher}
+
     def bands(self, defaults: GateDefaults | None = None) -> list[ErrorBand]:
         if not self.available:
             return [unknown_band(self.quantity, f"no error estimate could be made ({self.reason})")]
-        return [mode_band(self.quantity, self.estimate, self.elements_through, value=self.value, defaults=defaults)]
+        out = [mode_band(self.quantity, self.estimate, self.elements_through, value=self.value, defaults=defaults)]
+        return [*out, higher_modes_band(HIGHER[self.quantity], self.mode_bands(defaults))] if self.higher else out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -655,6 +686,7 @@ class Evidence:
     thermal_balance: ThermalBalanceEvidence | None = None
     temperature_range: TemperatureRangeEvidence | None = None  # transient heat runs only
     film: FilmEvidence | None = None  # cooling results only
+    symmetry: SymmetryEvidence | None = None  # linear static, thermal stress and steady heat results
     mode_error: ModeErrorEvidence | None = None  # modal and buckling results
     temperature_error: TemperatureErrorEvidence | None = None  # results with a temperature field of their own
     buckling_yield: BucklingYieldEvidence | None = None  # buckling results
@@ -700,7 +732,7 @@ class Evidence:
             out += geometry_gates(self.geometry, self.healing, defaults=defaults)
         if self.peak_stress is not None:
             out += self.peak_stress.checks(self.fidelity, defaults)
-        for record in (self.buckling_yield, self.buckling_place):
+        for record in (self.symmetry, self.buckling_yield, self.buckling_place):
             if record is not None:
                 out += record.checks(defaults)
         return [*out, *self.notes]
@@ -719,6 +751,8 @@ class Evidence:
             out[MESH_VERDICT] = "the mesh report that came with the run holds no verdict"
         if self.film is not None and not self.film.available:
             out[FILM_RANGE] = self.film.reason
+        if self.symmetry is not None and self.symmetry.reason:
+            out[SYMMETRY] = self.symmetry.reason
         if self.buckling_place is not None and self.buckling_place.reason:
             out[BUCKLING_PLACE] = self.buckling_place.reason
         return out
@@ -1341,49 +1375,107 @@ def temperature_range_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[
 
 
 # --------------------------------------------------------------------------- one mesh: frequency, buckling, heat
+#: The quantity that stands for the modes above the lowest, by the quantity of the lowest.
+HIGHER = {"frequency": HIGHER_FREQUENCIES, "buckling_factor": HIGHER_BUCKLING_FACTORS}
+#: The error of the higher modes is estimated up to this many elements times modes: each mode costs about as much as the
+#: estimate of a static run. Above it the card says so and gives them no band.
+HIGHER_MODES_WORK = 3_000_000
+#: A mode of a result that does not say which modes are rigid counts as one below this share of the highest frequency: the
+#: rounding error that stands in place of zero is about 1e-6 of an elastic frequency, and the modes one asks for span less.
+RIGID_SHARE = 1e-4
+#: Modes whose stress is recovered in one go: they share the fit of the patches.
+MODES_AT_ONCE = 4
+
+
+def _modes(result: ResultSet, kind: str) -> list[ResultStep]:
+    """The elastic modes by frequency, or the buckling modes for the load as given by factor, lowest first.
+
+    A rigid-body motion is no elastic mode. The in-house runner marks each mode (``meta["rigid"]``); CalculiX does not, and
+    there one is told by its frequency (``RIGID_SHARE``).
+    """
+    found = sorted((s for s in result.steps if s.kind == kind and s.value is not None and math.isfinite(s.value) and s.value > 0
+                    and not s.meta.get("rigid") and not s.meta.get("reversed_load")), key=lambda s: s.value)
+    if kind == "mode" and found:
+        least = RIGID_SHARE * float(found[-1].value)
+        found = [s for s in found if "rigid" in s.meta or s.value > least]
+    return found
+
+
+def _mode_names(result: ResultSet, kind: str, modes: Sequence[ResultStep]) -> list[str]:
+    """What to call each of these modes: by its place among all the modes of the result, as every list of them counts."""
+    place = {id(s): i for i, s in enumerate((s for s in result.steps if s.kind == kind), start=1)}
+    return [f"mode {place[id(s)]}" for s in modes]
+
+
 def _lowest_mode(result: ResultSet, kind: str) -> ResultStep | None:
     """The elastic mode with the lowest frequency, or the buckling mode with the lowest factor for the load as given."""
-    modes = [s for s in result.steps if s.kind == kind and s.value is not None and math.isfinite(s.value) and s.value > 0
-             and not s.meta.get("rigid") and not s.meta.get("reversed_load")]
-    return min(modes, key=lambda s: s.value) if modes else None
+    return next(iter(_modes(result, kind)), None)
+
+
+def _mode_estimates(mesh: Mesh, materials: dict[int, Material], shapes: Sequence[np.ndarray]) -> list[float | None]:
+    """The square of the relative Zienkiewicz-Zhu error norm of each mode shape's stress; None for a shape without strain."""
+    from fea.fem.error import zz_estimate
+    from fea.fem.recovery import patch_recover, strain_stress_ip
+
+    out: list[float | None] = []
+    for start in range(0, len(shapes), MODES_AT_ONCE):
+        some_shapes = shapes[start:start + MODES_AT_ONCE]
+        stress = [np.concatenate(_by_blocks(mesh, lambda some, _, u=u: strain_stress_ip(some, materials, u)[1])) for u in some_shapes]
+        nodal = patch_recover(mesh, np.concatenate(stress, axis=2))
+        for i, own in enumerate(stress):
+            values = nodal.values[:, 6 * i:6 * i + 6]
+            found = _by_blocks(mesh, lambda some, part, own=own, nodal=dataclasses.replace(nodal, values=values): zz_estimate(
+                some, materials, own[part], dataclasses.replace(nodal, tet_slots=nodal.tet_slots[part])))
+            error, energy = (sum(getattr(f, name) ** 2 for f in found) for name in ("error_norm", "energy_norm"))
+            out.append(error / energy if energy > 0.0 else None)
+    return out
 
 
 def mode_error_evidence(mesh: Mesh, materials: Mapping[int, Material], result: ResultSet, study_type: str,
                         elements_through: float | None, *, defaults: GateDefaults | None = None) -> ModeErrorEvidence:
-    """Estimated relative error of the lowest frequency (modal) or buckling factor (buckling) of the result.
+    """Estimated relative error of the frequencies (modal) or buckling factors (buckling) of the result.
 
     With r the Zienkiewicz-Zhu error norm of the stress of the mode shape over its energy norm, the eigenvalue
-    (the square of the frequency, or the factor) is too high by about ``r**2``. Only the lowest mode is
-    estimated: it is the number that is read, and one estimate costs as much as the card of a static run. With too
-    few elements through the thinnest wall the band is refused whatever the estimate, so none is worked out.
+    (the square of the frequency, or the factor) is too high by about ``r**2``. The lowest mode is the number that is
+    read and always gets its own estimate; the others get theirs up to ``HIGHER_MODES_WORK``. With too few elements
+    through the thinnest wall the band is refused whatever the estimate, so none is worked out.
     """
-    from fea.fem.error import zz_estimate
-    from fea.fem.recovery import patch_recover, strain_stress_ip
-
     modal = study_type == StudyType.MODAL.value
     quantity, kind, share = ("frequency", "mode", 0.5) if modal else ("buckling_factor", "buckling_mode", 1.0)
-    step = _lowest_mode(result, kind)
-    if step is None:
+    modes = _modes(result, kind)
+    if not modes:
         what = "elastic mode" if modal else "buckling mode for the load as given"
         return ModeErrorEvidence(quantity=quantity, reason=f"the result holds no {what}")
     try:
-        shape = _node_field(mesh, step, "displacement", 3)
+        shape = _node_field(mesh, modes[0], "displacement", 3)
         if shape is None:
             return ModeErrorEvidence(quantity=quantity, reason="the result does not hold the mode shape")
+        higher = [{"name": name, "value": float(s.value), "estimate": None}
+                  for name, s in zip(_mode_names(result, kind, modes[1:]), modes[1:], strict=True)]
+        common = {"quantity": quantity, "value": float(modes[0].value), "elements_through": elements_through}
         if elements_through is None or elements_through < _d(defaults).mode_min_through_thickness:
-            return ModeErrorEvidence(quantity=quantity, value=float(step.value), elements_through=elements_through)
-        mats = dict(materials)
-        stress = np.concatenate(_by_blocks(mesh, lambda some, _: strain_stress_ip(some, mats, shape)[1]))
-        nodal = patch_recover(mesh, stress)
-        found = _by_blocks(mesh, lambda some, part: zz_estimate(
-            some, mats, stress[part], dataclasses.replace(nodal, tet_slots=nodal.tet_slots[part])))
+            return ModeErrorEvidence(**common, higher=tuple(higher))
+        lowest = _mode_estimates(mesh, dict(materials), [shape])[0]
     except FeaError as exc:
         return ModeErrorEvidence(quantity=quantity, reason=_why(exc))
-    error, energy = (sum(getattr(f, name) ** 2 for f in found) for name in ("error_norm", "energy_norm"))
-    if not energy > 0.0:
+    if lowest is None:
         return ModeErrorEvidence(quantity=quantity, reason="the mode shape holds no strain")
-    return ModeErrorEvidence(quantity=quantity, value=float(step.value), elements_through=elements_through,
-                             estimate=share * error / energy)
+    common["estimate"] = share * lowest
+    if not higher:
+        return ModeErrorEvidence(**common)
+    if len(higher) * mesh.n_tets > HIGHER_MODES_WORK:
+        return ModeErrorEvidence(**common, higher=tuple(higher), higher_reason=(
+            f"it is made up to {HIGHER_MODES_WORK:,} elements times modes, and here are {mesh.n_tets:,} elements and {len(higher)} higher modes"))
+    try:  # the lowest mode has its estimate: nothing here may lose it
+        shapes = [_node_field(mesh, s, "displacement", 3) for s in modes[1:]]
+        if any(u is None for u in shapes):
+            return ModeErrorEvidence(**common, higher=tuple(higher), higher_reason="the result does not hold every mode shape")
+        found = _mode_estimates(mesh, dict(materials), shapes)
+    except FeaError as exc:
+        return ModeErrorEvidence(**common, higher=tuple(higher), higher_reason=_why(exc))
+    if any(x is None for x in found):
+        return ModeErrorEvidence(**common, higher=tuple(higher), higher_reason="a mode shape holds no strain")
+    return ModeErrorEvidence(**common, higher=tuple({**m, "estimate": share * x} for m, x in zip(higher, found, strict=True)))
 
 
 def temperature_error_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material],
@@ -1724,7 +1816,8 @@ def _loaded_by_computed_temperature(study: StudySpec, result: ResultSet) -> bool
 #: What two results of one study may differ in and still make a mesh series: names, words, and the mesh itself.
 _SERIES_FREE = ("name", "description", "assumptions", "mesh")
 #: ``solver`` settings that change how a system is solved, and not which system: they may differ too.
-_SERIES_FREE_EXTRA = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements", "error_estimate")
+_SERIES_FREE_EXTRA = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements", "error_estimate",
+                      "eigen_repeat_max_dofs")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1735,6 +1828,9 @@ class SeriesEvidence:
     meshes: tuple[dict[str, Any], ...] = ()  # the meshes compared, coarsest first, this one last: name, n_elements, size (m)
     values: dict[str, list[float]] = field(default_factory=dict)  # quantity -> its value on each of them
     sizes: dict[str, list[float]] = field(default_factory=dict)  # quantity -> the size (m) of the mesh of each of those values
+    #: The modes above the lowest: quantity -> mode name -> its value on each mesh of ``mode_sizes[quantity]`` (m).
+    modes: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    mode_sizes: dict[str, list[float]] = field(default_factory=dict)
     left_out: tuple[str, ...] = ()  # results that could not be used, with the reason
     #: The highest temperature is one the study sets, so it was not compared: it is the same on every mesh.
     prescribed_temperature: bool = False
@@ -1758,7 +1854,7 @@ class SeriesEvidence:
         if self.left_out:
             parts.append("Not compared: " + "; ".join(self.left_out) + ".")
         return [Check(name=MESH_SERIES, status="info", kind="note", message=" ".join(parts),
-                      details=_plain({"meshes": self.meshes, "values": self.values, "compared": sorted(self.values)}))]
+                      details=_plain({"meshes": self.meshes, "values": self.values, "modes": self.modes, "compared": sorted(self.values)}))]
 
 
 def _series_study(study: Any) -> dict[str, Any]:
@@ -1799,6 +1895,82 @@ def _headline_value(result: ResultSet, quantity: str) -> float | None:
         names = {"displacement": ("max_displacement",), "stress": ("max_von_mises",), "temperature": ("max_temperature", "temperature_max")}
         value = next((s[name] for name in names.get(quantity, ()) if s.get(name) is not None), None)
     return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def headline_values(result: ResultSet, *, defaults: GateDefaults = DEFAULTS) -> dict[str, float]:
+    """The numbers of a result that its study type must give a band for, by quantity, in SI units; those it holds."""
+    found = {q: _headline_value(result, q) for q in defaults.required_bands.get(str((result.study or {}).get("type")), [])}
+    return {q: v for q, v in found.items() if v is not None}
+
+
+#: Quantity -> the node field whose largest difference between two solvers stands for it. For the headline number this errs on
+#: the safe side: the peaks of two fields differ by no more than the fields do.
+COMPARED_FIELDS = {"displacement": ("displacement", 3), "stress": ("stress", 6), "temperature": ("temperature", None)}
+
+
+#: A stress below this share of the stiffness of the material times the displacement over the size of the part is rounding error.
+STRESS_ROUND_OFF = 1e-6
+
+
+def _stress_round_off(mesh: Mesh, materials: Mapping[int, Material], *results: ResultSet) -> float:
+    lo, hi = mesh.bbox()
+    moved = [last_step(r, STATIC_STEPS, holding="displacement") for r in results]
+    largest = max((float(np.nanmax(np.abs(s.node_fields["displacement"]))) for s in moved if s is not None), default=0.0)
+    return STRESS_ROUND_OFF * max(m.youngs_modulus for m in materials.values()) * largest / float(np.linalg.norm(hi - lo))
+
+
+def solver_bands(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], first: ResultSet, second: ResultSet, first_name: str, second_name: str, *,
+                 defaults: GateDefaults = DEFAULTS) -> tuple[list[ErrorBand], str]:
+    """The difference between two solvers on one mesh, a band per quantity that the study type states, and a sentence on what was not compared.
+
+    A field is compared node by node, the stress as von Mises stress: the largest difference over the largest value. Frequencies
+    and buckling factors are compared mode by mode, each against its own value. The bands are evidence about the solvers
+    alone (``component="solver"``): ``errorband.combine_bands`` adds them to a band for the mesh and makes none from them alone.
+    """
+    from fea.results.derive import von_mises
+
+    used, bands, missing = np.unique(mesh.tets), [], []
+
+    def add(quantity: str, a: Any, b: Any) -> None:
+        try:
+            bands.append(solver_agreement_band(quantity, a, b, solver_a=first_name[:1].upper() + first_name[1:], solver_b=second_name))
+        except FeaError as exc:
+            missing.append(f"{quantity.replace('_', ' ')} ({_why(exc)})")
+
+    for quantity in defaults.required_bands.get(study.type.value, []):
+        if quantity in HIGHER:
+            kind = "mode" if quantity == "frequency" else "buckling_mode"
+            a, b = ([s.value for s in _modes(r, kind)] for r in (first, second))
+            if not a or len(a) != len(b):
+                missing.append(f"{quantity.replace('_', ' ')} ({len(a)} modes against {len(b)})")
+                continue
+            add(quantity, a[0], b[0])
+            if len(a) > 1:
+                worst = max(range(1, len(a)), key=lambda i: abs(a[i] - b[i]) / max(abs(a[i]), abs(b[i])))
+                add(HIGHER[quantity], a[worst], b[worst])
+            continue
+        name, width = COMPARED_FIELDS[quantity]
+        kinds = STATIC_STEPS if name != "temperature" else ("thermal", *STATIC_STEPS)
+        steps = [last_step(r, kinds, holding=name) for r in (first, second)]
+        if None in steps or (name != "temperature" and not math.isclose(float(steps[0].value or 0.0), float(steps[1].value or 0.0), rel_tol=1e-6)):
+            missing.append(f"{quantity} (the two results do not hold it for the same load)")
+            continue
+        try:
+            a, b = (_node_field(mesh, s, name, width)[used] for s in steps)
+        except FeaError as exc:
+            missing.append(f"{quantity} ({_why(exc)})")
+            continue
+        if name == "displacement":  # the length of the difference of two arrows against the longest arrow
+            scale = max(np.linalg.norm(a, axis=1).max(), np.linalg.norm(b, axis=1).max())
+            gap = np.linalg.norm(a - b, axis=1).max()
+            a, b = np.array([scale]), np.array([scale - gap])
+        elif name == "stress":
+            a, b = von_mises(a), von_mises(b)
+            if max(a.max(), b.max()) <= _stress_round_off(mesh, materials, first, second):
+                missing.append("stress (the part is free of stress: what both hold is rounding error)")
+                continue
+        add(quantity, a, b)
+    return bands, f"Not compared: {'; '.join(missing)}." if missing else ""
 
 
 def _solved_by(result: ResultSet) -> str:
@@ -1850,7 +2022,17 @@ def series_evidence(mesh: Mesh, result: ResultSet, earlier: Mapping[str, ResultS
             continue
         values[quantity], used[quantity] = [v for v, _ in have], [h for _, h in have]
         bands.append(convergence_band(quantity, values[quantity], used[quantity], defaults=defaults))
-    return SeriesEvidence(bands=tuple(bands), values=values, sizes=used, left_out=tuple(left_out), prescribed_temperature=skipped,
+    modes, mode_sizes = {}, {}
+    for quantity, kind in (("frequency", "mode"), ("buckling_factor", "buckling_mode")):
+        if quantity in values:
+            # by order: on every mesh the n-th value is an upper bound of the true n-th one, whichever shapes swap places
+            found = [[float(s.value) for s in _modes(r, kind)] for _, _, r in line]
+            same = [(v, h) for v, h in zip(found, sizes, strict=True) if len(v) == len(found[-1])]
+            if len(found[-1]) > 1 and len(same) > 1:
+                mode_sizes[HIGHER[quantity]] = [h for _, h in same]
+                names = _mode_names(result, kind, _modes(result, kind))
+                modes[HIGHER[quantity]] = {names[i]: [v[i] for v, _ in same] for i in range(1, len(names))}
+    return SeriesEvidence(bands=tuple(bands), values=values, sizes=used, modes=modes, mode_sizes=mode_sizes, left_out=tuple(left_out), prescribed_temperature=skipped,
                           meshes=tuple({"name": name, "n_elements": count, "size": size} for (count, name, _), size in zip(line, sizes, strict=True)))
 
 
@@ -1944,12 +2126,14 @@ def collect_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mater
         equilibrium=equilibrium_evidence(mesh, study, materials, static, defaults=defaults) if EQUILIBRIUM in wanted else None,
         energy=energy_evidence(mesh, study, materials, static, defaults=defaults) if ENERGY in wanted else None,
         thickness=thickness,
-        peak_stress=(_at_yield(peak_stress_evidence(mesh, materials, stressed, study, estimate=estimate, defaults=defaults, capped=capped,
-                                                    make_estimate=not (study.type in ESTIMATE_SWITCHED and _estimate_off(study))), result)
+        peak_stress=(_without_elastic_bands(_at_yield(peak_stress_evidence(mesh, materials, stressed, study, estimate=estimate, defaults=defaults, capped=capped,
+                                                    make_estimate=not (study.type in ESTIMATE_SWITCHED and _estimate_off(study))), result), study, result)
                      if STRESS_PEAK in wanted else None),
         thermal_balance=balance,
         temperature_range=temperature_range_evidence(mesh, study, materials, result) if TEMPERATURE_RANGE not in left_out else None,
         film=film_evidence(result) if cooled else None,
+        symmetry=(symmetry_evidence(mesh, study, materials, steady if study.type == StudyType.THERMAL else static, defaults=defaults)
+                  if SYMMETRY not in left_out else None),
         mode_error=(mode_error_evidence(mesh, materials, result, kind, None if thickness is None else thickness.elements_through,
                                         defaults=defaults) if states & {"frequency", "buckling_factor"} else None),
         temperature_error=heat,
@@ -1964,10 +2148,37 @@ def collect_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mater
         mesh_report=None if mesh_report is None else _plain(mesh_report),
         skipped=left_out,
         # not a gap: the card says it as information, whether or not a caller asks for that gate
-        unmeasured=({EIGEN_DETERMINISM: RUN_ONCE} if study.type in (StudyType.MODAL, StudyType.BUCKLING)
+        unmeasured=({EIGEN_DETERMINISM: _why_run_once(result)} if study.type in (StudyType.MODAL, StudyType.BUCKLING)
                     and EIGEN_DETERMINISM not in made and EIGEN_DETERMINISM not in left_out else {}),
     )
     return out if quality_job is None else dataclasses.replace(out, mesh=quality_job.result())
+
+
+def _why_run_once(result: ResultSet) -> str:
+    """Why a modal or buckling result has no run-twice check, as its runner recorded it (``provenance.eigen_repeat``)."""
+    said = (result.provenance.model_extra or {}).get("eigen_repeat")
+    if isinstance(said, Mapping) and said.get("reason"):
+        return str(said["reason"])
+    return f"{RUN_ONCE} (CalculiX is not run a second time)" if str(result.provenance.backend).startswith("ccx") else RUN_ONCE
+
+
+def _without_elastic_bands(found: PeakStressEvidence, study: StudySpec, result: ResultSet) -> PeakStressEvidence:
+    """The peak-stress record with the bands withheld that an elastic, small-deformation error estimate cannot give.
+
+    Yielded material (plastic strain anywhere, or a peak read at yielded integration points) takes the displacement band, and
+    the stress band where the peak itself is not capped; a run with large deformation takes both.
+    """
+    if not found.available:
+        return found
+    summary = result.summary or {}
+    strain = found.plastic_strain if found.plastic_strain is not None else _number(summary.get("max_plastic_strain"))
+    yielded = (strain or 0.0) > 0.0 or (strain is None and summary.get(PEAK_STRESS_SOURCE) == AT_INTEGRATION_POINTS)
+    if yielded:
+        return dataclasses.replace(found, no_displacement_band=YIELDED_NO_DISPLACEMENT,
+                                   no_stress_band=YIELDED_NO_DISPLACEMENT.replace("adds to the displacement", "moves stress to other places"))
+    if study.type in (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC) and study.nonlinear.large_deformation:
+        return dataclasses.replace(found, no_displacement_band=LARGE_NO_BAND, no_stress_band=LARGE_NO_BAND)
+    return found
 
 
 def _number(x: Any) -> float | None:
@@ -2074,12 +2285,28 @@ def _series_bands(series: SeriesEvidence, ev: Evidence, study: StudySpec, d: Gat
     for band in series.bands:
         q = band.quantity
         band = beside_one_mesh(band, alone.get(q), series.values[q], series.sizes[q], defaults=d)
+        if q in HIGHER and HIGHER[q] in series.modes:
+            out.append(_higher_series_band(series, HIGHER[q], {} if ev.mode_error is None else ev.mode_error.mode_bands(d), d))
         if _in_time(study):
             band = leaving_out(band, TIME_SOURCE, TIME_TEXT)
             if band.band is not None:
                 band = band.model_copy(update={"warnings": [*band.warnings, TIME_WARNING]})
         out.append(band)
     return out
+
+
+def _higher_series_band(series: SeriesEvidence, quantity: str, alone: Mapping[str, ErrorBand], d: GateDefaults) -> ErrorBand:
+    """The band of the modes above the lowest from a mesh series: each mode judged like the lowest, then the worst of them.
+
+    A mode for which the series gives no figure beside its one-mesh band (scatter, or meshes too alike) keeps that band.
+    """
+    found = {}
+    for name, values in series.modes[quantity].items():
+        one = alone.get(name)
+        band = beside_one_mesh(convergence_band(quantity, values, series.mode_sizes[quantity], defaults=d), one, values,
+                               series.mode_sizes[quantity], defaults=d)
+        found[name] = one if band.band is None and band.convergence != "divergent" and one is not None and one.known else band
+    return higher_modes_band(quantity, found)
 
 
 def _withheld(result: ResultSet) -> dict[str, tuple[str, str]]:

@@ -12,7 +12,10 @@ The rules that keep the report honest:
   missing, the solve raised an error, the mesh is over the node budget, or a case extension could not be
   applied (``fea.verify.harness_extensions``). A case is never solved without its extensions;
 * nothing in a case or a solver setting is changed to move a number. The harness sets only the integration
-  preset and the thread count, and says so in the report;
+  preset and the thread count, and the device when the caller forces one, and says so in the report;
+* a stored result stands for a solve only when everything it was made with is unchanged
+  (``fea.verify.harness_reuse``); otherwise the case is solved again and the report says why;
+* the report holds no path of the machine it was made on (``fea.verify.harness_report.portable``);
 * the runners are called directly. They do not run the study preflight, so setups it would flag by design
   (free-free bodies, loads on supported faces) are solved as the case defines them.
 
@@ -25,6 +28,7 @@ import logging
 import os
 import platform
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -60,6 +64,7 @@ from fea.verify.harness_model import (
     num,
     summarize,
 )
+from fea.verify.harness_reuse import UNKNOWN, fingerprint, read_stored, source_state
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +81,8 @@ BACKENDS: tuple[str, ...] = ("inhouse", "ccx")
 DEFAULT_INTEGRATION: tuple[str, ...] = ("calculix", "standard")
 #: A mesh with more nodes than this is not solved; the level is reported as not run. The owner's to change.
 DEFAULT_MAX_NODES = 300_000
-#: Longest one CalculiX solve may take, in seconds. The in-house runner has no time limit of its own.
+#: Longest one solve may take, in seconds. CalculiX is ended at the limit. An in-house solve is asked to stop: it
+#: looks between its stages, iterations and time steps, so a single factorization is finished first.
 DEFAULT_SOLVE_TIMEOUT_S = 3600.0
 #: Longest one mesh may take, in seconds.
 MESH_TIMEOUT_S = 1800.0
@@ -134,6 +140,7 @@ class _Options:
     cancel: Any
     targets_yaml: dict[str, Any] | None
     targets_source: str
+    store: str = "workspace"  # folder under ``workdir`` that keeps imported geometry and meshes
 
     def variants(self) -> list[_Variant]:
         out: list[_Variant] = []
@@ -152,6 +159,20 @@ class _Variant:
     name: str
     backend: str
     integration: str | None
+
+
+class _SolveLimit:
+    """The ``cancel`` of one in-house solve: the caller's own, and the time limit. ``passed`` tells the two apart."""
+
+    def __init__(self, seconds: float | None, cancel: Any):
+        self.seconds, self.cancel = seconds, cancel
+        self.started = time.perf_counter()
+        self.passed = False
+
+    def __call__(self) -> bool:
+        _check_cancel(self.cancel)
+        self.passed = self.seconds is not None and time.perf_counter() - self.started > self.seconds
+        return self.passed
 
 
 @dataclass
@@ -310,7 +331,7 @@ def _geometry(case: Any, opts: _Options) -> _Geometry:
     from fea.geometry.select import resolver_for
     from fea.geometry.store import import_step
 
-    workspace = Workspace(opts.workdir / "workspace").ensure()
+    workspace = Workspace(opts.workdir / opts.store).ensure()
     step = case.build_geometry(opts.workdir / "step" / case.id)
     model = import_step(step, workspace, name=case.id)
     if not model.gate.passed:
@@ -383,7 +404,7 @@ def _not_run(report: CaseReport, targets: Sequence[Any], level: str, variant: _V
     for t in targets:
         j = judge(None, t)
         report.results.append(TargetResult(target=t.name, level=level, variant=variant.name, reference=float(t.value),
-                                           fail_band=num(j.fail_band), warn_band=num(j.warn_band), verdict="not_run",
+                                           fail_band=num(j.fail_band), warn_band=num(j.warn_band), verdict=j.verdict,
                                            reason=_short(f"{status}: {reason}"), n_nodes=mesh.n_nodes if mesh else None))
 
 
@@ -397,9 +418,10 @@ def _with_solver(study: Any, variant: _Variant, opts: _Options) -> Any:
 
 
 def _call_runner(case: Any, variant: _Variant, mesh: Any, study: Any, materials: dict[int, Any], geo: _Geometry,
-                 opts: _Options, run_dir: Path) -> tuple[ResultSet, list[str]]:
+                 opts: _Options, run_dir: Path, limit: _SolveLimit) -> tuple[ResultSet, list[str]]:
     """Solve one variant, with the case's extensions applied and confirmed. Raises ``NotRun`` or the runner's error."""
-    common = {"workdir": run_dir, "threads": opts.threads, "timeout": opts.timeout, "cancel": opts.cancel,
+    cancel = limit if variant.backend == "inhouse" else opts.cancel  # CalculiX is ended by its own ``timeout``
+    common = {"workdir": run_dir, "threads": opts.threads, "timeout": opts.timeout, "cancel": cancel,
               "progress": None, "keep_files": opts.keep_files}
     runner = opts.runners[variant.backend]
     if not has_extensions(case):
@@ -432,11 +454,19 @@ def _run_variant(report: CaseReport, case: Any, targets: Sequence[Any], level: s
     started = time.perf_counter()
     how: list[str] = []
     stop_note = None
+    limit = _SolveLimit(opts.timeout, opts.cancel)
     try:
         materials = _materials(study, mesh)
-        result, how = _call_runner(case, variant, mesh, _with_solver(study, variant, opts), materials, geo, opts, run_dir)
+        result, how = _call_runner(case, variant, mesh, _with_solver(study, variant, opts), materials, geo, opts, run_dir,
+                                   limit)
     except JobCancelled:
-        raise
+        if not limit.passed:
+            raise
+        wall = time.perf_counter() - started
+        _not_run(report, targets, level, variant, "failed", f"the solve was stopped at the time limit of {opts.timeout:g} s "
+                 f"(after {wall:.1f} s)", "solve_timeout", mesh_record)
+        report.runs[-1].wall_time = wall
+        return None
     except NotRun as exc:
         _not_run(report, targets, level, variant, "skipped", exc.reason, exc.code, mesh_record)
         return None
@@ -480,6 +510,9 @@ def _run_variant(report: CaseReport, case: Any, targets: Sequence[Any], level: s
         failed_checks=[_short(f"{c.name}: {c.message}") for c in result.checks if c.status == "fail"],
         extensions=how, notes=[_short(n) for n in prov.notes],
     )
+    if variant.backend == "inhouse" and opts.timeout is not None and wall > opts.timeout:
+        run.notes.append(f"the solve ended after the time limit of {opts.timeout:g} s, in a stage that cannot be stopped; "
+                         "its result is complete")
     if not complete:
         run.reason = _short(stop_note or result.summary.get("stop_reason") or "the run stopped before the full load")
     report.runs.append(run)
@@ -760,7 +793,8 @@ def run_case(
     ``backends``: "inhouse", "ccx" or both. ``levels``: mesh levels to run, default all three the case defines.
     ``integration``: in-house integration presets, each run as its own variant ``inhouse:<preset>``; default
     ``DEFAULT_INTEGRATION``. ``threads``: solver threads (default: the machine setting). ``max_nodes``: a mesh
-    above it is reported, not solved. ``timeout``: seconds one CalculiX solve may take. ``runners``: replacement
+    above it is reported, not solved. ``timeout``: seconds one solve may take in either engine (None: no limit); a solve
+    that does not finish in it is "not run" with that reason. ``runners``: replacement
     solve functions by backend name, called as ``runner(mesh, study, materials, *, workdir, threads, timeout,
     cancel, progress, keep_files, **extra)``; a runner that raises ``NotSupportedError`` or ``ImportError`` gives
     "not run". ``device``: "cpu" or "gpu" to override the case's own solver device. Files go under ``workdir``.
@@ -856,7 +890,14 @@ def _environment(opts: _Options) -> dict[str, Any]:
             "threads_per_solve": opts.threads}
 
 
-def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: float, notes: list[str]) -> VerificationReport:
+def _settings(opts: _Options) -> dict[str, Any]:
+    """The settings of a run that a stored result must share, by the names a caller knows."""
+    return {"backends": opts.backends, "levels": opts.levels, "integration": opts.integration, "threads": opts.threads,
+            "max_nodes": opts.max_nodes, "time limit": opts.timeout, "device": opts.device or "as each study asks"}
+
+
+def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: float, notes: list[str], *,
+              reused: Sequence[str] = (), complete: bool = True) -> VerificationReport:
     from fea.fem.shape import INTEGRATION_RULES
 
     variants = [v.name for v in opts.variants()]
@@ -870,17 +911,29 @@ def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: fl
         finished=finished.isoformat(timespec="seconds"), seconds=time.perf_counter() - t0,
         backends=list(opts.backends), variants=variants, integration=list(opts.integration),
         integration_rules={p: dict(INTEGRATION_RULES[p]) for p in opts.integration}, levels=list(opts.levels),
-        max_nodes=opts.max_nodes, threads=opts.threads, solve_timeout=opts.timeout,
+        max_nodes=opts.max_nodes, threads=opts.threads, solve_timeout=opts.timeout, device=opts.device,
+        reused=list(reused), complete=complete,
         targets_source=opts.targets_source, versions=versions, environment=_environment(opts),
         notes=[
             "Wall times are indicative only: the machine was shared with other work during the run.",
             "The runners are called directly; they do not run the study preflight.",
-            "The harness sets the integration preset and the thread count on each study and nothing else.",
+            "The harness sets the integration preset and the thread count on each study and nothing else."
+            if opts.device is None else
+            f"The harness sets the integration preset, the thread count and the device ('{opts.device}') on each study "
+            "and nothing else.",
             *([PARITY_FLOOR_NOTE] if "ccx" in opts.backends and "inhouse" in opts.backends else []),
             *notes,
         ],
         cases=cases, summary=summarize(cases, variants, list(LEVELS)),
     )
+
+
+def _made_with(case: Any, opts: _Options, source: str) -> dict[str, str]:
+    try:
+        targets, _, _ = _targets(case, opts)
+    except Exception as exc:  # noqa: BLE001  a case that cannot be read is reported by the run, and never reused
+        return {"case": f"{UNKNOWN}{type(exc).__name__}: {exc}"}
+    return fingerprint(case, targets, _settings(opts), source=source, custom=sorted(opts.custom & set(opts.backends)))
 
 
 def run_all(
@@ -907,30 +960,45 @@ def run_all(
 
     The arguments are those of ``run_case``. ``cases`` is a list of ids or cases; ``study_types`` and ``tiers``
     filter it. Progress is reported per case and cancellation is checked between solves; a cancelled run writes
-    the report of the cases finished so far and raises ``JobCancelled``. Each finished case is also written to
-    ``<workdir>/cases/<id>.json``; ``reuse`` reads those back instead of solving the case again.
+    the report of the cases finished so far and raises ``JobCancelled``. The report is written after every case, marked
+    as not complete until the last one, so a process that is ended leaves what it had. Each finished case is also
+    written to ``<workdir>/cases/<id>.json``. ``reuse`` reads those back instead of solving the case again, but only
+    a case whose definition, targets, settings, code, packages, CalculiX and machine are those of this run and in
+    which nothing failed, from the geometry to the solves (one that used up the same time limit is not repeated); any other is solved again. The
+    notes of the report say which was done and why.
     """
-    from fea.verify.harness_report import write_reports
+    from fea.verify.harness_report import portable, write_reports
 
     opts = _options(workdir=workdir, backends=backends, levels=levels, integration=integration, threads=threads,
                     max_nodes=max_nodes, timeout=timeout, runners=dict(runners or {}), keep_files=keep_files,
                     device=device, progress=None, cancel=cancel)
     chosen = select_cases(cases, study_types=study_types, tiers=tiers)
+    source = source_state()
+    # geometry and meshes of other code are not taken from the folder either
+    opts.store = f"ws_{uuid.uuid4().hex[:8] if source.startswith(UNKNOWN) else source[:8]}"
     started, t0 = datetime.now(UTC), time.perf_counter()
     case_dir = opts.workdir / "cases"
     if write:
         case_dir.mkdir(parents=True, exist_ok=True)
     done: list[CaseReport] = []
     notes: list[str] = []
+    reused: list[str] = []
     cancelled: JobCancelled | None = None
     for i, case in enumerate(chosen):
         if progress is not None:
             progress(i / max(1, len(chosen)), f"case {i + 1} of {len(chosen)}: {case.id}")
         stored = case_dir / f"{case.id}.json"
-        if reuse and stored.is_file():
-            done.append(CaseReport.model_validate_json(stored.read_text(encoding="utf-8")))
-            notes.append(f"case {case.id}: read back from an earlier run in this folder, not solved again")
-            continue
+        made_with = _made_with(case, opts, source)
+        if reuse:
+            earlier, why = read_stored(stored, made_with)
+            if earlier is not None:
+                done.append(earlier)
+                reused.append(case.id)
+                notes.append(f"case {case.id}: read back from an earlier run in this folder (finished {earlier.finished}), "
+                             "not solved again")
+                continue
+            if why:
+                notes.append(f"case {case.id}: solved again, its stored result was not used: {why}")
         try:
             _check_cancel(cancel)
             report = _run_case(case, opts)
@@ -942,10 +1010,17 @@ def run_all(
         except Exception as exc:  # noqa: BLE001  one case that cannot be set up must not stop the others
             log.exception("case %s could not be run: %s", case.id, type(exc).__name__)
             report = _broken_case(case, exc, opts)
+        if source_state() != source:
+            made_with["source"] = f"{UNKNOWN}a source file was edited while the case ran"
+        report.made_with, report.finished = made_with, datetime.now(UTC).isoformat(timespec="seconds")
+        report = portable(report, opts.workdir)
         done.append(report)
         if write:
             stored.write_text(report.model_dump_json(indent=1), encoding="utf-8")
-    report = _assemble(done, opts, started, t0, notes)
+            if i + 1 < len(chosen):
+                so_far = [*notes, f"{len(done)} of {len(chosen)} case(s) were done when this was written"]
+                write_reports(_assemble(done, opts, started, t0, so_far, reused=reused, complete=False), opts.workdir)
+    report = portable(_assemble(done, opts, started, t0, notes, reused=reused, complete=cancelled is None), opts.workdir)
     if write:
         report.paths = write_reports(report, opts.workdir)
     if progress is not None and cancelled is None:

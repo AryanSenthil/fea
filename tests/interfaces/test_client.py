@@ -218,3 +218,48 @@ def test_discovery_of_a_dead_process_is_ignored(served, tmp_path, monkeypatch):
     monkeypatch.setenv("FEA_STATE_DIR", str(tmp_path))
     (tmp_path / "engine.json").write_text(json.dumps({"url": served[0], "pid": 4_000_000, "process_create_time": 1.0}), encoding="utf-8")
     assert discover() is None
+
+
+class _Recorder:
+    """An engine that notes with which keywords a job was submitted."""
+
+    def __init__(self, engine):
+        self._engine, self.limits = engine, []
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def submit(self, command, args, *, idempotency_key=None, **limits):
+        self.limits.append(limits)
+        return self._engine.submit(command, args, idempotency_key=idempotency_key)
+
+
+def test_job_limits_reach_the_engine_and_only_when_they_are_given(tmp_path):
+    engine = LocalEngine(Workspace(tmp_path / "ws"), max_workers=2)
+    recorder = _Recorder(engine)
+    try:
+        with running(real_app(recorder)) as url, EngineClient(url, TOKEN) as c:
+            args = {"seconds": 0.05, "steps": 1}
+            jobs = [c.submit("clitest.sleep", args), c.submit("clitest.sleep", args, time_limit_s=90.5, memory_limit_gb=0)]
+            assert recorder.limits == [{}, {"time_limit_s": 90.5, "memory_limit_gb": 0.0}]
+            with pytest.raises(InputError):
+                c.submit("clitest.sleep", args, time_limit_s=-1)
+            with pytest.raises(InputError) as short:  # a short command is no job: refused, not passed over
+                c.submit("clitest.echo", {"label": "a", "size": "2 mm"}, time_limit_s=5)
+            assert short.value.code == "not_a_job" and "job_time_limit_s" in short.value.message
+            assert len(recorder.limits) == 2
+            for job in jobs:
+                assert c.wait(job.id, timeout=20).state == "succeeded"
+    finally:
+        engine.close()
+
+
+def test_an_engine_in_this_process_refuses_a_limit(tmp_path):
+    with LocalEngine(Workspace(tmp_path / "ws"), max_workers=1) as engine:
+        for limit in ({"time_limit_s": 5}, {"memory_limit_gb": 1}):
+            with pytest.raises(NotSupportedError) as refused:
+                engine.submit("clitest.sleep", {"seconds": 0.05, "steps": 1}, **limit)
+            assert refused.value.code == "job_limits_need_engine" and refused.value.hint
+        assert engine.list_jobs() == []
+        job = engine.submit("clitest.sleep", {"seconds": 0.05, "steps": 1}, time_limit_s=0, memory_limit_gb=0)  # none asked for
+        assert engine.wait(job.id, timeout=20).state == "succeeded"

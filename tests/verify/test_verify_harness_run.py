@@ -12,9 +12,11 @@ import json
 import numpy as np
 import pytest
 
+import fea.verify.harness as harness
 from fea.core.errors import ConvergenceError, NotSupportedError
 from fea.core.results import Provenance, ResultSet, ResultStep
 from fea.verify.cases import get_case
+from fea.verify.cases.base import EdgeSupport
 from fea.verify.harness import _inhouse_runner, load_report, run_all, run_case
 
 THREADS = 4
@@ -31,12 +33,22 @@ def workdir(tmp_path_factory):
     return tmp_path_factory.mktemp("verify_harness")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def quiet_source():
+    """The digest of the engine's source is fixed here: an edit while the tests run must not decide what is reused."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(harness, "source_state", lambda: "0123456789abcdef")
+        yield
+
+
 @pytest.fixture(scope="module")
 def report(workdir):
     """Two cases on the coarse level: in-house for real, 'ccx' replaced by a runner that refuses every study."""
     events = []
-    out = run_all(["patch_uniaxial", "slab_1d_convection"], levels=("coarse",), workdir=workdir, integration=("standard",),
-                  threads=THREADS, runners={"ccx": refusing}, progress=lambda f, m: events.append((f, m)))
+    with pytest.MonkeyPatch.context() as patch:  # not runners=: a solve function given by the caller is never reused
+        patch.setitem(harness.DEFAULT_RUNNERS, "ccx", refusing)
+        out = run_all(["patch_uniaxial", "slab_1d_convection"], levels=("coarse",), workdir=workdir,
+                      integration=("standard",), threads=THREADS, progress=lambda f, m: events.append((f, m)))
     out.environment["events"] = events
     return out
 
@@ -77,7 +89,7 @@ def test_report_carries_versions_settings_and_progress(report):
     assert events[-1][0] == 1.0
 
 
-def test_report_files_are_written_and_reused(report, workdir):
+def test_report_files_are_written_and_reused(report, workdir, monkeypatch):
     assert load_report(workdir / "report.json").summary == report.summary
     page = (workdir / "report.md").read_text(encoding="utf-8")
     assert "### patch_uniaxial" in page and "| inhouse:standard | 15 | 15 | 0 | 0 | 0 |" in page
@@ -86,8 +98,11 @@ def test_report_files_are_written_and_reused(report, workdir):
     def never(*args, **kwargs):
         raise AssertionError("a reused case must not be solved again")
 
+    monkeypatch.setitem(harness.DEFAULT_RUNNERS, "inhouse", never)
+    monkeypatch.setitem(harness.DEFAULT_RUNNERS, "ccx", never)
     again = run_all(["patch_uniaxial"], levels=("coarse",), workdir=workdir, integration=("standard",), threads=THREADS,
-                    runners={"inhouse": never, "ccx": never}, reuse=True, write=False)
+                    reuse=True, write=False)
+    assert again.reused == ["patch_uniaxial"] and again.complete
     assert again.cases[0].results == report.case("patch_uniaxial").results
     assert any("read back" in note for note in again.notes)
 
@@ -133,7 +148,6 @@ def test_missing_and_crashing_runners_are_recorded_and_the_run_goes_on(workdir):
 
 def test_a_case_that_cannot_be_set_up_or_needs_an_unknown_extension_waits(workdir, monkeypatch):
     """A case the contract cannot express yet is listed as waiting; it neither runs without its needs nor stops the run."""
-    import fea.verify.harness as harness
     from fea.verify.cases.base import _Model
 
     class RigidWall(_Model):  # stands for an extension a later case may bring and the harness does not know
@@ -214,11 +228,19 @@ def test_a_mesh_with_an_inverted_element_is_reported_not_solved(workdir, monkeyp
 
 
 def test_edge_supports_are_applied_and_confirmed_or_the_case_is_not_run(workdir):
-    """FV52 holds u_z on four bottom edges, which the study contract cannot say: the harness adds them."""
-    honest = run_case("nafems_fv52", backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard",
+    """FV52 with its four edge supports taken out of the study and given to the harness: the answers are the same."""
+    stated = get_case("nafems_fv52")
+    extended = stated.model_copy(update={
+        "study": stated.study.model_copy(update={"supports": []}),
+        "extensions": [EdgeSupport(between=("bottom", s), uz=0.0) for s in ("side_x0", "side_x1", "side_y0", "side_y1")]})
+    honest = run_case(extended, backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard",
                       threads=THREADS)
     run = honest.runs[0]
     assert run.status == "ran" and len(run.extensions) == 4 and all("edge support" in line for line in run.extensions)
+    public = run_case(stated, backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard",
+                      threads=THREADS)
+    assert public.runs[0].status == "ran" and public.runs[0].extensions == []
+    assert [r.value for r in public.results] == pytest.approx([r.value for r in honest.results], rel=1e-9)
     rigid = honest.result("rigid_modes", "coarse", "inhouse:standard")
     assert rigid.value == 3.0 and rigid.verdict == "pass"  # u_z held on the edges leaves three in-plane motions free
     f1 = honest.result("f1", "coarse", "inhouse:standard")
@@ -227,7 +249,7 @@ def test_edge_supports_are_applied_and_confirmed_or_the_case_is_not_run(workdir)
     def forgets_the_edges(mesh, study, materials, **kwargs):
         return _inhouse_runner(mesh, study.model_copy(update={"supports": []}), materials, **kwargs)
 
-    cheated = run_case("nafems_fv52", backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard",
+    cheated = run_case(extended, backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard",
                        threads=THREADS, runners={"inhouse": forgets_the_edges})
     assert cheated.runs[0].status == "skipped" and cheated.runs[0].code == "extension_not_confirmed"
     assert all(r.verdict == "not_run" and r.value is None for r in cheated.results)

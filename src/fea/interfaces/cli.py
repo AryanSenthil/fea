@@ -871,8 +871,30 @@ def _close_engine(engine: Any) -> None:
         _write(sys.stderr, f"warning: closing the engine failed: {type(exc).__name__}: {exc}")
 
 
-def run_command(spec: Any, args: dict[str, Any], g: Globals, flags: Mapping[str, str] | None = None) -> int:
-    """Run one registry command through the engine and print its output; returns the exit code. ``flags``: see ``input_error_from_validation``."""
+#: Options of every command that runs as a job: the option, its unit, and the keyword of ``Engine.submit`` it fills.
+JOB_LIMIT_OPTIONS: tuple[tuple[_GlobalOpt, str], ...] = (
+    (_GlobalOpt("job_time_limit", "--job-time-limit", float, "Stop the job when it has run this many seconds, not counting the queue. "
+                "0: no limit. Default: the machine's setting. Not with --local.", "SECONDS"), "time_limit_s"),
+    (_GlobalOpt("job_memory_limit", "--job-memory-limit", float, "Stop the job when all its processes together need more memory than this. "
+                "0: no limit. Default: the machine's setting. Not with --local.", "GB"), "memory_limit_gb"),
+)
+
+
+def _job_limits(values: dict[str, Any], options: Iterable[tuple[_GlobalOpt, str]]) -> dict[str, float]:
+    """Take the job limits out of the values of a command line; the keywords for ``Engine.submit``, only those that were given."""
+    found = {}
+    for opt, key in options:
+        value = values.pop(opt.pname, None)
+        if value is not None:
+            if not math.isfinite(value) or value < 0:
+                raise CliUsageError(f"{opt.flag} must be zero (no limit) or a positive number, not {value:g}")
+            found[key] = value
+    return found
+
+
+def run_command(spec: Any, args: dict[str, Any], g: Globals, flags: Mapping[str, str] | None = None, limits: Mapping[str, float] | None = None) -> int:
+    """Run one registry command through the engine and print its output; returns the exit code. ``flags``: see ``input_error_from_validation``;
+    ``limits``: see ``_job_limits``."""
     from fea.core.errors import InputError
     from fea.engine.local import to_jsonable
 
@@ -885,7 +907,7 @@ def run_command(spec: Any, args: dict[str, Any], g: Globals, flags: Mapping[str,
         if not spec.long_running:
             emit_output(g, spec, to_jsonable(engine.call(spec.name, args)))
             return EXIT_OK
-        job = engine.submit(spec.name, args)
+        job = engine.submit(spec.name, args, **(limits or {}))
         if not g.wait:
             emit(g, _record(job))
             note(g, f"job {job.id} queued; follow it with `fea job wait {job.id}`")
@@ -1069,10 +1091,13 @@ def registry_command_function(spec: Any) -> Callable[..., int]:
     # what the model itself lists as required is taken by place, also where the command runs without it
     plan = plan_parameters(input_schema, spec.name, by_place=spec.input_model.model_json_schema().get("required", ()))
 
-    def body(g: Globals, values: dict[str, Any]) -> int:
-        return run_command(spec, collect_input(plan, values), g, {o.key: o.flag for o in plan.opts.values()})
+    options = [(opt, key) for opt, key in JOB_LIMIT_OPTIONS if spec.long_running and opt.flag not in plan.flags]
 
-    command = _cli_function(spec.name, plan.params, body, reserved=plan.flags, keys=[o.key for o in plan.opts.values()])
+    def body(g: Globals, values: dict[str, Any]) -> int:
+        limits = _job_limits(values, options)
+        return run_command(spec, collect_input(plan, values), g, {o.key: o.flag for o in plan.opts.values()}, limits)
+
+    command = _cli_function(spec.name, [*plan.params, *(_global_parameter(opt, True) for opt, _ in options)], body, reserved=plan.flags, keys=[o.key for o in plan.opts.values()])
     command.plan = plan  # type: ignore[attr-defined] - for ``run``, when the line cannot be parsed
     return command
 

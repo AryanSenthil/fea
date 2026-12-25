@@ -52,6 +52,7 @@ log = logging.getLogger(__name__)
 #: The functions a request may name, and where they are. ``export_vtu`` draws nothing, but it loads VTK, too.
 PICTURE_FUNCTIONS = {
     "render_field": "fea.viz.render", "render_views": "fea.viz.render", "render_vectors": "fea.viz.render", "render_mode_frames": "fea.viz.render",
+    "render_step_frames": "fea.viz.render",
     "render_faces": "fea.viz.faces", "render_face_sheet": "fea.viz.faces", "highlight_faces": "fea.viz.faces", "choose_views": "fea.viz.faces",
     "render_setup": "fea.viz.setup", "render_mesh": "fea.viz.setup",
     "export_vtu": "fea.results.store",

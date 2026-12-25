@@ -772,7 +772,7 @@ def test_frequency_band_is_refused_where_it_did_not_hold():
     thin = box_mesh((1.0, 0.1, 0.1), (10, 1, 1))  # one element across: the estimate for its torsion is 76 times too small
     result = modes_of(thin, held)
     card = card_of(thin, held, result)
-    assert card.error_band == {"frequency": None} and card.status == "warn"
+    assert card.error_band == {"frequency": None, "higher_frequencies": None} and card.status == "warn"
     assert "does not hold with fewer than 2 elements through the thinnest wall (here 1)" in card.error_band_method["frequency"]
     unmeasured = card_of(thin, held, result, skip=["mesh_through_thickness"])
     assert "that was not measured" in unmeasured.error_band_method["frequency"]

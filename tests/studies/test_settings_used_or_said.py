@@ -372,6 +372,6 @@ def test_a_clean_accurate_modal_or_buckling_study_reaches_the_verdict_of_a_stati
     assert checks["fidelity"].status != "warn" and "gates are missing" not in result.confidence.model_dump_json()
     text = checks["fidelity"].message
     assert text.count("run-twice determinism") == (kind != "static")
-    if kind != "static":
-        assert "the modes were computed once" in text and "eigen_determinism" in checks["fidelity"].details["not_run"]
+    if kind != "static":  # a second eigen solve is made on a model of this size, and the card grades the difference
+        assert checks["eigen_determinism"].status == "pass" and "eigen_determinism" not in checks["fidelity"].details["not_run"]
     assert result.confidence.status == "pass", [(c.name, c.message) for c in checks.values() if c.status in ("warn", "fail")]

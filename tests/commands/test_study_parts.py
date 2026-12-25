@@ -37,7 +37,7 @@ TIP_LOAD = {"kind": "force", "faces": {"by": "name", "names": ["load"]}, "vector
 
 SHORT = ("study.create", "study.list", "study.get", "study.update", "study.copy", "study.delete", "study.diff", "study.check",
          "materials.list", "materials.get", "materials.check", "setup.render")
-JOBS = ("study.run",)
+JOBS = ("study.run", "study.mesh_series")
 EVERY = (*SHORT, *JOBS)
 READ_ONLY = ("study.list", "study.get", "study.diff", "study.check", "materials.list", "materials.get", "materials.check")
 #: An MCP client gets no text copy of a longer answer; the study answers aim at half of that.
@@ -117,7 +117,8 @@ def test_registered_with_honest_flags_and_valid_schemas():
 def test_every_command_module_is_found_without_a_list():
     found = load_commands()
     assert set(EVERY) <= set(found)
-    assert {found[name].handler.__module__ for name in EVERY} == {"fea.commands.study", "fea.commands.materials", "fea.commands.setup"}
+    assert {found[name].handler.__module__ for name in EVERY} == {"fea.commands.study", "fea.commands.study_series", "fea.commands.materials",
+                                                                 "fea.commands.setup"}
 
 
 def test_the_help_index_reads_them_from_source():

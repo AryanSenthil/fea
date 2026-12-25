@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import re
+import tempfile
 from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
 
 from fea.verify.harness_model import CaseReport, Counts, Miss, TargetResult, VerificationReport
 
@@ -12,6 +17,47 @@ MARKDOWN_NAME = "report.md"
 VALUE_DIGITS = 7
 #: Longest reason or note printed in a Markdown table cell.
 CELL_LIMIT = 300
+#: A full path that no known folder covers: a drive, a network share, or a home folder of another system.
+OTHER_PATH = re.compile(r"""(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/](?![\\/]{2})|(?<![.>])\\{2,4}(?=[^\\\s]+\\)|/(?:home|Users)/)[^\s"'<>|;,()]*""")
+
+
+# ------------------------------------------------------------------------------------- no paths of a machine
+def _known_folders(folder: Path) -> list[tuple[re.Pattern[str], str]]:
+    from fea.core.config import settings
+
+    s = settings()
+    names = {Path.home(): "<user folder>", Path(tempfile.gettempdir()): "<temporary folder>",
+             s.oracle_env: "<oracle environment>", s.workspace: "<workspace>", s.root: "<project folder>", folder: "."}
+    out = []
+    for path, name in sorted(names.items(), key=lambda item: -len(str(item[0]))):
+        for p in dict.fromkeys((path.absolute(), path.resolve())):
+            parts = [re.escape(x) for x in re.split(r"[\\/]+", str(p)) if x]
+            start = r"[\\/]+" if str(p).startswith(("/", "\\")) else ""
+            out.append((re.compile(start + r"[\\/]+".join(parts) + r"(?![\w-])", re.IGNORECASE), name))
+    return out
+
+
+def _portable_text(text: str, known: list[tuple[re.Pattern[str], str]]) -> str:
+    if "/" not in text and "\\" not in text:
+        return text
+    for pattern, name in known:
+        text = pattern.sub(lambda _, name=name: name, text)
+    return OTHER_PATH.sub(lambda m: "<path>/" + re.split(r"[\\/]", m.group().rstrip("\\/"))[-1], text)
+
+
+def portable[T: BaseModel](record: T, folder: str | Path) -> T:
+    """A copy of a report or a case without a path of this machine: files in ``folder`` are named relative to it
+    ("./runs/..."), the project, workspace, temporary and user folders by a word, any other file by its name."""
+    known = _known_folders(Path(folder))
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _portable_text(value, known)
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        return [walk(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+    return type(record).model_validate(walk(record.model_dump()))
 
 
 def _g(value: float | None, digits: int = VALUE_DIGITS) -> str:
@@ -36,6 +82,8 @@ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
 def verdict_text(r: TargetResult | None) -> str:
     if r is None:
         return "-"
+    if r.verdict == "unconfirmed":
+        return "no verdict"
     if r.verdict == "pass":
         return "pass (warn)" if r.warn else "pass"
     return "MISS" if r.verdict == "miss" else "not run"
@@ -92,6 +140,25 @@ def _not_run_lines(report: VerificationReport) -> list[str]:
                   [[case, ", ".join(variants), str(n), "yes" if case in waiting else "-", _cell(reason)]
                    for (case, reason, n), variants in merged.items()])
     return out
+
+
+def _unsolved_level_lines(report: VerificationReport) -> list[str]:
+    lines = report.summary.unsolved_levels
+    if not lines:
+        return []
+    merged: dict[tuple[str, str, str], list[str]] = {}
+    for x in lines:
+        merged.setdefault((x.case, x.level, f"{x.status}: {x.reason}"), []).append(x.variant)
+    return ["## Mesh levels not solved", "", "Levels a variant was asked for and has no result on, while another level "
+            "of the case was solved. The counts above use the finest level that was solved.", "",
+            *_table(["Case", "Level", "Variants", "Reason"],
+                    [[case, level, ", ".join(variants), _cell(reason)] for (case, level, reason), variants in merged.items()])]
+
+
+def _unconfirmed_lines(report: VerificationReport) -> list[str]:
+    lines = report.summary.unconfirmed
+    return ["## Unconfirmed references", "", "Values read against a reference that is not confirmed. They are not "
+            "counted as a pass or a miss.", "", *[f"- {_cell(x)}" for x in lines], ""] if lines else []
 
 
 def _case_section(case: CaseReport, variants: list[str]) -> list[str]:
@@ -215,6 +282,8 @@ def markdown(report: VerificationReport) -> str:
     out.append(f"{s.n_cases} benchmark case(s) with {s.n_targets} target(s), run through: {', '.join(report.variants)}. "
                f"Mesh levels: {', '.join(report.levels)}. A target outside its fail band is a miss; a solve that did "
                "not happen is 'not run' with its reason in the case's section.")
+    if not report.complete:
+        out += ["", "**This run did not finish.** It holds the cases that were done; the notes below say how many are missing."]
     out += ["", "## Summary", ""]
     out += summary_lines(report, worst=len(s.worst_misses))
     if s.by_level:
@@ -224,6 +293,8 @@ def markdown(report: VerificationReport) -> str:
                       [[v, level, str(c.total), str(c.passed), str(c.warned), str(c.missed), str(c.not_run)]
                        for v, levels in s.by_level.items() for level, c in levels.items()])
     out += _not_run_lines(report)
+    out += _unsolved_level_lines(report)
+    out += _unconfirmed_lines(report)
     out += ["## Cases", "", "Each variant column reads pass/miss/not run at the finest level that variant solved. "
             "'Missed on coarser meshes' counts the targets some variant missed on a level below that one.", ""]
     out += _table(["Case", "Type", "Targets", *report.variants, "Worst miss", "Missed on coarser meshes"],
@@ -238,7 +309,11 @@ def markdown(report: VerificationReport) -> str:
         out.append(f"- In-house integration preset '{preset}': "
                    + ", ".join(f"{matrix} {points} points" for matrix, points in rule.items()))
     out.append(f"- Threads per solve: {report.threads}; node budget per mesh: {report.max_nodes}; "
-               f"CalculiX time limit per solve: {_g(report.solve_timeout, 5)} s")
+               f"time limit per solve: {'none' if report.solve_timeout is None else f'{report.solve_timeout:.5g} s'}; "
+               f"device: {report.device + ', forced on every study' if report.device else 'as each study asks'}")
+    if report.reused:
+        out.append(f"- Read back from an earlier run in this folder: {len(report.reused)} of {len(report.cases)} case(s) "
+                   f"({', '.join(report.reused)}). Case, targets, settings, code and machine are those of this run.")
     out.append(f"- Targets and tolerances read at run time from: {report.targets_source}")
     out.append("- Machine: " + ", ".join(f"{k} {v}" for k, v in report.environment.items()))
     out += [f"- {line}" for line in report.notes]
@@ -249,11 +324,15 @@ def markdown(report: VerificationReport) -> str:
 
 
 def write_reports(report: VerificationReport, folder: str | Path) -> dict[str, str]:
-    """Write ``report.json`` and ``report.md`` into ``folder``; returns their paths."""
+    """Write ``report.json`` and ``report.md`` into ``folder``; returns their names relative to it.
+
+    The files hold no path of this machine (``portable``), so that they can be committed and sent.
+    """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    paths = {"json": str(folder / JSON_NAME), "markdown": str(folder / MARKDOWN_NAME)}
+    paths = {"json": JSON_NAME, "markdown": MARKDOWN_NAME}
     report.paths = paths
+    report = portable(report, folder)
     (folder / MARKDOWN_NAME).write_text(markdown(report), encoding="utf-8")
     (folder / JSON_NAME).write_text(report.model_dump_json(indent=1), encoding="utf-8")
     return paths

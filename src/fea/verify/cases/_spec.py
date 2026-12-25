@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from fea.core.geometry import FacesByName
+from fea.core.geometry import EdgesBetween, FacesByName
 from fea.core.study import Frictionless
 from fea.verify.analytic import Reference
 
@@ -14,6 +14,11 @@ from .base import Citation, Extraction, GeometryRecipe, Target, Tolerance
 def on(*names: str) -> FacesByName:
     """Select faces by the names the STEP file carries."""
     return FacesByName(names=list(names))
+
+
+def between(a: str, b: str) -> EdgesBetween:
+    """The edge where two named faces meet."""
+    return EdgesBetween(faces_a=on(a), faces_b=on(b))
 
 
 def rollers(*names: str) -> list[Frictionless]:

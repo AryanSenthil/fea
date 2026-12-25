@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -307,6 +309,8 @@ def test_the_same_static_study_on_calculix(shop):
 
 # ------------------------------------------------------------------------------------------ pictures
 def test_the_set_up_picture_shows_the_study_on_the_part(shop, can_render):
+    from pathlib import Path
+
     from PIL import Image
 
     study_id = bar_study(shop, "To be confirmed")
@@ -323,13 +327,44 @@ def test_the_set_up_picture_shows_the_study_on_the_part(shop, can_render):
     assert len(again.images) == 1 and again.images[0].path != shown.images[0].path
     assert not get_command("setup.render").long_running and not get_command("setup.render").is_destructive
 
-    # a rule that needs the CAD shape is not settled in the engine process: the answer says which command does
+    # a rule that needs the CAD shape is settled in a process of its own: the picture comes, and the engine process stays light
     ask(shop.ws, "study.update", study_id=study_id, add={"loads": [{"kind": "pressure", "faces": {"by": "nearest", "point": ["50 mm", 0, "5 mm"]}, "magnitude": "1 MPa"}]})
-    from fea.core.errors import FeaError
+    nearest = ask(shop.ws, "setup.render", study_id=study_id, width=640, height=480)
+    assert any(row.startswith("L2 ") and "pressure" in row.lower() for row in nearest.conditions), nearest.conditions
+    assert Path(nearest.images[0].path).is_file()
 
-    with pytest.raises(FeaError) as needs:
-        ask(shop.ws, "setup.render", study_id=study_id)
-    assert needs.value.code == "needs_cad_shape" and "geometry.highlight" in needs.value.hint
+
+_APART = """
+import json, sys
+from pathlib import Path
+from fea.commands import _studyio as store
+from fea.commands._geometryio import open_geometry
+from fea.core.errors import SelectionError
+from fea.core.workspace import Workspace
+
+ws = Workspace(sys.argv[1])
+spec = store.open_study(ws, sys.argv[2]).spec
+model = open_geometry(ws, spec.geometry_id).model
+found = store.resolve_apart(spec, model)
+out = {"ids": found.study.loads[-1].faces.ids, "waiting": found.waiting, "problems": len(found.problems)}
+store.SETTLE_TIMEOUT_S = 0.0
+try:
+    store.resolve_apart(spec, model)
+except SelectionError as exc:
+    out["late"] = exc.code
+out["loaded"] = "OCP" in sys.modules
+print(json.dumps(out))
+"""
+
+
+def test_a_rule_on_the_cad_shape_is_settled_without_loading_the_cad_kernel_here(shop):
+    study_id = bar_study(shop, "Settled apart")
+    ask(shop.ws, "study.update", study_id=study_id, add={"loads": [{"kind": "pressure", "faces": {"by": "nearest", "point": ["50 mm", 0, "5 mm"]}, "magnitude": "1 MPa"}]})
+    done = subprocess.run([sys.executable, "-c", _APART, str(shop.ws.root), study_id], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout.splitlines()[-1])
+    assert len(out["ids"]) == 1 and out["waiting"] == [] and out["problems"] == 0
+    assert out["late"] == "needs_cad_shape" and out["loaded"] is False
 
 
 def test_a_picture_of_the_result(shop, can_render):

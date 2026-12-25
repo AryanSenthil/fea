@@ -379,11 +379,11 @@ def test_a_drop_is_drawn_and_what_is_not_drawn_is_said(tmp_path, view):
     study = drop(initial_velocity=[FALL, {"angular_velocity": [0, 50, 0]}], rigid_walls=[FLOOR, {"point": [0, 0, 9], "normal": [0, 0, -1]}],
                  general_contact={"friction": 0.2}, loads=[{"kind": "gravity"}])
     info = setup.render_setup(box_mesh(*BOX), study, tmp_path / "drop.png", view=view)
-    assert sorted(info.data["tags_drawn"]) == ["L1", "V1", "W1"] and info.data["tags_not_drawn"] == ["V2", "W2", "G1"]
+    assert sorted(info.data["tags_drawn"]) == ["G1", "L1", "V1", "W1"] and info.data["tags_not_drawn"] == ["V2", "W2"]
     rows = {line.split(" ", 1)[0]: line for line in info.legend if line[:2] in ("V1", "V2", "W1", "W2", "G1")}
     assert "Start velocity: 4 m/s in -Z" in rows["V1"] and "Rigid wall: through (0, 0, -5) mm" in rows["W1"] and "friction coefficient 0.2" in rows["G1"]
-    assert [tag for tag, line in rows.items() if "not drawn" in line] == ["V2", "W2", "G1"] and rows["W2"].endswith("too far from the part")
-    assert info.notes == ["No face carries a support or a load. In the legend only: V2, W2, G1."]
+    assert [tag for tag, line in rows.items() if "not drawn" in line] == ["V2", "W2"] and rows["W2"].endswith("too far from the part")
+    assert info.notes == ["No face carries a support or a load. In the legend only: V2, W2."]
     violet = np.array([106, 76, 226])
     drawn = (np.abs(_image(info.path)[:, :800].astype(int) - violet).sum(axis=2) < 40).sum()
     assert drawn > 100, drawn  # the arrow itself, not only the frame of its tag

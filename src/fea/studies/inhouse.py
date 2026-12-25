@@ -46,6 +46,10 @@ GPU_ASSEMBLY_MIN_ELEMENTS = 100_000
 ERROR_ESTIMATE = True
 #: Buckling: negative load factors (buckling under the reversed load) to look for, besides the positive ones.
 BUCKLING_NEGATIVE_MODES = 0
+#: Modal and buckling: up to this many free unknowns the eigen solve is made a second time, from a fresh factorization,
+#: and the card compares the two (``fea.studies.gates.eigen_gates``). It doubles the time of the eigen solve, which is a few
+#: seconds at this size; 0 never repeats it, a larger number checks larger models.
+EIGEN_REPEAT_MAX_DOFS = 50_000
 #: ``cancel()`` is also polled inside long solves (eigen iterations, time steps), at most this often, in seconds.
 CANCEL_POLL_SECONDS = 0.5
 #: Heat balance: flows smaller than this many float64 round-offs of the conduction products ``|K| |T|`` are
@@ -74,10 +78,11 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "gpu_assembly_min_elements": GPU_ASSEMBLY_MIN_ELEMENTS,
     "error_estimate": ERROR_ESTIMATE,
     "buckling_negative_modes": BUCKLING_NEGATIVE_MODES,
+    "eigen_repeat_max_dofs": EIGEN_REPEAT_MAX_DOFS,
 }
 
 #: The options that are sizes: whole numbers, zero or more.
-SIZE_OPTIONS = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements")
+SIZE_OPTIONS = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements", "eigen_repeat_max_dofs")
 
 
 def option_problem(name: str, value: Any) -> str:

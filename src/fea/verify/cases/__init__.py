@@ -1,7 +1,7 @@
 """Benchmark cases: geometry recipes, studies and cited targets for the verification harness.
 
-Looking cases up needs no CAD package: the part scripts (build123d) load only when a case is read,
-and nothing in the engine imports this package.
+Importing this package needs no CAD package: the part scripts (build123d, in the ``dev`` dependency group) load when
+a case is read. The verification commands and the tier runner read cases; no solver imports this package.
 """
 
 from .base import (

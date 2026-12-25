@@ -87,7 +87,7 @@ Versions, addresses and hashes are in `tools.lock.json`. Load the folders that u
 | `tests` | the tests, in the same folders |
 | `verify` | the reference values of the benchmark cases, and reports |
 | `oracle` | the reference solvers for comparison (pixi) |
-| `scripts` | set-up, start of the engine, the tests (`test.ps1`), and the script that writes `docs/commands.md` |
+| `scripts` | set-up, start of the engine, the tests (`test.ps1`), one tier of the benchmark cases unattended (`verify-tier.ps1 T0`), and the script that writes `docs/commands.md` |
 | `research` | the plans and studies behind the design |
 
 `scripts\test.ps1` runs the tests; its exit code is 0 when all passed:

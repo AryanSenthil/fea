@@ -9,6 +9,7 @@ from fea._lazy import lazy
 __getattr__, __dir__, __all__ = lazy(__name__, {
     # results
     "render_field": "render", "render_views": "render", "render_vectors": "render", "render_mode_frames": "render",
+    "render_step_frames": "render",
     # CAD faces, before and after meshing
     "render_faces": "faces", "render_face_sheet": "faces", "highlight_faces": "faces", "choose_views": "faces",
     # the setup of a study, and the mesh

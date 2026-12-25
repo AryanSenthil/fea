@@ -12,7 +12,7 @@ cancel can kill the whole process tree. The worker:
 4. kills any process the command left behind, writes the result (through the command's output model, by
    alias) or the error, and exits.
 
-Two things can stop it early: the word ``cancel`` or ``interrupt`` on stdin (sent by the scheduler),
+Two things can stop it early: the word ``cancel``, ``interrupt`` or ``time_limit`` on stdin (sent by the scheduler),
 and the cancel request recorded in the catalog (polled, so a worker started by hand also stops).
 When stdin closes, the engine is gone: the worker kills its children and exits at once.
 
@@ -79,6 +79,7 @@ EXIT_OK = 0  # a terminal state was written (whatever it is)
 EXIT_USAGE = 2  # bad arguments, unknown job
 EXIT_ORPHANED = 70  # the engine went away
 EXIT_NOT_REPORTED = 71  # the final state could not be written
+EXIT_GPU_LOST = 72  # the card was lost in the job's first run: no final state, the scheduler runs the job once more
 
 
 #: Whether a worker in a GPU lane warms the GPU solver up while it starts (``Scheduler(gpu_warm_up=)`` overrides).
@@ -91,6 +92,9 @@ GPU_WARM_UP = False
 GPU_WARM_UP_WAIT_SECONDS = 120.0
 #: How often a waiting command looks for a cancel request (seconds).
 GPU_WARM_UP_POLL_SECONDS = 0.05
+#: How long a worker whose job seems to have met its memory limit waits for the scheduler to say so (seconds). The
+#: scheduler looks every 0.02 s; no word means that a smaller limit inside the job refused the memory.
+MEMORY_WORD_SECONDS = 2.0
 
 
 class GpuWarmUp:
@@ -247,11 +251,15 @@ def kill_orphans(parent_pids: Iterable[int], since: float, until: float | None =
 
 # ----------------------------------------------------------------------------- control channel
 class _Control:
-    """Reads the scheduler's words from stdin: ``cancel``, ``interrupt``; end of file means the engine died."""
+    """Reads the scheduler's words from stdin: ``cancel``, ``interrupt``, ``time_limit <limit> <used>``,
+    ``memory_limit <used>``; end of file means the engine died."""
 
     def __init__(self) -> None:
         self.cancel = threading.Event()
         self.interrupted = False
+        self.time_limit: tuple[float, float] | None = None  # the limit the job was stopped at and the time it had taken (seconds)
+        self.memory_refused = threading.Event()  # a process of this job was refused memory at the job's cap ...
+        self.memory_used = 0  # ... when the job had taken this much (bytes)
         self.on_engine_gone: Any = None  # set by run_job once it can clean up
         fd = os.dup(0)  # private copy; children must not inherit the control pipe
         nul = os.open(os.devnull, os.O_RDONLY)
@@ -269,6 +277,13 @@ class _Control:
                         self.cancel.set()
                     elif word == "cancel":
                         self.cancel.set()
+                    elif word.startswith("time_limit "):
+                        limit, used = word.split()[1:3]
+                        self.time_limit = (float(limit), float(used))
+                        self.cancel.set()
+                    elif word.startswith("memory_limit "):
+                        self.memory_used = int(word.split()[1])
+                        self.memory_refused.set()
         except OSError:
             pass
         # End of file: the engine process is gone and nobody will collect this worker.
@@ -396,10 +411,13 @@ class _EventLogHandler(logging.Handler):
 class WorkerContext:
     """The ``Context`` a command handler gets inside a worker process."""
 
-    def __init__(self, workspace: Workspace, job_id: str, reporter: _Reporter, cancel: threading.Event, lane: str | None = None):
+    def __init__(self, workspace: Workspace, job_id: str, reporter: _Reporter, cancel: threading.Event, lane: str | None = None,
+                 memory_limit_bytes: int | None = None):
         self.workspace = workspace
         self.job_id: str | None = job_id
         self.lane = lane
+        #: The memory cap this whole job runs under; None for none. A command that starts a program with a cap of its own stays below it.
+        self.memory_limit_bytes = memory_limit_bytes
         self._reporter = reporter
         self._cancel = cancel
 
@@ -465,6 +483,8 @@ def _execute(
     import traceback
 
     from fea.core.errors import FeaError, JobCancelled
+    from fea.engine import limits
+    from fea.engine.gpu_loss import lost_gpu_error
     from fea.engine.registry import error_json, result_json, validate_args
     from fea.engine.store import now_iso
 
@@ -479,23 +499,56 @@ def _execute(
     except JobCancelled:
         if control is not None and control.interrupted:
             return "interrupted", None, _interrupted_error("the engine stopped while this job was running")
+        if control is not None and control.time_limit is not None:
+            return "failed", None, limits.time_error(*control.time_limit, lane=ctx.lane, log=str(log_path))
         return "cancelled", None, None
     except FeaError as exc:
+        if (lost := lost_gpu_error(exc)) is not None:
+            return "failed", None, error_json(lost)
         log.error("the command failed: %s: %s", exc.code, exc.message)
         return "failed", None, error_json(exc)
     except MemoryError:
         traceback.print_exc()
-        return "failed", None, {
-            "code": "out_of_memory",
-            "message": "the job ran out of memory",
-            "hint": "the lane's memory cap or the machine's memory was reached; use a coarser mesh, an iterative solver, or a larger cap",
-            "details": {"log": str(log_path)},
-        }
+        return "failed", None, limits.memory_error(ctx.memory_limit_bytes, _committed_bytes(), lane=ctx.lane, log=str(log_path))
     except BaseException as exc:  # noqa: BLE001 - a job must always end with a recorded state
+        if (lost := lost_gpu_error(exc)) is not None:
+            return "failed", None, error_json(lost)
         # the record names an incident; the exception's text and traceback go to this job's log under that id
         return "failed", None, error_json(
             exc, what=f"job {job.id} ({job.command}) failed unexpectedly", details={"log": str(log_path)},
         )
+
+
+def _committed_bytes() -> int | None:
+    """The most memory this process had committed at one time (the resident size where Windows does not tell)."""
+    import psutil
+
+    try:
+        info = psutil.Process().memory_info()
+    except psutil.Error:
+        return None
+    return int(getattr(info, "peak_pagefile", 0) or info.rss)
+
+
+def _memory_refused(control: _Control, limit: int) -> int | None:
+    """What the job had taken when a process of it was refused memory at the job's cap; None when none was.
+
+    The refused process is often a program the command started, so nothing in this process shows it. The scheduler holds
+    the job object and says so; it is waited for only when the job's peak shows that a request went past the cap.
+    """
+    if not control.memory_refused.is_set():
+        if sys.platform != "win32":
+            return None
+        try:
+            from fea.engine.winjob import own_job_memory
+
+            seen = own_job_memory()
+        except Exception:  # noqa: BLE001 - only an addition to what the command reported
+            log.debug("the memory of this job could not be read", exc_info=True)
+            return None
+        if seen is None or seen[0] != limit or seen[1] <= limit or not control.memory_refused.wait(MEMORY_WORD_SECONDS):
+            return None
+    return control.memory_used
 
 
 def _interrupted_error(message: str) -> dict[str, Any]:
@@ -512,15 +565,22 @@ def run_job(
     capture: bool = True,
     notes: Sequence[str] = (),
     warm_up: GpuWarmUp | None = None,
+    memory_limit_bytes: int | None = None,
+    gpu_run: int | None = None,
 ) -> int:
     """Run one job from the catalog of a workspace and record its outcome; returns the process exit code.
 
     ``warm_up``: a GPU solver warm-up that is already running; the command waits for it (see ``GpuWarmUp``).
+    ``memory_limit_bytes``: the cap the scheduler put on the job, for messages and for programs the command starts.
+    ``gpu_run``: 1 when the scheduler will run the job again should its card be lost (``EXIT_GPU_LOST`` asks for that,
+    and the job stays ``running``), 2 in that second run; None when a loss ends the job.
     """
     import faulthandler
 
     from fea.core.errors import NotFoundError
     from fea.core.workspace import Workspace
+    from fea.engine import limits
+    from fea.engine.gpu_loss import GPU_LOST
     from fea.engine.store import Catalog
 
     workspace = Workspace(Path(workspace_root))
@@ -566,7 +626,7 @@ def run_job(
     if control is not None:
         control.on_engine_gone = engine_gone
 
-    ctx = WorkerContext(workspace, job_id, reporter, cancel, lane)
+    ctx = WorkerContext(workspace, job_id, reporter, cancel, lane, memory_limit_bytes)
     state, result, error = _execute(ctx, catalog, job, modules, control, log_path, warm_up)
     logging.getLogger("fea").removeHandler(forward)
     if warm_up is not None and not warm_up.done:  # the command never started: do not leave while a thread is in the driver
@@ -582,6 +642,17 @@ def run_job(
             log.debug("killed %d process(es) the command left running", len(left))
     except Exception:  # noqa: BLE001
         log.exception("could not clean up child processes")
+    if control is not None and memory_limit_bytes and state in ("succeeded", "failed"):
+        used = _memory_refused(control, memory_limit_bytes)  # for a job that succeeds the scheduler's event says it
+        if used is not None and error is not None and error["code"] not in ("out_of_memory", "job_time_limit", GPU_LOST):
+            error = limits.refused_memory_error(memory_limit_bytes, used, error, lane=lane, log=str(log_path))
+    if error is not None and error["code"] == GPU_LOST:
+        if gpu_run == 1 and not cancel.is_set() and _ask_for_another_run(catalog, job_id, error, reporter):
+            catalog.close()
+            return EXIT_GPU_LOST
+        if gpu_run == 2:
+            error["message"] += "; this was the second run, after the card was lost in the first one too"
+            error.setdefault("details", {})["runs"] = 2
     try:
         catalog.finish_job(job_id, state, result=result, error=error, events=reporter.close())
     except Exception:  # noqa: BLE001 - the scheduler reports a worker that died without a state
@@ -593,6 +664,19 @@ def run_job(
     return EXIT_OK
 
 
+def _ask_for_another_run(catalog: Catalog, job_id: str, error: dict[str, Any], reporter: _Reporter) -> bool:
+    """Say in the job's events why it starts again; False when that could not be written (the loss then ends the job)."""
+    from fea.engine.store import now_iso
+
+    told = (now_iso(), "log", None, f"{error['message']}. The job is run once more, in a new worker process: this one cannot use the card any more")
+    log.warning("%s", told[3])
+    try:
+        return catalog.add_events(job_id, [*reporter.close(), told])
+    except Exception:  # noqa: BLE001
+        log.exception("could not record that the job starts again")
+        return False
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m fea.engine.worker", description="Run one job from a workspace catalog.")
     parser.add_argument("--workspace", required=True, help="workspace folder (holds catalog.sqlite)")
@@ -602,6 +686,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=None, help="thread budget of the lane")
     parser.add_argument("--gpu", type=int, default=None, help="CUDA device (PCI order) of a GPU lane")
     parser.add_argument("--gpu-warm-up", action="store_true", help="in a GPU lane: warm the GPU solver up while the worker starts")
+    parser.add_argument("--gpu-run", type=int, choices=(1, 2), default=None,
+                        help="1: leave with exit code 72 when the card is lost, to be run once more; 2: that second run")
+    parser.add_argument("--memory-limit", type=int, default=None, metavar="BYTES", help="the memory cap the job runs under (told, not set here)")
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
                         help="module that registers the command (repeatable)")
     parser.add_argument("--control-stdin", action="store_true", help="read 'cancel' and 'interrupt' from stdin; exit when it closes")
@@ -629,6 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run_job(
         args.workspace, args.job, lane=args.lane, modules=args.imports, control=control,
         capture=not args.no_capture, notes=notes, warm_up=warm_up,
+        memory_limit_bytes=args.memory_limit, gpu_run=args.gpu_run,
     )
 
 

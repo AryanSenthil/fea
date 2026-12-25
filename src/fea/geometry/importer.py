@@ -18,6 +18,7 @@ face kept its outline (checked by length, see ``outline_edges``), and the faces 
 
 from __future__ import annotations
 
+import codecs
 import logging
 import re
 import time
@@ -51,7 +52,7 @@ from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
 from fea.core.config import OCCT_STATIC_LOCK
-from fea.core.errors import GeometryError, NotFoundError
+from fea.core.errors import GeometryError, NotFoundError, NotSupportedError
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +75,10 @@ UNIT_LABELS: dict[float, str] = {
 UNIT_MATCH_REL_TOL = 1e-9
 #: Used when a file declares no length unit at all (the STEP default is not defined; OpenCascade assumes mm).
 ASSUMED_UNIT_SCALE_TO_M = 1e-3
+#: File name endings of the older exchange format, which has no reader here.
+IGES_SUFFIXES = (".igs", ".iges")
+#: The text of a file that is not UTF-8 is read in this code page (Western European Windows), under a warning.
+ASSUMED_CODEPAGE = "CP1252"
 
 # Every switch of the reader's built-in "FixShape" pass. Bound to "0" (do not fix) for the raw read.
 _FIX_SWITCHES = (
@@ -142,6 +147,7 @@ class StepData:
     repairs: _ReadMode = "none"  # which reader-side fixes were on
     repaired_faces: list[int] = field(default_factory=list)  # faces the repairs changed
     strict_shape: TopoDS_Shape | None = None  # the every-fix-off shape, kept when the repairs replaced it
+    assumed_codepage: str | None = None  # set when the file's text is not UTF-8, so its names were read in this code page
     schema: str | None = None  # FILE_SCHEMA, e.g. "AUTOMOTIVE_DESIGN ..." (AP214) or "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF ..."
     uncertainty: float | None = None  # the file's length uncertainty, in file units
     unit_declared: bool = True
@@ -277,13 +283,27 @@ def shape_map(shape: TopoDS_Shape, kind: TopAbs_ShapeEnum) -> ShapeMap:
 def _read(path: Path, mode: _ReadMode) -> StepData:
     if not path.is_file():
         raise NotFoundError(f"no STEP file at {path}", hint="check the path")
+    if path.suffix.lower() in IGES_SUFFIXES:
+        raise NotSupportedError(
+            f"{path.name} is an IGES file, and only STEP files can be imported",
+            code="iges_not_supported",
+            hint="export the part as STEP (AP242 or AP214): it also keeps the solid bodies, which IGES files often hold as loose surfaces",
+        )
     started = time.perf_counter()
     messages: list[ReaderMessage] = []
+    codepage = None if _is_utf8(path) else ASSUMED_CODEPAGE
+    if codepage:
+        messages.append(
+            ReaderMessage("names", "warning", f"the file's text is not UTF-8, as STEP asks for; it was read as {codepage}, so letters outside ASCII can be wrong")
+        )
     with OCCT_STATIC_LOCK:  # Interface_Static values are process-wide
         STEPCAFControl_Controller.Init_s()
         old_names = Interface_Static.IVal_s("read.stepcaf.subshapes.name")
         Interface_Static.SetIVal_s("read.stepcaf.subshapes.name", 1)
+        old_codepage = Interface_Static.CVal_s("read.step.codepage")
         try:
+            if codepage and not Interface_Static.SetCVal_s("read.step.codepage", codepage):
+                raise GeometryError(f"OpenCascade does not know the code page {codepage}", code="step_unreadable", hint="re-export the file from CAD")
             reader = STEPCAFControl_Reader()
             reader.SetNameMode(True)
             reader.SetColorMode(False)
@@ -317,6 +337,7 @@ def _read(path: Path, mode: _ReadMode) -> StepData:
             messages += _check_messages(transient.CheckList(False), "transfer")
         finally:
             Interface_Static.SetIVal_s("read.stepcaf.subshapes.name", old_names)
+            Interface_Static.SetCVal_s("read.step.codepage", old_codepage)
 
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     shape = tool.GetOneShape()
@@ -338,6 +359,7 @@ def _read(path: Path, mode: _ReadMode) -> StepData:
         messages=messages,
         healed_on_read=mode == "default",
         repairs=mode,
+        assumed_codepage=codepage,
         schema=_file_schema(path),
         uncertainty=uncertainty,
         unit_declared=declared,
@@ -442,6 +464,19 @@ def _file_schema(path: Path) -> str | None:
         head = f.read(8192)
     match = _SCHEMA.search(head)
     return match.group(1).decode("ascii", "replace").strip() if match else None
+
+
+def _is_utf8(path: Path) -> bool:
+    """Whether every byte of a file is UTF-8 text (plain ASCII is). Older exporters write names in the code page of their machine."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(path, "rb") as f:
+            while block := f.read(1 << 20):
+                decoder.decode(block)
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 # ----------------------------------------------------------------------------- names

@@ -1,7 +1,8 @@
 """Apply a benchmark case's ``extensions`` around a run: edge supports, a temperature field, an end moment.
 
-``StudySpec`` cannot express these yet, and neither study runner has a hook for them, so the harness applies
-them itself and then checks in the result that each one took effect. A run whose extension cannot be applied
+A case carries an extension for what its study does not say: a temperature field that is not linear in the coordinates
+(``nafems_le11``), or an edge support or moment kept out of the study (no case today: ``fea.core.study.EdgeDisplacement``
+and ``MomentLoad`` say both). The harness applies it itself and then checks in the result that it took effect. A run whose extension cannot be applied
 or cannot be confirmed is refused with ``NotRun``; a case is never solved without its extensions.
 
 How each one is applied (each is stated in the report next to the numbers):
@@ -213,7 +214,8 @@ def prepare_inhouse(case: BenchmarkCase, mesh: Mesh, study: StudySpec,
     applied = Applied(mesh=mesh, study=study)
     if any(isinstance(e, MomentLoad) for e in case.extensions):
         raise NotRun("the case needs a moment on a rigid coupling of a face; the in-house solvers have no rigid "
-                     "coupling and StudySpec has no moment load", code="extension_moment_unsupported")
+                     "coupling (a moment on a face that stays free to warp is a load of the study: "
+                     "fea.core.study.MomentLoad)", code="extension_moment_unsupported")
     edges = _edge_sets(case, mesh, face_ids)
     if edges:
         first = int(mesh.face_ids().max()) + 1

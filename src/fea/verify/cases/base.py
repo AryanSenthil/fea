@@ -377,9 +377,10 @@ class SymmetryPlane(_Model):
 
 
 class EdgeSupport(_Model):
-    """Displacements prescribed on the edge shared by two named faces (StudySpec has no edge supports).
+    """Displacements prescribed on the edge shared by two named faces, applied by the harness.
 
-    A harness finds the mesh nodes common to both faces and fixes the given components there.
+    The harness finds the mesh nodes common to both faces and fixes the given components there. A new case uses
+    ``fea.core.study.EdgeDisplacement`` in its study, as ``nafems_fv52`` and ``nafems_le10`` do; no case needs this today.
     """
 
     kind: Literal["edge_support"] = "edge_support"
@@ -390,7 +391,9 @@ class EdgeSupport(_Model):
 
 
 class TemperatureField(_Model):
-    """A prescribed temperature field (StudySpec cannot carry one).
+    """A prescribed temperature field that is no linear function of the coordinates.
+
+    ``fea.core.study.LinearTemperature`` states a linear one in the study itself; NAFEMS LE11 needs ``r + z``.
 
     ``expression`` is NumPy-style text in the undeformed coordinates ``x``, ``y``, ``z`` in metres and
     gives the temperature in ``unit``. The harness evaluates it at the mesh nodes and passes the result
@@ -469,7 +472,8 @@ class BenchmarkCase(_Model):
         """Every face name the study, the extensions, the mesh hints and the extractions refer to."""
         used: set[str] = set()
         spec = self.study
-        for item in [*spec.supports, *spec.loads, *spec.thermal, *spec.contacts, *spec.mesh.refinements]:
+        edges = [s.edges for s in spec.supports if hasattr(s, "edges")]
+        for item in [*spec.supports, *edges, *spec.loads, *spec.thermal, *spec.contacts, *spec.mesh.refinements]:
             for attr in ("faces", "faces_a", "faces_b"):
                 sel = getattr(item, attr, None)
                 if isinstance(sel, FacesByName):

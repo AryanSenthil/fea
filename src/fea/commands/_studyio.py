@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -54,7 +58,15 @@ from fea.commands._meshio import (
 from fea.commands._meshio import record_folders as mesh_folders
 from fea.commands._meshio import summary as mesh_summary
 from fea.commands._resultio import listed, mesh_name
-from fea.core.errors import FeaError, GateFailure, InputError, MeshError, NotFoundError, SelectionError
+from fea.core.errors import (
+    FeaError,
+    GateFailure,
+    InputError,
+    MeshError,
+    NotFoundError,
+    SelectionError,
+    ToolMissingError,
+)
 from fea.core.study import StudySpec, StudyType
 from fea.core.workspace import Workspace, new_id
 
@@ -490,6 +502,52 @@ def resolve(spec: StudySpec, model: GeometryModel, *, load_cad: bool = False) ->
     return out
 
 
+#: Longest time the process that reads the CAD shape may take (s); about 2 s for a small part.
+SETTLE_TIMEOUT_S = 120.0
+_SETTLE_MARK = "FEA-SETTLED:"  # starts the line with the answer; OpenCascade may print lines of its own
+
+
+def resolve_apart(spec: StudySpec, model: GeometryModel, *, check_cancelled: Callable[[], None] | None = None) -> Resolution:
+    """``resolve`` with the CAD shape, in a process of its own: a short command gets the answer and never loads OpenCascade."""
+    from fea.engine.winjob import JobObject, spawn_in_job
+
+    given = json.dumps({"study": spec.model_dump(mode="json"), "model": model.model_dump(mode="json")}).encode("utf-8")
+    hint = "geometry.highlight with the same rule is a job that returns the face ids; put them into the study with study.update"
+    deadline = time.monotonic() + SETTLE_TIMEOUT_S
+    with JobObject() as held:  # ends the process with this one, and at an error or a cancel
+        proc = spawn_in_job([sys.executable, "-P", "-c", "from fea.commands._studyio import _settle_main; _settle_main()"], held,
+                            env={**os.environ, "FEA_GPU_DEVICE": "none"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+        message: bytes | None = given
+        while True:
+            try:
+                said, trouble = proc.communicate(message, timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                message = None  # it is on its way; the next call goes on with it
+                if check_cancelled is not None:
+                    check_cancelled()
+                if time.monotonic() > deadline:
+                    raise SelectionError(f"the CAD shape did not settle the rules within {SETTLE_TIMEOUT_S:g} s", code="needs_cad_shape", hint=hint) from None
+    line = next((x for x in said.decode("utf-8", "replace").splitlines() if x.startswith(_SETTLE_MARK)), None)
+    if proc.returncode != 0 or line is None:
+        log.warning("the process that settles rules on the CAD shape failed (exit code %s): %s", proc.returncode, trouble.decode("utf-8", "replace")[-2000:])
+        raise ToolMissingError("the CAD shape could not be read to settle the rules of the study", code="cad_shape_failed", hint=hint)
+    answer = json.loads(line[len(_SETTLE_MARK):])
+    return Resolution(study=StudySpec.model_validate(answer["study"]), problems=[RuleProblem(**p) for p in answer["problems"]], waiting=answer["waiting"])
+
+
+def _settle_main() -> None:
+    """The process of ``resolve_apart``: a study and a geometry record on standard input, the settled study on standard output."""
+    from fea.core.geometry import GeometryModel
+
+    given = json.loads(sys.stdin.buffer.read())
+    found = resolve(StudySpec.model_validate(given["study"]), GeometryModel.model_validate(given["model"]), load_cad=True)
+    answer = {"study": found.study.model_dump(mode="json"), "waiting": found.waiting,
+              "problems": [{"path": p.path, "message": p.message, "hint": p.hint} for p in found.problems]}
+    print(f"\n{_SETTLE_MARK}{json.dumps(answer)}", flush=True)
+
+
 def unsettled_rules(spec: StudySpec) -> list[str]:
     """The fields of a study whose rule is not face or body ids yet, e.g. 'initial_velocity[0].bodies'."""
     return [f"{path}.{name}" for path, _part, item in items_with_rules(spec) for name in (*FACE_FIELDS, "bodies")
@@ -859,11 +917,12 @@ def backend_of_run(ws: Workspace, spec: StudySpec) -> str:
         return auto_order(spec)[0]
 
 
-def wants_gpu(study_id: str, mesh_id: str | None) -> bool:
+def wants_gpu(study_id: str, mesh_id: str | None, *, both_solvers: bool = False) -> bool:
     """Whether a run of a stored study may use the GPU, told from the study id and mesh id alone. False when the records cannot be read.
 
     A lane is chosen with this before the job starts, from records only. Where only the count of the free unknowns
     decides (``gpu_plan`` answers None), the job takes the GPU lane: a run that uses the card outside it would be worse.
+    ``both_solvers``: the run solves with CalculiX and with the in-house solver, so it needs what the latter needs.
     """
     try:
         found = find_anywhere(study_id)
@@ -874,7 +933,7 @@ def wants_gpu(study_id: str, mesh_id: str | None) -> bool:
         if spec.solver.device == "cpu" or not spec.geometry_id:
             return False
         mesh = choose_mesh(ws, spec.geometry_id, mesh_id)
-        backend = spec.solver.backend
+        backend = "inhouse" if both_solvers else spec.solver.backend
         if backend == "auto":  # the one the runner would take, which need not be the first of its order; CalculiX never needs the card
             backend = backend_of_run(ws, spec)
         return gpu_plan(spec, *mesh_size(mesh), backend)[0] is not False

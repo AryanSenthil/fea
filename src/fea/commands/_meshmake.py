@@ -72,12 +72,14 @@ def _scaled(ctx: Context, start: float, end: float) -> Progress:
 
 
 # ------------------------------------------------------------------------------------------------- Gmsh
-def run_gmsh(ctx: Context, model: GeometryModel, recipe: MeshRecipe, *, timeout: float | None, reuse: bool, end: float) -> tuple[Mesh, bool]:
+def run_gmsh(ctx: Context, model: GeometryModel, recipe: MeshRecipe, *, timeout: float | None, reuse: bool, end: float,
+             memory_limit_bytes: int | None = None) -> tuple[Mesh, bool]:
     """A stored Gmsh mesh of the geometry; also says whether it was there already."""
     from fea.mesh.generate import generate_mesh
 
     def run(use_cache: bool) -> Mesh:
-        return generate_mesh(model, recipe, workspace=ctx.workspace, timeout=timeout, cancel=ctx.check_cancelled, progress=_scaled(ctx, 0.02, end), use_cache=use_cache)
+        return generate_mesh(model, recipe, workspace=ctx.workspace, timeout=timeout, cancel=ctx.check_cancelled, progress=_scaled(ctx, 0.02, end), use_cache=use_cache,
+                             memory_limit_bytes=memory_limit_bytes)
 
     mesh = run(reuse)
     if mesh.meta.get("from_cache"):
@@ -91,7 +93,8 @@ def run_gmsh(ctx: Context, model: GeometryModel, recipe: MeshRecipe, *, timeout:
 
 
 # --------------------------------------------------------------------------------------------- fTetWild
-def _generate_with_one_retry(ctx: Context, model: GeometryModel, asked: MeshRecipe, *, envelope: float | None, timeout: float | None, start: float) -> Mesh:
+def _generate_with_one_retry(ctx: Context, model: GeometryModel, asked: MeshRecipe, *, envelope: float | None, timeout: float | None, start: float,
+                             memory_limit_bytes: int | None = None) -> Mesh:
     """Run fTetWild, and once more when its process crashed: that is rare and differs from run to run.
 
     ``mesh.meta["crashed_attempts"]`` then tells of the crash. No other failure is tried again. The second run gets the time
@@ -110,7 +113,8 @@ def _generate_with_one_retry(ctx: Context, model: GeometryModel, asked: MeshReci
         ctx.progress(None if fraction is None else reached, message)
 
     try:
-        return generate_mesh_tetwild(model, asked, envelope=envelope, progress=progress, timeout=timeout, cancel=ctx.check_cancelled, workdir=runs)
+        return generate_mesh_tetwild(model, asked, envelope=envelope, progress=progress, timeout=timeout, cancel=ctx.check_cancelled, workdir=runs,
+                                     memory_limit_bytes=memory_limit_bytes)
     except MeshError as exc:
         if not worker_crashed(exc):
             raise
@@ -123,7 +127,8 @@ def _generate_with_one_retry(ctx: Context, model: GeometryModel, asked: MeshReci
     ctx.check_cancelled()
     ctx.progress(reached, "fTetWild crashed; running it once more")
     try:
-        mesh = generate_mesh_tetwild(model, asked, envelope=envelope, progress=_scaled(ctx, reached, end), timeout=left, cancel=ctx.check_cancelled, workdir=runs)
+        mesh = generate_mesh_tetwild(model, asked, envelope=envelope, progress=_scaled(ctx, reached, end), timeout=left, cancel=ctx.check_cancelled, workdir=runs,
+                                     memory_limit_bytes=memory_limit_bytes)
     except MeshError as exc:
         exc.details["crashed_attempts"] = [crash]
         if exc.code != "mesh_timeout" or left is None:
@@ -140,7 +145,7 @@ def _log_end(exc: MeshError) -> str:
 
 
 def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved: ResolvedRecipe, *, envelope: float | None, timeout: float | None, reuse: bool,
-                start: float) -> tuple[Mesh, bool]:
+                start: float, memory_limit_bytes: int | None = None) -> tuple[Mesh, bool]:
     """A stored fTetWild mesh at the same element sizes, with the same kind of record as a Gmsh mesh."""
     from fea.core.mesh import FORMAT_VERSION
     from fea.core.study import LocalSize
@@ -164,11 +169,13 @@ def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved
         folder = ctx.workspace.mesh_dir(mesh_id)
     # one writer per mesh id: an identical request made meanwhile waits here and then finds the mesh stored
     with one_writer(folder, cancel=ctx.check_cancelled, timeout=timeout):
-        return _tetwild_stored_or_new(ctx, model, recipe, resolved, asked, mesh_id, envelope=envelope, timeout=timeout, reuse=reuse, start=start)
+        return _tetwild_stored_or_new(ctx, model, recipe, resolved, asked, mesh_id, envelope=envelope, timeout=timeout, reuse=reuse, start=start,
+                                      memory_limit_bytes=memory_limit_bytes)
 
 
 def _tetwild_stored_or_new(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved: ResolvedRecipe, asked: MeshRecipe, mesh_id: str, *,
-                           envelope: float | None, timeout: float | None, reuse: bool, start: float) -> tuple[Mesh, bool]:
+                           envelope: float | None, timeout: float | None, reuse: bool, start: float,
+                           memory_limit_bytes: int | None = None) -> tuple[Mesh, bool]:
     """The stored fTetWild mesh of this id when there is one and it may be used, else a new one; the caller is the only writer of its folder."""
     from fea.core.mesh import Mesh
     from fea.mesh.generate import replace_file
@@ -195,7 +202,7 @@ def _tetwild_stored_or_new(ctx: Context, model: GeometryModel, recipe: MeshRecip
         import fea.mesh.tetwild  # noqa: F401 - only to say what is wrong when it cannot be loaded
     except ImportError as exc:
         raise ToolMissingError(f"the mesher fTetWild cannot be loaded: {exc}", code="tool_missing", hint="run system.doctor; mesher='gmsh' does not need it") from exc
-    mesh = _generate_with_one_retry(ctx, model, asked, envelope=envelope, timeout=timeout, start=start)
+    mesh = _generate_with_one_retry(ctx, model, asked, envelope=envelope, timeout=timeout, start=start, memory_limit_bytes=memory_limit_bytes)
     ctx.check_cancelled()
     ctx.progress(0.88, "checking every element")
     mesh.meta = _as_record(mesh, model, recipe, resolved, mesh_id)
@@ -245,6 +252,7 @@ def _compare_with_cad(mesh: Mesh, model: GeometryModel, *, volume_told: bool) ->
     """Volume and face areas against the CAD values, in the form ``fea.mesh.generate`` records them."""
     from fea.mesh.generate import AREA_WARN_REL, VOLUME_WARN_REL, WORST_FACES_LISTED, surface_measures
 
+    model = model.measured()  # the settled sizes of freeform faces, not the first estimate
     areas, volumes = surface_measures(mesh)
     cad = sum(b.volume for b in model.bodies)
     volume = sum(volumes.values())
@@ -296,7 +304,7 @@ def explain(exc: MeshError, model: GeometryModel, resolved: ResolvedRecipe, *, m
     if spots:
         details["places"] = spots
     details["used"] = {"size_m": digits(resolved.size), "min_size_m": digits(resolved.min_size), "elements_per_circle": resolved.elements_per_circle, "curved": resolved.curved and mesher == GMSH}
-    for key in ("stage", "n_invalid", "log_path", "crashed_attempts"):
+    for key in ("stage", "n_invalid", "log_path", "crashed_attempts", "memory_limit_bytes", "memory_used_bytes"):
         if exc.details.get(key) is not None:
             details[key] = js(exc.details[key])
     if exc.details.get("log"):
@@ -354,7 +362,8 @@ def _next_step(exc: MeshError, model: GeometryModel, resolved: ResolvedRecipe, m
         longer = f"timeout={2 * timeout:g}" if timeout else "a longer timeout"
         return f"{used}: give {longer}, or larger elements, for example size='{length_text(resolved.size * COARSER)}'; mesh.plan estimates the time"
     if exc.code == "mesh_out_of_memory":
-        return f"{used}: give larger elements, for example size='{length_text(resolved.size * COARSER)}', or refine only the faces that matter"
+        return f"{used}: give larger elements, for example size='{length_text(resolved.size * COARSER)}', or refine only the faces that matter" + (
+            ". The limit is this run's memory_limit_gb: a larger one, or none, allows more" if exc.details.get("memory_limit_bytes") else "")
     if exc.code == "bodies_overlap":
         return "correct the overlap in CAD (geometry.gate names the bodies), or give conformal_interfaces=false to mesh the bodies separately; they are then not joined"
     if exc.code == "geometry_mismatch" and any(f.body == 0 for f in model.faces):

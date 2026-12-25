@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -36,11 +36,13 @@ from fea.commands._resultio import (
     ResultArgs,
     StepArgs,
     StepRef,
+    int_ranges,
     js,
     listed,
     open_result,
     run_line,
     runs_of_study,
+    spread,
     step_text,
     value_text,
 )
@@ -60,6 +62,16 @@ ANIMATION_SIZE = (800, 600)
 ANIMATION_FRAMES = 12
 #: Most mode shapes animated by one job; also the most pictures an MCP reply carries (``fea.interfaces.mcp``).
 MAX_ANIMATED_MODES = 6
+#: An animation over time or load steps: frames unless asked for otherwise, most frames, most pixels a side (the limits of
+#: ``fea.viz.render``) and how long a frame stands (ms).
+STEP_FRAMES = 24
+MAX_STEP_FRAMES = 60
+MAX_STEP_FRAME_PIXELS = 1600
+STEP_FRAME_MS = 200
+#: Step kinds that follow each other, so that they can be played: the times of an event and the load steps of a nonlinear run.
+SEQUENCE_KINDS = ("time", "increment")
+#: Stored times that differ by more than this fraction in their spacing are called unevenly spaced.
+UNEVEN_SPACING = 0.01
 #: An answer carries its pictures as text, a third larger than the files, and a default MCP client takes 1 MB in one piece.
 #: When the animations of one answer are larger than this together (bytes), each mode shows its first frame and the GIFs are
 #: named by their paths.
@@ -67,6 +79,11 @@ INLINE_ANIMATION_BYTES = 700_000
 #: A view shows a cut face when the face is turned towards the camera by at least this (the cosine of the angle between the
 #: direction to the camera and the direction the cut face looks in: 0.2 is about 12 degrees from edge-on).
 CUT_FACING = 0.2
+
+#: Equal colour steps unless asked for otherwise, and the most (the limits of ``fea.viz.style``).
+DEFAULT_BANDS, MAX_BANDS = 10, 64
+#: The colour map that a safety factor gets by itself.
+SAFETY_MAP = "safety_factor"
 
 #: Two colour ranges are the same when their ends differ by less than this fraction of what they span.
 SAME_RANGE = 1e-4
@@ -78,9 +95,18 @@ RENDERS_DIR = "renders"
 
 View = Literal["iso", "iso_back", "front", "back", "right", "left", "top", "bottom"]
 Clip = Literal["x", "-x", "y", "-y", "z", "-z"]
+ColorMap = Literal["viridis", "cividis", "coolwarm", "turbo"]
+FieldColorMap = Literal["viridis", "cividis", "coolwarm", "turbo", "safety_factor"]
+Bands = Annotated[int, Field(ge=2, le=MAX_BANDS)] | Literal["continuous"]
 
 VIEW_DOC = ("Where the camera stands: iso (+x, -y, +z), iso_back (-x, +y, +z), front (-y), back (+y), right (+x), "
             "left (-x), top (+z) or bottom (-z).")
+COLORMAP_DOC = ("Colours of the values: viridis (dark to light), cividis (the same for colour-blind readers), coolwarm (blue to red, grey at "
+                "zero) or turbo (rainbow).")
+COLORMAP_DEFAULT = " Default: coolwarm for a field with both signs, else viridis."
+SAFETY_DOC = (" safety_factor, for safety factors only: red below 1, orange from 1 to 1.5, grey above, on a fixed range of 0 to 3; it takes no "
+              "bands and no value_range. Default: safety_factor for a safety factor drawn without bands and value_range, coolwarm for a field with both signs, else viridis.")
+BANDS_DOC = f"Number of equal colour steps, 2 to {MAX_BANDS}, or 'continuous' for a smooth scale. Default: {DEFAULT_BANDS}."
 SCALE_DOC = ("Factor on the drawn displacement. 'auto' makes the largest one about 10 % of the model size, never below true scale "
              "except for a mode shape, which has none; 1 is true scale; 0 draws the undeformed shape. The answer states the factor.")
 
@@ -106,10 +132,23 @@ class SizeArgs(StepArgs):
         "Fixed colour range (low, high) in the field's SI unit, to compare pictures. Default: the range of the field on the shown part."))
     faces: FaceIds | None = Field(None, description="Draw only these CAD face ids. Default: the whole outer surface.")
     bodies: BodyIds | None = Field(None, description=BODIES_DOC)
+    colormap: ColorMap | None = Field(None, description=COLORMAP_DOC + " Default: viridis.")
+    bands: Bands | None = Field(None, description=BANDS_DOC)
+
+
+def _safety_map_alone(args: Any) -> None:
+    """The limits of the safety factor map are what it is for: nothing that would move them is taken with it."""
+    if args.colormap != SAFETY_MAP:
+        return
+    if not args.field.startswith("safety_factor"):
+        raise ValueError(f"colormap '{SAFETY_MAP}' is for safety factors only, and field is '{args.field}'")
+    if given := [name for name in ("bands", "value_range") if getattr(args, name) is not None]:
+        raise ValueError(f"colormap '{SAFETY_MAP}' has fixed limits: leave out {' and '.join(given)}, or name another colour map")
 
 
 class FieldPictureArgs(SizeArgs):
     field: str = Field(description=FIELD_DOC + " Must be a scalar.")
+    colormap: FieldColorMap | None = Field(None, description=COLORMAP_DOC + SAFETY_DOC)
     deformation_scale: float | Literal["auto"] = Field("auto", description=SCALE_DOC)
     clip: Clip | None = Field(None, description=(
         "Cut the part to see inside: 'x' removes the +x half, '-x' the -x half, and so on. The cut face shows the field."))
@@ -125,6 +164,7 @@ class FieldPictureArgs(SizeArgs):
             raise ValueError("clip_origin needs clip or clip_normal")
         if self.clip_normal is not None and not any(self.clip_normal):
             raise ValueError("clip_normal must not be zero")
+        _safety_map_alone(self)
         return self
 
 
@@ -152,6 +192,8 @@ class OtherPicture(BaseModel):
     colour_range: tuple[float, float] = Field(description="What its colours span, SI. Pass it as 'value_range' to draw with exactly its colours.")
     colour_range_text: str
     field_range: tuple[float, float] = Field(description="What its values span, SI.")
+    colormap: str = Field(description="Its colour map.")
+    bands: int | None = Field(description="Its number of colour steps; null for a smooth scale.")
     same_colours: bool = Field(description="True: a colour means the same value in both pictures. False: do not compare them by colour.")
     range_for_both: tuple[float, float] = Field(description="Covers the values of both runs. Draw both with it as 'value_range' to compare them by colour.")
 
@@ -171,6 +213,8 @@ class PictureOutput(BaseModel):
     field_range_text: str = Field(description="The same in engineering units.")
     colour_range: tuple[float, float] = Field(description="What the colour legend spans, SI.")
     display_unit: str = Field(description="Unit written in the legend, e.g. MPa, or µm/m for a strain.")
+    colormap: str = Field(description="The colour map used.")
+    bands: int | None = Field(description="Number of equal colour steps; null for a smooth scale.")
     deformation_scale: float | None = Field(description="Factor on the drawn displacement; null when the undeformed shape is drawn.")
     deformation_rule: str = Field(description="How that factor was chosen.")
     views: list[str]
@@ -222,7 +266,8 @@ def _show_record(res: OpenResult, f: NamedField, info: Any, args: SizeArgs) -> d
     """What the file beside a picture says: enough to know whether another picture shows the same thing."""
     return js({"field": f.name, "step": f.ref.step, "step_kind": f.ref.kind, "last_step": f.ref.step == res.n_steps - 1,
                "arrows": info.kind == "vectors", "faces": sorted(args.faces) if args.faces else None,
-               "bodies": sorted(args.bodies) if args.bodies else None, "colour_range": list(info.value_range), "field_range": list(info.data_range)})
+               "bodies": sorted(args.bodies) if args.bodies else None, "colour_range": list(info.value_range), "field_range": list(info.data_range),
+               "colormap": info.colormap, "bands": info.bands})
 
 
 def _write_record(path: Path, record: dict[str, Any]) -> None:
@@ -244,6 +289,13 @@ def _outward(lo: float, hi: float) -> tuple[float, float]:
     return float(f"{math.floor(lo / unit) * unit:.12g}"), float(f"{math.ceil(hi / unit) * unit:.12g}")
 
 
+def _usual_colours(lo: float, hi: float) -> tuple[str, int]:
+    """The map and bands of a picture for which nobody chose any, and which is not one of a safety factor."""
+    from fea.viz.style import pick_colormap
+
+    return pick_colormap(lo, hi), DEFAULT_BANDS
+
+
 def _other_run(res: OpenResult, f: NamedField, shown: dict[str, Any]) -> OtherPicture | None:
     """The newest picture of the same field, step and part of the model from another run of the study: the run before this
     one, else an earlier one, else a later one. Mode shapes have no scale of their own to compare."""
@@ -262,15 +314,22 @@ def _other_run(res: OpenResult, f: NamedField, shown: dict[str, Any]) -> OtherPi
                 if not same or not (old["step"] == shown["step"] or old["last_step"] and shown["last_step"]) or not image.is_file():
                     continue
                 colours, values = tuple(map(float, old["colour_range"])), tuple(map(float, old["field_range"]))
+                usual = _usual_colours(*colours)  # what a picture was drawn with before its record named them
+                colormap, bands = str(old.get("colormap", usual[0])), old.get("bands", usual[1])
             except (OSError, ValueError, KeyError, TypeError):  # removed meanwhile, or not one of ours
                 continue
             lo, hi = shown["colour_range"]
             near = SAME_RANGE * (max(colours[1], hi) - min(colours[0], lo))
             both = _outward(min(values[0], shown["field_range"][0]), max(values[1], shown["field_range"][1]))
             return OtherPicture(result_id=e["result_id"], revision=e["study_revision"], path=str(image), colour_range=colours,
-                                colour_range_text=f"{f.text(colours[0])} to {f.text(colours[1])}", field_range=values,
-                                same_colours=abs(colours[0] - lo) <= near and abs(colours[1] - hi) <= near, range_for_both=both)
+                                colour_range_text=f"{f.text(colours[0])} to {f.text(colours[1])}", field_range=values, colormap=colormap, bands=bands,
+                                same_colours=abs(colours[0] - lo) <= near and abs(colours[1] - hi) <= near and (colormap, bands) == (shown["colormap"], shown["bands"]),
+                                range_for_both=both)
     return None
+
+
+def _colours_text(colormap: str, bands: int | None) -> str:
+    return f"colour map {colormap} " + (f"in {bands} bands" if bands is not None else "without bands")
 
 
 def _colour_note(f: NamedField, other: OtherPicture, shown: dict[str, Any]) -> str:
@@ -279,23 +338,34 @@ def _colour_note(f: NamedField, other: OtherPicture, shown: dict[str, Any]) -> s
     if other.same_colours:
         return f"colours mean the same as in {which}: both span {other.colour_range_text}"
 
+    ours, theirs = (shown["colormap"], shown["bands"]), (other.colormap, other.bands)
+    ours_chosen, theirs_chosen = ours != _usual_colours(*shown["colour_range"]), theirs != _usual_colours(*other.colour_range)
+
     def holds(colours: Any, values: Any) -> bool:
         return colours[0] <= values[0] and values[1] <= colours[1]
 
     if holds(other.colour_range, shown["field_range"]):
-        again, (lo, hi) = "this one again", other.colour_range
+        again, (lo, hi), like = "this one again", other.colour_range, theirs
     elif holds(shown["colour_range"], other.field_range):
-        again, (lo, hi) = "that one again", shown["colour_range"]
+        again, (lo, hi), like = "that one again", shown["colour_range"], ours
     else:
-        again, (lo, hi) = "both", other.range_for_both
-    how = f"draw {again} with value_range [{lo:.10g}, {hi:.10g}]"
-    return (f"do not compare the colours with {which}: that one spans {other.colour_range_text}, this one "
-            f"{f.text(shown['colour_range'][0])} to {f.text(shown['colour_range'][1])}. For the same colours {how} ({f.unit})")
+        again, (lo, hi), like = "both", other.range_for_both, ours if ours_chosen or not theirs_chosen else theirs
+    if SAFETY_MAP in (ours[0], theirs[0]):  # only one of them has it, since its range is fixed: the other one follows
+        again = "that one again" if ours[0] == SAFETY_MAP else "this one again"
+        how = f"draw {again} with colormap '{SAFETY_MAP}', without bands and value_range"
+    else:
+        how = f"draw {again} with value_range [{lo:.10g}, {hi:.10g}]"
+        if ours_chosen or theirs_chosen:
+            how += f", colormap '{like[0]}' and bands {like[1] if like[1] is not None else 'continuous'!r}"
+        how += f" ({f.unit})"
+    maps = "" if ours == theirs else f" with {_colours_text(*theirs)}, and this one has {_colours_text(*ours)}"
+    return (f"do not compare the colours with {which}: that one spans {other.colour_range_text}{maps}{'; this one spans' if maps else ', this one'} "
+            f"{f.text(shown['colour_range'][0])} to {f.text(shown['colour_range'][1])}. For the same colours {how}")
 
 
-def _node_scalar(res: OpenResult, args: FieldPictureArgs) -> tuple[NamedField, Any, list[str]]:
+def _node_scalar(res: OpenResult, name: str, step: int | None) -> tuple[NamedField, Any, list[str]]:
     """The field, its value at each node, and notes on how it was prepared."""
-    f = res.scalar(args.field, res.pick_step(args.step), also=("displacement", "reaction_force"))
+    f = res.scalar(name, res.pick_step(step), also=("displacement", "reaction_force"))
     import numpy as np
 
     if f.location == "node":
@@ -316,8 +386,16 @@ def _undefined_note(n: int, f: NamedField, treated: str) -> list[str]:
     return [f"{f.name} has no defined value at {n} of {len(f.values)} nodes of the model; {treated}"] if n else []
 
 
+def _colours(args: Any) -> dict[str, Any]:
+    """The colour map and bands for the renderer. A safety factor for which nothing was chosen gets the map with its limits."""
+    name = args.colormap
+    if name is None and args.field.startswith("safety_factor") and args.bands is None and args.value_range is None:
+        name = SAFETY_MAP
+    return {"colormap": name, "bands": None if args.bands == "continuous" else args.bands or DEFAULT_BANDS}
+
+
 def _options(res: OpenResult, args: SizeArgs) -> dict[str, Any]:
-    return {"size": (args.width, args.height), "value_range": args.value_range, "subtitle": run_line(res.info),
+    return {"size": (args.width, args.height), "value_range": args.value_range, "subtitle": run_line(res.info), **_colours(args),
             "faces": res.check_faces(args.faces), "bodies": res.check_bodies(args.bodies)}
 
 
@@ -413,7 +491,7 @@ def _picture(res: OpenResult, f: NamedField, info: Any, notes: list[str], args: 
         result_id=res.result_id, step=f.ref, field=f.name, label=f.label, unit=f.unit,
         image=ImageOutput(path=info.path, width=info.width, height=info.height, caption=f"{info.title}. {f.label}: {range_text}."),
         subtitle=info.subtitle, description=description, field_range=(lo, hi), field_range_text=range_text, colour_range=info.value_range,
-        display_unit=info.display_unit, deformation_scale=scale, deformation_rule=rule or "Undeformed shape.", views=views,
+        display_unit=info.display_unit, colormap=info.colormap, bands=info.bands, deformation_scale=scale, deformation_rule=rule or "Undeformed shape.", views=views,
         cameras=[CameraSpec(**c.model_dump()) for c in info.cameras],
         extremes=[ShownExtreme(**js(e.model_dump())) for e in info.extremes], other_run=other, notes=notes)
 
@@ -437,7 +515,7 @@ def render_field(ctx: Context, args: RenderFieldArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes = _node_scalar(res, args)
+    f, values, notes = _node_scalar(res, args.field, args.step)
     view: Any = args.view
     towards = VIEWS[args.view][0]
     if args.camera is not None:
@@ -470,7 +548,7 @@ def render_views(ctx: Context, args: RenderViewsArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes = _node_scalar(res, args)
+    f, values, notes = _node_scalar(res, args.field, args.step)
     options = {**_options(res, args), **_field_options(res, args, f), "views": args.views}
     cut, cut_text = _cut(res, args)
     if cut is not None and not any(_facing(VIEWS[v][0], cut["normal"]) >= CUT_FACING for v in args.views):
@@ -529,6 +607,8 @@ class RenderModesArgs(ResultArgs):
     view: View = Field("iso", description=VIEW_DOC)
     width: int = Field(ANIMATION_SIZE[0], ge=MIN_PIXELS, le=MAX_PIXELS, description="Pixels.")
     height: int = Field(ANIMATION_SIZE[1], ge=MIN_PIXELS, le=MAX_PIXELS, description="Pixels.")
+    colormap: ColorMap | None = Field(None, description=COLORMAP_DOC + " Default: viridis.")
+    bands: Bands | None = Field(None, description=BANDS_DOC)
 
 
 class ModeAnimation(BaseModel):
@@ -592,7 +672,7 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
     modes = [k for k in range(res.n_steps) if res.step_ref(k).kind in MODE_KINDS]
     if not modes:
         raise InputError(f"result '{res.result_id}' holds no mode shapes", code="no_modes",
-                         hint="run a modal or buckling study; for other steps use render.field")
+                         hint="run a modal or buckling study; for time and load steps use render.animation, for one step render.field")
     chosen = list(dict.fromkeys(args.steps)) if args.steps is not None else modes[:MAX_ANIMATED_MODES]
     for k in chosen:
         res.pick_step(k)
@@ -615,7 +695,8 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
 
         with _all_or_nothing(folder) as partial:
             info = run_picture("render_mode_frames", res.mesh, f.values, partial, n_frames=args.n_frames, title=title, subtitle=run_line(res.info), view=args.view,
-                               size=(args.width, args.height), on_frame=on_frame)
+                               size=(args.width, args.height), colormap=args.colormap, bands=None if args.bands == "continuous" else args.bands or DEFAULT_BANDS,
+                               on_frame=on_frame)
         node = int(np.argmax((np.asarray(f.values) ** 2).sum(axis=1)))
         place = js(res.mesh.nodes[node])
         what = f"frequency {value_text(ref.value, 'Hz')}" if ref.kind == "mode" else f"buckling at load factor {ref.value:.6g}"
@@ -638,3 +719,161 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
     if args.steps is None and len(modes) > len(chosen):
         notes.append(f"only the first {len(chosen)} of {len(modes)} mode shapes were animated; name others with 'steps'")
     return RenderModesOutput(result_id=res.result_id, modes=out, notes=notes)
+
+
+# ---------------------------------------------------------------------------------------- animation
+
+
+class RenderAnimationArgs(ResultArgs):
+    field: str = Field(description=FIELD_DOC + " Must be a scalar.")
+    steps: list[int] | None = Field(None, min_length=2, max_length=MAX_STEP_FRAMES, description=(
+        "Step numbers to play, one frame each, as in results.info; they are played in their stored order. Default: up to 'max_frames' steps spread "
+        "evenly over the result, the first and the last included."))
+    max_frames: int = Field(STEP_FRAMES, ge=2, le=MAX_STEP_FRAMES, description="Most frames when 'steps' is left out.")
+    frame_ms: int = Field(STEP_FRAME_MS, ge=20, le=5000, description="How long each frame stands, ms. The last one stands longer.")
+    view: View = Field("iso", description=VIEW_DOC)
+    width: int = Field(ANIMATION_SIZE[0], ge=MIN_PIXELS, le=MAX_STEP_FRAME_PIXELS, description="Pixels.")
+    height: int = Field(ANIMATION_SIZE[1], ge=MIN_PIXELS, le=MAX_STEP_FRAME_PIXELS, description="Pixels.")
+    title: str | None = Field(None, max_length=200, description="Heading written in the picture. Default: study name and field.")
+    value_range: tuple[float, float] | None = Field(None, description=(
+        "Fixed colour range (low, high) in the field's SI unit. Default: the range of the field over all frames."))
+    colormap: FieldColorMap | None = Field(None, description=COLORMAP_DOC + SAFETY_DOC)
+    bands: Bands | None = Field(None, description=BANDS_DOC)
+    deformation_scale: float | Literal["auto"] = Field("auto", description=(
+        "Factor on the drawn displacement, the same in every frame. 'auto' makes the largest one of all frames about 10 % of the model size, never "
+        "below true scale; 1 is true scale; 0 draws the undeformed shape."))
+    faces: FaceIds | None = Field(None, description="Draw only these CAD face ids. Default: the whole outer surface.")
+    bodies: BodyIds | None = Field(None, description=BODIES_DOC)
+    show_edges: bool = Field(False, description="Draw the element edges.")
+
+    @model_validator(mode="after")
+    def _colours_fit(self):
+        _safety_map_alone(self)
+        return self
+
+
+class AnimationFrame(BaseModel):
+    """What one frame shows."""
+
+    step: int
+    value: float | None = Field(description="Time in s, or load factor.")
+    field_range: tuple[float, float] | None = Field(description="Smallest and largest value on the shown part at this step, SI. null where none is defined.")
+
+
+class AnimationOutput(BaseModel):
+    """A field played over the steps of a result."""
+
+    result_id: str
+    field: str
+    label: str
+    unit: str = Field(description="SI unit of the numbers below; '1' is dimensionless.")
+    animation: ImageOutput = Field(description=(
+        f"The picture shown with the answer: the animated GIF, or its last frame when the GIF is larger than {INLINE_ANIMATION_BYTES // 1000} kB ('still' says which)."))
+    still: bool = Field(description="True: 'animation' is the last frame, and the GIF is at 'gif_path'.")
+    gif_path: str = Field(description="The animated GIF, on disk.")
+    apng_path: str = Field(description="The same animation as an animated PNG with full colours.")
+    frames_dir: str = Field(description="Folder with the single frames frame_000.png, frame_001.png ..., in the order of 'frames'.")
+    frames: list[AnimationFrame]
+    description: str = Field(description="What the animation shows, in words, for a reader who cannot see it.")
+    field_range: tuple[float, float] = Field(description="Smallest and largest value over all frames, SI.")
+    colour_range: tuple[float, float] = Field(description="What the colour legend spans in every frame, SI.")
+    display_unit: str = Field(description="Unit written in the legend.")
+    colormap: str = Field(description="The colour map used.")
+    bands: int | None = Field(description="Number of equal colour steps; null for a smooth scale.")
+    deformation_scale: float | None = Field(description="Factor on the drawn displacement in every frame; null when the undeformed shape is drawn.")
+    notes: list[str]
+
+
+def _played(res: OpenResult, args: RenderAnimationArgs) -> tuple[list[int], list[str]]:
+    """The steps to play, in their stored order, and notes on what was left out."""
+    kinds = [s["kind"] for s in res.info["steps"]]
+    sequence = [k for k, kind in enumerate(kinds) if kind in SEQUENCE_KINDS]
+    if len(sequence) < 2:
+        modes = any(kind in MODE_KINDS for kind in kinds)
+        raise InputError(f"result '{res.result_id}' has no time or load steps to play", code="no_sequence",
+                         hint="render.modes animates its mode shapes" if modes else "an animation needs a transient, dynamic or nonlinear study with at least two stored steps; "
+                                                                                    "for one step use render.field")
+    if args.steps is not None:
+        chosen = sorted({res.pick_step(k) for k in args.steps})
+        if other := [k for k in chosen if k not in sequence]:
+            raise InputError(f"step {step_text(res.step_ref(other[0]))} is not a time or load step", code="not_in_sequence", hint=f"such steps are {int_ranges(sequence)}")
+        if len({kinds[k] for k in chosen}) > 1:
+            raise InputError("the steps mix times and load steps, which do not follow each other", code="not_in_sequence", hint="name steps of one kind")
+        if len(chosen) < 2:
+            raise InputError("an animation needs at least two different steps", code="too_few_frames", hint=f"time and load steps are {int_ranges(sequence)}")
+        return chosen, []
+    same = [k for k in sequence if kinds[k] == kinds[sequence[-1]]]
+    having = [k for k in same if args.field in res.field_names(k)]
+    if not having:
+        res.scalar(args.field, same[-1])  # says why, and what there is
+    if len(having) < 2:
+        raise InputError(f"'{args.field}' is stored on {len(having)} step of result '{res.result_id}', and an animation needs two", code="no_sequence",
+                         hint="results.fields lists the fields of a step")
+    notes = [f"{len(same) - len(having)} of {len(same)} steps do not hold {args.field} and are left out"] if len(having) < len(same) else []
+    chosen = [having[i] for i in spread(len(having), args.max_frames)]
+    if len(chosen) < len(having):
+        notes.append(f"{len(chosen)} of {len(having)} steps are played, spread evenly; 'max_frames' (up to {MAX_STEP_FRAMES}) or 'steps' shows others")
+    return chosen, notes
+
+
+def _uneven(values: list[float | None]) -> bool:
+    gaps = [b - a for a, b in zip(values, values[1:], strict=False) if a is not None and b is not None]
+    return bool(gaps) and max(gaps) - min(gaps) > UNEVEN_SPACING * max(abs(g) for g in gaps)
+
+
+@command("render.animation", summary="Animate a field over the time or load steps of a result: a GIF, an animated PNG and the single frames.",
+         input=RenderAnimationArgs, output=AnimationOutput, long_running=True, read_only=False, destructive=False, idempotent=True, tags=("render",))
+def render_animation(ctx: Context, args: RenderAnimationArgs) -> AnimationOutput:
+    """A job, for transient, dynamic and nonlinear results. Colours, deformation factor and camera are the same in all frames, so
+    a change in the picture is a change in the part. Each frame names its step and its largest and smallest value. For mode shapes use render.modes."""
+    res = open_result(ctx.workspace, args.result_id)
+    chosen, notes = _played(res, args)
+    faces, bodies = res.check_faces(args.faces), res.check_bodies(args.bodies)
+    refs = [res.step_ref(k) for k in chosen]
+    f, _, about = _node_scalar(res, args.field, chosen[-1])
+    if f.location == "element":
+        notes += about
+
+    def load(i: int) -> tuple[Any, Any]:
+        at, values, _ = _node_scalar(res, args.field, chosen[i])
+        return values, at.step.node_fields.get("displacement")
+
+    def on_frame(done: int, total: int) -> None:
+        ctx.check_cancelled()
+        ctx.progress(done / total, f"animating {f.name} over {len(chosen)} steps")
+
+    title = args.title or f"{res.study.get('name') or res.result_id}: {f.label} over {'time' if refs[-1].kind == 'time' else 'the load steps'}"
+    folder = _file(res, f"{f.name}_animation_{args.view}", args).with_suffix("")
+    with _all_or_nothing(folder) as partial:
+        info = run_picture("render_step_frames", res.mesh, load, [f"Step {step_text(r)}" for r in refs], partial, title=title, subtitle=run_line(res.info),
+                           field=f.name, step_kind=f.ref.kind, deformation_scale=args.deformation_scale, view=args.view, show_edges=args.show_edges,
+                           value_range=args.value_range, size=(args.width, args.height), faces=faces, bodies=bodies, frame_ms=args.frame_ms,
+                           on_frame=on_frame, **_colours(args))
+    ctx.progress(1.0, "animation written")
+    if _uneven([r.value for r in refs]):
+        notes.append(f"every frame stands equally long, but the steps are not evenly spaced in {'time' if refs[-1].kind == 'time' else 'load'}: read the "
+                     f"{'time' if refs[-1].kind == 'time' else 'load factor'} written in each frame, not the speed of the motion")
+    notes += info.notes
+    if f.name.startswith("safety_factor"):
+        notes.append(res.strength_note(f.name))
+    lo, hi = info.data_range
+    known = [(r, span) for r, span in zip(refs, info.frame_ranges, strict=True) if span is not None]
+    top, low = max(known, key=lambda x: x[1][1])[0], min(known, key=lambda x: x[1][0])[0]
+    description = (f"{f.label} on {len(refs)} steps, from step {step_text(refs[0])} to step {step_text(refs[-1])}, seen from {_seen_from([args.view])}."
+                   + (f" Run: {run_line(res.info)}." if run_line(res.info) else "")
+                   + f" The largest value is {f.text(hi)}, on step {step_text(top)}; the smallest is {f.text(lo)}, on step {step_text(low)}."
+                   + f" {info.deformation_note or 'The undeformed shape is drawn.'}")
+    gif = folder / Path(info.gif).name
+    caption = f"{title}, step {refs[0].step} to {refs[-1].step}: {f.text(lo)} to {f.text(hi)}."
+    size = {"width": info.width, "height": info.height}
+    shown = ImageOutput(path=str(gif), mime_type="image/gif", caption=caption, **size)
+    still = gif.stat().st_size > INLINE_ANIMATION_BYTES
+    if still:
+        shown = ImageOutput(path=str(folder / Path(info.frames[-1]).name), caption=f"{caption} The last frame, step {step_text(refs[-1])}.", **size)
+        notes.append(f"the animation is {gif.stat().st_size / 1e6:.1f} MB, more than the {INLINE_ANIMATION_BYTES // 1000} kB an answer shows: the picture is its last "
+                     "frame, and the animation is the file at gif_path (apng_path has full colours)")
+    return AnimationOutput(
+        result_id=res.result_id, field=f.name, label=f.label, unit=f.unit, animation=shown, still=still, gif_path=str(gif),
+        apng_path=str(folder / Path(info.apng).name), frames_dir=str(folder), description=description, field_range=(lo, hi), colour_range=info.value_range,
+        frames=[AnimationFrame(step=r.step, value=r.value, field_range=span) for r, span in zip(refs, info.frame_ranges, strict=True)],
+        display_unit=info.display_unit, colormap=info.colormap, bands=info.bands, deformation_scale=info.deformation_scale, notes=notes)

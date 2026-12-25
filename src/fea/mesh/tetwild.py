@@ -384,7 +384,7 @@ def _raise_failure(folder: Path, code: int, limit_hit: bool, limit: int | None, 
     if outcome.get("ok") and code == 0:
         return
     error = outcome.get("error", {})
-    details = {**error.get("details", {}), "exit_code": code, "log": lines}
+    details = {**error.get("details", {}), "exit_code": code, "log": lines, **({"memory_limit_bytes": limit} if limit else {})}
     if limit_hit or error.get("code") == "mesh_out_of_memory":
         cap = f" within its limit of {limit / 2**30:.3g} GiB" if limit else ""
         raise MeshError(f"fTetWild ran out of memory{cap}", code="mesh_out_of_memory",

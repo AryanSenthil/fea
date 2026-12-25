@@ -28,3 +28,21 @@ def test_the_workspace_of_the_settings_keeps_its_source():
     out = call("system.settings", {}, LocalContext(SimpleNamespace(root=usual)))  # nothing is opened or made in the owner's workspace
     assert Path(out.workspace) == usual and "given when the engine was started" not in out.sources["workspace"]
     assert out.sources["workspace"] in ("default", "machine.toml", "environment FEA_WORKSPACE")
+
+
+def test_the_time_limit_of_a_job_is_shown_with_its_source(tmp_path, monkeypatch):
+    from fea.engine import limits
+
+    load_commands()
+    monkeypatch.setenv(limits.TIME_LIMIT_ENV, "7200")
+    limits.machine_time_limit.cache_clear()
+    try:
+        ctx = LocalContext(Workspace(tmp_path / "ws"))
+        out = call("system.settings", {}, ctx)
+        assert out.job_time_limit_s == 7200.0 and out.sources["job_time_limit_s"] == "environment FEA_JOB_TIME_LIMIT_S"
+        assert any("job_time_limit_s has no effect here" in note for note in out.notes)  # no lanes: a job of --local
+        monkeypatch.setenv(limits.TIME_LIMIT_ENV, "60")
+        out = call("system.settings", {}, ctx)
+        assert out.job_time_limit_s == 7200.0 and any("job_time_limit_s is now 60" in note and "restart" in note for note in out.notes)
+    finally:
+        limits.machine_time_limit.cache_clear()

@@ -374,6 +374,71 @@ def test_accepting_uses_the_stored_copy_when_the_file_has_changed(files, workspa
     assert _go(workspace, "geometry.info", geometry_id=done.geometry_id).source_sha256 == _go(workspace, "geometry.info", geometry_id=asked.geometry_id).source_sha256
 
 
+def test_face_names_are_held_against_rules_at_the_import(files, workspace):
+    """A name on another face than its rule picks stops the part before anything is meshed, and says which name."""
+    import fea.commands.mesh  # noqa: F401  (registers mesh.generate)
+
+    path = files["gapped"]
+    rule = {"by": "extreme", "direction": [0, 0, 1]}
+    with pytest.raises(InputError) as by_id:
+        _go(workspace, "geometry.import", path=path, face_rules={"top": {"by": "id", "ids": [1]}})
+    assert "'top'" in str(by_id.value) and "cannot vouch" in str(by_id.value)
+
+    part = _go(workspace, "geometry.import", path=files["l_bracket"])
+    named = _go(workspace, "geometry.info", geometry_id=part.geometry_id).named_faces
+    wrong = _go(workspace, "geometry.import", path=files["l_bracket"], face_rules={"no_such_face": rule})
+    assert part.may_simulate and not wrong.may_simulate and wrong.geometry_id != part.geometry_id
+    (failure,) = wrong.failed_checks
+    assert failure.code == "face_name_rule" and "'no_such_face'" in failure.message
+    assert "no_such_face" not in named
+    with pytest.raises(FeaError) as stopped:
+        _go(workspace, "mesh.generate", geometry_id=wrong.geometry_id)
+    assert "no_such_face" in stopped.value.message
+
+
+def test_accepting_a_repair_keeps_the_face_rules(files, workspace):
+    rules = {"missing": {"by": "extreme", "direction": [0, 0, 1]}}
+    asked = _go(workspace, "geometry.import", path=files["gapped"], sew=True, face_rules=rules)
+    names = [c.operation for c in asked.healing.changes]
+    done = _go(workspace, "geometry.accept_healing", geometry_id=asked.geometry_id, operations=names, owner_approved=True)
+    assert not done.may_simulate and [c.code for c in done.failed_checks] == ["face_name_rule"]
+
+
+def test_the_settled_volume_of_spline_faces_is_shown(workspace, tmp_path):
+    """A shaft written as B-splines: the first estimate is off by 0.8 %, and the volume is what an owner compares with CAD."""
+    from fea.geometry.gate import volume_of
+    from fea.geometry.importer import read_step
+
+    sys.path.insert(0, str(Path(__file__).parents[1] / "geometry"))
+    try:
+        import cad_files
+        import test_importer_parts as parts
+    finally:
+        sys.path.pop(0)
+    path = parts.write_step(cad_files.nurbs(parts.stepped_shaft()), tmp_path / "shaft.step")
+    exact = parts.stepped_shaft_volume() * 1e-9
+    out = _go(workspace, "geometry.import", path=str(path))
+    info = _go(workspace, "geometry.info", geometry_id=out.geometry_id)
+    assert out.may_simulate and out.volume == pytest.approx(exact, rel=1e-4)
+    assert info.volume == pytest.approx(exact, rel=1e-4) and info.bodies[0].volume == pytest.approx(exact, rel=1e-4)
+    area = _go(workspace, "geometry.faces", geometry_id=out.geometry_id).total_area
+    assert area == pytest.approx(sum(f.area for f in _go(workspace, "geometry.faces", geometry_id=out.geometry_id, limit=50).faces), rel=1e-3)
+    assert volume_of(read_step(path).shape) * 1e-9 == pytest.approx(exact, rel=1e-6)
+
+    # the mesh is held against the settled figures, and so are the mass and volume of a study
+    import fea.commands.mesh  # noqa: F401  (registers mesh.generate)
+    from fea.core.study import StudySpec
+    from fea.geometry.store import load_geometry
+    from fea.studies.describe import StudyFacts
+
+    model = load_geometry(workspace, out.geometry_id)
+    assert abs(sum(b.volume for b in model.bodies) / exact - 1.0) > 5e-3  # what is stored for the mesher stays the first estimate
+    study = StudySpec.model_validate({"name": "shaft", "type": "static", "geometry_id": model.id, "materials": [{"material": "steel"}]})
+    assert sum(b.volume for b in StudyFacts(study, geometry=model)._geo_bodies.values()) == pytest.approx(exact, rel=1e-4)
+    mesh = _go(workspace, "mesh.generate", geometry_id=out.geometry_id, size="4 mm")
+    assert not [w for w in mesh.warnings if "volume" in str(w)]
+
+
 def test_nothing_to_accept(run, files, workspace):
     with pytest.raises(InputError) as e:
         run("geometry.accept_healing", "l_bracket", operations=["sew"], owner_approved=True)

@@ -96,7 +96,11 @@ class Engine(Protocol):
         """Run a short command now, in the engine process, and return its output (a pydantic model or dict)."""
 
     def submit(self, command: str, args: dict[str, Any], *, idempotency_key: str | None = None) -> JobRecord:
-        """Queue a command as a job. The same ``idempotency_key`` returns the existing job."""
+        """Queue a command as a job. The same ``idempotency_key`` returns the existing job.
+
+        The engines of this package also take ``time_limit_s`` and ``memory_limit_gb``, the job's own limits
+        (``fea.engine.limits``). The interfaces pass them on only when they were given.
+        """
 
     def get_job(self, job_id: str, *, with_events: bool = False) -> JobRecord: ...
 

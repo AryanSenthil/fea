@@ -107,6 +107,16 @@ DEFAULT_BANDS = 10
 SEQUENTIAL = "viridis"  # magnitudes: perceptually uniform, colour-blind safe, lightness rises with value
 DIVERGING = "coolwarm"  # signed fields: blue-grey-red, grey at zero; built for shaded 3D surfaces
 COLORMAP_KIND = {"viridis": "sequential", "cividis": "sequential", "coolwarm": "diverging", "turbo": "rainbow"}
+#: Most bands a picture takes: more cannot be told apart, and None draws a continuous scale.
+MAX_BANDS = 64
+#: The map for safety factors has fixed limits, so the eye goes to what fails and not to large numbers: bands of 0.5 from 0
+#: to 3, red below 1, orange from 1 to 1.5, then greys that get lighter. Values above 3 take the last colour.
+SAFETY = "safety_factor"
+SAFETY_RANGE = (0.0, 3.0)
+SAFETY_COLORS = ((0.60, 0.02, 0.10), (0.84, 0.15, 0.16), (0.98, 0.65, 0.15), (0.66, 0.66, 0.68), (0.78, 0.78, 0.80), (0.89, 0.89, 0.91))
+SAFETY_NOTE = "Safety factor colours: red below 1, orange from 1 to 1.5, grey above."
+#: Every name a picture takes.
+COLORMAPS = (*COLORMAP_KIND, SAFETY)
 
 _LUT_HEX: dict[str, str] = {}  # filled below: 256 RGB entries per map, 6 hex digits each
 
@@ -144,7 +154,7 @@ def px(size: float, height: int) -> int:
 def colormap_rgb(name: str) -> np.ndarray:
     """The 256-entry table of a colour map as (256, 3) floats in 0..1."""
     if name not in _LUT_HEX:
-        raise InputError(f"unknown colour map '{name}'", code="unknown_colormap", hint=f"use one of {sorted(_LUT_HEX)}")
+        raise InputError(f"unknown colour map '{name}'", code="unknown_colormap", hint=f"use one of: {', '.join(COLORMAPS)}")
     raw = bytes.fromhex(_LUT_HEX[name])
     table = np.frombuffer(raw, dtype=np.uint8).reshape(256, 3).astype(np.float64) / 255.0
     table.setflags(write=False)

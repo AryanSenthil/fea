@@ -320,7 +320,7 @@ def test_helper_process_gives_the_same_verdicts_and_enforces_the_time_limit():
 
 # ----------------------------------------------------------------------------- the test-part catalogue
 def _catalogue():
-    fixtures = pytest.importorskip("fea.geometry.fixtures")
+    from fea.geometry import fixtures
     return fixtures
 
 

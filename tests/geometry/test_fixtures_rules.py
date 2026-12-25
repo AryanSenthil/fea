@@ -5,9 +5,6 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("OCP")
-importer = pytest.importorskip("fea.geometry.importer")
-inspect = pytest.importorskip("fea.geometry.inspect")
-select = pytest.importorskip("fea.geometry.select")
 
 from fea.core.errors import SelectionError  # noqa: E402
 from fea.core.geometry import (  # noqa: E402
@@ -17,6 +14,7 @@ from fea.core.geometry import (  # noqa: E402
     GateReport,
     GeometryModel,
 )
+from fea.geometry import importer, inspect, select  # noqa: E402
 from fea.geometry.fixtures import build, catalog, variants  # noqa: E402
 
 

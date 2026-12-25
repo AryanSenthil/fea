@@ -117,6 +117,7 @@ CHECK_TITLES: dict[str, str] = {
     "film_correlations": "Film correlations",
     "film_uncertainty": "Film coefficient range",
     "separate_parts": "Separate parts",
+    "solvers_compared": "Two solvers compared",
     "confidence_card": "Confidence card",
 }
 
@@ -175,6 +176,10 @@ def canonical_checks(checks: Iterable[Check]) -> list[Check]:
 
 def _per_fidelity(accurate: float, quick: float) -> dict[str, float]:
     return {"accurate": accurate, "quick": quick, "custom": accurate}
+
+
+#: The band of every reported natural frequency, or buckling factor, above the lowest: one figure, that of the worst.
+HIGHER_FREQUENCIES, HIGHER_BUCKLING_FACTORS = "higher_frequencies", "higher_buckling_factors"
 
 
 class GateDefaults(BaseModel):
@@ -243,11 +248,11 @@ class GateDefaults(BaseModel):
     band_targets: dict[str, dict[str, float]] = Field(
         default_factory=lambda: {
             "accurate": {"displacement": 0.01, "stress": 0.05, "frequency": 0.02, "buckling_factor": 0.03,
-                         "temperature": 0.01},
+                         "temperature": 0.01, HIGHER_FREQUENCIES: 0.02, HIGHER_BUCKLING_FACTORS: 0.03},
             "quick": {"displacement": 0.05, "stress": 0.15, "frequency": 0.05, "buckling_factor": 0.10,
-                      "temperature": 0.05},
+                      "temperature": 0.05, HIGHER_FREQUENCIES: 0.05, HIGHER_BUCKLING_FACTORS: 0.10},
             "custom": {"displacement": 0.01, "stress": 0.05, "frequency": 0.02, "buckling_factor": 0.03,
-                       "temperature": 0.01},
+                       "temperature": 0.01, HIGHER_FREQUENCIES: 0.02, HIGHER_BUCKLING_FACTORS: 0.03},
         }
     )
     #: Target for a quantity not named in ``band_targets``.
@@ -257,7 +262,8 @@ class GateDefaults(BaseModel):
     required_checks: dict[str, list[str]] = Field(
         default_factory=lambda: {
             "static": [RESIDUAL, EQUILIBRIUM, ENERGY, MESH_VALIDITY, MESH_QUALITY, GEOMETRY, STRESS_PEAK],
-            # EIGEN_DETERMINISM is not asked for: it needs a second solve, and no runner makes one. The card says so.
+            # EIGEN_DETERMINISM is not asked for: it needs a second solve, which the in-house runner makes up to a number of
+            # unknowns (solver.extra eigen_repeat_max_dofs) and CalculiX does not. Where none was made the card says so.
             "modal": [EIGEN_RESIDUAL, RIGID_MODES, MESH_VALIDITY, MESH_QUALITY, GEOMETRY],
             "buckling": [RESIDUAL, EQUILIBRIUM, EIGEN_RESIDUAL, MESH_VALIDITY, MESH_QUALITY, GEOMETRY],
             "thermal": [RESIDUAL, THERMAL_BALANCE, MESH_VALIDITY, MESH_QUALITY, GEOMETRY],
@@ -303,7 +309,8 @@ class GateDefaults(BaseModel):
     #: gradient like stress.
     formal_order: dict[str, float] = Field(
         default_factory=lambda: {"displacement": 3.0, "stress": 2.0, "frequency": 4.0, "buckling_factor": 4.0,
-                                 "temperature": 3.0, "heat_flux": 2.0}
+                                 "temperature": 3.0, "heat_flux": 2.0, HIGHER_FREQUENCIES: 4.0,
+                                 HIGHER_BUCKLING_FACTORS: 4.0}
     )
     #: Observed order within this fraction of the formal order: Fs 1.25 with the observed order.
     #: Otherwise Fs 3 with the observed order, capped at the formal one (Oberkampf and Roy 2010, s8.7, without
@@ -688,7 +695,7 @@ def eigen_gates(residuals: Sequence[float], determinism_difference: float | None
             msg = f"Running the eigen solve twice gave the same eigenvalues (largest difference {sci_text(abs(dd))})."
         else:
             msg = (f"Running the eigen solve twice gave different eigenvalues (largest relative difference "
-                   f"{sci_text(abs(dd))}, limit {sci_text(dlo)}): the solve is not repeatable.")
+                   f"{sci_text(abs(dd))}, limit {sci_text(dlo)}): the solve is not repeatable to that limit. Mixed precision on a graphics card alone can give about 1e-8.")
         out.append(Check(name=EIGEN_DETERMINISM, unit=RATIO, status=status, message=msg, value=_num(abs(dd)), limit=dlo))
 
     if rigid_modes_found is not None:

@@ -566,6 +566,11 @@ def _job_model(spec: CommandSpec, taken: set[str]) -> type[BaseModel]:
     )
 
 
+#: The limits a job can be given when it is submitted: the keyword of ``Engine.submit`` -> the query parameter. The names
+#: differ because a command may have a ``memory_limit_gb`` of its own (``mesh.generate``: that of the mesher).
+JOB_LIMIT_QUERIES = {"time_limit_s": "job_time_limit_s", "memory_limit_gb": "job_memory_limit_gb"}
+
+
 def _body_parameter(model: type[BaseModel]) -> inspect.Parameter:
     required = any(field.is_required() for field in model.model_fields.values())
     return inspect.Parameter(
@@ -621,7 +626,8 @@ def _add_command_route(app: FastAPI, engine: Engine, spec: CommandSpec, taken: s
 
         async def endpoint(request: Request, **params: Any) -> Any:
             args = await _raw_args(request)
-            job = await run_in_threadpool(lambda: engine.submit(name, args, idempotency_key=params.get("idempotency_key")))
+            limits = {key: params[query] for key, query in JOB_LIMIT_QUERIES.items() if params.get(query) is not None}
+            job = await run_in_threadpool(lambda: engine.submit(name, args, idempotency_key=params.get("idempotency_key"), **limits))
             waited = params.get("wait") is not None
             if waited:
                 job = await _wait_for(engine, request, job, params["wait"])
@@ -634,6 +640,10 @@ def _add_command_route(app: FastAPI, engine: Engine, spec: CommandSpec, taken: s
                 float | None, Query(ge=0, le=MAX_WAIT_SECONDS, description="seconds to wait for the job to finish (200 if it did)")]),
             inspect.Parameter("idempotency_key", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Annotated[
                 str | None, Header(alias="Idempotency-Key", description="the same key returns the same job")]),
+            inspect.Parameter("job_time_limit_s", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Annotated[
+                float | None, Query(ge=0, description="stop the job when it has run this many seconds; 0: no limit, whatever the machine's setting")]),
+            inspect.Parameter("job_memory_limit_gb", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Annotated[
+                float | None, Query(ge=0, description="stop the job when all its processes together need more GB; 0: no limit, whatever the machine's setting")]),
         ]
         endpoint.__signature__ = inspect.Signature(params)
         app.add_api_route(
@@ -645,6 +655,8 @@ def _add_command_route(app: FastAPI, engine: Engine, spec: CommandSpec, taken: s
     else:
 
         async def endpoint(request: Request, **params: Any) -> Any:
+            if given := [query for query in JOB_LIMIT_QUERIES.values() if query in request.query_params]:
+                raise InputError(f"'{name}' does not run as a job, so {' and '.join(given)} cannot limit it", code="not_a_job", hint="leave it out")
             args = await _raw_args(request)
             out = await run_in_threadpool(engine.call, name, args)
             return EngineJSONResponse(to_json(out))

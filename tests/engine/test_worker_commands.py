@@ -12,7 +12,7 @@ import time
 
 from pydantic import BaseModel, Field
 
-from fea.core.errors import InputError
+from fea.core.errors import InputError, SolverError
 from fea.engine.registry import command
 
 
@@ -118,6 +118,60 @@ def _hog_memory(ctx, args):
         ctx.progress(None, f"{len(blocks) * args.chunk_mb} MB")
         time.sleep(args.pause)
     return {"allocated_mb": len(blocks) * args.chunk_mb}
+
+
+class ProgramIn(BaseModel):
+    take_mb: int = 900
+    own_cap_mb: int = 0  # a smaller limit that the command itself puts on the program
+    tolerate: bool = False
+
+
+@command("etest.hungry_program", summary="Start a program that asks for a lot of memory at once", input=ProgramIn, long_running=True)
+def _hungry_program(ctx, args):
+    program = [sys.executable, "-c", f"b = bytearray({args.take_mb} << 20)"]
+    if args.own_cap_mb:
+        from fea.engine.winjob import JobObject, spawn_in_job
+
+        with JobObject(memory_limit_bytes=args.own_cap_mb << 20) as own:
+            code = spawn_in_job(program, own).wait()
+    else:
+        code = subprocess.run(program, check=False).returncode
+    if code and not args.tolerate:
+        raise SolverError(f"the solver program ended with code {code}", code="solver_failed", hint="see its log")
+    return {"child_code": code}
+
+
+class CUDARuntimeError(RuntimeError):
+    """A stand-in with the name and the ``status`` of CuPy's error; no card is touched."""
+
+    def __init__(self, status):
+        super().__init__(f"cudaError{status}")
+        self.status = status
+
+
+class LoseIn(BaseModel):
+    losses: int = 1  # how many runs of this job lose the card
+    layer: str = "warp"
+    before: float = 0.0  # seconds of work before that
+
+
+@command("etest.lose_gpu", summary="Fail as a CUDA layer does when the card was reset", input=LoseIn, gpu=True, long_running=True)
+def _lose_gpu(ctx, args):
+    runs = ctx.workspace.run_dir(ctx.job_id) / "runs.txt"
+    runs.parent.mkdir(parents=True, exist_ok=True)  # the in-process engine makes no folder for a job
+    with open(runs, "a", encoding="ascii") as f:
+        f.write(f"{os.getpid()}\n")
+    pids = [int(line) for line in runs.read_text(encoding="ascii").split()]
+    ctx.progress(None, f"run {len(pids)}")
+    end = time.monotonic() + args.before
+    while time.monotonic() < end:
+        ctx.check_cancelled()
+        time.sleep(0.02)
+    if len(pids) <= args.losses:
+        if args.layer == "warp":
+            raise RuntimeError("Warp copy error: Warp CUDA error 702: the launch timed out and was terminated (in function wp_memcpy_d2h, warp.cu:1)")
+        raise InputError("wrapped by a solver") from CUDARuntimeError(702) if args.layer == "wrong_input" else CUDARuntimeError(709)
+    return {"pids": pids}
 
 
 _ENV_NAMES = (

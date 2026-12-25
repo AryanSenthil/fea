@@ -52,6 +52,16 @@ To see whether the mesh is fine enough, run the coarse mesh **first**, then the 
 > Run this study on a quick mesh, then on an accurate mesh, and compare peak stress, deflection and error bands.
 
 The finer result is compared with the coarser one by itself; its error band then says `2-mesh convergence study`.
+`fea study mesh-series <study>` does it in one job, coarse to fine. `fea study run <study> --compare-solvers` runs both
+solvers and says where they differ.
+
+## Pictures and face names
+
+- `fea render animation <result> <field>` plays a field over the steps of a result. Pictures of a field take
+  `--colormap` and `--bands` (how many colour steps, or `continuous` for a smooth scale).
+- A face name in a STEP file can sit on another face after a design change. `--face-rules` of `fea geometry import`, or
+  a `rule` beside a name in the study, says by geometry where the name must be; the part or the study stops when it is not.
+- Only STEP files are read, not IGES.
 
 ## What the verdicts mean
 
@@ -78,8 +88,8 @@ gpu_device = 0
 ```
 
 **On a machine with one card** use `gpu_device = 0`. That card also drives the display, so the screen can stall during a
-large solve, and Windows resets a card whose work runs too long without a break, which ends the run with an error. The
-machine check (`doctor`, below) says whether your card drives a display and what the time limit is.
+large solve, and Windows resets a card whose work runs too long without a break. The job is then run once more; if the
+card is lost again, it ends with an error that says so. The machine check (`doctor`, below) says whether your card drives a display and what the time limit is.
 
 For one start only, run `$env:FEA_GPU_DEVICE = '0'` in the engine window before step 2 instead. `fea system settings`
 (below) shows the card as `job_gpus`. Small models are solved on the CPU; the answer names the device of each run.
@@ -95,6 +105,13 @@ Press **Ctrl+C** in the engine window. If you cannot find the window, run this i
 `.\scripts\start-engine.ps1 -Stop` does the same.
 
 A study that is still running is cut off and marked `interrupted`. Finished results stay.
+
+## Limit and remove jobs
+
+`--job-time-limit 3600` (seconds) and `--job-memory-limit 64` (GB) on a command that runs as a job stop that job when it
+passes the limit. `fea job limit` does it for a job that is there already, and `job_time_limit_s` in `machine.toml` for
+every job. When a program that the job started is refused memory and the job can do without it, the job goes on, and its
+events say that the limit was reached. `fea job remove` deletes the records and logs of finished jobs for good; studies, meshes and results stay.
 
 ## Where results are kept
 
@@ -132,7 +149,8 @@ engine is stopped or busy. It works in the same workspace; a study started this 
 `verify` runs cases with known answers through the built-in solvers and CalculiX and says which targets were missed.
 Tier T0 is the ten quick cases (minutes, on the graphics card). All 32 on three meshes take about an hour with the
 built-in solvers alone (`--backends "['inhouse']"`) and several hours with CalculiX too, most of it for its contact
-cases. `verify list` gives an estimate for each tier, from runs on a 64-core machine. The reports are kept in `verify`.
+cases. `--device` chooses the card or the CPU, and `--name <name> --reuse` goes on with an
+earlier run of that name. `verify list` gives an estimate for each tier, from runs on a 64-core machine. The reports are kept in `verify`.
 
 ## If it does not work
 

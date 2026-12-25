@@ -111,7 +111,12 @@ SELECT_DOC = (
     "Rule that picks faces, one object; loads, supports, contacts and mesh refinements take the same rules. Examples: "
     "{'by': 'id', 'ids': [3, 7]}; {'by': 'name', 'names': ['load_face']}; {'by': 'extreme', 'direction': [0, 0, 1]} for the outermost flat face "
     "on the +z side; {'by': 'plane', 'normal': [0, 0, 1], 'offset': '12 mm'}; {'by': 'cylinder', 'radius': '3 mm', 'holes_only': true}; "
-    "{'by': 'box', 'min': [0, 0, 0], 'max': ['10 mm', '10 mm', '5 mm']}; {'by': 'nearest', 'point': ['10 mm', 0, '5 mm']}.")
+    "{'by': 'box', 'min': [0, 0, 0], 'max': ['10 mm', '10 mm', '5 mm']}; {'by': 'nearest', 'point': ['10 mm', 0, '5 mm']}. "
+    "A name can carry 'rule', one of the rules by geometry: when that picks other faces, the name is refused.")
+FACE_RULES_DOC = (
+    "What each face name of the file must be, by geometry: name -> rule, e.g. {'load_face': {'by': 'extreme', 'direction': [0, 0, 1]}}. A name that is "
+    "missing, or is on other faces than its rule picks, fails the check: in a changed design a name can sit on another face, and a load would follow it. "
+    "The rules are those of 'select', without 'id' and 'name'.")
 EXPECT_DOC = "How many faces the rule must pick. Another number is an error, so a missing bolt hole does not go unnoticed."
 
 
@@ -151,7 +156,7 @@ def _checks_shown(model: GeometryModel) -> tuple[list[CheckRow], list[CheckRow]]
 
 
 def _summary(stored: StoredGeometry) -> dict[str, Any]:
-    m = stored.model
+    m = stored.shown
     blocking, warnings = _checks_shown(m)
     return {
         **verdict_fields(stored), "failed_checks": blocking, "warnings": warnings,
@@ -214,6 +219,7 @@ class ImportArgs(Args):
     limits: GateLimits | None = Field(None, description=(
         "Other limits for the geometry check. One that lets a worse model through than the default does needs owner_approved_limits=true. "
         "Every answer about the geometry names the changed limits."))
+    face_rules: dict[str, FaceSelector] | None = Field(None, description=FACE_RULES_DOC)
     owner_approved_limits: bool = Field(False, description=(
         "True only when the owner has seen which limits are looser than the default and said yes. Never set it on your own judgement. "
         "Looser: a wider size range, any expected_unit but mm, a larger tolerance_fail_rel or face_area_mismatch_rel, a smaller tiny_edge_rel or "
@@ -238,6 +244,9 @@ class ImportArgs(Args):
             raise ValueError("'repair_even_if_passed' needs heal='report' or 'apply'")
         if self.rename and self.name is None:
             raise ValueError("'rename' needs the new 'name'")
+        for name, rule in (self.face_rules or {}).items():
+            if rule.by in ("id", "name"):
+                raise ValueError(f"the rule for the face name '{name}' goes by '{rule.by}', which cannot vouch for a name: use plane, extreme, cylinder, box or nearest")
         return self
 
 
@@ -262,7 +271,7 @@ def import_geometry(ctx: Context, args: ImportArgs) -> ImportOutput:
     if args.sew_tolerance is not None:
         options["sew_tolerance"] = args.sew_tolerance
     stored, reused, was = _run_import(ctx, Path(args.path), name=args.name, expect_bodies=args.expect_bodies, heal=args.heal,
-                                      gate=gate, healing=options, rename=args.rename)
+                                      gate=gate, healing=options, rename=args.rename, face_rules=args.face_rules)
     if args.sew_tolerance is not None:
         _check_sew_tolerance(stored, args.sew_tolerance, reused)
     if looser:
@@ -296,7 +305,7 @@ def _pairs(texts: dict[str, str]) -> str:
 
 
 def _run_import(ctx: Context, path: Path, *, name: str | None, expect_bodies: int | None, heal: str, gate: dict[str, Any],
-                healing: dict[str, Any], rename: bool = True) -> tuple[StoredGeometry, bool, str | None]:
+                healing: dict[str, Any], rename: bool = True, face_rules: dict[str, Any] | None = None) -> tuple[StoredGeometry, bool, str | None]:
     """``import_step`` with progress; also says whether the geometry was there already, and the name it was stored under.
 
     ``rename``: whether a geometry that is stored already takes the ``name`` given; without it the stored name stays."""
@@ -309,7 +318,8 @@ def _run_import(ctx: Context, path: Path, *, name: str | None, expect_bodies: in
     from fea.geometry.heal import HealOptions
     from fea.geometry.store import geometry_id, import_step
 
-    options: dict[str, Any] = {"expect_bodies": expect_bodies, "heal": heal, "gate_options": GateOptions(**gate), "heal_options": HealOptions(**healing)}
+    options: dict[str, Any] = {"expect_bodies": expect_bodies, "heal": heal, "gate_options": GateOptions(**gate), "heal_options": HealOptions(**healing),
+                               "face_rules": face_rules}
     folder = ctx.workspace.geometry_dir(geometry_id(file_sha256(path), **options))
     reused = (folder / RECORD_NAME).is_file()
     was = None
@@ -385,7 +395,7 @@ def accept_healing(ctx: Context, args: AcceptArgs) -> AcceptOutput:
     healing["approved_beyond_tolerance"] = about.needs_owner_approval
     log.info("healing of geometry %s approved: %s", args.geometry_id, ", ".join(names))
     healed, reused, _ = _run_import(ctx, _source(stored), name=stored.model.name, expect_bodies=options.get("expect_bodies"), heal="apply",
-                                    gate=dict(options.get("gate") or {}), healing=healing)
+                                    gate=dict(options.get("gate") or {}), healing=healing, face_rules=options.get("face_rules"))
     _check_as_approved(healed, proposed, reused)
     moved = (healed.import_log.get("healing") or {}).get("face_map") or {}
     renumbered = {old: ranges(new) for old, new in sorted(moved.items(), key=lambda kv: int(kv[0]))}
@@ -522,7 +532,7 @@ def info(ctx: Context, args: GeometryArgs) -> InfoOutput:
     """Enough to plan where supports and loads go. For the faces themselves use geometry.faces, for a picture geometry.render,
     and for every check geometry.gate."""
     stored = open_geometry(ctx.workspace, args.geometry_id)
-    m = stored.model
+    m = stored.shown
     groups, names = hole_groups(m), named_faces(m)
     bodies = fit(body_rows(m.bodies[:INFO_BODIES]), INFO_CHARS)
     shown_groups = fit(groups[:INFO_GROUPS], INFO_CHARS)
@@ -599,7 +609,7 @@ class BodiesOutput(BaseModel):
 def bodies(ctx: Context, args: BodiesArgs) -> BodiesOutput:
     """Use it to assign materials: a study gives each body a material by body id or name. A mass is the volume times the density."""
     stored = open_geometry(ctx.workspace, args.geometry_id)
-    m = stored.model
+    m = stored.shown
     page = m.bodies[args.offset: args.offset + args.limit]
     shown = fit(body_rows(page), LIST_CHARS) if page else []
     end = args.offset + len(shown)
@@ -640,6 +650,7 @@ def faces(ctx: Context, args: FacesArgs) -> FacesOutput:
     stored = open_geometry(ctx.workspace, args.geometry_id)
     m = stored.model
     ids = pick_faces(m, args.select) if args.select is not None else [f.id for f in m.faces]
+    m = stored.shown
     chosen = [m.face(i) for i in ids]
     chosen = [f for f in chosen if args.surface_type in (None, f.surface_type) and args.body in (None, f.body)]
     if args.body is not None and args.body > len(m.bodies):
@@ -705,7 +716,7 @@ def face(ctx: Context, args: FaceArgs) -> FaceOutput:
     m = stored.model
     if args.face_id > len(m.faces):
         raise NotFoundError(f"geometry '{m.id}' has no face {args.face_id}", code="unknown_face", hint=f"face ids: 1 to {len(m.faces)}" if m.faces else "it has no faces")
-    f = m.face(args.face_id)
+    f = stored.shown.face(args.face_id)
     return FaceOutput(
         geometry_id=m.id, id=f.id, name=f.name, description=describe_faces(m, [f.id])[0]["description"], body=f.body,
         body_name=m.body(f.body).name if 1 <= f.body <= len(m.bodies) else None, surface_type=f.surface_type, area=js(f.area), centroid=js(f.centroid),
@@ -977,8 +988,9 @@ def highlight(ctx: Context, args: HighlightArgs) -> HighlightOutput:
     views = _views(drawn)
     seen = {i for v in drawn.views for i in v.visible}
     hidden = [i for i in can if i not in seen]
-    rows = fit(face_rows(m, ids[:HIGHLIGHT_ROWS]), JOB_LIST_CHARS)
-    area = sized(sum(m.face(i).area for i in ids))
+    shown = stored.shown
+    rows = fit(face_rows(shown, ids[:HIGHLIGHT_ROWS]), JOB_LIST_CHARS)
+    area = sized(sum(shown.face(i).area for i in ids))
     notes = [*part_notes(stored), *_undrawn(m, ids, drawable), *(drawn.notes if drawn.not_numbered else [])]
     if len(rows) < len(ids):
         notes.append(f"{len(rows)} of {len(ids)} faces are listed; geometry.faces gives the others")

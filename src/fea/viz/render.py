@@ -40,8 +40,8 @@ from fea.viz.grid import (
 from fea.viz.info import Camera, Extreme, FramesInfo, RenderInfo, ViewInfo
 
 __all__ = [
-    "VIEWS", "Camera", "Extreme", "FramesInfo", "RenderInfo", "render_field", "render_mode_frames", "render_vectors",
-    "render_views",
+    "VIEWS", "Camera", "Extreme", "FramesInfo", "RenderInfo", "render_field", "render_mode_frames", "render_step_frames",
+    "render_vectors", "render_views",
 ]
 
 log = logging.getLogger(__name__)
@@ -82,6 +82,11 @@ MIN_MARKER_RADIUS_PX = 6
 STRAIN_FIELDS = ("strain", "plastic_strain")
 #: Step kinds whose displacement is a shape without a physical amplitude.
 MODE_KINDS = ("mode", "buckling_mode")
+#: An animation over the steps of a result: most frames, and most pixels a side. Every frame is kept as a file and packed twice.
+MAX_STEP_FRAMES = 60
+MAX_STEP_FRAME_PIXELS = 1600
+#: How long the last frame of such an animation stands before it starts again (ms), so that the end can be read.
+LAST_FRAME_MS = 1500
 #: Default views of a 2 x 2 sheet: two opposite isometric views see five of the six sides.
 SHEET_VIEWS = ("iso", "iso_back", "front", "top")
 
@@ -463,7 +468,18 @@ def _prepare_field(values: np.ndarray, judged: np.ndarray, *, unit: str, label: 
     imax, imin = int(jv[np.argmax(v[ok])]), int(jv[np.argmin(v[ok])])
     data_lo, data_hi = float(values[imin]), float(values[imax])
     notes: list[str] = []
-    if value_range is not None:
+    safety = colormap == style.SAFETY
+    if safety:  # its limits are what it is for, so nothing may move them
+        if ceiling is None:
+            raise InputError(f"the colour map '{style.SAFETY}' is for safety factors only", code="colormap_needs_safety_factor",
+                             hint=f"for this field use one of: {', '.join(style.COLORMAP_KIND)}")
+        if value_range is not None:
+            raise InputError(f"the colour map '{style.SAFETY}' has a fixed range, {style.SAFETY_RANGE[0]:g} to {style.SAFETY_RANGE[1]:g}",
+                             code="bad_range", hint="leave out value_range, or name another colour map")
+        lo, hi = style.SAFETY_RANGE
+        bands = len(style.SAFETY_COLORS)
+        notes.append(style.SAFETY_NOTE)
+    elif value_range is not None:
         lo, hi = (float(x) for x in value_range)
         if not hi > lo:
             raise InputError("value_range must be (low, high) with high > low", code="bad_range")
@@ -475,13 +491,13 @@ def _prepare_field(values: np.ndarray, judged: np.ndarray, *, unit: str, label: 
         lo, hi = lo - pad, hi + pad
         notes.append("The field is uniform.")
     disp = style.display_unit(unit, max(abs(lo), abs(hi)))
-    if bands is not None and bands < 2:
-        raise InputError("bands must be at least 2, or None for a continuous scale")
+    if bands is not None and not 2 <= bands <= style.MAX_BANDS:
+        raise InputError(f"bands must be from 2 to {style.MAX_BANDS}, or None for a continuous scale; got {bands}", code="bad_bands")
     dlo, dhi = (float(x) for x in disp.to_display([lo, hi]))
     # a diverging map centres on zero in SI and in display units alike (only temperature has an offset)
     centre_shift = float(disp.to_display(0.0))
-    cmap = style.pick_colormap(lo, hi, colormap)
-    colors = style.band_colors(cmap, dlo - centre_shift, dhi - centre_shift, bands or 256)
+    cmap = style.SAFETY if safety else style.pick_colormap(lo, hi, colormap)
+    colors = np.array(style.SAFETY_COLORS) if safety else style.band_colors(cmap, dlo - centre_shift, dhi - centre_shift, bands or 256)
     return _Field(si_unit=unit, unit=disp, label=label, data_lo=data_lo, data_hi=data_hi, lo=lo, hi=hi, cmap=cmap,
                   bands=bands, colors=colors, imax=imax, imin=imin, notes=notes, ceiling=ceiling)
 
@@ -1240,6 +1256,8 @@ def render_field(
     ``Camera`` (reused exactly). ``clip`` is ``"x"``, ``"-y"``, ..., ``(origin, normal)`` or
     ``{"origin": ..., "normal": ...}``; the side the normal points to is removed and the cut face shows
     the field inside. The legend spans the data range over the shown nodes unless ``value_range`` is set.
+    ``colormap`` is a name from ``style.COLORMAPS`` (default: by the sign of the field) and ``bands`` the number of equal
+    colour steps, None for a continuous scale. The map ``safety_factor`` brings its own range and bands.
     """
     t0 = time.perf_counter()
     timings: dict[str, float] = {}
@@ -1283,7 +1301,7 @@ def render_field(
     return RenderInfo(
         path=str(path), kind="field", width=w, height=h, title=title, subtitle=subtitle, unit=unit, display_unit=fld.unit.symbol,
         value_range=(fld.lo, fld.hi), data_range=(fld.data_lo, fld.data_hi), display_range=fld.display_range,
-        colormap=fld.cmap, bands=bands, deformation_scale=scale, deformation_note=deform_note, cameras=[camera],
+        colormap=fld.cmap, bands=fld.bands, deformation_scale=scale, deformation_note=deform_note, cameras=[camera],
         views=[_view_info(camera, viewport, h)],
         extremes=extremes, n_triangles=scene.n_triangles, seconds=time.perf_counter() - t0, timings=timings,
         notes=fld.notes,
@@ -1409,21 +1427,39 @@ def render_views(
     return RenderInfo(
         path=str(path), kind="views", width=w, height=h, title=title, subtitle=subtitle, unit=unit, display_unit=fld.unit.symbol,
         value_range=(fld.lo, fld.hi), data_range=(fld.data_lo, fld.data_hi), display_range=fld.display_range,
-        colormap=fld.cmap, bands=bands, deformation_scale=scale, deformation_note=deform_note, cameras=cameras, views=shown,
+        colormap=fld.cmap, bands=fld.bands, deformation_scale=scale, deformation_note=deform_note, cameras=cameras, views=shown,
         extremes=extremes, n_triangles=scene.n_triangles, seconds=time.perf_counter() - t0, notes=fld.notes,
     )
 
 
 class _Watched:
-    """A sequence that calls ``step`` before it hands out each item, on every pass over it."""
+    """The pictures of ``items``, opened one at a time by ``load``. ``step`` is called before each, on every pass over them."""
 
-    def __init__(self, items: Sequence[Any], step: Callable[[], None]):
-        self._items, self._step = items, step
+    def __init__(self, items: Sequence[Any], load: Callable[[Any], Any], step: Callable[[], None]):
+        self._items, self._load, self._step = items, load, step
 
     def __iter__(self):
         for item in self._items:
             self._step()
-            yield item
+            yield self._load(item)
+
+
+def _write_animations(directory: Path, stem: str, items: Sequence[Any], load: Callable[[Any], Any], *, gif: bool, apng: bool,
+                      duration: int | list[int], step: Callable[[], None]) -> tuple[Path | None, Path | None]:
+    """Pack frames (``load`` makes a Pillow image of an item) into ``<stem>.gif`` and an animated ``<stem>.png``."""
+    from PIL import Image
+
+    gif_path = apng_path = None
+    if gif:
+        gif_path = directory / f"{stem}.gif"
+        pal = [f.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for f in _Watched(items, load, step)]
+        pal[0].save(gif_path, save_all=True, append_images=pal[1:], duration=duration, loop=0, optimize=False)
+    if apng:
+        apng_path = directory / f"{stem}.png"
+        step()
+        load(items[0]).save(apng_path, format="PNG", save_all=True, append_images=_Watched(items[1:], load, step), duration=duration, loop=0,
+                            compress_level=style.PNG_COMPRESS_LEVEL)
+    return gif_path, apng_path
 
 
 def render_mode_frames(
@@ -1529,26 +1565,157 @@ def render_mode_frames(
             images.append(img)
     finally:
         canvas.close()
-    gif_path = apng_path = None
-    if gif or apng:
-        from PIL import Image
+    from PIL import Image
 
-        frames = [Image.fromarray(im) for im in images]
-        if gif:
-            gif_path = directory / "mode.gif"
-            pal = []
-            for f in frames:
-                step()
-                pal.append(f.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE))
-            pal[0].save(gif_path, save_all=True, append_images=pal[1:], duration=frame_ms, loop=0, optimize=False)
-        if apng:
-            apng_path = directory / "mode.png"
-
-            step()
-            frames[0].save(apng_path, format="PNG", save_all=True, append_images=_Watched(frames[1:], step), duration=frame_ms, loop=0,
-                           compress_level=style.PNG_COMPRESS_LEVEL)
+    gif_path, apng_path = _write_animations(directory, "mode", images, Image.fromarray, gif=gif, apng=apng, duration=frame_ms, step=step)
     return FramesInfo(frames=paths, gif=str(gif_path) if gif_path else None, apng=str(apng_path) if apng_path else None,
                       width=w, height=h, deformation_scale=float(amp), camera=camera, seconds=time.perf_counter() - t0)
+
+
+def _open_frame(path: str):
+    from PIL import Image
+
+    with Image.open(path) as im:
+        return im.convert("RGB")
+
+
+def render_step_frames(
+    mesh: Mesh,
+    load: Callable[[int], tuple[Any, Any]],
+    captions: Sequence[str],
+    directory,
+    *,
+    title: str,
+    subtitle: str = "",
+    unit: str | None = None,
+    label: str | None = None,
+    field: str | None = None,
+    step_kind: str | None = None,
+    deformation_scale: float | Literal["auto"] | None = "auto",
+    view: Any = "iso",
+    show_edges: bool = False,
+    show_undeformed: bool = True,
+    value_range: tuple[float, float] | None = None,
+    colormap: str | None = None,
+    bands: int | None = style.DEFAULT_BANDS,
+    size: tuple[int, int] = (800, 600),
+    faces=None,
+    bodies=None,
+    gif: bool = True,
+    apng: bool = True,
+    frame_ms: int = 200,
+    on_frame: Callable[[int, int], None] | None = None,
+) -> FramesInfo:
+    """A scalar field over the steps of a result: one PNG per step, an animated GIF and an animated PNG (Pillow, no extra package).
+
+    ``load(k)`` gives the node values (SI) of frame k and its displacement, or None for the undeformed shape; it is called
+    twice per frame, so that only one step is in memory at a time. ``captions[k]`` says which step frame k shows; it is written
+    above the part with the largest and smallest value of that step. Colours, deformation factor and camera are the same in
+    all frames: the legend spans the values of all of them unless ``value_range`` is set, and the automatic factor is
+    that of the largest displacement. The last frame stands for ``LAST_FRAME_MS``. At most ``MAX_STEP_FRAMES`` frames of at
+    most ``MAX_STEP_FRAME_PIXELS`` a side. The other options are those of ``render_field``, ``on_frame`` that of
+    ``render_mode_frames``.
+    """
+    t0 = time.perf_counter()
+    w, h = _check_size(size)
+    n = len(captions)
+    if n < 2:
+        raise InputError(f"an animation needs at least 2 frames, got {n}", code="too_few_frames")
+    if n > MAX_STEP_FRAMES:
+        raise InputError(f"an animation holds at most {MAX_STEP_FRAMES} frames, got {n}", code="too_many_frames", hint="leave out steps in between")
+    if max(w, h) > MAX_STEP_FRAME_PIXELS:
+        raise InputError(f"a frame of an animation is at most {MAX_STEP_FRAME_PIXELS} pixels a side, got {w} x {h}", code="frame_too_large",
+                         hint="ask for a smaller size; a single picture may be larger")
+    unit, label = _resolve_unit_label(unit, label, field, step_kind, title)
+    judged = selected_nodes(mesh, faces=faces, bodies=bodies)
+    surf = surface_arrays(mesh, faces=faces, bodies=bodies)
+    n_steps = n * (2 + bool(gif) + bool(apng))
+    done = itertools.count()
+
+    def step() -> None:
+        k = min(next(done), n_steps - 1)
+        if on_frame is not None:
+            on_frame(k, n_steps)
+
+    # first pass: what all frames together span
+    ranges: list[tuple[float, float] | None] = []
+    undefined = 0
+    largest, u_largest = 0.0, None
+    u_lo = u_hi = np.zeros((len(surf.points), 3))
+    for k in range(n):
+        step()
+        values, u = load(k)
+        v = _check_values(mesh, values)[judged]
+        ok = np.isfinite(v)
+        undefined += not ok.all()
+        ranges.append((float(v[ok].min()), float(v[ok].max())) if ok.any() else None)
+        if u is not None:
+            u = np.nan_to_num(_check_values(mesh, u, 3))
+            most = float(np.linalg.norm(u, axis=1).max())
+            if u_largest is None or most > largest:
+                largest, u_largest = most, u
+            u_lo, u_hi = np.minimum(u_lo, u[surf.node_id]), np.maximum(u_hi, u[surf.node_id])
+    known = [r for r in ranges if r is not None]
+    if not known:
+        raise InputError("the field has no finite value on the shown part in any frame", code="empty_field")
+    ends = np.array([min(r[0] for r in known), max(r[1] for r in known)])
+    fld = _prepare_field(ends, np.arange(2), unit=unit, label=label, value_range=value_range, colormap=colormap, bands=bands, ceiling=_ceiling(field))
+    _, scale, note = _deformation(mesh, u_largest, deformation_scale)
+    if scale is not None:
+        note += " The same factor in every frame."
+    envelope = surf.points if scale is None else np.vstack([surf.points + scale * u_lo, surf.points + scale * u_hi])
+    lines = [note + (" Grey lines: undeformed shape." if show_undeformed and scale is not None else "")] if note else []
+    lines += fld.notes
+    if faces is not None or bodies is not None:
+        lines.append(_selection_note(faces, bodies))
+    said = [f"{caption}: " + (f"max {fld.fmt(r[1])}, min {fld.fmt(r[0])}" if r is not None else "no defined value")
+            for caption, r in zip(captions, ranges, strict=True)]
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    canvas = _Canvas(w, h)
+    try:
+        header_h = _header(canvas, title, lines, subtitle)
+        m, spx = canvas.px(style.MARGIN_PX), canvas.px(style.SUBTITLE_PX)
+        wrapped = [_wrap(text, spx, True, w - 2 * m, max_lines=2) for text in said]
+        captions_drawn = []
+        for _ in range(max(len(rows) for rows in wrapped)):  # the lines that change; their room is the same in every frame
+            captions_drawn.append(canvas.text("", m, h - header_h, spx, bold=True, vjust="top"))
+            header_h += round(spx * style.LINE_SPACING)
+        legend_x0 = _legend(canvas, fld, h - header_h - canvas.px(10), canvas.px(60))
+        viewport = (0, 0, w, h)
+        renderer = canvas.add_view(*viewport)
+        parsed = _parse_view(view)
+        camera = parsed if isinstance(parsed, Camera) else _fit_camera(*parsed, envelope, viewport, _model_area(canvas, header_h, legend_x0))
+        _apply_camera(renderer, camera, envelope)
+        _corner_triad(canvas, camera, viewport)
+        _footer(canvas, _mesh_note(mesh, camera.view))
+        for k in range(n):
+            step()
+            values, u = load(k)
+            disp = None if scale is None or u is None else scale * np.nan_to_num(np.asarray(u, dtype=np.float64))
+            shown = fld.unit.to_display(_check_values(mesh, values))
+            scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=shown, clip=None)
+            renderer.RemoveAllViewProps()
+            _draw_scene(renderer, scene, fld, show_edges=show_edges, show_undeformed=show_undeformed, height=h)
+            for i, actor in enumerate(captions_drawn):
+                actor.SetInput(wrapped[k][i] if i < len(wrapped[k]) else "")
+            path = directory / f"frame_{k:03d}.png"
+            _write_png(canvas.image(), path)
+            paths.append(str(path))
+    finally:
+        canvas.close()
+    duration = [frame_ms] * (n - 1) + [max(frame_ms, LAST_FRAME_MS)]
+    gif_path, apng_path = _write_animations(directory, "steps", paths, _open_frame, gif=gif, apng=apng, duration=duration, step=step)
+    notes = list(fld.notes)
+    if undefined:
+        notes.append(f"In {undefined} of {n} frames the field has no defined value at some nodes; they are drawn grey and left out of the range.")
+    return FramesInfo(
+        frames=paths, gif=str(gif_path) if gif_path else None, apng=str(apng_path) if apng_path else None, width=w, height=h,
+        deformation_scale=scale, deformation_note=note, camera=camera, display_unit=fld.unit.symbol, value_range=(fld.lo, fld.hi),
+        data_range=(fld.data_lo, fld.data_hi), frame_ranges=ranges, colormap=fld.cmap, bands=fld.bands, notes=notes,
+        seconds=time.perf_counter() - t0)
 
 
 def _arrow_template(sides: int = 16) -> tuple[np.ndarray, np.ndarray]:
@@ -1715,7 +1882,7 @@ def render_vectors(
     return RenderInfo(
         path=str(path), kind="vectors", width=w, height=h, title=title, subtitle=subtitle, unit=unit, display_unit=fld.unit.symbol,
         value_range=(fld.lo, fld.hi), data_range=(float(data.min()), float(data.max())), display_range=fld.display_range,
-        colormap=fld.cmap, bands=bands, deformation_scale=None, cameras=[camera],
+        colormap=fld.cmap, bands=fld.bands, deformation_scale=None, cameras=[camera],
         views=[_view_info(camera, viewport, h)], extremes=extremes,
         n_triangles=int(len(surf.triangles)), seconds=time.perf_counter() - t0, notes=fld.notes,
     )

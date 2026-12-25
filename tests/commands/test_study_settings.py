@@ -99,12 +99,11 @@ def test_what_is_not_settled_is_named_by_its_field():
 def test_the_picture_shows_a_drop_and_says_what_it_does_not_show(shop, can_render):
     study_id = drop_study(shop, "Drop, drawn", initial_velocity=[DROP], rigid_walls=[FLOOR, {**FLOOR, "point": [0, 0, "-2 m"]}], general_contact={}, supports=[FIXED])
     shown = ask(shop.ws, "setup.render", study_id=study_id, views=["iso"])
-    first, second = shown.notes[0].split("; ")
-    assert first.startswith("Not on the picture, so confirm them in words: Rigid wall: through (0, 0, -2) m") and second.startswith("General contact")
+    assert shown.notes[0].startswith("Not on the picture, so confirm it in words: Rigid wall: through (0, 0, -2) m") and "General contact" not in shown.notes[0]
     rows = {line.split(" ", 1)[0]: line for line in shown.conditions}
     assert list(rows) == ["S1", "V1", "W1", "W2", "G1"] and "Start velocity: 4 m/s in -Z" in rows["V1"] and "through (0, 0, -5.01) mm" in rows["W1"]
-    assert "not drawn" not in rows["V1"] + rows["W1"] and rows["W2"].endswith("not drawn, too far from the part") and rows["G1"].endswith("not drawn")
-    assert "3 conditions drawn on the grey part, each with its tag, and 2 only in the list" in shown.description
+    assert "not drawn" not in rows["V1"] + rows["W1"] and rows["W2"].endswith("not drawn, too far from the part") and "not drawn" not in rows["G1"]
+    assert "4 conditions drawn on the grey part, each with its tag, and 1 only in the list" in shown.description
     assert not any("Every supported and loaded face" in n or "On faces" in n for n in shown.notes)
 
 

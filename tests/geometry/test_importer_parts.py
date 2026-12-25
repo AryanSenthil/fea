@@ -382,7 +382,7 @@ def flip_edge_in_step(path: str | Path, out: str | Path, index: int) -> Path:
 def set_step_uncertainty(path: str | Path, out: str | Path, value: float) -> Path:
     """Rewrite the length uncertainty the file declares (OpenCascade 8 does not copy it onto the shape)."""
     return edit_step(
-        path, out, r"UNCERTAINTY_MEASURE_WITH_UNIT\(\s*LENGTH_MEASURE\([^)]*\)", f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({value!r})"
+        path, out, r"UNCERTAINTY_MEASURE_WITH_UNIT\(\s*LENGTH_MEASURE\([^)]*\)", f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({value:.6E})"
     )
 
 

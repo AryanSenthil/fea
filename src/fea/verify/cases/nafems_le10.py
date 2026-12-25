@@ -5,15 +5,23 @@ from __future__ import annotations
 from pathlib import Path
 
 from fea.core.geometry import FacesByName
-from fea.core.study import Displacement, Frictionless, MaterialAssignment, PressureLoad, StudySpec, StudyType
+from fea.core.study import (
+    Displacement,
+    EdgeDisplacement,
+    Frictionless,
+    MaterialAssignment,
+    PressureLoad,
+    StudySpec,
+    StudyType,
+)
 
 from . import _ellipse
 from ._materials import elastic
 from ._sources import ABQ_LE10, NAFEMS_TNSB
+from ._spec import between
 from .base import (
     BenchmarkCase,
     Citation,
-    EdgeSupport,
     GeometryFacts,
     GeometryRecipe,
     LocalSizeHint,
@@ -69,9 +77,10 @@ def case() -> BenchmarkCase:
             Frictionless(faces=FacesByName(names=["face_cd"])),
             Frictionless(faces=FacesByName(names=["face_ab"])),
             Displacement(faces=FacesByName(names=list(SPLIT)), ux=0.0, uy=0.0),
+            EdgeDisplacement(edges=between(*SPLIT), uz=0.0),
         ],
         loads=[PressureLoad(faces=FacesByName(names=["top"]), magnitude=PRESSURE)],
-        assumptions=["linear elastic", "uz = 0 on the outer mid-plane line EE' (edge support, applied by the harness)"],
+        assumptions=["linear elastic", "uz = 0 on the outer mid-plane line EE' (edge support)"],
     )
     return BenchmarkCase(
         id=CASE_ID,
@@ -94,10 +103,9 @@ def case() -> BenchmarkCase:
                           "do not refine there to chase convergence"),
         model_fraction=0.25,
         symmetry=[SymmetryPlane(normal=(1, 0, 0), faces=["face_ab"]), SymmetryPlane(normal=(0, 1, 0), faces=["face_cd"])],
-        extensions=[EdgeSupport(between=SPLIT, uz=0.0)],
         traps=[
-            "The uz = 0 support acts on a line, which StudySpec cannot express: the outer face is split at z = 0 so "
-            "the line exists, and the harness fixes uz on the nodes shared by outer_lower and outer_upper.",
+            "The uz = 0 support acts on a line: the outer face is split at z = 0 so the line exists, and the "
+            "study names it by the two faces that meet there, outer_lower and outer_upper.",
             "The line support is singular (COMSOL notes it); stresses near the outer edge are mesh dependent, D is "
             "far enough away.",
             "Abaqus's own C3D10 results are -5.44 (coarse) and -5.77 MPa (fine): quadratic tets scatter by several "

@@ -138,15 +138,18 @@ def test_mesh_recipe_carries_point_sizes_and_layers():
 # ------------------------------------------------------------------ extensions
 def test_contract_gaps_are_listed_as_extensions():
     kinds = {c.id: sorted({e.kind for e in c.extensions}) for c in CASES.values() if c.extensions}
-    assert kinds == {"nafems_le10": ["edge_support"], "nafems_fv52": ["edge_support"],
-                     "nafems_le11": ["temperature_field"]}
+    assert kinds == {"nafems_le11": ["temperature_field"]}
 
 
 def test_edge_supports_hold_only_uz_on_the_stated_edges():
-    held = {c.id: {(*e.between, e.ux, e.uy, e.uz) for e in c.extensions if e.kind == "edge_support"} for c in CASES.values()}
-    assert held["nafems_le10"] == {("outer_lower", "outer_upper", None, None, 0.0)}
+    thick = [s for s in CASES["nafems_le10"].study.supports if s.kind == "edge_displacement"]
+    assert [(*s.edges.faces_a.names, *s.edges.faces_b.names, s.ux, s.uy, s.uz) for s in thick] == [("outer_lower", "outer_upper", None, None, 0.0)]
     sides = ("side_x0", "side_x1", "side_y0", "side_y1")
-    assert held["nafems_fv52"] == {("bottom", side, None, None, 0.0) for side in sides}
+    plate = CASES["nafems_fv52"]
+    assert [s.kind for s in plate.study.supports] == ["edge_displacement"] * 4 and not plate.extensions
+    assert {(*s.edges.faces_a.names, *s.edges.faces_b.names, s.ux, s.uy, s.uz) for s in plate.study.supports} == {
+        ("bottom", side, None, None, 0.0) for side in sides}
+    assert plate.face_names_used() == {"bottom", *sides}
 
 
 def test_published_cases_use_the_published_materials():

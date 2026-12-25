@@ -89,7 +89,8 @@ def test_a_peak_read_at_the_integration_points_of_yielded_material_is_the_yield_
     assert card.error_band_method["stress"].startswith("unknown: the material has yielded at the peak, so the peak stress is the yield stress")
     assert "judge the mesh by the plastic strain" in card.error_band_method["stress"]
     assert peak.details["peak_stress_source"] == "integration_points" and peak.details["peak"] == 250.2e6
-    assert card.error_band["displacement"] is not None  # the displacement keeps its band
+    # the estimate of one mesh is for elastic material: the plastic strain adds to the displacement and is not in it
+    assert card.error_band["displacement"] is None and "the material has yielded" in card.error_band_method["displacement"]
     # a coarser result does not give the yield stress a band either: it is the same on every mesh
     coarse = run_study(box_mesh((0.2, 0.02, 0.02), (6, 2, 2)), spec, MATERIALS, backend="inhouse", confidence=False)
     coarse = dataclasses.replace(coarse, summary={**coarse.summary, "peak_stress_source": "integration_points", "max_von_mises": 250.3e6})

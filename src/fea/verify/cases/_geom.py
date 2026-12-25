@@ -1,7 +1,7 @@
 """Helpers the case scripts share: name faces by geometric rules and write STEP with those names.
 
-Geometry is built with build123d (test infrastructure only; the engine never imports this package)
-in millimetres. STEP files are written by the geometry fixtures' XCAF writer, so face and body
+Geometry is built with build123d, in millimetres. That package is in the ``dev`` dependency group, which a plain
+``uv sync`` installs, so an install without that group cannot run the benchmark cases. STEP files are written by the geometry fixtures' XCAF writer, so face and body
 names land on ``ADVANCED_FACE`` / ``MANIFOLD_SOLID_BREP`` exactly as in real files.
 """
 

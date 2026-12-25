@@ -1006,8 +1006,9 @@ def _check_compute_device(sink: _Sink, ctx: _Ctx) -> None:
     if card["drives_display"]:
         sink.add("gpu", "gpu.compute_device", "warn", msg + ", which also drives a display", value=idx,
                  expected="a card that drives no display",
-                 hint="long kernels on a display card stall the desktop and can hit the GPU timeout (TDR); "
-                      "keep kernels short or add a display card")
+                 hint="long kernels on a display card stall the desktop and can hit the GPU timeout (TDR): Windows then "
+                      "resets the card, and the engine runs that job once more in a new process and ends it with 'gpu_lost' "
+                      "when it happens again. Keep kernels short or add a display card")
     else:
         sink.add("gpu", "gpu.compute_device", "pass", msg + ", which drives no display", value=idx,
                  expected="a card that drives no display")
@@ -1030,8 +1031,8 @@ def _check_tdr(sink: _Sink, ctx: _Ctx) -> None:
     ok = seconds >= MIN_TDR_DELAY_S
     sink.add("gpu", "gpu.tdr", "pass" if ok else "warn", f"{shown}: Windows resets a GPU whose kernel runs longer",
              value=seconds, expected=f"TdrDelay >= {MIN_TDR_DELAY_S} s",
-             hint="" if ok else f"kernels longer than {seconds} s are killed on WDDM cards; the owner can raise "
-                  "TdrDelay (admin, registry, reboot) or keep kernels short")
+             hint="" if ok else f"kernels longer than {seconds} s are killed on WDDM cards, and a job that meets this twice ends with "
+                  "'gpu_lost'; the owner can raise TdrDelay (admin, registry, reboot) or keep kernels short")
 
 
 GPU_CHECKS = (_check_gpus, _check_compute_device, _check_tdr)

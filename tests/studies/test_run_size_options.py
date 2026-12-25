@@ -46,7 +46,7 @@ def test_a_bad_size_option_is_refused_before_the_run(kind, name, value):
 
 
 def test_good_values_and_other_options_are_left_alone():
-    assert set(SIZE_OPTIONS) == {"small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements"}
+    assert set(SIZE_OPTIONS) == {"small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements", "eigen_repeat_max_dofs"}
     good = study("static", {"small_system_dofs": 0, "gpu_solve_min_dofs": 10, "gpu_assembly_min_elements": 5, "nl_max_iterations": -3})
     assert supported(good)["static"]["inhouse"].status == "yes" and size_option_problems(good.solver.extra) == []
     assert supported(study("static", {}))["static"]["inhouse"].status == "yes"

@@ -42,7 +42,8 @@ the user profile. The full description is at `/openapi.json`.
 
 A command takes its arguments as one JSON object: `POST /api/commands/<name>`. A command that is a job answers 202 with
 the job record; `?wait=<seconds>` waits for the result, and the header `Idempotency-Key` makes a repeated request return
-the same job. An error answers with `error.code`, `error.message` and `error.hint`.
+the same job. `?job_time_limit_s=<seconds>` and `?job_memory_limit_gb=<GB>` limit this one job, as `--job-time-limit` and
+`--job-memory-limit` do on the command line. An error answers with `error.code`, `error.message` and `error.hint`.
 """
 
 MCP_TEXT = """\

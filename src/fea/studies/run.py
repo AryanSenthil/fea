@@ -47,6 +47,7 @@ from fea.core.study import (
     is_resolved,
     refuse_unhandled,
 )
+from fea.studies.gates import SYMMETRY, percent_text
 
 log = logging.getLogger(__name__)
 
@@ -650,6 +651,11 @@ def _accepts(function: Any, name: str) -> bool:
     return name in parameters or any(p.kind is p.VAR_KEYWORD for p in parameters.values())
 
 
+def _half(progress: ProgressFn, start: float) -> ProgressFn:
+    """The 0..1 progress of one of two solves as its half of the whole."""
+    return lambda fraction, message="": progress(None if fraction is None else start + 0.5 * min(max(float(fraction), 0.0), 1.0), message)
+
+
 def _name_unused_settings(result: ResultSet, study: StudySpec, mesh: Mesh, mesh_asked: MeshRecipe | None) -> None:
     """Every setting of the study that this run did not use: one warning on the result (``settings_not_used``), and in the provenance.
 
@@ -822,6 +828,55 @@ def _stopped_check(exc: FeaError, partial: ResultSet) -> Check:
 
 
 # ---------------------------------------------------------------------------------------------------
+# The same study with the other solver
+# ---------------------------------------------------------------------------------------------------
+
+#: Name of the check that says what a second solve with the other solver gave, or why there was none.
+CHECK_SOLVERS = "solvers_compared"
+SOLVER_NAMES = {"inhouse": "the in-house solver", "ccx": "CalculiX"}
+#: Study types whose two results can be held against each other: a run in time has steps of its own in each solver.
+COMPARED_TYPES = (StudyType.STATIC, StudyType.MODAL, StudyType.BUCKLING, StudyType.THERMAL, StudyType.THERMAL_STRESS, StudyType.NONLINEAR_STATIC)
+
+
+def _two_solvers(result: ResultSet, mesh: Mesh, study: StudySpec, materials: dict[int, Material], name: str, solve: Callable[[str], ResultSet]) -> tuple[list[Any], Check]:
+    """Solve the study again with the other solver; the differences as bands, and the check that says what came of it.
+
+    ``solve(backend)`` makes the second result. When the other solver refuses the study or fails, there is no band and the
+    check says which solver and why; the first result stands either way. Only a cancelled job ends the run.
+    """
+    other = "ccx" if name == "inhouse" else "inhouse"
+    mine, theirs = SOLVER_NAMES[name], SOLVER_NAMES[other]
+
+    def none(why: str, code: str) -> tuple[list[Any], Check]:
+        return [], Check(name=CHECK_SOLVERS, status="warn", kind="note", details={"backend": other, "code": code, "compared": []},
+                         message=f"A comparison of two solvers was asked for, and there is none: {theirs} {why.rstrip('. ')}. "
+                                 f"The numbers are those of {mine} alone, and no band says how far the two are apart.")
+
+    if StudyType(study.type) not in COMPARED_TYPES or study.thermal_options.transient:
+        return none("was not run, because the steps of a run in time are not the same in both solvers", "solvers_not_compared")
+    try:
+        second = solve(other)
+    except JobCancelled:
+        raise
+    except FeaError as exc:
+        return none(f"gave no result ({exc.code}: {exc.message.rstrip('. ')})", exc.code)
+    except Exception as exc:  # the first result is there: nothing about the second one may lose it
+        log.exception("the second solver failed")
+        return none(f"failed ({type(exc).__name__}: {exc})", "solver_failed")
+    from fea.studies.evidence import solver_bands
+
+    bands, missing = solver_bands(mesh, study, materials, result, second, mine, theirs)
+    if not bands:
+        return none(f"was run, and the two results hold nothing to compare ({missing.removeprefix('Not compared: ').rstrip('.') or 'no common number'})", "solvers_not_compared")
+    parts = ", ".join(f"{b.quantity.replace('_', ' ')} {percent_text(b.band)}" for b in bands)
+    return bands, Check(name=CHECK_SOLVERS, status="info", kind="note",
+                        details={"backend": other, "compared": [b.quantity for b in bands], "differences": {b.quantity: b.band for b in bands},
+                                 "seconds": second.provenance.timings.get("total")},
+                        message=f"The same study was solved on the same mesh by {mine} and by {theirs}. Largest difference: {parts}. It is added to every "
+                                f"error band that the card can give, and says nothing about the error of the mesh.{' ' + missing if missing else ''}")
+
+
+# ---------------------------------------------------------------------------------------------------
 # The call
 # ---------------------------------------------------------------------------------------------------
 
@@ -843,6 +898,7 @@ def run_study(
     quality: Any = None,
     earlier: Mapping[str, ResultSet] | None = None,
     mesh_asked: MeshRecipe | None = None,
+    compare_solvers: bool = False,
 ) -> ResultSet:
     """Run a resolved study on a mesh and return the complete ``ResultSet``.
 
@@ -865,7 +921,10 @@ def run_study(
     One of them gives the card a two-mesh band, two or more a mesh series; without them the card knows this mesh only.
     ``mesh_asked`` is for a caller that put the recipe of the mesh in place of ``study.mesh``: the mesh settings as the study
     was written, so that the result names those this mesh was not made with.
-    ``confidence=False`` skips the card.
+    ``compare_solvers`` solves the study a second time on the same mesh with the other solver (CalculiX, or the in-house one)
+    and adds the difference of the two to the error bands of the card; when the other solver refuses the study, the card says
+    which and why. The result returned is that of the first solver.
+    ``confidence=False`` skips the card, and with it the comparison.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)
@@ -877,6 +936,11 @@ def run_study(
         raise InputError(f"temperature= is used by a thermal stress study only, and this is a {study_type.value} study",
                          code="temperature_not_used", hint="leave temperature out")
     said: list[str] = []
+    handed = temperatures  # as the caller gave them, for a second solver
+    if compare_solvers and confidence and progress is not None:  # the first solve is the first half of the work
+        told, progress = progress, _half(progress, 0.0)
+    else:
+        told = progress
     temperatures = _stored_temperatures(mesh, study, temperatures, said)
     _check_materials(mesh, materials)  # a body without a material is wrong on every backend
     name, cell, notes = _pick_backend(study, backend, mesh, materials, given_temperature=temperature is not None)
@@ -924,8 +988,16 @@ def run_study(
             result.provenance.notes.append(text)
     _name_unused_settings(result, study, mesh, mesh_asked)
     if confidence:
-        _attach_card(result, mesh, study, materials, geometry=geometry, mesh_report=mesh_report, quality=quality,
-                     earlier=earlier or None, reuse=carry)
-    if progress is not None:
-        progress(1.0, "done")
+        compared = None
+        if compare_solvers:
+            bands, check = _two_solvers(result, mesh, study, materials, name, lambda other: run_study(
+                mesh, study, materials, backend=other, progress=None if told is None else _half(told, 0.5), cancel=cancel, confidence=False,
+                temperature=temperature, temperatures=handed, geometry=geometry))
+            result.checks.append(check)
+            compared = bands or None
+        _attach_card(result, mesh, study, materials, bands=compared, geometry=geometry, mesh_report=mesh_report, quality=quality,
+                     earlier=earlier or None, reuse=carry,
+                     skip=None if temperature is None else (SYMMETRY,))  # temperatures handed in need not be symmetric
+    if told is not None:
+        told(1.0, "done")
     return result

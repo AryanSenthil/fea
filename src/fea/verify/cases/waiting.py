@@ -1,8 +1,8 @@
 """A closed-form number that no extraction rule can read yet.
 
-No case has one today. A case whose numbers run ahead of the rules is handed to the harness as an object with ``case``
-(a ``BenchmarkCase``) and ``waiting_targets`` (these records): the harness reads those that carry a ``request`` and
-lists the others as "not run" with what they need.
+A case whose numbers run ahead of the rules is handed to the harness as a ``WaitingCase``: the harness reads the
+targets that carry a ``request`` and lists the others as "not run" with what they need. No case of the registry has
+one today.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from pydantic import Field
 
 from fea.core.results import FieldSelection
 
-from .base import Basis, Citation, TargetStatus, Tolerance, _Model
+from .base import Basis, BenchmarkCase, Citation, TargetStatus, Tolerance, _Model
 
 
 class WaitingTarget(_Model):
@@ -29,3 +29,14 @@ class WaitingTarget(_Model):
     confirmation: str = "closed form evaluated in code and re-evaluated independently in the tests"
     needs: list[str] = Field(min_length=1)  # what is missing, in a word or two each
     request: FieldSelection | None = None  # the request on a result whose answer is this number, when there is one
+
+
+class WaitingCase(_Model):
+    """A benchmark case together with the numbers that wait for a rule."""
+
+    case: BenchmarkCase
+    waiting_targets: list[WaitingTarget] = Field(min_length=1)
+
+    @property
+    def id(self) -> str:
+        return self.case.id

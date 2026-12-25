@@ -558,3 +558,29 @@ def test_fea_serve_then_commands_find_it_through_discovery(tmp_path):
             server.kill()
             server.communicate()
     assert not (state / "engine.json").exists()
+
+
+def test_the_limits_of_a_job_are_options_of_the_commands_that_run_as_jobs(capsys, monkeypatch, tmp_path):
+    seen = []
+    submit = LocalEngine.submit
+
+    def noting(self, command, args, *, idempotency_key=None, **limits):
+        seen.append(limits)
+        return submit(self, command, args, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(LocalEngine, "submit", noting)
+    sleep = ("--local", "clitest", "sleep", "--seconds", "0.05", "--steps", "1")
+    assert fea(capsys, *sleep)[0] == 0
+    assert fea(capsys, *sleep, "--job-time-limit", "600", "--job-memory-limit", "0")[0] == 0
+    assert seen == [{}, {"time_limit_s": 600.0, "memory_limit_gb": 0.0}]
+    for wrong in ("-5", "nan"):
+        code, _, err = fea(capsys, *sleep, f"--job-time-limit={wrong}")
+        assert code == 2 and "--job-time-limit" in err
+    assert len(seen) == 2
+    monkeypatch.undo()
+    monkeypatch.setenv("FEA_EXTRA_COMMAND_MODULES", "test_cli_cmds")
+    monkeypatch.setenv("FEA_WORKSPACE", str(tmp_path / "ws"))
+    code, _, err = fea(capsys, *sleep, "--job-time-limit", "600")
+    assert code != 0 and "cannot have a time or memory limit" in err
+    code, _, err = fea(capsys, "--local", "clitest", "echo", "hi", "2 mm", "--job-time-limit", "600")  # a short command has no such option
+    assert code == 2 and "--job-time-limit" in err

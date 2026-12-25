@@ -131,7 +131,8 @@ class RenderInfo(BaseModel):
 
 
 class FramesInfo(BaseModel):
-    """Frames of an animated mode shape."""
+    """Frames of an animated mode shape, or of a field over the steps of a result. The fields after ``seconds`` are filled
+    for the second kind only."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -140,6 +141,14 @@ class FramesInfo(BaseModel):
     apng: str | None
     width: int
     height: int
-    deformation_scale: float
+    deformation_scale: float | None  # None: undeformed shape
     camera: Camera
     seconds: float
+    deformation_note: str = ""
+    display_unit: str = ""  # unit written in the legend
+    value_range: tuple[float, float] | None = None  # what the colours span in every frame, SI
+    data_range: tuple[float, float] | None = None  # smallest and largest value over all frames, SI
+    frame_ranges: list[tuple[float, float] | None] = Field(default_factory=list)  # the same for each frame; None: no defined value
+    colormap: str | None = None
+    bands: int | None = None
+    notes: list[str] = Field(default_factory=list)

@@ -1093,11 +1093,12 @@ def _cooling_estimate(run: _Run, env: CoolingEnvironment, faces: list[int] | Non
     cooling = _optional("fea.cooling")
     if cooling is None or not faces or (env.emissivity is not None and not 0.0 < env.emissivity <= 1.0):
         return None
-    area_of = {f.id: f.area for f in facts.geometry.faces}
+    geometry = facts.geometry.measured()
+    area_of = {f.id: f.area for f in geometry.faces}
     faces = [f for f in faces if f in area_of]
     start = env.air_temperature + _nominal_rise(run, env)
     try:
-        films = cooling.film_reevaluator(facts.geometry, faces, cooling.Environment.from_contract(env))
+        films = cooling.film_reevaluator(geometry, faces, cooling.Environment.from_contract(env))
         first = films(dict.fromkeys(faces, start))
     except FeaError as exc:
         log.warning("preflight skips the cooling estimate: %s", exc)
@@ -2486,6 +2487,17 @@ def _support_rows(run: _Run, index: int) -> tuple[list[tuple[np.ndarray, np.ndar
     return out, ok
 
 
+def _holds_at_best(run: _Run, sup) -> list[tuple[int | None, list[tuple[np.ndarray, np.ndarray]]]]:
+    """(body, rows) of a support whose place is not known: its directions, held all over the part. No place holds more."""
+    if run.facts.geometry is None:
+        return []
+    lo, hi = np.asarray(run.facts.geometry.bbox, dtype=np.float64).reshape(2, 3)
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    held = [v is not None for v in (sup.ux, sup.uy, sup.uz)] if isinstance(sup, (Displacement, EdgeDisplacement)) else [True] * 3
+    faces = run.ids(sup.edges.faces_a) if isinstance(sup, EdgeDisplacement) else _support_faces(run, sup)
+    return [(body, [(corners, np.eye(3)[k]) for k in range(3) if held[k]]) for body in sorted({run.facts.face(f).body for f in faces})]
+
+
 def body_groups(run: _Run) -> tuple[list[list[int]], str]:
     """Bodies that move together: shared mesh nodes, touching boxes (geometry only) and bonded contacts."""
     facts = run.facts
@@ -2600,9 +2612,13 @@ def _check_rigid_body(run: _Run) -> None:
     n_bodies = len(facts.all_body_ids)
     rows: dict[int, list] = {b: [] for b in facts.all_body_ids}
     uncertain = False
-    for i in range(len(study.supports)):
+    at_best: dict[int, list] = {b: [] for b in facts.all_body_ids}  # what supports whose place only the mesh tells can hold at most
+    for i, s in enumerate(study.supports):
         r, ok = _support_rows(run, i)
         uncertain |= not ok
+        if not ok:
+            for body, held in _holds_at_best(run, s):
+                at_best.get(body, []).extend(held)
         for p, d, body in r:
             if body in rows:
                 rows[body].append((p, d))
@@ -2623,6 +2639,9 @@ def _check_rigid_body(run: _Run) -> None:
             elif t in NONLINEAR_TYPES and set(group) & sliding:
                 status, why = "warn", (" It is held only through sliding contact, which carries no load until the "
                                        "surfaces touch; the first increments may not converge.")
+            elif any(at_best[b] for b in group) and not rigid_body_modes([r for b in group for r in rows[b] + at_best[b]], free_tol=lim.rigid_free_tol).n_free:
+                status, why = "warn", (" That leaves out a support whose place is not known without a mesh, so it may hold after all. The check "
+                                       "with the mesh decides.")
             else:
                 status, why = "fail", (" A static solve needs every rigid-body motion stopped; otherwise the stiffness "
                                        "matrix is singular and the solve fails or returns meaningless displacements.")

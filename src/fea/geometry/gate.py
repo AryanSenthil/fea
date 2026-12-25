@@ -31,6 +31,7 @@ from typing import Any, Literal
 from OCP.Bnd import Bnd_Box
 from OCP.BOPAlgo import BOPAlgo_ArgumentAnalyzer
 from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepCheck import (
@@ -46,6 +47,7 @@ from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as AncestorMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
+from OCP.GeomAbs import GeomAbs_SurfaceType
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import (
     TopAbs_EDGE,
@@ -68,6 +70,12 @@ log = logging.getLogger(__name__)
 
 #: Entries kept in one list inside a check's ``details`` (the counts beside it are always complete).
 MAX_DETAIL_ITEMS = 200
+#: Volumes and areas of shapes with freeform faces are refined until a step changes them by less than this fraction.
+FREEFORM_INTEGRAL_REL_TOL = 1e-9
+_ELEMENTARY = (
+    GeomAbs_SurfaceType.GeomAbs_Plane, GeomAbs_SurfaceType.GeomAbs_Cylinder, GeomAbs_SurfaceType.GeomAbs_Cone,
+    GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Torus,
+)  # fmt: skip
 
 
 class GateOptions(BaseModel):
@@ -184,17 +192,32 @@ def _ancestors(shape: TopoDS_Shape, kind: TopAbs_ShapeEnum, parent: TopAbs_Shape
     return m
 
 
+def has_freeform(shape: TopoDS_Shape) -> bool:
+    """Whether a face lies on anything but a plane, cylinder, cone, sphere or torus."""
+    return any(BRepAdaptor_Surface(TopoDS.Face(f), False).GetType() not in _ELEMENTARY for f in items(shape_map(shape, TopAbs_FACE)))
+
+
 def volume_of(shape: TopoDS_Shape) -> float:
-    """The signed volume of a shape, in shape units cubed."""
+    """The signed volume of a shape, in shape units cubed.
+
+    OpenCascade's plain rule takes a fixed number of points on a face. That is exact on elementary surfaces and was off
+    by 0.8 % on a shaft written as B-splines, so a shape with a freeform face is integrated until the figure settles.
+    """
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props)
+    if has_freeform(shape):
+        BRepGProp.VolumeProperties_s(shape, props, FREEFORM_INTEGRAL_REL_TOL)
+    else:
+        BRepGProp.VolumeProperties_s(shape, props)
     return props.Mass()
 
 
 def area_of(shape: TopoDS_Shape) -> float:
-    """The signed surface area of a shape, in shape units squared."""
+    """The signed surface area of a shape, in shape units squared (see ``volume_of`` for freeform faces)."""
     props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, props)
+    if has_freeform(shape):
+        BRepGProp.SurfaceProperties_s(shape, props, FREEFORM_INTEGRAL_REL_TOL)
+    else:
+        BRepGProp.SurfaceProperties_s(shape, props)
     return props.Mass()
 
 

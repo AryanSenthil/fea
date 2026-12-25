@@ -12,7 +12,8 @@ Rules the rest of the engine relies on:
   worker and the scheduler race, the first terminal state wins and the other call is a no-op.
 - The terminal ``state`` event is the last event of a job; events offered later are dropped.
 - Event ``seq`` starts at 1 and has no gaps per job, whichever process wrote the event.
-- An idempotency key names one job for ever: ``create_job`` with a key that is in use returns that job.
+- An idempotency key names one job for as long as the job is in the catalog: ``create_job`` with a key that is in use
+  returns that job. Only ``delete_jobs`` takes a job out, and only one that has finished.
 - Job ids cannot be guessed (``fea.engine.api.new_job_id``): an id is the only thing a client needs to read a job.
 """
 
@@ -43,7 +44,7 @@ __all__ = ["ARTIFACT_KINDS", "SCHEMA_VERSION", "Artifact", "ArtifactKind", "Cata
 
 # ----------------------------------------------------------------------------- suggested defaults
 #: Version of the tables below. Bump it and add a function to ``MIGRATIONS`` when the schema changes.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 #: How long a writer waits for another writer before giving up (milliseconds).
 BUSY_TIMEOUT_MS = 30_000
 #: The WAL file is cut back to this size after a checkpoint (bytes).
@@ -81,7 +82,9 @@ _SCHEMA = (
         pid              INTEGER,                            -- the process the scheduler started
         worker_pid       INTEGER,                            -- the Python interpreter that runs the command
         handler_started  TEXT,                               -- time the command itself began
-        exclusive        INTEGER NOT NULL DEFAULT 0          -- 1: the job takes every lane (since schema version 2)
+        exclusive        INTEGER NOT NULL DEFAULT 0,         -- 1: the job takes every lane (since schema version 2)
+        time_limit_s       REAL,                             -- the job's own limits (since schema version 3):
+        memory_limit_bytes INTEGER                           -- NULL: the machine's setting counts; 0: no limit
     )
     """,
     "CREATE INDEX jobs_queue ON jobs (state, lane_kind, seq)",
@@ -110,13 +113,21 @@ _SCHEMA = (
     "CREATE INDEX artifacts_kind ON artifacts (kind, created)",
 )
 
+def _add_limits(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE jobs ADD COLUMN time_limit_s REAL")
+    conn.execute("ALTER TABLE jobs ADD COLUMN memory_limit_bytes INTEGER")
+
+
 #: The migration hook: ``MIGRATIONS[n]`` upgrades a catalog from version ``n`` to ``n + 1``. It runs
 #: inside the upgrade transaction and must not commit.
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: lambda conn: conn.execute("ALTER TABLE jobs ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0"),
+    2: _add_limits,
 }
 
-_RUNTIME_COLUMNS = "id, seq, state, lane, lane_kind, exclusive, pid, worker_pid, handler_started, cancel_requested"
+_LIMIT_COLUMNS = ("time_limit_s", "memory_limit_bytes")
+_RUNTIME_COLUMNS = ("id, seq, state, lane, lane_kind, exclusive, pid, worker_pid, handler_started, cancel_requested, "
+                    + ", ".join(_LIMIT_COLUMNS))
 _RUNTIME_FIELDS = frozenset({"pid", "worker_pid", "handler_started"})
 
 
@@ -371,11 +382,14 @@ class Catalog:
         lane_kind: LaneKind = "cpu",
         idempotency_key: str | None = None,
         exclusive: bool = False,
+        time_limit_s: float | None = None,
+        memory_limit_bytes: int | None = None,
     ) -> tuple[JobRecord, bool]:
         """Queue a job. Returns the job and whether it is new (False: the idempotency key already had one).
 
         A key must be text of at least one character (``InputError`` otherwise); a key that already names a job
         of another command is refused (``idempotency_key_reused``). ``exclusive`` marks a job that takes every lane.
+        The limits are the job's own (``fea.engine.limits``): None leaves the machine's setting in force, 0 means none.
         """
         key = check_idempotency_key(idempotency_key)
 
@@ -392,9 +406,9 @@ class Catalog:
                     return _job(row), False
             job_id, now = new_job_id(), now_iso()
             conn.execute(
-                "INSERT INTO jobs (id, command, args, state, lane_kind, created, idempotency_key, exclusive) "
-                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
-                (job_id, command, _dumps(args), lane_kind, now, key, int(bool(exclusive))),
+                "INSERT INTO jobs (id, command, args, state, lane_kind, created, idempotency_key, exclusive, "
+                "time_limit_s, memory_limit_bytes) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                (job_id, command, _dumps(args), lane_kind, now, key, int(bool(exclusive)), time_limit_s, memory_limit_bytes),
             )
             self._add_event(conn, job_id, "state", None, "queued", now)
             return _job(self._row(conn, job_id)), True
@@ -500,8 +514,54 @@ class Catalog:
         assignments = ", ".join(f"{name} = ?" for name in fields)
         self._write(lambda conn: conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", (*fields.values(), job_id)))
 
+    def set_limits(self, job_id: str, **limits: float | None) -> JobRecord:
+        """Change the job's own ``time_limit_s`` and ``memory_limit_bytes`` (None: the machine's setting; 0: none).
+
+        The time limit can change until the job ends. The memory limit is fixed when the worker starts, so it can
+        change only while the job waits. A job that is past that is refused, and nothing is changed.
+        """
+        unknown = set(limits) - set(_LIMIT_COLUMNS)
+        if unknown or not limits:
+            raise InputError(f"unknown limits {sorted(unknown)}", hint=f"allowed: {sorted(_LIMIT_COLUMNS)}")
+        assignments = ", ".join(f"{name} = ?" for name in limits)
+
+        def tx(conn: sqlite3.Connection) -> JobRecord:
+            row = self._row(conn, job_id)
+            if row["state"] in TERMINAL_STATES:
+                raise InputError(f"job {job_id} has ended ({row['state']}): it has no limit to change", code="job_finished",
+                                 hint="submit it again, and set the limit while it waits or runs")
+            if "memory_limit_bytes" in limits and row["state"] != "queued":
+                raise InputError(f"job {job_id} is {row['state']}: its memory limit was fixed when it started", code="job_already_running",
+                                 hint="cancel it and submit it again, and set the memory limit while it waits in the queue; the time limit can change now")
+            conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", (*limits.values(), job_id))
+            return _job(row)
+
+        return self._write(tx)
+
+    def delete_jobs(self, job_ids: Sequence[str]) -> None:
+        """Take finished jobs and their events out of the catalog, all or none. Their folders are the caller's to remove.
+
+        ``NotFoundError`` for an unknown id; ``InputError`` (``job_not_finished``) that names every queued or running job.
+        """
+
+        def tx(conn: sqlite3.Connection) -> None:
+            live = [f"{row['id']} ({row['command']}, {row['state']})" for job_id in job_ids
+                    if (row := self._row(conn, job_id))["state"] not in TERMINAL_STATES]
+            if live:
+                raise InputError(f"nothing was removed: {', '.join(live[:5])}{' and more' if len(live) > 5 else ''} ha{'s' if len(live) == 1 else 've'} not finished",
+                                 code="job_not_finished", hint="wait for the job to end, or cancel it, then remove it", details={"jobs": live[:50]})
+            conn.executemany("DELETE FROM jobs WHERE id = ?", [(job_id,) for job_id in job_ids])  # the events go with it
+
+        self._write(tx)
+
+    def finished_before(self, time_: str) -> list[str]:
+        """The ids of the jobs that ended at or before an ISO time (as ``now_iso`` writes it), oldest first."""
+        marks = ", ".join("?" for _ in TERMINAL_STATES)
+        rows = self._read(f"SELECT id FROM jobs WHERE state IN ({marks}) AND finished <= ? ORDER BY seq", (*sorted(TERMINAL_STATES), time_))
+        return [row["id"] for row in rows]
+
     def runtime(self, job_id: str) -> dict[str, Any]:
-        """Facts of a job that are not part of ``JobRecord``: queue number, lane kind, exclusive, pids, cancel request."""
+        """Facts of a job that are not part of ``JobRecord``: queue number, lane kind, exclusive, pids, cancel request, limits."""
         rows = self._read(f"SELECT {_RUNTIME_COLUMNS} FROM jobs WHERE id = ?", (job_id,))
         if not rows:
             raise NotFoundError(f"no job with id '{job_id}'")

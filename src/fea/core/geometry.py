@@ -15,6 +15,8 @@ from fea.core.units import Direction, Length, Point
 
 SurfaceType = Literal["plane", "cylinder", "cone", "sphere", "torus", "bspline", "other"]
 Severity = Literal["info", "warn", "fail"]
+#: Check of an import that holds the settled volumes and areas of a part with freeform faces (``GeometryModel.measured``).
+SETTLED_MEASURES_CODE = "settled_measures"
 
 
 class _Model(BaseModel):
@@ -104,16 +106,26 @@ class GeometryModel(_Model):
             raise IndexError(f"body id {body_id} is not in 1..{len(self.bodies)}")
         return self.bodies[body_id - 1]
 
+    def measured(self) -> GeometryModel:
+        """This model with the volumes and areas to calculate and compare with.
+
+        On freeform faces ``volume`` and ``area`` are a first estimate, by which the mesher recognises bodies and faces;
+        the import stored the settled figures beside them. The model itself is returned when it holds none.
+        """
+        details = next((c.details for c in self.gate.checks if c.code == SETTLED_MEASURES_CODE and c.details), None)
+        if not details:
+            return self
+        volumes, areas = details.get("volumes_m3") or {}, details.get("areas_m2") or {}
+        return self.model_copy(update={
+            "bodies": [b.model_copy(update={"volume": volumes.get(str(b.id), b.volume)}) for b in self.bodies],
+            "faces": [f.model_copy(update={"area": areas.get(str(f.id), f.area)}) for f in self.faces],
+        })
+
 
 # --------------------------------------------------------------------- selectors
 class FacesById(_Model):
     by: Literal["id"] = "id"
     ids: list[int]
-
-
-class FacesByName(_Model):
-    by: Literal["name"] = "name"
-    names: list[str]
 
 
 class FacesByPlane(_Model):
@@ -161,6 +173,22 @@ class FacesNearest(_Model):
     by: Literal["nearest"] = "nearest"
     point: Point
     max_distance: Length | None = None
+
+
+#: Rules that follow the shape, so that they can vouch for a face name.
+GeometricFaceSelector = Annotated[
+    FacesByPlane | FacesByExtreme | FacesByCylinder | FacesInBox | FacesNearest,
+    Field(discriminator="by"),
+]
+
+
+class FacesByName(_Model):
+    """Faces by the names of the CAD file. With ``rule``, a rule by geometry must pick the same faces, or nothing is picked."""
+
+    by: Literal["name"] = "name"
+    names: list[str]
+    #: Left out of a dump while it is None, so that a study stored before this field existed reads and dumps as it did.
+    rule: GeometricFaceSelector | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 FaceSelector = Annotated[
