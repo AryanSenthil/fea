@@ -416,7 +416,8 @@ def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_on
     """CalculiX has contact in its nonlinear steps only: the table, the hints and the run say so, as its deck writer does.
 
     In-house the thermal study is the one exception: its solver passes heat across a contact between separate meshes
-    (tests/studies/test_run_thermal_contact.py), so only what CalculiX says is looked at for it here."""
+    (tests/studies/test_run_thermal_contact.py). For it the hints of CalculiX name that solver and what it needs (they
+    said 'no engine takes a sliding contact in a thermal study'), and the in-house verdicts are those of that solver."""
     from fea.ccx.steps_linear import build_steps, transient_thermal_steps
 
     stand = Stand(monkeypatch)
@@ -433,7 +434,9 @@ def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_on
         assert supported(study)[kind]["ccx"].status == "no"  # known without the mesh
         error = refused(mesh, study, backend="ccx")
         assert error.code == "ccx_input_not_supported" and not stand.calls  # refused before CalculiX is started
-        if heat_crosses:
+        if heat_crosses:  # the way out is the in-house solver: the hint names it, and what a contact that can part must give
+            assert "use solver.backend 'auto' or 'inhouse'" in row["ccx"].hint and "no engine" not in row["ccx"].hint
+            assert row["ccx"].hint.startswith("give the contact a conductance and use") == (word == "frictionless")
             continue
         for cell in row.values():  # no hint names a backend as the way out, because none is
             assert cell.status == "no" and "backend 'ccx'" not in cell.hint and "use backend" not in cell.hint
@@ -445,6 +448,20 @@ def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_on
             transient_thermal_steps(heat, mesh, MATERIALS)
         assert supported(heat)[kind]["ccx"].status == "no"
     if heat_crosses:
+        # In-house, from the study alone: a contact that can part must give its conductance, and a bonded one runs. The
+        # cell that says so also says that it did not look at whether the faces of the contact lie against each other.
+        assert supported(sliding)[kind]["inhouse"].code == "contact_conductance_missing"
+        runs = supported(tied)[kind]["inhouse"]
+        assert runs.status == "yes" and "Whether the faces of its contacts lie against each other is not looked at here" in runs.reason
+        # with this mesh both are refused by name: its two ends are faces of the one body
+        assert [supported(study, mesh)[kind]["inhouse"].code for study in (sliding, tied)] == ["contact_same_body"] * 2
+        with pytest.raises(InputError) as caught:  # an error of the study, not something another engine could do
+            run_study(mesh, tied, MATERIALS)
+        assert caught.value.code == "contact_same_body"
+        # sides that share their nodes: a contact that can part is refused for that, and not first for the conductance it
+        # lacks (giving one would only have led to this refusal)
+        shared = supported(minimal(kind, contacts=[contact("frictional", "x1", "x1")]), mesh)[kind]["inhouse"]
+        assert shared.code == "contact_on_shared_nodes" and "contact 0 is frictional, and its two sides share" in shared.reason
         return
     static = kind == "static"
     hint = supported(sliding, mesh)[kind]["inhouse"].hint

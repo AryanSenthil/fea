@@ -2761,8 +2761,12 @@ def _contact_in_a_linear_study(run: _Run, i: int, c: Any, a: list[int], b: list[
     """A contact that no engine takes in this study, with the ways out. Each case and each way was run on both engines.
 
     In-house, bodies are joined by shared nodes alone: a bonded contact on such faces needs nothing, one between separate
-    meshes is refused, and so is every sliding contact. CalculiX takes a contact in its nonlinear steps only.
+    meshes is refused, and so is every sliding contact. CalculiX takes a contact in its nonlinear steps only. A thermal
+    study comes here only when it is sent to CalculiX, and has its own words (``_thermal_contact_on_ccx``).
     """
+    if run.type is _S.THERMAL:  # reached on 'ccx' only: in-house, heat crosses a contact (``_heat_contact``)
+        _thermal_contact_on_ccx(run, i, c, a, b)
+        return
     study, t, mesh, path = run.study, run.type.value, run.facts.mesh, f"contacts[{i}]"
     on_ccx = study.solver.backend == "ccx"
     shared: bool | None = None if study.mesh.conformal_interfaces else False
@@ -2794,6 +2798,35 @@ def _contact_in_a_linear_study(run: _Run, i: int, c: Any, a: list[int], b: list[
     if cell is not None and cell.status != "yes" and f"contact {i} " in cell.reason:
         why += f" The solver says: {cell.reason}."
     run.add("backend_support", "fail", why, hint, subject=path, faces=sorted(set(a) | set(b)))
+
+
+def _thermal_contact_on_ccx(run: _Run, i: int, c: Any, a: list[int], b: list[int]) -> None:
+    """A contact in a thermal study that is sent to CalculiX, which takes none in a thermal step.
+
+    The in-house solver passes heat across a contact, so the other backend is the way out. That solver is asked about
+    this contact first (``contact_refusal``, with the mesh when there is one), so that the hint does not send the study
+    to an engine that refuses it too. A contact that gives a conductance has its finding already: CalculiX names the
+    conductance (``_check_backend``, subject ``contacts[i].conductance``), and one contact gets one finding.
+    """
+    if c.conductance is not None and run.backends is not None:
+        return
+    why = (f"contacts[{i}] is a {c.kind} contact and solver.backend is 'ccx'. CalculiX takes a contact only in its nonlinear steps, so "
+           "it refuses this thermal study.")
+    heat = _optional("fea.fem.thermal_contact")
+    problem = heat.contact_refusal(c, run.facts.mesh if a and b else None, a, b, touching=True) if heat is not None else None
+    if problem is None:
+        hint = ("Set solver.backend to 'auto' or 'inhouse': the in-house solver passes heat across this contact, "
+                + ("with the conductance it gives." if c.conductance is not None else
+                   "as perfect thermal contact where the two sides have their own nodes, and as one piece where they share them."))
+    else:
+        _, what, way = problem
+        why += f" The in-house solver passes heat across a contact, but not across this one as it is: it {what}."
+        hint = f"{_sentence(way)} Then set solver.backend to 'auto' or 'inhouse'."
+    cells, order = run.backends or ({}, [])
+    cell = cells.get(order[0]) if order else None
+    if cell is not None and cell.status != "yes" and f"contact {i} " in cell.reason:  # the study command then says the cause once
+        why += f" The solver says: {cell.reason}."
+    run.add("backend_support", "fail", why, hint, subject=f"contacts[{i}]", faces=sorted(set(a) | set(b)))
 
 
 def _contact_refused(run: _Run, contact: Any, a: list[int], b: list[int]) -> bool:

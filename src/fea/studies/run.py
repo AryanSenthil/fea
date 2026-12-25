@@ -197,7 +197,7 @@ def _ccx_cell(study_type: StudyType, study: StudySpec | None, given_temperature:
     if study is not None and study.contacts and study_type in INHOUSE_LINEAR_TYPES:
         # the deck writer refuses it (fea.ccx.steps_linear): said here, the table, the check and the run agree
         kind = study.contacts[0].kind
-        hint = _linear_contact_hint(study_type, True) if kind != "bonded" else (
+        hint = _thermal_contact_hint(kind) if study_type is StudyType.THERMAL else _linear_contact_hint(study_type, True) if kind != "bonded" else (
             "remove the contact where the bodies share their nodes: they are one piece already, and the in-house solver "
             "(solver.backend 'auto') takes a bonded contact on shared nodes as it is. Where they do not, "
             + _linear_contact_hint(study_type, False))
@@ -221,6 +221,10 @@ def _inhouse_cell(study_type: StudyType, study: StudySpec | None, mesh: Mesh | N
                            "remove it from the study, or choose an engine that supports it")
         if study is not None and (bad := _bad_size_options(study)) is not None:
             return bad
+        if study is not None and study.contacts and study_type is StudyType.THERMAL:
+            return Support("yes", "the in-house solver of the platform runs it. Whether the faces of its contacts lie against each other "
+                                  "is not looked at here: the run looks, and the pre-run check when it has the mesh, and both refuse a "
+                                  "contact whose faces do not")
         return Support("yes", "the in-house solver of the platform runs it")
     if study_type is StudyType.NONLINEAR_STATIC:
         if _join("nonlinear") is None:
@@ -352,12 +356,26 @@ def supported(study: StudySpec | None = None, mesh: Mesh | None = None,
 # ---------------------------------------------------------------------------------------------------
 
 
-def _linear_contact_hint(study_type: StudyType, sliding: bool, shared: bool = False) -> str:
-    """What to do about a contact in a linear study type, which no engine takes there.
+def _thermal_contact_hint(kind: str) -> str:
+    """What to do about a contact in a thermal study that was sent to CalculiX, which takes none there.
 
-    CalculiX has contact in its nonlinear steps only, so backend 'ccx' is no way out of a static, modal, buckling,
-    thermal or thermal stress study. The ways that work: bodies that are joined share their nodes (a conformal mesh) and
-    need no contact; a static study with a real contact becomes a nonlinear_static study, which CalculiX runs.
+    The in-house thermal solver passes heat across a contact (``fea.fem.thermal_contact``), so the other backend is the
+    way out. This is reached only for a contact with no conductance: CalculiX names a conductance first.
+    """
+    if kind == "bonded":
+        return ("use solver.backend 'auto' or 'inhouse': the in-house solver passes heat across a bonded contact, as perfect thermal "
+                "contact where the two sides have their own nodes, and as one piece where they share them")
+    return ("give the contact a conductance and use solver.backend 'auto' or 'inhouse': the in-house solver passes heat across a "
+            "contact that can part with the conductance it gives. Or make it bonded for perfect thermal contact")
+
+
+def _linear_contact_hint(study_type: StudyType, sliding: bool, shared: bool = False) -> str:
+    """What to do about a contact in a static, modal, buckling or thermal stress study, which no engine takes there.
+
+    CalculiX has contact in its nonlinear steps only, so backend 'ccx' is no way out of such a study. The ways that
+    work: bodies that are joined share their nodes (a conformal mesh) and need no contact; a static study with a real
+    contact becomes a nonlinear_static study, which CalculiX runs. (A thermal study is not one of these: the in-house
+    solver passes heat across a contact, ``_thermal_contact_hint``.)
     ``sliding``: the contact is not bonded. ``shared``: its two sides share nodes in the mesh at hand.
     """
     static = study_type is StudyType.STATIC
@@ -407,7 +425,10 @@ def _heat_contact_problem(study: StudySpec, mesh: Mesh | None) -> Support | None
     """Why the in-house thermal solver cannot work out the heat across a contact of the study, or None.
 
     It passes heat between meshes that share no nodes, so it refuses far less than ``_contact_problem``; what it
-    does refuse, ``fea.fem.thermal_contact.refusal`` says.
+    does refuse, ``fea.fem.thermal_contact.refusal`` says. Whether the faces of a contact lie against each other is
+    not looked at: that takes the search for the interface, which the run makes and need not be made twice. The run
+    refuses such a contact by name (``contact_faces_apart``, ``contact_faces_covered``), the pre-run check does the
+    same when it has the mesh, and the cell that says 'yes' says that this was not looked at.
     """
     from fea.fem.thermal_contact import refusal
 

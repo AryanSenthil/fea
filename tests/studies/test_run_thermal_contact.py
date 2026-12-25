@@ -277,7 +277,15 @@ def test_faces_that_do_not_touch_are_refused(mesh):
     assert caught.value.code == "contact_faces_apart" and caught.value.details == {"contact": 0, "faces_a": [JOINT_LOWER], "faces_b": [TOP]}
     failed = blocking(check_study(apart, mesh=mesh))  # the pre-run check looks at the mesh and says the same
     assert [(c.name, c.subject, c.faces) for c in failed] == [("backend_support", "contacts[0]", [JOINT_LOWER, TOP])]
+    assert "do not lie against each other anywhere" in failed[0].message
     assert not blocking(check_study(study(joint()), mesh=mesh))  # the faces that do touch are not held up
+    # The table of what each engine runs does not make the search for the interface, and says so in the cell: it is
+    # 'yes' here, the run refuses, and the pre-run check has said why.
+    cell = supported(apart, mesh)["thermal"]["inhouse"]
+    assert cell.status == "yes" and cell.reason == (
+        "the in-house solver of the platform runs it. Whether the faces of its contacts lie against each other is not looked at here: "
+        "the run looks, and the pre-run check when it has the mesh, and both refuse a contact whose faces do not")
+    assert supported(study(), mesh)["thermal"]["inhouse"].reason == "the in-house solver of the platform runs it"  # no contact: as before
 
 
 def test_a_conductance_between_faces_that_share_their_nodes_is_refused():
@@ -291,6 +299,15 @@ def test_a_conductance_between_faces_that_share_their_nodes_is_refused():
     with pytest.raises(InputError) as caught:
         run_study(one, spec, {1: STEEL})
     assert caught.value.code == "contact_on_shared_nodes" and "conformal_interfaces false" in caught.value.hint
+    # A contact that can part on shared nodes is refused for the shared nodes. It was refused for the conductance it does
+    # not give, and giving one led to this refusal.
+    parting = spec.model_copy(update={"contacts": [Contact(kind="frictionless", faces_a=F(2), faces_b=F(2))]})
+    cell = supported(parting, one)["thermal"]["inhouse"]
+    assert (cell.status, cell.code) == ("no", "contact_on_shared_nodes") and "contact 0 is frictionless, and its two sides share 15 of 15 nodes" in cell.reason
+    assert supported(parting)["thermal"]["inhouse"].code == "contact_conductance_missing"  # the study alone shows only this
+    with pytest.raises(InputError) as caught:
+        run_study(one, parting, {1: STEEL})
+    assert caught.value.code == "contact_on_shared_nodes"
 
 
 def test_calculix_refuses_a_contact_conductance_by_name(mesh):
@@ -301,8 +318,39 @@ def test_calculix_refuses_a_contact_conductance_by_name(mesh):
     asked = study(joint(conductance=CONDUCTANCE), solver=SolverOptions(backend="ccx"))
     assert refusals(asked) == ["it cannot use a thermal contact conductance"]
     assert refusals(study(joint())) == []
-    item = next(c for c in check_study(asked, mesh=mesh) if c.name == "backend_support" and c.subject == "contacts[0].conductance")
-    assert item.status == "fail" and "CalculiX" in item.message and "a thermal contact conductance" in item.message
+    item, = (c for c in check_study(asked, mesh=mesh) if c.name == "backend_support")  # one finding for the one contact
+    assert (item.status, item.subject) == ("fail", "contacts[0].conductance")
+    assert "CalculiX" in item.message and "a thermal contact conductance" in item.message
+    assert item.hint == "Set solver.backend to 'inhouse', which takes this study, or change the input."
+    assert not blocking(check_study(asked.model_copy(update={"solver": SolverOptions(backend="inhouse")}), mesh=mesh))  # the way named works
+
+
+def test_the_check_of_a_thermal_study_on_calculix_names_the_solver_that_passes_heat_across_a_contact(mesh):
+    """CalculiX takes no contact in a thermal step. The pre-run check said that 'no engine here' takes one and that 'the
+    in-house solver joins bodies through shared nodes only', and its hint was to mesh again: the in-house solver runs
+    the study as it is. Each contact gets one finding, and what its hint names is checked here to be taken."""
+    on_ccx = SolverOptions(backend="ccx")
+    bonded, = blocking(check_study(study(joint(), solver=on_ccx), mesh=mesh))
+    assert (bonded.name, bonded.subject) == ("backend_support", "contacts[0]")
+    assert bonded.message.startswith("contacts[0] is a bonded contact and solver.backend is 'ccx'. CalculiX takes a contact only in its "
+                                     "nonlinear steps, so it refuses this thermal study.")
+    assert "no engine" not in bonded.message and "shared nodes only" not in bonded.message
+    assert bonded.hint == ("Set solver.backend to 'auto' or 'inhouse': the in-house solver passes heat across this contact, as perfect "
+                           "thermal contact where the two sides have their own nodes, and as one piece where they share them.")
+    for backend in ("auto", "inhouse"):
+        assert not blocking(check_study(study(joint(), solver=SolverOptions(backend=backend)), mesh=mesh))
+    # a contact that can part and gives no conductance: the in-house solver refuses that too, so the hint says what to give first
+    parting, = blocking(check_study(study(joint(kind="frictionless"), solver=on_ccx), mesh=mesh))
+    assert "The in-house solver passes heat across a contact, but not across this one as it is: it is frictionless and gives no conductance" in parting.message
+    assert parting.hint.startswith("Give the contact a conductance") and parting.hint.endswith("Then set solver.backend to 'auto' or 'inhouse'.")
+    assert not blocking(check_study(study(joint(kind="frictionless", conductance=CONDUCTANCE)), mesh=mesh))
+    # the table of what each engine runs says the same
+    row = supported(study(joint(kind="frictionless"), solver=on_ccx), mesh)["thermal"]
+    assert row["ccx"].hint == ("give the contact a conductance and use solver.backend 'auto' or 'inhouse': the in-house solver passes heat "
+                               "across a contact that can part with the conductance it gives. Or make it bonded for perfect thermal contact")
+    assert supported(study(joint(), solver=on_ccx), mesh)["thermal"]["ccx"].hint == (
+        "use solver.backend 'auto' or 'inhouse': the in-house solver passes heat across a bonded contact, as perfect thermal contact "
+        "where the two sides have their own nodes, and as one piece where they share them")
 
 
 @pytest.mark.ccx
