@@ -64,6 +64,29 @@ class FacePressure:
 
 
 @dataclass(frozen=True, eq=False)
+class FaceMoment:
+    """A moment ``amplitude(t) * vector`` in N m (global axes) on the CAD faces ``faces`` taken together, which keeps its
+    size and direction in space while the faces turn.
+
+    It is the traction ``w x (x - c)`` of ``fea.core.study.MomentLoad``, taken on the deformed positions at every step
+    with the undeformed area as the weight (as ``fea.nonlinear.moment`` does): no net force, and the moment ``vector``
+    about every point, at any rotation. The faces stay free to warp and stretch.
+
+    It is not a conservative load. A moment fixed in space never is once the faces turn about another axis than its own,
+    and this one is a field ``w x r`` around every node of its faces, which does work on a node that circles. The share
+    of it in the stiffness is about the strain at the faces, so at the strains of metals it is far below what any
+    damping takes out over an event. Measured on a rubber strip rolled up by its end face, with critical mass damping
+    of its first mode: at rest on the static answer and quiet up to a surface strain of 12 % (three eighths of a
+    circle); at 16 % (a half circle) it reaches the static answer and then shakes the loaded face, and the external
+    work grows while the strip stays where it is.
+    """
+
+    faces: Sequence[int] | np.ndarray
+    vector: Sequence[float] | np.ndarray
+    amplitude: Amplitude | None = None  # None: constant in time
+
+
+@dataclass(frozen=True, eq=False)
 class PrescribedMotion:
     """Displacement ``amplitude(t) * scale`` in metres on ``dofs`` (dof = 3 * node + component)."""
 

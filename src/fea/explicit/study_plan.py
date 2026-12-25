@@ -74,6 +74,7 @@ from fea.explicit.extras import EXTRA_OPTIONS, default_of
 from fea.explicit.options import (
     MATERIAL_MODELS,
     ExplicitOptions,
+    FaceMoment,
     FacePressure,
     NodalLoad,
     PrescribedMotion,
@@ -170,6 +171,10 @@ class Plan:
     device: str | None = None  # None: the configured card (Warp's CPU device when GPU use is switched off)
     pressure: str = PRESSURE_DEAD  # what a pressure load does: "follower" (it follows the deformed surface) or "dead"
     models: dict[int, str] | None = None  # body id -> material model; known once the materials are
+    #: the moment loads (their place in ``study.loads``) whose forces are worked out on the deformed faces, so that the
+    #: moment keeps its size and direction while they turn; the others are nodal forces that stay as they are at the
+    #: start. Known once the mesh and the materials are.
+    deformed_moments: tuple[int, ...] = ()
     fixed_dofs: np.ndarray | None = None  # known once the mesh is
     prescribed: list[PrescribedMotion] | None = None
     initial_velocity: np.ndarray | None = None  # (n_nodes, 3) m/s, or None for a start at rest
@@ -369,11 +374,6 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
                                "use backend 'ccx', or leave the temperature change out"))
         elif isinstance(load, PressureLoad):
             has_pressure = True
-        elif isinstance(load, MomentLoad) and study.nonlinear.large_deformation:
-            out.append(Problem("moment_with_large_deformation",
-                               f"load {index} is a moment and large deformation is on: a moment keeps its size and direction while the "
-                               "face turns, and the explicit engine has only nodal forces that stay fixed, which do not",
-                               "set nonlinear.large_deformation to false if the part turns little, or turn it with prescribed displacements"))
         elif not isinstance(load, (*SURFACE_LOADS, Gravity)):
             out.append(Problem("load_not_supported", f"load {index} of kind '{getattr(load, 'kind', type(load).__name__)}' is not available"))
     if has_pressure and options["explicit_pressure"] == PRESSURE_FOLLOWER and not study.nonlinear.large_deformation:
@@ -614,6 +614,7 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
             plan.fixed_dofs, plan.prescribed, found = _supports(mesh, study, ramp)
             problems += found
             problems += _pressure_problems(mesh, study, plan)
+            plan.deformed_moments = _deformed_moments(mesh, study, plan)
             if not study.initial_velocity:
                 plan.initial_velocity, found = _initial_velocity(mesh, options[VELOCITY_KEY])
                 problems += found
@@ -658,14 +659,35 @@ def _pressure_problems(mesh: Mesh, study: StudySpec, plan: Plan) -> list[Problem
     return out
 
 
+def _deformed_moments(mesh: Mesh, study: StudySpec, plan: Plan) -> tuple[int, ...]:
+    """The moment loads whose forces are worked out on the deformed shape: all of them with large deformation, as in the
+    nonlinear solver. One on a body whose model is 'linear' by the owner's choice stays as it is at the start, with a note:
+    that model keeps the undeformed shape, and the owner says by it that the body turns little."""
+    if not study.nonlinear.large_deformation or not plan.models:
+        return ()
+    out = []
+    for index, load in enumerate(study.loads):
+        if isinstance(load, MomentLoad) and any(load.vector):
+            tris = mesh.face_tris(selector_ids(load.faces, f"load {index} (moment)"))
+            models = {plan.models.get(int(b)) for b in mesh.tet_body[mesh.tri_tet[tris]]}
+            if models == {"linear"}:
+                plan.notes.append(f"load {index} (a moment) keeps the nodal forces of the undeformed faces although large deformation is "
+                                  f"on: its faces are on a body with the 'linear' model (solver.extra['{OPTION_PREFIX}material_model'])")
+            elif tris.size:
+                out.append(index)
+    return tuple(out)
+
+
 # ------------------------------------------------------------------------------------------ engine inputs
 def nodal_loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan) -> list[NodalLoad]:
-    """The study's dead loads as one load pattern per history, from ``fea.fem.loads.assemble_loads``: forces and moments,
-    and pressures unless they follow the surface (``face_pressures`` then)."""
+    """The study's dead loads as one load pattern per history, from ``fea.fem.loads.assemble_loads``: forces, pressures
+    unless they follow the surface (``face_pressures`` then) and moments unless they are taken on the deformed shape
+    (``face_moments`` then)."""
     ramp = plan.duration if plan.quasi_static else None
     groups: dict[str | None, list] = {}
-    for load in study.loads:
-        if isinstance(load, SURFACE_LOADS) and not (plan.pressure == PRESSURE_FOLLOWER and isinstance(load, PressureLoad)):
+    for index, load in enumerate(study.loads):
+        follows = (plan.pressure == PRESSURE_FOLLOWER and isinstance(load, PressureLoad)) or index in plan.deformed_moments
+        if isinstance(load, SURFACE_LOADS) and not follows:
             groups.setdefault(load.amplitude, []).append(load)
     out = []
     for name, loads in groups.items():
@@ -681,6 +703,13 @@ def face_pressures(study: StudySpec, plan: Plan) -> list[FacePressure]:
     ramp = plan.duration if plan.quasi_static else None
     return [FacePressure(selector_ids(load.faces, f"load {index} (pressure)"), float(load.magnitude), _history(study, load.amplitude, ramp))
             for index, load in enumerate(study.loads) if isinstance(load, PressureLoad)]
+
+
+def face_moments(study: StudySpec, plan: Plan) -> list[FaceMoment]:
+    """The study's moments that keep their size and direction while their faces turn (``Plan.deformed_moments``)."""
+    ramp = plan.duration if plan.quasi_static else None
+    return [FaceMoment(selector_ids(study.loads[index].faces, f"load {index} (moment)"), tuple(float(x) for x in study.loads[index].vector),
+                       _history(study, study.loads[index].amplitude, ramp)) for index in plan.deformed_moments]
 
 
 def body_acceleration(study: StudySpec, plan: Plan):
