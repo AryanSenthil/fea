@@ -352,8 +352,9 @@ class Contact(_Model):
     #: thermal contact; a contact that can part has no perfect contact, and the heat solvers refuse it until this is given.
     conductance: ContactConductance | None = _added(None, gt=0.0, description=_units(
         "Heat that crosses the contact per area and per kelvin of temperature difference between its two sides (1 over the contact "
-        "resistance), in thermal, thermal_stress and electronics_cooling studies. Default: none. A bonded contact is then perfect "
-        "thermal contact; a frictionless or frictional one must give it.", "W/(m^2*K)", "5000 W/(m^2*K)"))
+        "resistance), in thermal and electronics_cooling studies. A thermal_stress study accepts the field and every solver refuses "
+        "it by name for now. Default: none. A bonded contact is then perfect thermal contact; a frictionless or frictional one must "
+        "give it.", "W/(m^2*K)", "5000 W/(m^2*K)"))
 
 
 # ------------------------------------------------------------- dynamic events

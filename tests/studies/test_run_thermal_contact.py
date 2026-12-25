@@ -441,6 +441,11 @@ def test_the_in_house_thermal_stress_study_refuses_a_contact_conductance_by_name
     cell = supported(spec, one)["thermal_stress"]["inhouse"]
     assert (cell.status, cell.code) == ("no", "input_not_supported")
     assert cell.reason == "the in-house linear solver cannot use a thermal contact conductance"
+    # CalculiX refuses it too, by the same name: what the description of the field says of a thermal stress study holds
+    from fea.ccx.solve import refusals
+
+    assert refusals(spec) == ["it cannot use a thermal contact conductance"]
+    assert "every solver refuses it by name for now" in Contact.model_fields["conductance"].description
     with pytest.raises(NotSupportedError, match="a thermal contact conductance"):
         run_study(one, spec, {1: STEEL}, backend="inhouse")
 

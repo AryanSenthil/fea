@@ -171,6 +171,11 @@ def test_a_contact_conductance_is_for_the_study_types_that_solve_temperatures():
         with pytest.raises(ValidationError):
             Contact(faces_a=F1, faces_b=F2, conductance=bad)
     assert Contact(kind="frictionless", faces_a=F1, faces_b=F2, conductance=800).conductance == 800.0  # any kind of contact may give one
+    # The description promises a use only where a solver has one. A thermal stress study takes the field, so that the solvers
+    # can refuse it by name (tests/studies/test_run_thermal_contact.py); the text said it was used there.
+    said = Contact.model_fields["conductance"].description
+    assert "in thermal and electronics_cooling studies" in said and "thermal, thermal_stress and" not in said
+    assert "A thermal_stress study accepts the field and every solver refuses it by name for now." in said
 
 
 def test_effective_emissivity_is_that_of_the_opening_of_a_grey_cavity():
