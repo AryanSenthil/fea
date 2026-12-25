@@ -367,7 +367,7 @@ def test_new_inputs_the_engine_does_not_have_are_refused_by_name():
     for change, words in (
         ({"nonlinear": {"max_iterations": 30}}, "nonlinear.max_iterations = 30"),
         ({"nonlinear": {"load_stiffness": "full"}}, "nonlinear.load_stiffness = 'full'"),
-        ({"loads": [{"kind": "temperature_linear", "temperature": 300.0, "bodies": F1}]}, "'temperature_linear'"),
+        ({"loads": [{"kind": "temperature_result", "result_id": "heat", "bodies": F1}]}, "load 0 takes its temperatures from a stored result"),
     ):
         study = StudySpec.model_validate({**base, **change})
         assert not supported(study)[0] and words in supported(study)[1]

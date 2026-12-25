@@ -14,6 +14,9 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
   deformed faces at every step, as ``fea.nonlinear.moment`` does. All are scaled in time by
   ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
   time zero in a dynamic event and grows linearly over a quasi-static one (the platform's rule for both).
+  A temperature change and a linear temperature field strain the bodies by their expansion coefficient times the
+  change from the stress-free temperature, with the same histories; the temperatures are given, no heat flows during
+  the event, and temperatures of a stored result are refused (the runner is not handed stored results);
   Gravity is an acceleration of the lumped nodal masses, not the consistent load vector: with a lumped mass
   only that lets a free body fall without straining;
 * supports: fixed faces, prescribed displacements of faces and edges with their history, frictionless supports
@@ -59,7 +62,7 @@ from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import Assumption, Check, Provenance, ResultSet, von_mises
 from fea.core.study import MomentLoad, PressureLoad, StudySpec, StudyType, is_resolved
-from fea.explicit.options import CONTACT_ENERGY_KEYS, ENERGY_KEYS, ExplicitResult
+from fea.explicit.options import CONTACT_ENERGY_KEYS, ENERGY_KEYS, THERMAL_ENERGY_KEYS, ExplicitResult
 from fea.explicit.solver import run_explicit
 from fea.explicit.study_contact import (
     GENERAL_KEY,
@@ -87,6 +90,7 @@ from fea.explicit.study_plan import (
     nodal_loads,
     option_names,
     plan_study,
+    thermal_strains,
 )
 from fea.results.yield_limit import limit_text, summary_entries
 
@@ -120,7 +124,7 @@ CHECK_COMPLETED = "run_completed"
 MAX_ENERGY_HISTORY = 10_000
 #: Unit of every key of ``summary["energy_history"]`` ("1" = dimensionless).
 #: The contact keys are in a run's record only when it has contact.
-ENERGY_UNITS = {key: "s" if key == "time" else "1" if key.endswith("balance_error") else "J" for key in ENERGY_KEYS + CONTACT_ENERGY_KEYS}
+ENERGY_UNITS = {key: "s" if key == "time" else "1" if key.endswith("balance_error") else "J" for key in ENERGY_KEYS + THERMAL_ENERGY_KEYS + CONTACT_ENERGY_KEYS}
 #: Settings an explicit run has no use for (increments of a Newton solve, a linear solver): the shared list's
 #: statements about their defaults are left out, and so are its general remarks that this run replaces with its own.
 _UNUSED_PATHS = ("nonlinear.initial_increment", "nonlinear.min_increment", "nonlinear.max_increment", "nonlinear.max_increments",
@@ -395,6 +399,13 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
                         "It is spread over the faces, which stay free to warp (not a rigid plate). It is not a conservative load: "
                         "where its faces strain by more than about a tenth it can feed their vibration, which shows as work of the "
                         "loads that grows while the part is at rest.", "default")
+    if plan.temperature_loads:
+        sudden = not plan.quasi_static and any(study.loads[index].amplitude is None for index in plan.temperature_loads)
+        add("load", "The temperatures are given by the loads and are not solved: no heat flows during the event, and the work of "
+                    "deformation heats nothing. A body strains by its expansion coefficient times the change from the stress-free "
+                    "temperature, alike in all directions; the material properties do not change with temperature."
+                    + (" A temperature with no history is there in full from the first instant: a part that is free to expand "
+                       "then rings about its expanded shape. Give it a history to bring it on slowly." if sudden else ""))
     if o["explicit_initial_velocity"]:
         where = "; ".join(f"{'every body' if body is None else f'body {body}'} at ({', '.join(f'{x:g}' for x in v)}) m/s"
                           for body, v in o["explicit_initial_velocity"].items())
@@ -505,6 +516,7 @@ def _result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], pla
         "pressure": plan.pressure if any(isinstance(load, PressureLoad) for load in study.loads) else None,  # "follower" or "dead"
         # moments: "deformed" (worked out on the deformed faces at every step), "dead" (the nodal forces of the start) or "mixed"
         "moment": _moment_mode(study, plan),
+        "thermal_strain": bool(plan.temperature_loads),  # the run strained its bodies by given temperatures
         "energy_balance_error": checks[0].value, "peak_kinetic_energy": float(energy["kinetic"].max()) if energy["kinetic"].size else 0.0,
         "kinetic_energy_share": share,
         "element_steps_per_second": outcome.element_steps_per_second,
@@ -597,7 +609,8 @@ def run_explicit_study(
             mesh, materials, duration=plan.duration, f_ext=loads or None, fixed_dofs=plan.fixed_dofs, prescribed=plan.prescribed or None,
             initial_velocity=plan.initial_velocity, output_interval=plan.output_interval, device=plan.device, dtype=plan.dtype,
             options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options),
-            pressure=face_pressures(study, plan) or None, moment=face_moments(study, plan) or None)
+            pressure=face_pressures(study, plan) or None, moment=face_moments(study, plan) or None,
+            thermal=thermal_strains(mesh, study, materials, plan) or None)
     except InputError as exc:
         if exc.code == "initial_penetration":
             raise explain_start_penetration(exc, mesh, study, plan.options) from exc

@@ -64,6 +64,20 @@ class FacePressure:
 
 
 @dataclass(frozen=True, eq=False)
+class ThermalStrain:
+    """Thermal strain of the elements: the linear expansion ``amplitude(t) * expansion``.
+
+    ``expansion`` is the expansion coefficient times the temperature change, ``alpha dT``, at amplitude 1: one value
+    per element (n_tets,) or per integration point (n_tets, 4). The temperatures are given, not solved: no heat flows
+    in the run. The linear model takes the expansion off its strain; the finite-strain models see ``F / (1 + x)``, as
+    ``fea.nonlinear`` does, so a body that is free to expand stays free of stress at any expansion.
+    """
+
+    expansion: np.ndarray
+    amplitude: Amplitude | None = None  # None: constant in time, so in full from the start
+
+
+@dataclass(frozen=True, eq=False)
 class FaceMoment:
     """A moment ``amplitude(t) * vector`` in N m (global axes) on the CAD faces ``faces`` taken together, which keeps its
     size and direction in space while the faces turn.
@@ -138,7 +152,7 @@ ENERGY_KEYS = (
     "viscous",  # bulk-viscosity dissipation, accumulated step by step
     "damping",  # mass-proportional damping dissipation
     "external",  # work of applied loads, body acceleration and supports with prescribed motion
-    "total",  # kinetic + internal + viscous + damping - external; stays at the initial kinetic energy
+    "total",  # kinetic + internal + viscous + damping - external (- thermal, with thermal strain); stays at the initial kinetic energy
     "balance_error",  # |total - initial kinetic| / largest energy so far in the run, dimensionless (the plain balance)
     "nodal_work",  # work of the assembled internal nodal forces: an independent measure of internal + viscous
     # total with the kinetic energy taken as the leapfrog product of the two neighbouring half-step velocities.
@@ -149,6 +163,11 @@ ENERGY_KEYS = (
     "leapfrog_balance_error",
 )
 
+
+#: A further key of ``ExplicitResult.energy`` when the run has thermal strain, in joules: what the change of the
+#: temperatures has put into the stored energy at a fixed shape (heating a body that is held stores energy with no
+#: work done on it). The balance takes it off ``total`` as it does ``external``; ``nodal_work`` does not hold it.
+THERMAL_ENERGY_KEYS = ("thermal",)
 
 #: Further keys of ``ExplicitResult.energy`` when contact is on, in joules, from the contact object's record.
 CONTACT_ENERGY_KEYS = (
@@ -186,7 +205,7 @@ class ExplicitResult:
 
     #: kind "time"; node fields displacement, velocity, acceleration, stress, plastic_strain, reaction_force
     steps: list[ResultStep]
-    energy: dict[str, np.ndarray]  # see ENERGY_KEYS; with contact also CONTACT_ENERGY_KEYS
+    energy: dict[str, np.ndarray]  # see ENERGY_KEYS; with thermal strain also THERMAL_ENERGY_KEYS, with contact CONTACT_ENERGY_KEYS
     n_steps: int  # time steps taken
     wall_time: float  # seconds spent in the time loop (setup and kernel compilation excluded)
     element_steps_per_second: float
