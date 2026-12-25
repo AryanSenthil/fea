@@ -547,10 +547,14 @@ def contact_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, option
     if not _at_nodes(outcome) and friction > 0.0:
         checks.append(Check(
             name=CHECK_POINT_FRICTION, status="warn", value=friction, limit=0.0,
-            message=(f"Friction ({friction:g}) with contact at points ({CONTACT_PREFIX}scheme 'points') is not reliable close to the angle at which a "
-                     "part starts to slip: an undamped steel block slipped at 0.95 times that angle, where contact at nodes held it, and at 1.05 "
-                     "times the angle it slid 1.7 times as fast as a rigid block (1.5 times with contact at nodes). At 0.9 times the angle both "
-                     f"held. Take 'points' for the stress at a contact, and 'nodes' (the default) for whether and how far parts slide."),
+            message=(f"Friction ({friction:g}) with contact at points ({CONTACT_PREFIX}scheme 'points'): a part that slides slowly, close to the "
+                     "angle at which it starts to slip, needs damping to slide at the right speed, and more of it than with contact at nodes. "
+                     "Sliding feeds a vibration of the part, and that lowers the friction it feels. A steel block at 1.05 times that angle slid "
+                     "0.995 times as fast as a rigid block with mass damping of 6.6 % of critical for that vibration (contact at nodes: 1.001), "
+                     "3.3 times as fast with 2.6 % (1.09) and 1.7 times as fast with none (1.5); with none it also slipped at 0.95 times the "
+                     "angle after a jolt, where contact at nodes held it. Fast sliding and a slanted hit are right with both, and both hold a "
+                     "pull that comes on smoothly below that angle. Damp the part (transient.rayleigh_alpha), or take 'nodes' (the default) "
+                     "where it matters whether and how far a part slides slowly."),
             details={"friction": friction}))
     steady = _steady_check(outcome, study, options)
     if steady is not None:

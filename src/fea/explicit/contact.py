@@ -58,8 +58,10 @@ log = logging.getLogger(__name__)
 # The defaults below that a study can set are written in ``fea.explicit.extras``, the table of the ``explicit_`` options.
 #: Where contact is evaluated: "nodes" (each surface node against the flat facets of the other side) or "points"
 #: (integration points of the six-node triangles against the curved triangles of the other side). "points" gives the stress at a
-#: contact, which "nodes" does not, and keeps energy better. "nodes" is the default because it costs less, holds the border of a
-#: contact closer to the surface (a Taylor bar's foot) and is more exact in friction near the friction angle. REPORT.md, section 12.
+#: contact, which "nodes" does not, and keeps energy better. "nodes" is the default because it costs less, is about twice as stiff
+#: at the same penalty (1.5 to 2.2 times; a Taylor bar's foot goes half as deep into the wall: tests/explicit/test_impact_wall.py)
+#: and needs less damping where a part slides slowly near the friction angle (tests/explicit/test_impact_friction.py).
+#: REPORT.md, section 12.
 SCHEMES = ("nodes", "points")
 DEFAULT_SCHEME = default_of("explicit_contact_scheme")
 

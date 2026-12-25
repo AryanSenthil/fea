@@ -32,7 +32,7 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "explicit_max_chunk_steps": (64, "Time steps run on the card between two looks of the host. It changes the time, not the answer."),
     # contact
     "explicit_contact_penalty": (0.05, "Contact stiffness, as a share of the stiffness scale of the elements. Higher: less give in the contact, smaller time steps; far above 1 a run can diverge."),
-    "explicit_contact_scheme": ("nodes", "Where contact acts: at the surface nodes (nodes), or at points inside the surface triangles (points: better stress at the contact, unreliable friction, slower)."),
+    "explicit_contact_scheme": ("nodes", "Where contact acts: at the surface nodes (nodes), or at points inside the surface triangles (points: better stress at the contact; slower, about half as stiff at the same penalty, and slow sliding near the friction angle needs more damping)."),
     "explicit_contact_friction_stiffness": (1.0, "Stiffness that holds a sticking contact, as a multiple of the contact stiffness."),
     "explicit_contact_max_penetration": (0.5, "A node deeper than this share of the element height behind a surface is let through, without force, and counted."),
     "explicit_contact_initial_penetration": ("refuse", "Parts that overlap at the start: refuse the run, offset (take it as touching, without force) or allow (start with the force)."),
