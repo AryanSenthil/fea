@@ -18,18 +18,19 @@ from fea.verify.cases import base  # noqa: E402
 from fea.verify.cases.registry import CASE_MODULES  # noqa: E402
 
 CASES = api.all_cases()
-#: Assignment: static, modal, buckling, thermal and thermal stress, nonlinear, impact.
+#: Assignment: static, modal, buckling, thermal and thermal stress, electronics cooling, nonlinear, impact.
 EXPECTED = {
     StudyType.STATIC: {"patch_uniaxial", "cantilever_static", "lame_cylinder", "kirsch_plate", "macneal_harder_cylinder",
                        "nafems_le1", "nafems_le1_plane_stress_3d", "nafems_le10", "free_expansion"},
     StudyType.BUCKLING: {"euler_column", "plate_buckling_ss"},
     StudyType.MODAL: {"free_free_block", "cantilever_modal", "nafems_fv32", "nafems_fv52"},
-    StudyType.THERMAL: {"slab_1d_convection", "slab_1d_generation", "pin_fin"},
+    StudyType.THERMAL: {"slab_1d_convection", "slab_1d_generation", "pin_fin", "lumped_block_cooling"},
     StudyType.THERMAL_STRESS: {"restrained_bar", "nafems_le11"},
+    StudyType.ELECTRONICS_COOLING: {"plate_in_still_air", "wall_in_air_stream"},
     StudyType.NONLINEAR_STATIC: {"epp_thick_cylinder", "end_moment_cantilever", "hertz_sphere_flat"},
     StudyType.DYNAMIC: {"impact_bar_wall", "impact_two_bars_equal", "impact_two_bars_unequal", "impact_hertz_sphere",
-                        "impact_ball_drop", "impact_sliding_block", "impact_block_slope_holds", "impact_block_slope_slides",
-                        "impact_taylor_bar"},
+                        "impact_hertz_sphere_points", "impact_ball_drop", "impact_sliding_block", "impact_block_slope_holds",
+                        "impact_block_slope_slides", "impact_taylor_bar"},
 }
 each_case = pytest.mark.parametrize("case", CASES.values(), ids=list(CASES))
 
@@ -40,13 +41,14 @@ def test_registry_holds_every_assigned_case():
     for kind, ids in EXPECTED.items():
         assert {c.id for c in api.cases_for(kind)} == ids
         assert {c.id for c in api.cases_for(kind.value)} == ids
-    assert sum(len(ids) for ids in EXPECTED.values()) == len(CASES) == 32
+    assert sum(len(ids) for ids in EXPECTED.values()) == len(CASES) == 36
 
 
 def test_tiers_are_cumulative():
     t0, t1, t2 = ({c.id for c in api.cases_for_tier(t)} for t in ("T0", "T1", "T2"))
     assert t0 < t1 < t2 == set(CASES)
-    assert t2 - t1 == {"impact_hertz_sphere", "impact_ball_drop", "impact_taylor_bar"}, "minutes each on the finer meshes"
+    assert t2 - t1 == {"impact_hertz_sphere", "impact_hertz_sphere_points", "impact_ball_drop", "impact_taylor_bar"}, (
+        "minutes each on the finer meshes")
     assert not t0 & EXPECTED[StudyType.DYNAMIC], "the per-commit tier must not need a GPU"
     assert {c.id for c in api.cases_for_tier("T1", cumulative=False)} == t1 - t0
     assert not any(c.needs_ccx for c in api.cases_for_tier("T0")), "the per-commit tier must not need CalculiX"

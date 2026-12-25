@@ -16,8 +16,10 @@ from fea.verify.cases import cases_for  # noqa: E402
 
 G = 9.80665
 CASES = {c.id: c for c in cases_for("dynamic")}
-IDS = ("impact_bar_wall", "impact_two_bars_equal", "impact_two_bars_unequal", "impact_hertz_sphere", "impact_ball_drop",
-       "impact_sliding_block", "impact_block_slope_holds", "impact_block_slope_slides", "impact_taylor_bar")
+IDS = ("impact_bar_wall", "impact_two_bars_equal", "impact_two_bars_unequal", "impact_hertz_sphere", "impact_hertz_sphere_points",
+       "impact_ball_drop", "impact_sliding_block", "impact_block_slope_holds", "impact_block_slope_slides", "impact_taylor_bar")
+#: The one case that names a contact method: an engine key and no physics.
+AT_POINTS = "impact_hertz_sphere_points"
 each_case = pytest.mark.parametrize("name", IDS)
 
 
@@ -145,6 +147,7 @@ EXPECTED = {
     "impact_two_bars_equal": (_equal_bar_targets, 1e-9, 1e-9),
     "impact_two_bars_unequal": (_unequal_bar_targets, 0.012, 0.01),
     "impact_hertz_sphere": (_hertz_targets, 2e-5, 1e-9),
+    "impact_hertz_sphere_points": (_hertz_targets, 2e-5, 1e-9),
     "impact_ball_drop": (_drop_targets, 2e-5, 2e-6),
     "impact_sliding_block": (_stop_targets, 1e-12, 1e-12),
     "impact_block_slope_holds": (_held_targets, 1e-12, 1e-12),
@@ -172,7 +175,8 @@ def test_the_cases_are_registered_in_order():
 def test_study_is_explicit_and_keeps_its_physics_out_of_the_engine_keys(name):
     study = CASES[name].study
     assert study.transient.scheme == "explicit" and study.initial_velocity or study.loads
-    assert set(study.solver.extra) <= {"explicit_energy_interval"}, "how often to record is no physics; walls and velocities are"
+    method = {"explicit_contact_scheme"} if name == AT_POINTS else set()  # how contact is computed is no physics either
+    assert set(study.solver.extra) <= {"explicit_energy_interval"} | method, "how often to record is no physics; walls and velocities are"
 
 
 def _parts(rule) -> list:
@@ -296,7 +300,7 @@ def _meets_every_target(name, level, tmp_path):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(("name", "level"), [("impact_bar_wall", "medium"), ("impact_two_bars_unequal", "coarse"),
-                                             ("impact_hertz_sphere", "coarse")])
+                                             ("impact_hertz_sphere", "coarse"), ("impact_hertz_sphere_points", "coarse")])
 def test_quick_impact_cases_meet_their_targets(name, level, tmp_path):
     _meets_every_target(name, level, tmp_path)
 

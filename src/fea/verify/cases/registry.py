@@ -32,9 +32,13 @@ CASE_MODULES: tuple[str, ...] = (
     "slab_1d_convection",
     "slab_1d_generation",
     "pin_fin",
+    "lumped_block_cooling",
     "free_expansion",
     "restrained_bar",
     "nafems_le11",
+    # electronics cooling: the film coefficients come from formulas (in-house only)
+    "plate_in_still_air",
+    "wall_in_air_stream",
     # step 4: nonlinear static (CalculiX only for now)
     "epp_thick_cylinder",
     "end_moment_cantilever",
@@ -44,6 +48,7 @@ CASE_MODULES: tuple[str, ...] = (
     "impact_two_bars_equal",
     "impact_two_bars_unequal",
     "impact_hertz_sphere",
+    "impact_hertz_sphere_points",
     "impact_ball_drop",
     "impact_sliding_block",
     "impact_block_slope_holds",
