@@ -95,11 +95,18 @@ def test_uniform_stress_gives_no_force_inside_the_body():
         assert np.abs(f[interior]).max() / np.abs(f).max() < 1e-11
 
 
-def test_internal_forces_refuses_the_plastic_model_and_bad_input():
+def test_internal_forces_takes_the_plastic_model_and_refuses_bad_input():
     mesh = box_mesh((0.1, 0.1, 0.1), (1, 1, 1))
     plastic = material(yield_strength=250e6)
-    with pytest.raises(NotSupportedError):
-        internal_forces(mesh, {1: plastic}, np.zeros((mesh.n_nodes, 3)), options=ExplicitOptions(material_model="j2"))
+    # the plastic model is one step of its law and comes with the state the step ends in (test_internal_forces_plastic.py);
+    # the elastic models keep their two results
+    j2 = ExplicitOptions(material_model="j2")
+    forces, stress, state = internal_forces(mesh, {1: plastic}, np.zeros((mesh.n_nodes, 3)), options=j2)
+    assert forces.shape == (mesh.n_nodes, 3) and stress.shape == (mesh.n_nodes, 6)
+    assert not forces.any() and not stress.any() and not state.plastic_strain.any() and not state.elastic_shape.any()
+    assert len(internal_forces(mesh, {1: plastic}, np.zeros((mesh.n_nodes, 3)))) == 2
+    with pytest.raises(NotSupportedError):  # what it does not build for that model is refused by name
+        internal_forces(mesh, {1: plastic}, np.zeros((mesh.n_nodes, 3)), options=j2, velocity=np.zeros((mesh.n_nodes, 3)))
     with pytest.raises(InputError):
         internal_forces(mesh, {1: MAT}, np.zeros(5))
     with pytest.raises(InputError):

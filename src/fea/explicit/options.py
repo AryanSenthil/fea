@@ -125,6 +125,26 @@ class PrescribedMotion:
     scale: float | np.ndarray = 1.0
 
 
+@dataclass(frozen=True, eq=False)
+class PlasticState:
+    """What material of the plastic model (``j2``) holds at one point of a load history: ``internal_forces`` starts a
+    step of the material law from it and hands back the one the step ends in.
+
+    The three arrays belong together. The elastic shape change is a tensor on the shape that ``displacement`` gives,
+    and the next step carries it on from that shape. Elements of a body with another model hold zeros.
+    """
+
+    #: (n_nodes, 3) in metres: the displacement at which the material is in this state.
+    displacement: np.ndarray
+    #: (n_tets, 4, 6): the elastic part of the change of shape at every integration point, ``bbar_e - I`` with ``bbar_e``
+    #: the elastic left Cauchy-Green tensor at unit volume, as (xx, yy, zz, xy, yz, zx) in the global axes. The shear
+    #: modulus times its deviator is the deviator of the Kirchhoff stress; at small strain it is twice the elastic
+    #: strain deviator.
+    elastic_shape: np.ndarray
+    #: (n_tets, 4): the equivalent plastic strain at every integration point.
+    plastic_strain: np.ndarray
+
+
 @dataclass(frozen=True)
 class ExplicitOptions:
     """Settings of an explicit run. See the module constants for the defaults."""

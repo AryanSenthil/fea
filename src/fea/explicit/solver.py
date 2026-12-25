@@ -38,6 +38,7 @@ from fea.explicit.options import (
     FaceMoment,
     FacePressure,
     NodalLoad,
+    PlasticState,
     PrescribedMotion,
     SlidingPlane,
     ThermalStrain,
@@ -700,6 +701,27 @@ class _Run:
         self._launch_forces()
         return float(self.scal.numpy()[K.SCAL_DT_LAST])
 
+    def material_step(self, start: PlasticState, displacement: np.ndarray) -> None:
+        """One step of the material law with no time in it: from the state ``start`` straight to ``displacement``.
+
+        The element kernel takes the plastic model from the shape of the step before to the shape of this one, and it
+        gets the shape before from the velocity and the length of the step. So the change of displacement goes in as
+        the velocity of a step of length one, which is the same thing to the kernel as any step of the time loop with
+        that change. That velocity is no speed of the material: the bulk viscosity and the stiffness damping are off
+        for this evaluation, and the forces are those of the material alone."""
+        change = displacement - start.displacement
+        self.u.assign(displacement)
+        self.vel.assign(change)
+        if self.vel is not self.v:
+            self.v.assign(change.astype(self.npf))
+        self.ebar.assign(start.elastic_shape.astype(self.npf))
+        self.alpha.assign(start.plastic_strain.astype(self.npf))
+        self.b1 = self.b2 = self.beta = 0.0
+        self._tables(np.array([0.0]))
+        self.scal.assign(np.array([0.0, 1.0, K.DT_UNSET, K.DT_UNSET]))
+        self.cnt.assign(np.array([0], np.int32))
+        self._launch_forces()
+
     def capture(self) -> None:
         """Record one time step as a CUDA graph so that a step costs one launch."""
         if self.dev.is_cuda:
@@ -867,6 +889,28 @@ class _Run:
         return node, elem
 
 
+def _plastic_start(state: PlasticState | None, mesh: Mesh) -> PlasticState:
+    """The state a step of the plastic model starts from, checked and as float64 arrays. None: material that has not
+    yielded, at no displacement."""
+    nn, ne = mesh.n_nodes, mesh.n_tets
+    if state is None:
+        return PlasticState(np.zeros((nn, 3)), np.zeros((ne, 4, 6)), np.zeros((ne, 4)))
+    if not isinstance(state, PlasticState):
+        raise InputError(f"state must be a PlasticState record, got {type(state).__name__}",
+                         hint="pass the state an earlier call of internal_forces returned")
+    shape = np.asarray(state.elastic_shape, dtype=np.float64)
+    strain = np.asarray(state.plastic_strain, dtype=np.float64)
+    if shape.shape != (ne, 4, 6) or strain.shape != (ne, 4):
+        raise InputError(
+            f"the plastic state must hold elastic_shape ({ne}, 4, 6) and plastic_strain ({ne}, 4) for this mesh, got "
+            f"{shape.shape} and {strain.shape}", hint="a state belongs to the mesh it was made on")
+    if not (np.isfinite(shape).all() and np.isfinite(strain).all()):
+        raise InputError("the plastic state must hold finite values")
+    if strain.min(initial=0.0) < 0.0:
+        raise InputError("the equivalent plastic strain of a plastic state cannot be negative")
+    return PlasticState(_node_vectors(state.displacement, nn, "the displacement of the plastic state"), shape, strain)
+
+
 def internal_forces(
     mesh: Mesh,
     materials: dict[int, Material],
@@ -877,22 +921,58 @@ def internal_forces(
     options: ExplicitOptions = ExplicitOptions(),
     thermal: ThermalStrain | Sequence[ThermalStrain] | None = None,
     velocity: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    state: PlasticState | None = None,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, PlasticState]:
     """Internal nodal forces (n_nodes, 3) in newtons and nodal Cauchy stress (n_nodes, 6) for a displacement field.
 
     One evaluation of the element kernel with no time stepping: for checks against a stiffness matrix
-    and for looking at a material model. Elastic models only (the plastic model needs a load history).
+    and for looking at a material model.
     ``thermal``: thermal strains, taken at time zero. ``velocity``: nodal velocities (n_nodes, 3) in m/s, which the
     bulk viscosity and the stiffness damping of ``options`` answer with their part of the forces; the stress
     returned is that of the material alone.
+
+    The elastic models have one answer for a displacement field: the call returns ``(forces, stress)``.
+
+    The plastic model (``j2``) has none, because its stress depends on the way the material came. With a body of that
+    model one call is one step of the material law, the step the time loop takes at every time step: from the state
+    the material arrives in straight to ``displacement``. ``state`` is that state (``PlasticState``: the displacement
+    it belongs to and what the integration points hold); None is material that has not yielded, at no displacement.
+    The call returns ``(forces, stress, state)`` with the state the step ends in, which the next call takes, so a
+    load history is walked call by call. What one call means:
+
+    * Where no material yields during the step, the answer is that of the elastic law the model has below yield and
+      does not depend on the steps taken.
+    * Where material yields, it does: the stress is brought back to the yield surface once, at the end of the step,
+      along the trial stress of the whole step. The same displacement reached in one step, in several, or by a
+      detour gives other stresses and other plastic strains. One call from material that has not yielded is
+      therefore not "the" stress of the plastic model at ``displacement``; it is the stress after that one step.
+    * The stress is the nodal stress as a run stores it: where material has yielded it is cut back to what the
+      material can carry (``fea.results.yield_limit``). ``state`` holds the values of the integration points.
+
+    The plastic model takes no ``velocity`` here (refused by name): the kernel reads the change of displacement of
+    the step where a time step has its velocity, so the forces of a call with the plastic model are those of the
+    material alone. ``state`` without a body of the plastic model is refused too.
     """
     run = _Run(mesh, materials, None, None, None, velocity, device, dtype, options, thermal=thermal)
-    if run.has_j2:
-        raise NotSupportedError("internal_forces evaluates elastic models only; the j2 model needs a load history")
-    run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
-    run.initial_forces()
+    if not run.has_j2:
+        if state is not None:
+            raise InputError("a plastic state was given, but no body uses the j2 model",
+                             hint="leave state out: an elastic model has one answer for a displacement field")
+        run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
+        run.initial_forces()
+        node, _ = run.fields(False)
+        return run.fint.numpy().astype(np.float64), node["stress"]
+    if velocity is not None:
+        raise NotSupportedError(
+            "internal_forces takes no velocity with the j2 model: the forces that the bulk viscosity and the stiffness damping "
+            "answer a velocity with are not built for a step of the plastic model", code="plastic_step_velocity",
+            hint="leave velocity out for the forces of the material alone; a run (run_explicit) has the viscous forces of every model")
+    start = _plastic_start(state, mesh)
+    end = _node_vectors(displacement, mesh.n_nodes, "displacement")
+    run.material_step(start, end)
     node, _ = run.fields(False)
-    return run.fint.numpy().astype(np.float64), node["stress"]
+    reached = PlasticState(end.copy(), run.ebar.numpy().astype(np.float64), run.alpha.numpy().astype(np.float64))
+    return run.fint.numpy().astype(np.float64), node["stress"], reached
 
 
 def pressure_forces(
