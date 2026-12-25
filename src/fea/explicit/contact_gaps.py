@@ -13,7 +13,7 @@ Both are measured for contact at nodes (``ContactOptions.scheme = "nodes"``, the
 an edge, so flush edges carry, and crossed edges overlap by up to about 0.15 of an element edge.
 
 Neither adds a force: they tell the reader where the contact model was blind. The parts are groups of elements that share
-no node with the others (``study_contact.part_labels``).
+no node with the others (``contact_surface.part_labels``).
 """
 
 # No "from __future__ import annotations" here: Warp reads the kernel argument annotations as objects.
@@ -67,9 +67,10 @@ class CrossedEdges:
     place: tuple[float, float, float] | None = None  # where, in the deformed position [m]
 
 
-def _skin(mesh: Mesh) -> np.ndarray:
-    """Indices of the mesh triangles on the outer skin."""
-    faces = exterior_faces(mesh)
+def _skin(mesh: Mesh, left_out: Iterable[int] = ()) -> np.ndarray:
+    """Indices of the mesh triangles on the outer skin, without those of the CAD faces ``left_out``."""
+    gone = {int(face) for face in left_out}
+    faces = [face for face in exterior_faces(mesh) if face not in gone]
     return face_triangles(mesh, faces, "the outer skin") if faces else np.zeros(0, dtype=np.int64)
 
 
@@ -90,12 +91,16 @@ def _sharp_edges(mesh: Mesh, tri: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
     return edges[keep], np.stack([n1[sharp], n2[sharp]], axis=1), mesh.tet_body[mesh.tri_tet[tri[owner[keep]]]]
 
 
-def flush_edges(mesh: Mesh, node_part: np.ndarray, pairs: Iterable[tuple[int, int]]) -> list[FlushEdges]:
-    """Pairs of bodies with edges that lie on each other in the start position, for the given pairs of parts."""
+def flush_edges(mesh: Mesh, node_part: np.ndarray, pairs: Iterable[tuple[int, int]], left_out: Iterable[int] = ()) -> list[FlushEdges]:
+    """Pairs of bodies with edges that lie on each other in the start position, for the given pairs of parts.
+
+    ``left_out``: CAD faces that general contact does not hold, because a contact pair does. An edge of the skin is where two
+    of its triangles meet at an angle, so the rim of a face that was left out is no edge here, and its nodes are not counted:
+    the pair holds them."""
     from scipy.spatial import cKDTree
 
     pairs = list(pairs)
-    edges, normals, body = _sharp_edges(mesh, _skin(mesh))
+    edges, normals, body = _sharp_edges(mesh, _skin(mesh, left_out))
     part = node_part[edges[:, 0]]
     length = np.linalg.norm(mesh.nodes[edges[:, 1]] - mesh.nodes[edges[:, 0]], axis=1)
     sides = {}

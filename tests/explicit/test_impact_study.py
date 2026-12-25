@@ -146,9 +146,19 @@ def test_a_bad_contact_option_is_refused_with_its_form(name):
 
 
 def test_contacts_the_mesh_or_the_study_rule_out():
-    both = event(2, contacts=[pair("frictionless", TOP, 6 + BOTTOM)], general_contact=True)
-    assert "pushed apart twice" in supported(both)[1]
-    assert refusal(join([cube(0.0), cube(0.03)]), both).code == "bad_option"
+    # a contact pair beside general contact: the faces of the pair are left to the pair, general contact has the other ten
+    apart = join([cube(0.0), cube(0.03)])
+    both = event(2, contacts=[pair("frictionless", TOP, 6 + BOTTOM)], general_contact={"friction": 0.1})
+    assert supported(both) == (True, "")
+    assert contact_setup(apart, both, plan_study(both).options).pairs == (
+        contact.SurfacePair(faces_a=(TOP,), faces_b=(6 + BOTTOM,)),
+        contact.SurfacePair(faces_a=(1, 2, 3, 4, 5, 7, 8, 9, 10, 12), friction=0.1, left_out=(TOP, 6 + BOTTOM)))
+    assert pair_names(both, plan_study(both).options) == ["contacts[0] (frictionless)", "general contact"]
+    # with every outer face in a pair, general contact has none left
+    every = event(2, contacts=[Contact(kind="frictionless", faces_a=FacesById(ids=list(range(1, 7))), faces_b=FacesById(ids=list(range(7, 13))))],
+                  general_contact=True)
+    error = refusal(apart, every)
+    assert error.code == "general_contact_no_faces" and "no face left to act on" in error.message and "leave general contact out" in error.hint
     # a sliding pair on a mesh whose sides share their nodes: they are one mesh there
     joined = cube(0.0)
     joined.tri_face[joined.tri_face == BOX_FACES["x1"]] = 7
@@ -278,7 +288,7 @@ def test_parts_that_no_contact_keeps_apart_are_named():
     assert "separate_parts" not in [c.name for c in covered.checks]
 
 
-def test_the_force_between_two_parts_comes_from_a_named_pair_and_general_contact_says_why_it_has_none():
+def test_the_force_between_two_parts_comes_from_a_named_pair_or_from_general_contact():
     mesh = join([cube(0.0), cube(SIDE + 1e-5)])
     mass, upper = lumped_mass(mesh, {1: STEEL, 2: STEEL}), mesh.body_tets(2)
     nodes = np.unique(mesh.tets[upper])
@@ -287,11 +297,20 @@ def test_the_force_between_two_parts_comes_from_a_named_pair_and_general_contact
     pushed = named.summary["contact"]["pairs"][0]
     gained = mass[nodes] @ named.steps[-1].node_fields["velocity"][nodes, 2] + mass[nodes].sum() * 5.0  # by the upper cube, side b
     assert pushed["impulse"][2] == pytest.approx(-gained, rel=1e-4) and pushed["peak_force"] > 1e4
+    # general contact gives the same blow as the force on the first part from the second, summed over its contacts in every step
     every = run(mesh, event(2, duration=5e-5, general_contact=True, initial_velocity=start))
-    got = every.summary["contact"]["pairs"][0]
-    assert got["peak_force"] is None and got["impulse"] is None and "contact pair in study.contacts" in got["why_no_force"]
+    (got,) = every.summary["contact"]["pairs"]
+    assert got["name"] == "general contact: body 1 and body 2" and (got["bodies_a"], got["bodies_b"]) == ([1], [2]) and "why_no_force" not in got
+    gained = mass[nodes] @ every.steps[-1].node_fields["velocity"][nodes, 2] + mass[nodes].sum() * 5.0
+    # measured in single precision: 1.2e-8 of the momentum off (the named pair above: 9.3e-9)
+    assert got["impulse"][2] == pytest.approx(-gained, rel=2e-7) and got["peak_force"] > 1e4
+    # the two blows are not the same: on these flush cubes general contact does not carry on the rim nodes (measured: 2.5 % apart)
+    assert got["impulse"][2] == pytest.approx(pushed["impulse"][2], rel=0.05)
     assert got["first_contact"] == pytest.approx(pushed["first_contact"], abs=1e-6) and check(every, "contact_made").status == "pass"
-    assert set(every.summary["contact_history"]["pair_force"]) == {None} and every.steps[-1].meta["contact"]["pair_force"] is None
+    history = every.summary["contact_history"]
+    assert np.array(history["pair_force"]).shape == (len(history["time"]), 1, 3) and np.array(history["pair_impulse"])[-1, 0].tolist() == got["impulse"]
+    assert every.steps[-1].meta["contact"]["pair_force"] == history["pair_force"][-1]
+    assert "force on the first-named part from the second" in every.summary["contact"]["general"]["how_summed"]
 
 
 def test_a_thinned_history_keeps_the_peak_and_both_ends_of_a_contact(monkeypatch):

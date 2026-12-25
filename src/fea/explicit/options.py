@@ -208,6 +208,11 @@ CONTACT_ENERGY_KEYS = (
 CONTACT_HISTORY_KEYS = ("time", "max_penetration", "active", "released", "missed", "frequency_ratio", "wall_force", "pair_force",
                         "wall_impulse", "pair_impulse")
 
+#: What a contact object adds to its record when it gives the force of one surface against itself (general contact) part by
+#: part: per pair of parts the force (N) on the first from the second, its impulse (N s) and the number of contacts; per
+#: part the sizes of the forces of its contacts with itself added up, the time integral of that and their number.
+CONTACT_PART_KEYS = ("part_force", "part_impulse", "part_active", "within_force", "within_impulse", "within_active")
+
 
 @dataclass(frozen=True)
 class ContactSetup:
@@ -269,4 +274,13 @@ class ExplicitResult:
     #: the contact object summed them in every step (true) or they are integrated from the forces at the records (false: a
     #: force that rises and falls between two records is then missed). ``report``: what the contact object set up and found
     #: at the start. Empty without contact.
+    #:
+    #: ``parts``, when one surface against itself lies on several parts (groups of bodies that share no node): its force part
+    #: by part, summed over the single contacts in every time step. ``rows``: per pair of parts that ever touched
+    #: ``{"pair": index of the surface pair, "bodies_a": [...], "bodies_b": [...]}``; ``force`` (records, rows, 3) in N is the
+    #: force on the part of ``bodies_a`` from that of ``bodies_b``, ``impulse`` the same in N s since the start, ``active``
+    #: (records, rows) the number of contacts at work. A contact with both sides in one part is in no row: ``within`` lists
+    #: the parts that touched themselves (``{"pair", "bodies"}``), ``within_force`` (records, parts) the sizes of the forces of
+    #: those contacts added up in N (their vectors cancel), ``within_impulse`` its time integral and ``within_active`` their
+    #: number.
     contact: dict[str, Any] = field(default_factory=dict)

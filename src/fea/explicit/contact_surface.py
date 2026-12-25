@@ -62,6 +62,21 @@ def exterior_faces(mesh: Mesh, bodies: Sequence[int] | None = None) -> list[int]
     return [int(f) for f in np.unique(mesh.tri_face[keep]) if int(f) not in inner]
 
 
+def part_labels(mesh: Mesh) -> tuple[int, np.ndarray]:
+    """Number of groups of elements that share no node with the others (the parts), and the group of every node (-1: a node
+    that no element uses)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    first = np.repeat(mesh.tets[:, 0], 9)
+    graph = coo_matrix((np.ones(first.size, dtype=np.int8), (first, mesh.tets[:, 1:].ravel())), shape=(mesh.n_nodes, mesh.n_nodes))
+    count, label = connected_components(graph, directed=False)
+    used = np.unique(label[mesh.tets[:, 0]])  # a node no element uses is a group of its own: not a part
+    renumber = np.full(count, -1, dtype=np.int64)
+    renumber[used] = np.arange(used.size)
+    return int(used.size), renumber[label]
+
+
 def face_triangles(mesh: Mesh, face_ids: Sequence[int], what: str) -> np.ndarray:
     """Indices into ``mesh.tris`` of the triangles on the given CAD faces; ``InputError`` for an id the mesh does not have."""
     ids = np.unique(np.asarray(list(face_ids), dtype=np.int64))

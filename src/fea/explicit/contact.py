@@ -28,6 +28,7 @@ import logging
 import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -46,6 +47,7 @@ from fea.explicit.contact_surface import (
     facets_of,
     neighbour_depth,
     node_sizes,
+    part_labels,
     point_faces,
     rim_flags,
     ring_neighbours,
@@ -137,6 +139,10 @@ INSIDE_TOLERANCE = 1.0e-3
 #: Start penetrations listed in the report and in the error.
 REPORT_MAX_PENETRATIONS = 20
 
+#: One surface against itself gives its force part by part while it spans no more parts than this (a row per pair of parts,
+#: summed in every step: 1225 rows at 50 parts).
+MAX_SPLIT_PARTS = 50
+
 
 @dataclass(frozen=True)
 class SurfacePair:
@@ -147,6 +153,12 @@ class SurfacePair:
     friction: float = 0.0  # Coulomb coefficient
     penalty: float | None = None  # overrides ContactOptions.penalty
     two_pass: bool = True  # False: only the nodes of a are tested, against the facets of b
+    #: One surface against itself only: CAD faces beside it that other pairs hold (general contact next to named pairs). The
+    #: nodes on them, which are the nodes of this surface along its border with them, are tested in their own pair alone. Where
+    #: such a face was taken out the surface is open, and a border node is found behind the side faces of the part it rests on
+    #: (measured: a steel block on a softer one of the same outline, 28 N of its 624 N weight went through the side faces).
+    #: Contact at points needs no such rule and does not read this: its points lie inside the triangles, none on a border.
+    left_out: Sequence[int] = ()
 
 
 @dataclass(frozen=True)
@@ -206,6 +218,10 @@ class ContactReport:
     faceting_max: float = 0.0  # m, the deepest of those
     notes: list[str] = field(default_factory=list)
     scheme: str = DEFAULT_SCHEME
+    #: The pairs of one surface against itself (general contact), each ``{"pair": index, "n_parts": parts of the mesh it lies on,
+    #: "parts": the body ids of each of them, "why_not": ""}``. With ``parts`` its force is recorded part by part (``part_rows``);
+    #: without, ``why_not`` says why it is not.
+    self_surfaces: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """The report as plain JSON data."""
@@ -258,6 +274,22 @@ def _vector(values, what: str) -> np.ndarray:
 NEAREST_NODE = np.abs(tri6_shape(contact_points())).argmax(axis=1)
 
 
+def part_rows(report: Any) -> tuple[list[tuple[int, list[int], list[int]]], list[tuple[int, list[int]]]]:
+    """What the rows of ``part_force`` and of ``within_force`` in a contact record stand for, from the report of that contact.
+
+    The first list has (pair, body ids of the first part, body ids of the second) per row of ``part_force``, ``part_impulse``
+    and ``part_active``: the force on the first part from the second, where both lie on the one surface of that pair. The
+    second list has (pair, body ids) per entry of ``within_force``, ``within_impulse`` and ``within_active``: the contacts of
+    one part with itself."""
+    surfaces = report.get("self_surfaces", []) if isinstance(report, dict) else getattr(report, "self_surfaces", [])
+    between, within = [], []
+    for surface in surfaces:
+        parts = surface.get("parts") or []
+        between += [(int(surface["pair"]), list(parts[a]), list(parts[b])) for a in range(len(parts)) for b in range(a + 1, len(parts))]
+        within += [(int(surface["pair"]), list(part)) for part in parts]
+    return between, within
+
+
 class ExplicitContact:
     """Device state of the contact of one explicit run. Build it with :func:`build_contact`."""
 
@@ -308,8 +340,10 @@ class ExplicitContact:
         points = options.scheme == "points"
         seen, tested_by, m_flag, pair_two, rate_a, rate_b = [], [], [], [], [], []  # scheme "points": the triangles of each side
         n_seen = 0
+        self_spans = []  # of each surface against itself: its pair, its first entry and how many it has
         for p, pair in enumerate(pairs):
             what = f"contact pair {p}"
+            before = sum(len(part) for part in s_node)
             if pair.friction < 0.0 or not math.isfinite(pair.friction):
                 raise InputError(f"{what}: the friction coefficient cannot be negative")
             pen = options.penalty if pair.penalty is None else float(pair.penalty)
@@ -331,6 +365,10 @@ class ExplicitContact:
                     )
                 sides.append((tri_b, nodes_b, 2 * p + 1))
             pair_two.append(int(pair.faces_b is None or pair.two_pass))
+            if pair.left_out and pair.faces_b is not None:
+                raise InputError(f"{what}: left_out is for one surface against itself (faces_b left out)")
+            # nodes of this surface that lie on a face another pair holds (contact at nodes only)
+            border = np.unique(mesh.tris[face_triangles(mesh, pair.left_out, f"{what}, left_out")]) if pair.left_out else np.zeros(0, np.int64)
             for side, (tri, nodes, group) in enumerate(sides):
                 is_self = pair.faces_b is None
                 if points:
@@ -361,6 +399,7 @@ class ExplicitContact:
                     f_sag.append(facets.sag)
                     f_list.append(neighbour_depth(facets.nodes, options.max_penetration * facets.height, nn))
                 if not points and (is_self or side == 0 or pair.two_pass):
+                    nodes = np.setdiff1d(nodes, border) if len(border) else nodes
                     s_node.append(nodes)
                     s_pair.append(np.full(len(nodes), p, np.int32))
                     s_target.append(np.full(len(nodes), group if is_self else 2 * p + 1 - side, np.int32))
@@ -371,6 +410,8 @@ class ExplicitContact:
                         excl_items.append(items)
                     else:
                         excl_counts.append(np.zeros(len(nodes), np.int32))
+            if pair.faces_b is None:
+                self_spans.append((p, before, sum(len(part) for part in s_node) - before))
 
         def cat(parts, dtype, width=None):
             if parts:
@@ -542,6 +583,22 @@ class ExplicitContact:
             stiffness += [k * faces.weight.reshape(-1) for k, faces in zip(wall_kappa, wall_faces, strict=True)]
             contact_stiffness = np.concatenate(stiffness) if stiffness else None
 
+        # one surface against itself: its force part by part
+        split = self._split_by_parts(mesh, self_spans, s_node, f_nodes, f_group)
+        self._spans, self.n_rows = split.spans, len(split.between) + len(split.within)
+        self._between, self._within = np.array(split.between, np.int64), np.array(split.within, np.int64)
+        if self.n_rows:
+            from fea.explicit.contact_part_kernels import part_kernels
+
+            self.kp = part_kernels(dtype)
+            self.s_key, self.s_part = arr(split.s_key, wp.int32), arr(split.s_part, wp.int32)
+            self.f_part, self.row_of = arr(split.f_part, wp.int32), arr(split.row_of, wp.int32)
+            self.row_f = wp.zeros((self.n_rows, 3), dtype=wp.int64, device=dev)  # of the step at work
+            self.row_n = wp.zeros(self.n_rows, dtype=wp.int32, device=dev)
+            self.row_force = wp.zeros((self.n_rows, 3), dtype=wp.int64, device=dev)  # of the last step, in force quanta
+            self.row_active = wp.zeros(self.n_rows, dtype=wp.int32, device=dev)
+            self.row_imp = wp.zeros(self.n_rows, dtype=wp.vec3d, device=dev)
+
         # report arrays
         self.rep_i = wp.zeros(2, dtype=wp.int32, device=dev)
         self.rep_pen = wp.zeros(1, dtype=S, device=dev)
@@ -578,12 +635,15 @@ class ExplicitContact:
         #: Arrays a chunk changes: the solver saves and restores them together with its own state.
         self.state = [self.force, self.work, self.stat, self.s_ft, self.s_es, self.s_off, self.s_en, self.s_stat, self.s_f,
                       self.s_imp, self.w_imp, self.w_ft, self.w_es, self.w_off, self.w_fprev, self.w_en]
+        if self.n_rows:
+            self.state += [self.row_force, self.row_active, self.row_imp]
 
         self.report = ContactReport(
             n_pairs=self.n_pairs, n_walls=self.n_walls, n_facets=self.nf, n_pair_nodes=self.ns, n_wall_nodes=self.nwe,
             n_contact_nodes=self.ncn, penalty=[float(x) for x in penalties], stable_dt=self.stable_dt,
             frequency_floor=self.frequency_floor, step_factor_floor=1.0 / math.sqrt(1.0 + self.frequency_floor / step_factor**2),
             search_margin=self._margin, initial_penetration=options.initial_penetration, scheme=options.scheme,
+            self_surfaces=split.surfaces,
         )
         if self.ncn:
             stiff = max(penalties) * omega2 * mass_c if contact_stiffness is None else contact_stiffness
@@ -595,6 +655,53 @@ class ExplicitContact:
             self.s_hit.fill_(-1)
         self._start(u0)
         del self._mesh, self._f_nodes, self._f_group, self._s_target, self._f_sag
+
+    # ---------------------------------------------------------------- one surface against itself, part by part
+    def _split_by_parts(self, mesh: Mesh, spans: list[tuple[int, int, int]], s_node: np.ndarray, f_nodes: np.ndarray,
+                        f_group: np.ndarray) -> SimpleNamespace:
+        """The rows in which the force of each surface against itself is summed part by part (``contact_part_kernels``).
+
+        A part is a group of elements that shares no node with the rest of the mesh (``part_labels``): one body, or bodies
+        that are joined. A surface on two parts or more, up to ``MAX_SPLIT_PARTS``, gets a row per pair of its parts and a
+        row per part for the contacts of that part with itself. ``spans``: (pair, first entry, entries) of each surface.
+        Returns, for the device, ``s_key`` and ``s_part`` per entry, ``f_part`` per facet and the table ``row_of``; for the
+        record, the rows of the pairs of parts (``between``) and of the single parts (``within``); the entries the kernel
+        runs over (``spans``); and what the report says of each surface (``surfaces``).
+        """
+        out = SimpleNamespace(s_key=np.zeros(max(len(s_node), 1), np.int32), s_part=np.zeros(max(len(s_node), 1), np.int32),
+                              f_part=np.zeros(max(len(f_nodes), 1), np.int32), row_of=[], between=[], within=[], spans=[], surfaces=[])
+        node_part = part_labels(mesh)[1] if spans else None
+        rows = 0
+        for p, first, count in spans:
+            mine, facets = slice(first, first + count), np.flatnonzero(f_group == 2 * p)
+            here = np.unique(np.concatenate([node_part[s_node[mine]], node_part[f_nodes[facets, 0]]]))
+            n = len(here)
+            said: dict[str, Any] = {"pair": p, "n_parts": n, "parts": [], "why_not": ""}
+            out.surfaces.append(said)
+            if n < 2:
+                said["why_not"] = "the surface lies on one part: it can only touch itself, and that is no force between two parts"
+                continue
+            if n > MAX_SPLIT_PARTS:
+                said["why_not"] = (f"the surface lies on {n} parts, more than the {MAX_SPLIT_PARTS} for which a force is recorded for every "
+                                   "pair of parts")
+                continue
+            part_of_tet = node_part[mesh.tets[:, 0]]
+            said["parts"] = [sorted({int(b) for b in mesh.tet_body[part_of_tet == part]}) for part in here]
+            table = np.zeros((n, n), np.int32)  # the row plus one; negative: the force on the node is that on the second part
+            upper = np.triu_indices(n, 1)
+            table[upper] = rows + 1 + np.arange(len(upper[0]))
+            table.T[upper] = -table[upper]
+            table[np.diag_indices(n)] = rows + len(upper[0]) + 1 + np.arange(n)
+            out.between += (rows + np.arange(len(upper[0]))).tolist()
+            out.within += (rows + len(upper[0]) + np.arange(n)).tolist()
+            rows += len(upper[0]) + n
+            out.s_part[mine] = np.searchsorted(here, node_part[s_node[mine]])
+            out.s_key[mine] = len(out.row_of) + n * out.s_part[mine]
+            out.f_part[facets] = np.searchsorted(here, node_part[f_nodes[facets, 0]])
+            out.row_of += table.reshape(-1).tolist()
+            out.spans.append((first, count))
+        out.row_of = np.array(out.row_of or [0], np.int32)
+        return out
 
     # ---------------------------------------------------------------- start
     def _start(self, u0: np.ndarray) -> None:
@@ -840,6 +947,13 @@ class ExplicitContact:
                         self.xref, self.gid, self.minv, u, v, scal, self._inv_q, self._units_scale, self.w_ft, self.w_es, self.w_off,
                         self.w_fprev, self.w_imp, self.w_en, self.w_pen, self.w_stat, self.acc, self.cunits],
             )
+        for first, count in self._spans:  # one surface against itself: every contact into the row of its two parts
+            wp.launch(self.kp.part_forces, dim=count, device=dev,
+                      inputs=[first, self.s_key, self.s_part, self.f_part, self.row_of, self.s_stat, self.s_hit, self.s_f, self._inv_q,
+                              self.row_f, self.row_n])
+        if self.n_rows:
+            wp.launch(self.kp.part_impulses, dim=self.n_rows, device=dev,
+                      inputs=[scal, self._q, self.row_f, self.row_n, self.row_force, self.row_active, self.row_imp])
         wp.launch(
             k.finish, dim=self.ncn, device=dev,
             inputs=[self.gid, self.held, u, v, scal, self._q, self.par, self.ub, self.uc, self.acc, self.cunits, self.force, self.work,
@@ -923,7 +1037,16 @@ class ExplicitContact:
                 fresh[slot] = 0  # these counts are "since the last record"
             self.stat.assign(fresh)
         explained = wall_work - friction - (stored - self._penalty0)
-        return {
+        by_part: dict[str, Any] = {}
+        if self.n_rows:
+            # one surface against itself, part by part: the force on the first part of each pair from the second, and for
+            # each part the sizes of the forces of its contacts with itself, added up (their vectors cancel)
+            force = self.row_force.numpy().astype(np.float64) * self._q
+            impulse, count = self.row_imp.numpy().astype(np.float64), self.row_active.numpy().astype(np.int64)
+            by_part = {"part_force": force[self._between], "part_impulse": impulse[self._between], "part_active": count[self._between],
+                       "within_force": force[self._within, 0], "within_impulse": impulse[self._within, 0],
+                       "within_active": count[self._within]}
+        return by_part | {
             "nodal_work": float(work[0]),
             "nodal_work_held": float(work[1]),
             "penalty": stored,

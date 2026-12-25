@@ -95,7 +95,6 @@ from fea.explicit.study_contact import (
     part_labels,
     parts_without_contact,
     study_notes,
-    study_problems,
 )
 from fea.fem.loads import (
     amplitude_factor,
@@ -369,7 +368,6 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
         out.append(Problem("integration_not_supported",
                            f"the integration preset '{study.solver.integration}' is not available: the explicit engine has one rule, "
                            "4 points per element with a lumped mass", "set solver.integration to 'standard'"))
-    out += [Problem(*found) for found in study_problems(study, options)]
     # loads, supports and heat conditions of a new kind are refused one by one below
     out += [Problem("input_not_supported", f"the explicit engine cannot use {text}", "remove it from this study")
             for name, text in added_inputs(study).items()

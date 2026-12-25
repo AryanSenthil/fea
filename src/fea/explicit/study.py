@@ -92,6 +92,8 @@ from fea.explicit.study_contact import (
     extreme_records,
     gap_checks,
     given_as,
+    pair_rows,
+    step_pair_force,
 )
 from fea.explicit.study_plan import (
     NO_EMULATED,
@@ -599,9 +601,12 @@ def _result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], pla
     energy = outcome.energy
     keep = _kept_records(energy, MAX_ENERGY_HISTORY, extreme_records(outcome))
     history = {key: np.asarray(energy[key])[keep].tolist() for key in energy}
-    if plan.options.get(GENERAL_KEY) is not None:
+    if plan.options.get(GENERAL_KEY) is not None and outcome.steps and outcome.contact:
+        # general contact has a row per pair of parts that touched, as in the summary: its own row is a sum that cancels
+        rows, times = pair_rows(outcome, study, plan.options), np.asarray(outcome.contact["time"], dtype=np.float64)
         for step in outcome.steps:
-            step.meta["contact"]["pair_force"] = None  # it cancels: see ``study_contact.NO_GENERAL_FORCE``
+            if "contact" in step.meta:
+                step.meta["contact"]["pair_force"] = step_pair_force(rows, times, float(step.value))
     summary: dict[str, Any] = {
         "study_type": kind, "backend": backend, "engine": "explicit",
         "n_nodes": mesh.n_nodes, "n_elements": mesh.n_tets, "n_dof": mesh.n_dof,

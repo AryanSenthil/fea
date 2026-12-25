@@ -12,7 +12,8 @@ their nodes), rigid walls from ``study.rigid_walls`` and contact of everything w
     ``"penalty"``. The normal points to the side the bodies are on; it need not have unit length.
 ``explicit_general_contact``
     ``true``, or ``{"friction": mu, "bodies": [ids]}``: every outer face (of those bodies) against every other
-    and against itself. It cannot be combined with contact pairs in ``study.contacts``.
+    and against itself. With contact pairs in ``study.contacts`` beside it, the faces of those pairs are left to their
+    pairs and general contact takes the other outer faces (``general_faces``).
 ``explicit_contact_penalty``, ``explicit_contact_friction_stiffness``, ``explicit_contact_max_penetration``,
 ``explicit_contact_initial_penetration`` (``"refuse"``, ``"offset"`` or ``"allow"``),
 ``explicit_contact_initial_penetration_tolerance``, ``explicit_contact_search_margin``,
@@ -25,6 +26,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -33,6 +35,7 @@ from fea.core.errors import InputError
 from fea.core.mesh import Mesh
 from fea.core.results import Check
 from fea.core.study import StudySpec, added_inputs
+from fea.explicit.contact_surface import part_labels
 from fea.explicit.extras import EXTRA_OPTIONS, default_of
 from fea.explicit.options import ContactSetup, ExplicitResult
 
@@ -183,15 +186,22 @@ def pair_names(study: StudySpec, options: Mapping[str, Any]) -> list[str]:
     return names + ([GENERAL_NAME] if options.get(GENERAL_KEY) is not None else [])
 
 
-def study_problems(study: StudySpec, options: Mapping[str, Any]) -> list[ProblemTuple]:
-    """What the study's contact asks for that cannot be run."""
-    if not has_contact(study, options):
-        return []
-    out: list[ProblemTuple] = []
-    if options.get(GENERAL_KEY) is not None and sliding_pairs(study):
-        out.append(("bad_option", f"{given_as(study, 'general_contact', GENERAL_KEY)} already covers every outer face, and the study also names contact "
-                    "pairs: the same surfaces would be pushed apart twice", "name contact pairs or general contact, not both", True))
-    return out
+def named_faces(study: StudySpec) -> set[int]:
+    """CAD faces of the contact pairs of the study that can slide and separate."""
+    return {int(face) for _, contact in sliding_pairs(study) for side in (contact.faces_a, contact.faces_b) for face in side.ids}
+
+
+def general_faces(mesh: Mesh, study: StudySpec, general: Mapping[str, Any]) -> tuple[list[int], list[int]]:
+    """The CAD faces general contact acts on, and those it leaves out.
+
+    It acts on every outer face (of its bodies) that no contact pair of the study names. A face in a pair is held by that
+    pair alone, with the pair's own friction: in two contacts it would be pushed apart twice. So another part that meets
+    such a face outside its pair passes through it."""
+    from fea.explicit.contact_surface import exterior_faces
+
+    named = named_faces(study)
+    outer = exterior_faces(mesh, general["bodies"])
+    return [face for face in outer if face not in named], [face for face in outer if face in named]
 
 
 def study_notes(study: StudySpec) -> list[str]:
@@ -240,8 +250,15 @@ def _walls_facing_away(study: StudySpec, mesh: Mesh, options: Mapping[str, Any],
 
 def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node_part: np.ndarray) -> list[ProblemTuple]:
     """Bonded pairs must share their nodes (there is no tie between separate meshes); sliding pairs must not; no wall may
-    face away from the parts (``node_part``: the part of every node, from ``part_labels``)."""
+    face away from the parts (``node_part``: the part of every node, from ``part_labels``); and general contact beside
+    contact pairs must have a face left that no pair names (``general_faces``)."""
     out = _walls_facing_away(study, mesh, options, node_part)
+    general = options.get(GENERAL_KEY)
+    if general is not None and sliding_pairs(study) and not general_faces(mesh, study, general)[0]:
+        of = "" if general["bodies"] is None else f" of bodies {general['bodies']}"
+        out.append(("general_contact_no_faces", f"every outer face{of} is in a contact pair of study.contacts, and a face in a pair is left to "
+                    f"that pair: {given_as(study, 'general_contact', GENERAL_KEY)} has no face left to act on",
+                    "leave general contact out, or take out of study.contacts the pairs that general contact is to cover", True))
     for index, contact in enumerate(study.contacts):
         a = mesh.face_nodes(list(contact.faces_a.ids))
         b = mesh.face_nodes(list(contact.faces_b.ids))
@@ -256,20 +273,6 @@ def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node
                         f"{smaller} are common): the explicit engine has no tie between separate meshes",
                         "mesh the bodies conformally (shared nodes), or use backend 'ccx' for a tied contact", False))
     return out
-
-
-def part_labels(mesh: Mesh) -> tuple[int, np.ndarray]:
-    """Number of groups of elements that share no node with the others, and the group of every node."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    first = np.repeat(mesh.tets[:, 0], 9)
-    graph = coo_matrix((np.ones(first.size, dtype=np.int8), (first, mesh.tets[:, 1:].ravel())), shape=(mesh.n_nodes, mesh.n_nodes))
-    count, label = connected_components(graph, directed=False)
-    used = np.unique(label[mesh.tets[:, 0]])  # a node no element uses is a group of its own: not a part
-    renumber = np.full(count, -1, dtype=np.int64)
-    renumber[used] = np.arange(used.size)
-    return int(used.size), renumber[label]
 
 
 def parts_in_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
@@ -308,9 +311,8 @@ def contact_setup(mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> C
              for _, contact in sliding_pairs(study)]
     general = options.get(GENERAL_KEY)
     if general is not None:
-        from fea.explicit.contact_surface import exterior_faces
-
-        pairs.append(SurfacePair(faces_a=tuple(exterior_faces(mesh, general["bodies"])), friction=general["friction"]))
+        faces, left_out = general_faces(mesh, study, general)
+        pairs.append(SurfacePair(faces_a=tuple(faces), friction=general["friction"], left_out=tuple(left_out)))
     walls = [RigidWall(point=w["point"], normal=w["normal"], velocity=w["velocity"], friction=w["friction"], penalty=w["penalty"],
                        faces=None if w["faces"] is None else tuple(w["faces"]), name=w["name"])
              for w in options.get(WALLS_KEY) or []]
@@ -379,11 +381,16 @@ def explain_divergence(hint: str, options: Mapping[str, Any]) -> str:
 
 
 # ------------------------------------------------------------------------------------------ what the run found
-def _report(outcome: ExplicitResult) -> dict[str, Any]:
-    report = outcome.contact.get("report")
+def _report_of(seen: Mapping[str, Any]) -> dict[str, Any]:
+    """What the contact object set up and found at the start, as plain data."""
+    report = seen.get("report")
     if report is None or isinstance(report, dict):
         return dict(report or {})
     return report.to_dict() if hasattr(report, "to_dict") else {}
+
+
+def _report(outcome: ExplicitResult) -> dict[str, Any]:
+    return _report_of(outcome.contact)
 
 
 def _at_nodes(outcome: ExplicitResult) -> bool:
@@ -448,7 +455,7 @@ def _made_check(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: 
     touched, apart = {}, []
     end = outcome.steps[-1] if outcome.steps else None
     for kind, index, name in sides:
-        met = _general_met(seen) if name == GENERAL_NAME else _in_contact(seen[f"{kind}_force"][:, index], seen[f"{kind}_impulse"][:, index])
+        met = _general_met(seen, index) if name == GENERAL_NAME else _in_contact(seen[f"{kind}_force"][:, index], seen[f"{kind}_impulse"][:, index])
         if met.any():
             touched[name] = float(time[int(np.argmax(met))])
             continue
@@ -591,11 +598,13 @@ def _steady_check(outcome: ExplicitResult, study: StudySpec, options: Mapping[st
     """Whether the forces of walls and pairs at single records stay near their moving mean. The share of kinetic energy does
     not see a contact that chatters: its energy is small, its force at one instant is not."""
     seen, time = outcome.contact, np.asarray(outcome.contact["time"], dtype=np.float64)
-    sides = [("wall", i, f"rigid wall '{wall['name']}'") for i, wall in enumerate(options.get(WALLS_KEY) or [])]
-    sides += [("pair", i, name) for i, name in enumerate(pair_names(study, options)) if name != GENERAL_NAME]  # its force cancels
+    sides = [(f"rigid wall '{wall['name']}'", np.asarray(seen["wall_force"])[:, i], np.asarray(seen["wall_impulse"])[:, i])
+             for i, wall in enumerate(options.get(WALLS_KEY) or [])]
+    # of general contact the rows of its pairs of parts: its own row is a sum that cancels
+    sides += [(row.name, row.force, row.impulse) for row in pair_rows(outcome, study, options) if row.force is not None]
     judged = {}
-    for kind, index, name in sides:
-        swing = _swing(np.asarray(seen[f"{kind}_force"])[:, index], np.asarray(seen[f"{kind}_impulse"])[:, index], time)
+    for name, force, impulse in sides:
+        swing = _swing(force, impulse, time)
         if swing is not None:
             judged[name] = swing
     if not judged:
@@ -642,15 +651,17 @@ def gap_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: M
     checks = []
     nodes = _at_nodes(outcome)
     if options.get(GENERAL_KEY) is not None and nodes:  # contact points lie inside the triangles: none is on an edge
-        flush = flush_edges(mesh, node_part, pairs)
+        named = sorted(named_faces(study))  # held by their pairs: an edge of such a face is not left to general contact
+        flush = flush_edges(mesh, node_part, pairs, left_out=named)
         shown = "; ".join(f"bodies {f.bodies[0]} and {f.bodies[1]} ({f.nodes} nodes, one at {_triple(f.place)} m)" for f in flush[:6])
         checks.append(Check(
             name=CHECK_FLUSH, status="warn" if flush else "pass", value=float(len(flush)), limit=0.0,
             message=(f"{len(flush)} pair(s) of bodies have edges that lie flush with each other: {shown}{'; ...' if len(flush) > 6 else ''}. "
                      "General contact gives the nodes on such an edge no force: the parts sink into each other there, and the joint comes "
-                     "out too soft. Name the touching faces as contact pairs in study.contacts and leave general contact out: a named pair "
-                     "holds these nodes."
-                     if flush else "No two bodies start with edges that lie flush with each other, which general contact would not hold."),
+                     "out too soft. Name the touching faces as contact pairs in study.contacts: a named pair holds these nodes, and "
+                     "general contact goes on acting on every face that no pair names."
+                     if flush else "No two bodies start with edges that lie flush with each other, which general contact would not hold"
+                     + (" (the faces of the contact pairs are held by their pairs)." if named else ".")),
             details={"pairs": [{"bodies": list(f.bodies), "nodes": f.nodes, "place": list(f.place)} for f in flush]}))
     depth = float(np.max(outcome.contact["max_penetration"])) if len(outcome.contact.get("time", ())) else 0.0
     zero = np.zeros((mesh.n_nodes, 3))
@@ -682,16 +693,128 @@ def _in_contact(force: np.ndarray, impulse: np.ndarray) -> np.ndarray:
     return met
 
 
-#: Why general contact has no force in the summary.
+#: Why general contact has no force in the summary, when it has none: its force is recorded part by part, and here it was not.
 NO_GENERAL_FORCE = ("general contact is one surface against itself: what one part feels and what the other feels are in the same sum and "
-                    "cancel. For the force between two parts, name their faces as a contact pair in study.contacts")
+                    "cancel, so its force is recorded for each pair of parts instead. Here it is not: {why}. For the force between two "
+                    "parts, name their faces as a contact pair in study.contacts")
+#: How the force of general contact in the summary was summed.
+GENERAL_FORCE_SUMMED = (
+    "General contact is one surface against itself, so its force is given for each pair of parts that touched (a part is a body, or "
+    "bodies that share nodes). At every time step the forces of all contacts between a {place} of one part and a face of the other "
+    "are added up, as the force on the first-named part from the second; the impulse is that force summed over all time steps. A "
+    "contact of a part with itself is in none of these forces: its two sides are one part, so its forces cancel.")
 
 
-def _general_met(seen: Mapping[str, Any]) -> np.ndarray:
-    """Per record: whether general contact carried force there or since the record before. Its force is a sum that nearly
-    cancels, and can cancel exactly, so without walls the number of contacts at work counts too."""
-    met = _in_contact(seen["pair_force"][:, 0], seen["pair_impulse"][:, 0])
-    return met if seen["wall_force"].shape[1] else met | (np.asarray(seen["active"]) > 0)
+def _general_parts(seen: Mapping[str, Any], pair: int) -> tuple[list[int], list[int]] | None:
+    """Of the force a surface against itself was recorded with part by part: the rows of pairs of parts and the parts
+    touching themselves that belong to surface pair ``pair``. None when the contact object did not record it so."""
+    parts = seen.get("parts")
+    if parts is None or not any(surface["pair"] == pair and surface["parts"] for surface in _report_of(seen).get("self_surfaces", [])):
+        return None
+    return ([i for i, row in enumerate(parts["rows"]) if row["pair"] == pair],
+            [i for i, row in enumerate(parts["within"]) if row["pair"] == pair])
+
+
+def _general_met(seen: Mapping[str, Any], pair: int) -> np.ndarray:
+    """Per record: whether general contact (surface pair ``pair``) carried force there or since the record before.
+
+    Recorded part by part: any contact at work, between two parts or within one. Else its one row, a sum that nearly
+    cancels and can cancel exactly, so when it is the only contact of the run the number of contacts at work counts too."""
+    found = _general_parts(seen, pair)
+    if found is not None:
+        parts, (rows, own) = seen["parts"], found
+        met = (np.asarray(parts["active"])[:, rows] > 0).any(axis=1) | (np.asarray(parts["within_active"])[:, own] > 0).any(axis=1)
+        met[1:] |= np.diff(np.asarray(parts["impulse"])[:, rows], axis=0).any(axis=(1, 2))
+        met[1:] |= np.diff(np.asarray(parts["within_impulse"])[:, own], axis=0).any(axis=1)
+        return met
+    met = _in_contact(seen["pair_force"][:, pair], seen["pair_impulse"][:, pair])
+    alone = not seen["wall_force"].shape[1] and seen["pair_force"].shape[1] == 1
+    return met | (np.asarray(seen["active"]) > 0) if alone else met
+
+
+def bodies_text(bodies: Sequence[int]) -> str:
+    """A part in words: "body 2", or "bodies [2, 3]" for bodies that share nodes."""
+    return f"bodies {list(bodies)}" if len(bodies) > 1 else f"body {bodies[0]}"
+
+
+@dataclass(frozen=True, eq=False)
+class PairRow:
+    """One row of the pair forces of a study's result: a contact pair of the study, or general contact between two parts."""
+
+    name: str
+    force: np.ndarray | None  # (records, 3) N on side a (the first part) from side b (the second); None: not recorded
+    impulse: np.ndarray | None  # (records, 3) N s since the start
+    met: np.ndarray  # (records,) whether it carried force at the record or since the one before
+    more: dict[str, Any]  # what the summary says of this row beside its numbers
+
+
+def pair_rows(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any]) -> list[PairRow]:
+    """The rows in which the result of a study gives the forces between surfaces: one per contact pair of the study, in
+    their order, then those of general contact.
+
+    General contact has a row for each pair of parts that touched (``ExplicitResult.contact["parts"]``), named after their
+    bodies, or one row of zeros when no two parts met. Where its force was not recorded part by part (it lies on one part
+    only, or on too many) it has one row without numbers and with the reason in ``why_no_force``."""
+    seen = outcome.contact
+    names = pair_names(study, options)
+    force, impulse = np.asarray(seen["pair_force"]), np.asarray(seen["pair_impulse"])
+    rows = [PairRow(name, force[:, i], impulse[:, i], _in_contact(force[:, i], impulse[:, i]), {})
+            for i, name in enumerate(names) if name != GENERAL_NAME]
+    if options.get(GENERAL_KEY) is None:
+        return rows
+    pair = len(names) - 1
+    found = _general_parts(seen, pair)
+    if found is None:
+        why = next((surface.get("why_not") for surface in _report_of(seen).get("self_surfaces", []) if surface["pair"] == pair), "")
+        return [*rows, PairRow(GENERAL_NAME, None, None, _general_met(seen, pair),
+                               {"why_no_force": NO_GENERAL_FORCE.format(why=why or "the contact of this run does not record it")})]
+    parts = seen["parts"]
+    for i in found[0]:
+        row = parts["rows"][i]
+        between, summed = np.asarray(parts["force"])[:, i], np.asarray(parts["impulse"])[:, i]
+        met = _in_contact(between, summed) | (np.asarray(parts["active"])[:, i] > 0)
+        rows.append(PairRow(f"{GENERAL_NAME}: {bodies_text(row['bodies_a'])} and {bodies_text(row['bodies_b'])}", between, summed, met,
+                            {"bodies_a": list(row["bodies_a"]), "bodies_b": list(row["bodies_b"])}))
+    if not found[0]:  # no two parts met: as a contact pair that never touched
+        nothing = np.zeros((len(seen["time"]), 3))
+        rows.append(PairRow(GENERAL_NAME, nothing, nothing, np.zeros(len(seen["time"]), dtype=bool), {}))
+    return rows
+
+
+def general_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the summary says of general contact as a whole (``summary["contact"]["general"]``); None without it.
+
+    ``faces_in_pairs``: the outer faces it leaves to the contact pairs of the study. ``parts``: the bodies of each part
+    it lies on, and ``how_summed`` how its force between them was added up (both None when it was not, with the reason
+    in ``why_no_force``). ``within``: the parts that touched themselves, each with the largest sum of the sizes of the
+    forces of those contacts (``peak_force_sum``, N, at ``peak_time``), the time integral of that sum (``impulse_sum``, N
+    s), the most contacts at one record and the first and last record with such a contact."""
+    general = options.get(GENERAL_KEY)
+    if general is None or not outcome.contact or not len(outcome.contact["time"]):
+        return None
+    seen, time = outcome.contact, np.asarray(outcome.contact["time"], dtype=np.float64)
+    pair = len(pair_names(study, options)) - 1
+    met = np.flatnonzero(_general_met(seen, pair))
+    surface = next((s for s in _report_of(seen).get("self_surfaces", []) if s["pair"] == pair), {})
+    out: dict[str, Any] = {
+        "name": GENERAL_NAME, "faces_in_pairs": sorted(named_faces(study)) if sliding_pairs(study) else [],
+        "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
+        "parts": None, "how_summed": None, "why_no_force": None, "within": []}
+    found = _general_parts(seen, pair)
+    if found is None:
+        return out | {"why_no_force": NO_GENERAL_FORCE.format(why=surface.get("why_not") or "the contact of this run does not record it")}
+    parts = seen["parts"]
+    out |= {"parts": [list(part) for part in surface["parts"]],
+            "how_summed": GENERAL_FORCE_SUMMED.format(place="node" if _at_nodes(outcome) else "contact point")}
+    for i in found[1]:
+        size, count = np.asarray(parts["within_force"])[:, i], np.asarray(parts["within_active"])[:, i]
+        top = int(size.argmax())
+        own = np.flatnonzero((count > 0) | np.concatenate([[False], np.diff(np.asarray(parts["within_impulse"])[:, i]) != 0.0]))
+        out["within"].append({
+            "bodies": list(parts["within"][i]["bodies"]), "peak_force_sum": float(size[top]), "peak_time": float(time[top]),
+            "impulse_sum": float(np.asarray(parts["within_impulse"])[-1, i]), "max_active": int(count.max()),
+            "first_contact": float(time[own[0]]) if own.size else None, "last_contact": float(time[own[-1]]) if own.size else None})
+    return out
 
 
 def _window_force(impulse: np.ndarray, time: np.ndarray) -> tuple[float, float, float] | None:
@@ -708,20 +831,42 @@ def _window_force(impulse: np.ndarray, time: np.ndarray) -> tuple[float, float, 
     return float(mean[top]), float(0.5 * (time[top] + time[top + reach])), float(span[top])
 
 
-def _peaks(force: np.ndarray, impulse: np.ndarray, time: np.ndarray, names: Sequence[str]) -> list[dict[str, Any]]:
+def pair_history(rows: Sequence[PairRow], keep: Any, what: str) -> list[Any]:
+    """The pair forces (``what`` "force") or impulses ("impulse") of the summary's history at the records ``keep``: per record
+    a row per entry of ``summary["contact"]["pairs"]``. A row that was not recorded holds None three times; when no row
+    was, every record is None."""
+    if rows and all(row.force is None for row in rows):
+        return [None] * len(keep)
+    blank = np.full((len(rows[0].met) if rows else 0, 3), np.nan)
+    table = np.stack([blank if row.force is None else getattr(row, what) for row in rows], axis=1)[keep] if rows else np.zeros((len(keep), 0, 3))
+    return [[[None if np.isnan(x) else float(x) for x in vector] for vector in record] for record in table]
+
+
+def step_pair_force(rows: Sequence[PairRow], time: np.ndarray, at: float) -> list[Any] | None:
+    """The pair forces of the stored step at time ``at``, a row per entry of ``summary["contact"]["pairs"]`` (None: no row
+    was recorded, or the step has no record)."""
+    index = int(np.searchsorted(time, at))
+    if index >= len(time) or time[index] != at:
+        return None
+    return pair_history(rows, [index], "force")[0]
+
+
+def _peaks(force: np.ndarray, impulse: np.ndarray, time: np.ndarray, names: Sequence[str],
+           touched: Sequence[np.ndarray] | None = None) -> list[dict[str, Any]]:
     """Largest force, impulse and times of contact of each wall or pair. ``peak_force`` is the largest force at a record;
     ``peak_mean_force`` the largest mean force between two records (the gain in impulse over the time between them), which
     does not depend on where in a chattering contact the records fall; ``window_force`` the largest mean over
     ``FORCE_WINDOW_RECORDS`` record intervals, with the middle ``window_time`` and the length ``window`` of that window (the
     force to quote: a single record, and the first interval of a contact, hold the spike of the penalty springs).
     ``first_contact`` and ``last_contact`` are the first and the last record with contact (None: it never touched), so they
-    are late by up to one record interval."""
+    are late by up to one record interval. ``touched``: per wall or pair, the records with contact where the caller knows
+    them better than force and impulse tell."""
     out = []
     steps = np.diff(time)
     for index in range(force.shape[1]):
         size = np.linalg.norm(force[:, index], axis=1)
         top = int(size.argmax())
-        met = np.flatnonzero(_in_contact(force[:, index], impulse[:, index]))
+        met = np.flatnonzero(_in_contact(force[:, index], impulse[:, index]) if touched is None else touched[index])
         window = _window_force(impulse[:, index], time) or (float(size[top]), float(time[top]), 0.0)
         out.append({
             "name": names[index] if index < len(names) else str(index), "peak_force": float(size[top]),
@@ -735,22 +880,28 @@ def _peaks(force: np.ndarray, impulse: np.ndarray, time: np.ndarray, names: Sequ
 
 
 def contact_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any], keep: np.ndarray) -> dict[str, Any]:
-    """Summary entries of a run with contact: ``contact`` (headline numbers) and ``contact_history`` (the records in ``keep``)."""
+    """Summary entries of a run with contact: ``contact`` (headline numbers) and ``contact_history`` (the records in ``keep``).
+
+    ``contact["pairs"]`` has the rows of ``pair_rows``: the contact pairs of the study, then general contact between each two
+    parts that touched; ``contact_history["pair_force"]`` and ``["pair_impulse"]`` have a column for each of these rows.
+    ``contact["general"]`` (with general contact only) is ``general_summary``."""
     seen = outcome.contact
     if not seen or not len(seen["time"]):
         return {}
     time = np.asarray(seen["time"], dtype=np.float64)
     walls = [w["name"] for w in options.get(WALLS_KEY) or []]
     energy = outcome.energy
-    pairs = _peaks(seen["pair_force"], seen["pair_impulse"], time, pair_names(study, options))
-    hidden: tuple[str, ...] = ()
-    if options.get(GENERAL_KEY) is not None:  # one surface against itself: action and reaction are in the same sum
-        hidden = ("pair_force", "pair_impulse")
-        met = np.flatnonzero(_general_met(seen))
-        pairs = [{"name": pairs[0]["name"], **dict.fromkeys(("peak_force", "peak_force_vector", "peak_time", "peak_mean_force", "window_force",
-                                                            "window_time", "window", "impulse")),
-                  "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
-                  "why_no_force": NO_GENERAL_FORCE}]
+    rows = pair_rows(outcome, study, options)
+    pairs = []
+    for row in rows:
+        if row.force is None:  # general contact that was not recorded part by part: its one row is a sum that cancels
+            met = np.flatnonzero(row.met)
+            pairs.append({"name": row.name, **dict.fromkeys(("peak_force", "peak_force_vector", "peak_time", "peak_mean_force", "window_force",
+                                                             "window_time", "window", "impulse")),
+                          "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
+                          **row.more})
+        else:
+            pairs.append(_peaks(row.force[:, None], row.impulse[:, None], time, [row.name], [row.met])[0] | row.more)
     headline = {
         "walls": _peaks(seen["wall_force"], seen["wall_impulse"], time, walls), "pairs": pairs,
         "impulse_every_step": bool(seen["impulse_every_step"]),
@@ -760,7 +911,11 @@ def contact_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[
         "records": int(time.size), "record_interval": float(np.median(np.diff(time))) if time.size > 1 else 0.0,
         "setup": _report(outcome),
     }
-    history = {key: [None] * len(keep) if key in hidden else np.asarray(seen[key])[keep].tolist() for key in CONTACT_UNITS}
+    general = general_summary(outcome, study, options)
+    if general is not None:
+        headline["general"] = general
+    history = {key: np.asarray(seen[key])[keep].tolist() for key in CONTACT_UNITS if key not in ("pair_force", "pair_impulse")}
+    history["pair_force"], history["pair_impulse"] = pair_history(rows, keep, "force"), pair_history(rows, keep, "impulse")
     out = {"contact": headline, "contact_history": history, "contact_units": dict(CONTACT_UNITS)}
     if headline["walls"]:
         out["wall_force_max"] = wall_force_max(headline["walls"])
@@ -813,8 +968,10 @@ def extreme_records(outcome: ExplicitResult) -> set[int]:
         return set()
     must = {int(np.argmax(seen["max_penetration"]))}
     steps = np.diff(np.asarray(seen["time"], dtype=np.float64))
-    for kind in ("wall", "pair"):
-        force, impulse = seen[f"{kind}_force"], seen[f"{kind}_impulse"]
+    series = [(seen["wall_force"], seen["wall_impulse"]), (seen["pair_force"], seen["pair_impulse"])]
+    if seen.get("parts") is not None:  # one surface against itself: its forces between parts
+        series.append((np.asarray(seen["parts"]["force"]), np.asarray(seen["parts"]["impulse"])))
+    for force, impulse in series:
         for index in range(force.shape[1]):
             of = force[:, index]
             must.update(int(i) for i in (np.linalg.norm(of, axis=1).argmax(), *of.argmax(axis=0), *of.argmin(axis=0)))
@@ -835,13 +992,27 @@ def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mappi
     if pairs:
         where.append(f"the {len(pairs)} contact pair(s) of the study")
     if general is not None:
-        where.append("every outer face against every other and against itself"
+        where.append(("every outer face that no contact pair names against every other such face and against itself" if pairs else
+                      "every outer face against every other and against itself")
                      + (f" (bodies {general['bodies']})" if general["bodies"] is not None else "")
                      + f", friction coefficient {general['friction']:g} ({given_as(study, 'general_contact', GENERAL_KEY)})")
     if walls:
         where.append(f"{len(walls)} rigid wall(s)")
     out = [(f"Contact acts between {' and '.join(where)}. Surfaces that are not named pass through each other and through themselves.",
             "engine" if general is None else "owner")]
+    if general is not None and pairs:
+        out.append((f"The faces of the contact pairs (CAD faces {sorted(named_faces(study))}) are not part of general contact: each is held by "
+                    "its own pair, with that pair's friction, and by nothing else. A part outside the pair that meets such a face passes "
+                    "through it; put that part's face into a contact pair with it as well.", "engine"))
+    whole = general_summary(outcome, study, options) if general is not None else None
+    if whole is not None and whole["how_summed"]:
+        out.append((whole["how_summed"], "engine"))
+        for own in whole["within"]:
+            out.append((f"{bodies_text(own['bodies']).capitalize()} touched itself in general contact ({own['max_active']} contact(s) at most, "
+                        f"their forces {own['peak_force_sum']:.3g} N at most when their sizes are added up): that is in no force between "
+                        "two parts.", "engine"))
+    elif whole is not None:
+        out.append((whole["why_no_force"][0].upper() + whole["why_no_force"][1:] + ".", "engine"))
     depth = float(np.max(outcome.contact["max_penetration"])) if len(outcome.contact.get("time", ())) else 0.0
     penalty = sorted({float(p) for p in report.get("penalty", [])})
     stated = f" (penalty {', '.join(f'{p:g}' for p in penalty)} of the element stiffness scale)" if penalty else ""
@@ -864,7 +1035,8 @@ def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mappi
     if general is not None and _at_nodes(outcome) and len(np.unique(mesh_bodies)) > 1:
         out.append(("In general contact the nodes on an edge that lies flush with an edge of another part (two boxes of the same outline, "
                     "stacked) carry nothing; the nodes inside the touching faces carry the load, and the joint is softer than it is. Contact "
-                    "pairs of the touching faces in study.contacts, instead of general contact, do not have this limit.", "engine"))
+                    "pairs of the touching faces in study.contacts do not have this limit; general contact can stay on beside them, for "
+                    "every other face.", "engine"))
     if report.get("faceting_count"):
         out.append((f"{report['faceting_count']} {_places(report.get('scheme'))} of closely fitting curved faces started inside the flat facets of the other face, by up "
                     f"to {report.get('faceting_max', 0.0):.3g} m: that is the difference between the mesh and the round shape, taken as touching "

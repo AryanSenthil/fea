@@ -29,6 +29,7 @@ from fea.explicit import kernels as K
 from fea.explicit.options import (
     CONTACT_ENERGY_KEYS,
     CONTACT_HISTORY_KEYS,
+    CONTACT_PART_KEYS,
     ENERGY_KEYS,
     MATERIAL_MODELS,
     THERMAL_ENERGY_KEYS,
@@ -1009,6 +1010,24 @@ def _contact_history(touching: dict[str, list]) -> dict:
     return out | {"impulse_every_step": exact}
 
 
+def _part_history(records: list[dict], report) -> dict:
+    """The force of one surface against itself part by part (``ExplicitResult.contact["parts"]``): of all pairs of parts
+    the record has a row for, those that ever touched, and of the parts those that ever touched themselves."""
+    from fea.explicit.contact import part_rows
+
+    between, within = part_rows(report)
+    force, impulse, active = (np.asarray([record[key] for record in records]) for key in CONTACT_PART_KEYS[:3])
+    alone, alone_impulse, alone_active = (np.asarray([record[key] for record in records]) for key in CONTACT_PART_KEYS[3:])
+    met = np.flatnonzero(force.any(axis=(0, 2)) | impulse.any(axis=(0, 2)) | active.any(axis=0))
+    own = np.flatnonzero(alone.any(axis=0) | alone_impulse.any(axis=0) | alone_active.any(axis=0))
+    return {
+        "rows": [{"pair": between[row][0], "bodies_a": between[row][1], "bodies_b": between[row][2]} for row in met],
+        "force": force[:, met], "impulse": impulse[:, met], "active": active[:, met],
+        "within": [{"pair": within[row][0], "bodies": within[row][1]} for row in own],
+        "within_force": alone[:, own], "within_impulse": alone_impulse[:, own], "within_active": alone_active[:, own],
+    }
+
+
 def _missed_contact(seen: dict, t: float, n_steps: int) -> SolverError:
     """The error of a run whose contact search could not guarantee its lists, with the reason the contact object gives."""
     missed = int(seen["missed"])
@@ -1113,6 +1132,7 @@ def run_explicit(
     history: dict[str, list[float]] = {key: [] for key in energy_keys}
     body_history: list[tuple[np.ndarray, np.ndarray]] = []  # kinetic and internal energy of every body, per energy record
     touching: dict[str, list] = {key: [] for key in CONTACT_HISTORY_KEYS}  # the contact object's record, per energy record
+    by_part: list[dict] = []  # of one surface against itself, per energy record: its force part by part, if the contact object gives it
     passed_through = 0  # largest number of nodes found deeper than the cut-off depth at a record
     steps: list[ResultStep] = []
     start: dict[str, float] = {}
@@ -1163,6 +1183,8 @@ def run_explicit(
                 touching[key].append(np.asarray(seen.get(key, np.zeros((0, 3))), dtype=np.float64).reshape(-1, 3))
                 summed = seen.get(key.replace("force", "impulse"))
                 touching[key.replace("force", "impulse")].append(None if summed is None else np.asarray(summed, dtype=np.float64).reshape(-1, 3))
+            if seen.get(CONTACT_PART_KEYS[0]) is not None:
+                by_part.append({key: np.asarray(seen[key]) for key in CONTACT_PART_KEYS})
             passed_through = max(passed_through, touching["released"][-1])
             if touching["missed"][-1] > 0:
                 raise _missed_contact(seen, t, n_steps)
@@ -1237,6 +1259,8 @@ def run_explicit(
                 notes.insert(1, f"{passed_through} {'contact point(s)' if getattr(report, 'scheme', '') == 'points' else 'node(s)'} went deeper than the contact's cut-off depth and got no force: they "
                                 "are passing through a surface.")
             contact_history = _contact_history(touching) | {"report": report}
+            if by_part:
+                contact_history["parts"] = _part_history(by_part, report)
         if run.dev.is_cpu:
             notes.append("Ran on Warp's CPU device (one thread): a GPU run of the same model is orders of magnitude faster.")
         if ref.mass_added > 0.0:
