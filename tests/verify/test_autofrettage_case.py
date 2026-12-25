@@ -253,7 +253,12 @@ _KEPT: dict[tuple[str, str, int], tuple] = {}
 
 
 def _slower(case, times: int):
-    """The case with every time of its event ``times`` as long, at the same time step: ramps, holds, results, readings."""
+    """The case with every time of its event ``times`` as long, at the same time step, read after unloading only.
+
+    The harness takes the targets of a listed case from verify/targets.yaml, with the times written there. A reading
+    under load would then be taken at the case's own time, in the middle of the longer ramp, so the copy keeps only
+    the targets that read the last result; a test that needs the state under load reads it from the result.
+    """
     study = case.study
     (history,) = study.amplitudes
     transient = study.transient
@@ -262,10 +267,7 @@ def _slower(case, times: int):
         "transient": transient.model_copy(update={"duration": transient.duration * times,
                                                   "output_interval": transient.output_interval * times}),
         "solver": study.solver.model_copy(update={"extra": {"explicit_quasi_static_steps": ring.STEPS * times}})})
-    targets = [t if t.extraction.at == "last" else
-               t.model_copy(update={"extraction": t.extraction.model_copy(update={"at": t.extraction.at * times})})
-               for t in case.targets]
-    return case.model_copy(update={"study": study, "targets": targets})
+    return case.model_copy(update={"study": study, "targets": [t for t in case.targets if t.extraction.at == "last"]})
 
 
 def _run(level: str, tmp_path_factory, pressure: str = "dead", times: int = 1):
@@ -369,19 +371,25 @@ def test_event_twice_as_slow_leaves_the_same_growth(tmp_path_factory):
     """Slow enough for its most sensitive target: every time of the event doubled, at the same time step.
 
     The growth of the outside that stays is the target that feels the speed of the event most (see the traps of the
-    case). It may change by a twentieth of its band; the growth under load by a hundredth of its band.
+    case). It may change by a twentieth of its band; the growth under load by a hundredth of the same share (1 %).
     """
-    report, _, result = _run("medium", tmp_path_factory)
-    slower_report, _, slower = _run("medium", tmp_path_factory, times=2)
+    report, mesh, result = _run("medium", tmp_path_factory)
+    slower_report, slower_mesh, slower = _run("medium", tmp_path_factory, times=2)
     assert slower.summary["time_steps"] == pytest.approx(2 * result.summary["time_steps"], rel=0.01)
-    assert not [r.target for r in slower_report.results if r.verdict != "pass"]
+    assert [round(float(s.value) * 1e3) for s in slower.steps] == list(range(2 * round(ring.DURATION * 1e3) + 1))  # every ms
     was, now = ({r.target: r for r in rep.results} for rep in (report, slower_report))
+    assert set(now) == {name for name in was if name.startswith("residual_")} and len(now) == 4
+    assert not [name for name, r in now.items() if r.verdict != "pass"]
     # measured: 0.045 % above the closed form with the case's event, 0.034 % with the doubled one: 1.1 % of the band
     stays = "residual_ur_outer"
     assert abs(now[stays].value - was[stays].value) < 0.05 * was[stays].fail_band
-    # measured: 0.149 % above the closed form with both, the two 0.0003 % apart
-    loaded = "ur_outer_loaded"
-    assert abs(now[loaded].value - was[loaded].value) < 0.01 * was[loaded].fail_band
+    # the other three that stay, hoop stresses, move by less than 0.01 % of their closed forms (measured); held to 0.05 %
+    for name in set(now) - {stays}:
+        assert abs(now[name].value - was[name].value) < 5e-4 * abs(was[name].reference), name
+    # under load, at the end of the hold at the peak of each event: the mean growth of the outside (measured: 0.0014 %
+    # of the closed form apart)
+    loaded, slower_loaded = _radial(mesh, _step(result, LOADED), B), _radial(slower_mesh, _step(slower, 2 * LOADED), B)
+    assert abs(slower_loaded - loaded) < 0.01 * 0.01 * REF["outer_displacement"]
     # and the kinetic energy is a quarter, as it must be at half the speed (measured: 1.5e-5 of 6.3e-5)
     assert slower.summary["kinetic_energy_share"] == pytest.approx(result.summary["kinetic_energy_share"] / 4, rel=0.2)
 
