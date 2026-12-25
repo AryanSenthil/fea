@@ -360,23 +360,18 @@ def _moment_mode(study: StudySpec, plan: Plan) -> str | None:
 def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan, outcome: ExplicitResult,
                  kinetic_share: float | None, provenance: Provenance | None = None) -> list[Assumption]:
     """The study's own list, with what does not hold for an explicit run replaced by what this run did."""
-    topics: tuple[str, ...] = ()
-    try:
-        from fea.studies.assumptions import (
-            DEFAULT_ASSUMPTIONS,
-            ENGINE_ASSUMPTIONS,
-            TOPICS,
-            collect_assumptions,
-            given_options,
-        )
+    from fea.studies.assumptions import (
+        DEFAULT_ASSUMPTIONS,
+        ENGINE_ASSUMPTIONS,
+        TOPICS,
+        collect_assumptions,
+        given_options,
+    )
 
-        rows = list(collect_assumptions(study, mesh=mesh, materials=dict(materials), provenance=provenance))
-        replaced = {e.text for e in ENGINE_ASSUMPTIONS if e.key in _REPLACED_KEYS}
-        unused = [d.text.split("{v}")[0] for d in DEFAULT_ASSUMPTIONS if d.path in _UNUSED_PATHS]
-        rows = [a for a in rows if a.text not in replaced and not (a.source == "default" and any(a.text.startswith(u) for u in unused))]
-        topics = tuple(TOPICS)
-    except (ImportError, AttributeError):  # the shared list belongs to another package
-        rows = [Assumption(text=text, source="owner") for text in study.assumptions]
+    rows = list(collect_assumptions(study, mesh=mesh, materials=dict(materials), provenance=provenance))
+    replaced = {e.text for e in ENGINE_ASSUMPTIONS if e.key in _REPLACED_KEYS}
+    unused = [d.text.split("{v}")[0] for d in DEFAULT_ASSUMPTIONS if d.path in _UNUSED_PATHS]
+    rows = [a for a in rows if a.text not in replaced and not (a.source == "default" and any(a.text.startswith(u) for u in unused))]
     stated = len(study.assumptions)  # the owner's own statements stay first, word for word
 
     def add(topic: str, text: str, source: str = "engine") -> None:
@@ -503,9 +498,8 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
                           f"(max_von_mises_all_steps): its highest von Mises value was {followed.top:.4g} Pa, reached by t = {followed.when:.4g} s. "
                           + compared + " The stress at the nodes is worked out from these points and averaged between elements, so it can be "
                           "above them: the two numbers are not to be compared with each other.")
-    if topics:
-        rows += given_options(study, "explicit", rows)
-    order = {name: i for i, name in enumerate(topics)}
+    rows += given_options(study, "explicit", rows)
+    order = {name: i for i, name in enumerate(TOPICS)}
     rest = sorted(rows[stated:], key=lambda a: (order.get(a.topic, len(order)), _SOURCE_ORDER.get(a.source, 3)))
     return rows[:stated] + rest
 

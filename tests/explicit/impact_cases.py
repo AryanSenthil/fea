@@ -7,8 +7,6 @@ platform's contact.
 """
 
 # No "from __future__ import annotations": Warp reads kernel argument annotations as objects.
-import importlib.util
-
 import numpy as np
 
 from fea.core.gpu import build_once, warp
@@ -18,11 +16,6 @@ from fea.explicit import ContactSetup
 
 #: Penalty of the stand-in wall: the contact frequency squared as a share of the element frequency squared.
 WALL_PENALTY = 0.1
-
-
-def contact_module_present() -> bool:
-    """Whether the platform's contact module can be imported in this build."""
-    return importlib.util.find_spec("fea.explicit.contact") is not None
 
 
 @build_once

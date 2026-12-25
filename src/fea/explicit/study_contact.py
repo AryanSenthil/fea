@@ -183,24 +183,11 @@ def pair_names(study: StudySpec, options: Mapping[str, Any]) -> list[str]:
     return names + ([GENERAL_NAME] if options.get(GENERAL_KEY) is not None else [])
 
 
-def module_missing() -> str:
-    """Why contact cannot run in this build; empty when it can."""
-    try:
-        import fea.explicit.contact  # noqa: F401
-    except ImportError as exc:
-        return f"this build has no contact module for the explicit engine ({exc})"
-    return ""
-
-
 def study_problems(study: StudySpec, options: Mapping[str, Any]) -> list[ProblemTuple]:
     """What the study's contact asks for that cannot be run."""
     if not has_contact(study, options):
         return []
     out: list[ProblemTuple] = []
-    missing = module_missing()
-    if missing:
-        out.append(("contact_not_available", f"the study has contact and {missing}",
-                    "use backend 'ccx' for contact, or leave the contact out if the parts never meet", False))
     if options.get(GENERAL_KEY) is not None and sliding_pairs(study):
         out.append(("bad_option", f"{given_as(study, 'general_contact', GENERAL_KEY)} already covers every outer face, and the study also names contact "
                     "pairs: the same surfaces would be pushed apart twice", "name contact pairs or general contact, not both", True))
