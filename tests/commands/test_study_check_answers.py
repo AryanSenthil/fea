@@ -189,6 +189,23 @@ def test_a_bonded_contact_between_faces_that_share_no_nodes_is_found_by_the_chec
     assert done.state == "failed" and "do not share their nodes" in done.error["message"], done.error
 
 
+def test_a_contact_the_thermal_solver_refuses_is_one_point(tmp_path_factory):
+    """A contact that can part and gives no conductance: the thermal solver refuses it, and the check of the contact says so
+    with the field to change. It was listed twice, the second time as 'the solver cannot run this study' with the advice to
+    choose another backend, which none satisfies. The check now carries the solver's sentence, so it is one point."""
+    plates = make_shop(tmp_path_factory.mktemp("check_heat_contact"), ("two_plate_assembly",))
+    part, mesh_id = plates.ids["two_plate_assembly"], plates.meshes["two_plate_assembly"]
+    made = ask(plates.ws, "study.create", name="Warm lap joint", type="thermal", geometry_id=part, material="steel")
+    ask(plates.ws, "study.update", study_id=made.study_id, add={"thermal": HEAT, "contacts": [
+        {"kind": "frictionless", "faces_a": {"by": "name", "names": ["p1_bottom"]}, "faces_b": {"by": "name", "names": ["p2_top"]}}]})
+    seen = ask(plates.ws, "study.check", study_id=made.study_id, mesh_id=mesh_id)
+    assert seen.can_run == "no" and seen.solver.status == "no" and "gives no conductance" in seen.solver.reason
+    assert [(b.code, b.where) for b in seen.blocked_by if "conductance" in b.text or b.where == "solver"] == [("backend_support", "contacts[0]")]
+    assert "solver_cannot_run" not in [b.code for b in seen.blocked_by]
+    block, = blocks(seen, "contacts[0]")
+    assert "The solver says: contact 0 is frictionless and gives no conductance" in block.text and "conductance" in block.fix
+
+
 # ------------------------------------------------------------------------------- the lane
 def test_a_run_that_calculix_makes_does_not_take_the_gpu_lane(shop):
     """With large deformation a pressure follows the surface, which the explicit engine does not do: 'auto' goes to CalculiX, on the

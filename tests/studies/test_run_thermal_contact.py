@@ -310,6 +310,27 @@ def test_a_conductance_between_faces_that_share_their_nodes_is_refused():
     assert caught.value.code == "contact_on_shared_nodes"
 
 
+def test_without_a_mesh_the_recipe_says_that_a_conductance_will_meet_shared_nodes(mesh):
+    """mesh.conformal_interfaces is true by default: faces that touch then share their nodes, and there a conductance (or
+    a contact that can part) is refused. The check said nothing until the mesh was made, so the owner meshed, was
+    refused and had to mesh again. With the mesh at hand the mesh itself is asked, and the recipe is not."""
+    from fea.core.study import MeshRecipe
+
+    given = study(joint(conductance=CONDUCTANCE))
+    assert given.mesh.conformal_interfaces is True
+    found, = blocking(check_study(given))
+    assert (found.name, found.subject, found.faces) == ("backend_support", "contacts[0]", [JOINT_LOWER, JOINT_UPPER])
+    assert "gives a conductance of 5000 W/(m^2 K), and mesh.conformal_interfaces is true" in found.message
+    assert found.hint.startswith("Set mesh.conformal_interfaces to false, so that each side has its own nodes.")
+    apart = given.model_copy(update={"mesh": MeshRecipe(conformal_interfaces=False)})
+    assert not blocking(check_study(apart))  # the way the hint names
+    assert not blocking(check_study(study(joint())))  # a bonded contact with no conductance is one piece on shared nodes
+    assert not blocking(check_study(given, mesh=mesh))  # this mesh has its own nodes on each side, whatever the recipe says
+    parting = blocking(check_study(study(joint(kind="frictionless"))))  # two things to change, both said
+    assert [c.subject for c in parting] == ["contacts[0]", "contacts[0]"]
+    assert "gives no conductance" in parting[0].message and "is frictionless, a contact that can part, and mesh.conformal_interfaces is true" in parting[1].message
+
+
 def test_calculix_refuses_a_contact_conductance_by_name(mesh):
     """Its deck writer has no gap conductance, and it names the input it cannot use (it also takes no contact at all in a
     thermal step, which is said after it)."""
@@ -371,3 +392,21 @@ def test_the_in_house_thermal_stress_study_refuses_a_contact_conductance_by_name
     assert cell.reason == "the in-house linear solver cannot use a thermal contact conductance"
     with pytest.raises(NotSupportedError, match="a thermal contact conductance"):
         run_study(one, spec, {1: STEEL}, backend="inhouse")
+
+
+
+def test_the_check_of_a_thermal_stress_study_names_the_conductance_as_the_field_to_change(mesh):
+    """The in-house thermal stress runner does not use a contact conductance. The check named solver.backend as the place
+    to change, which no backend satisfies; it now names the field. On two meshes apart the contact itself is refused as
+    well (the stress solve has no tie between separate meshes), which is its own finding."""
+    spec = study(joint(conductance=CONDUCTANCE), kind="thermal_stress", supports=[Fixed(faces=F(BOTTOM))])
+    for known in (None, mesh):
+        named = [c for c in blocking(check_study(spec, mesh=known)) if c.name == "backend_support" and c.subject == "contacts[0].conductance"]
+        assert len(named) == 1 and "solver.backend" not in {c.subject for c in blocking(check_study(spec, mesh=known))}
+        assert "would run on the in-house solver" in named[0].message and "it does not take a thermal contact conductance" in named[0].message
+        assert named[0].hint == "Remove or change that input: no engine here can do it in this study as it stands."
+    tie, = (c for c in blocking(check_study(spec, mesh=mesh)) if c.subject == "contacts[0]")
+    assert "a bonded contact between faces that do not share their nodes" in tie.message
+    with pytest.raises(NotSupportedError) as caught:
+        run_study(mesh, spec, MATERIALS)
+    assert caught.value.code == "contact_not_supported"

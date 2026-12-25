@@ -457,6 +457,12 @@ def test_contacts_and_separate_parts():
     sliding = cooling(contacts=[Contact(kind="frictionless", faces_a=F(2), faces_b=F(7))])
     c = named(check_study(sliding), "cooling_contacts")[0]
     assert c.status == "fail" and "gives no conductance" in c.message and "conductance" in c.hint
+    # without a mesh the recipe is read: with conformal_interfaces true (the default) a conductance will meet shared nodes
+    given = cooling(contacts=[Contact(faces_a=F(2), faces_b=F(7), conductance=500.0)])
+    c, = named(check_study(given), "cooling_contacts")
+    assert c.status == "fail" and "mesh.conformal_interfaces is true" in c.message and c.hint.startswith("Set mesh.conformal_interfaces to false")
+    assert "cooling_contacts" not in names(check_study(given.model_copy(update={"mesh": given.mesh.model_copy(update={"conformal_interfaces": False})})))
+    assert "cooling_contacts" not in names(check_study(given, mesh=mesh))  # the mesh at hand has its own nodes on each side
     # a conductance between faces that share their nodes: the temperature cannot differ across one mesh
     one = cooling(contacts=[Contact(faces_a=F(7), faces_b=F(7), conductance=500.0)])
     c = named(check_study(one, mesh=joined_mesh()), "cooling_contacts")[0]

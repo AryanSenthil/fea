@@ -865,11 +865,30 @@ def _cooling_contacts(run: _Run) -> None:
 
 def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: list[int], name: str) -> None:
     """A contact in a study whose solver passes heat across it (in-house thermal, cooling): what that solver refuses, in its
-    own words (``fea.fem.thermal_contact.contact_refusal``). With the mesh, it is also asked whether the faces touch at all."""
-    problem = heat.contact_refusal(c, run.facts.mesh if a and b else None, a, b, touching=True)
+    own words (``fea.fem.thermal_contact.contact_refusal``). With the mesh, it is also asked whether the faces touch at all.
+
+    Without a mesh the recipe is read: with ``mesh.conformal_interfaces`` true, faces that touch will share their nodes,
+    and there the solver refuses a conductance and a contact that can part. That is said before the mesh is made."""
+    mesh = run.facts.mesh if a and b else None
+    problem = heat.contact_refusal(c, mesh, a, b, touching=True)
     if problem is not None:
         _, what, hint = problem
-        run.add(name, "fail", f"contacts[{i}] {what}.", _sentence(hint), subject=f"contacts[{i}]", faces=sorted({*a, *b}))
+        why = f"contacts[{i}] {what}."
+        # With the runner's own sentence about this contact in the message, the study command says the cause once.
+        cells, order = run.backends or ({}, [])
+        cell = cells.get(order[0]) if order else None
+        if cell is not None and cell.status != "yes" and f"contact {i} " in cell.reason:
+            why += f" The solver says: {cell.reason}."
+        run.add(name, "fail", why, _sentence(hint), subject=f"contacts[{i}]", faces=sorted({*a, *b}))
+    if run.facts.mesh is None and run.study.mesh.conformal_interfaces and (c.conductance is not None or c.kind != "bonded"):
+        what = (f"gives a conductance of {c.conductance:g} W/(m^2 K)" if c.conductance is not None else f"is {c.kind}, a contact that can part")
+        run.add(name, "fail",
+                f"contacts[{i}] {what}, and mesh.conformal_interfaces is true: the mesh this recipe makes shares the nodes of faces "
+                "that touch. They are one mesh there, the temperature cannot differ across it, and the solver refuses the contact. "
+                "(Faces that do not touch get no shared nodes, and no heat crosses them either.)",
+                "Set mesh.conformal_interfaces to false, so that each side has its own nodes. Or leave the conductance out and make the "
+                "contact bonded: bodies that share their nodes conduct as one piece.",
+                subject=f"contacts[{i}]", faces=sorted({*a, *b}))
 
 
 def _heat_source(run: _Run, env: CoolingEnvironment | None) -> None:
@@ -3894,6 +3913,16 @@ def _refused_by_ccx(study: StudySpec) -> tuple[dict[str, str], list[str]]:
     return unread, list(refused(study)) if refused is not None and StudyType(study.type) in NONLINEAR_TYPES else []
 
 
+def _refused_in_house(study: StudySpec) -> tuple[dict[str, str], list[str]]:
+    """Inputs the in-house linear runner of this study type does not use, by name, from its own list
+    (``fea.studies.run._linear_inputs``). Nothing for the other in-house engines: their ``supported`` says it in words."""
+    runner, kind = _optional("fea.studies.run"), StudyType(study.type)
+    used = getattr(runner, "_linear_inputs", None)
+    if used is None or kind not in runner.INHOUSE_LINEAR_TYPES:
+        return {}, []
+    return {n: text for n, text in added_inputs(study).items() if n not in used(kind)}, []
+
+
 def _input_path(study: StudySpec, names: Mapping[str, str], reason: str) -> str:
     """The field a refusal speaks of: from the name of the input, else from the words of the reason."""
     for name in names:
@@ -3959,8 +3988,9 @@ def _check_backend(run: _Run) -> None:
     if chosen is None or cells[chosen].status == "pending" or cells[chosen].code in _NOT_THE_STUDY:
         return
     label = {"inhouse": "the in-house solver", "ccx": "CalculiX"}
-    # The in-house engines judge every added input in their own ``supported`` (``cells``).
-    refuse = {"inhouse": lambda _study: ({}, []), "ccx": _refused_by_ccx}
+    # The in-house engines judge every added input in their own ``supported`` (``cells``); the linear ones have a list of
+    # the inputs they use, so the field can be named.
+    refuse = {"inhouse": _refused_in_house, "ccx": _refused_by_ccx}
 
     def reasons(name: str) -> tuple[dict[str, str], list[str]]:
         cell = cells[name]
