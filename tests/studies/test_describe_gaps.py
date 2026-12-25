@@ -115,6 +115,12 @@ def shine(**kw) -> StudySpec:
         "kind": "radiation", "emissivity": 0.9, "ambient_temperature": 293, "faces": ONE, **kw}])
 
 
+def joined(**kw) -> StudySpec:
+    """A thermal study with a contact between two faces; ``kw`` goes into the contact."""
+    return grown(type="thermal", supports=[], loads=[], contacts=[{"faces_a": ONE, "faces_b": TWO, **kw}],
+                 thermal=[{"kind": "heat_flow", "faces": TWO, "power": 5.0}, {"kind": "fixed_temperature", "faces": ONE, "temperature": 293}])
+
+
 #: input: (study without it, study with it, words the restatement must hold)
 NEW = {
     "moment": (grown, lambda: grown(loads=[TIP, {"kind": "moment", "faces": TWO, "vector": [0, 12, 0]}]), ("12 N·m",)),
@@ -123,6 +129,7 @@ NEW = {
     "edge support": (grown, lambda: grown(supports=[{"kind": "fixed", "faces": ONE}, {"kind": "edge_displacement", "uz": 0, "edges": {
         "faces_a": TWO, "faces_b": {"by": "id", "ids": [5]}}}]), ("edge", "face 5")),
     "view factor": (shine, lambda: shine(view_factor=0.4), ("view factor", "0.4")),
+    "contact conductance": (joined, lambda: joined(conductance="5 kW/(m^2*K)"), ("contact conductance", "5000 W")),
     "start velocity": (event, lambda: event(initial_velocity=[{"velocity": [5, 0, 0]}]), ("5 m/s",)),
     "rigid wall": (event, lambda: event(rigid_walls=[{"point": [2.5, 0, 0], "normal": [-1, 0, 0], "friction": 0.3}]), ("wall", "0.3")),
     "general contact": (event, lambda: event(general_contact={"friction": 0.25}), ("contact", "0.25")),
@@ -150,9 +157,11 @@ def test_a_new_input_is_restated_and_named_in_a_comparison(name):
 def test_every_added_input_has_a_case_above():
     """``added_inputs`` is the contract's own list: an input that it gains needs a row in NEW."""
     used = {key for _, given, _ in NEW.values() for key in added_inputs(given())}
-    listed = set(re.findall(r'"((?:loads|supports|thermal|environment)\.[a-z_]+|initial_velocity|rigid_walls|general_contact)"', inspect.getsource(added_inputs)))
+    listed = set(re.findall(r'"((?:loads|supports|thermal|environment|contacts)\.[a-z_]+|initial_velocity|rigid_walls|general_contact)"',
+                            inspect.getsource(added_inputs)))
     listed |= {f"nonlinear.{name}" for name in contract.NONLINEAR_CONTROLS}
-    assert {"loads.moment", "supports.edge_displacement", "thermal.view_factor", "rigid_walls"} <= listed  # the pattern still finds them
+    # the pattern still finds them (it did not know the prefix 'contacts', so the conductance of a contact needed no row)
+    assert {"loads.moment", "supports.edge_displacement", "thermal.view_factor", "rigid_walls", "contacts.conductance"} <= listed
     assert listed - {"environment.critical_reynolds"} == used  # that one is restated in test_describe.py
 
 
