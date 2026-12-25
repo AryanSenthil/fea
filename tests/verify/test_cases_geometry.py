@@ -249,6 +249,7 @@ CONDITIONS = {
     "impact_two_bars_equal": {"starts with": {"striker": (4, 0, 0)}, "contact": ("frictionless", "+x@0", "-x@0")},
     "impact_two_bars_unequal": {"starts with": {"striker": (4, 0, 0)}, "contact": ("frictionless", "+x@0", "-x@0")},
     "impact_hertz_sphere": {"held": QUARTER, "starts with": {"ball": (0, 0, -5)}, "walls": [(ORIGIN, UP, 0)]},
+    "impact_hertz_sphere_points": {"held": QUARTER, "starts with": {"ball": (0, 0, -5)}, "walls": [(ORIGIN, UP, 0)]},
     "impact_ball_drop": {"held": QUARTER, "gravity": (0, 0, -9.80665, None), "walls": [(ORIGIN, UP, 0)]},
     "impact_sliding_block": {"starts with": {"block": (0.3, 0, 0)}, "gravity": (0, 0, -9.80665, None),
                              "walls": [(ORIGIN, UP, 0.5)]},

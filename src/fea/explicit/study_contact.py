@@ -548,8 +548,9 @@ def contact_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, option
         checks.append(Check(
             name=CHECK_POINT_FRICTION, status="warn", value=friction, limit=0.0,
             message=(f"Friction ({friction:g}) with contact at points ({CONTACT_PREFIX}scheme 'points') is not reliable close to the angle at which a "
-                     "part starts to slip: a damped block at 1.05 times that angle slid 3.4 times too fast, and an undamped one can slip from 0.8 "
-                     f"times the angle on. Take 'points' for the stress at a contact, and 'nodes' (the default) for whether and how far parts slide."),
+                     "part starts to slip: an undamped steel block slipped at 0.95 times that angle, where contact at nodes held it, and at 1.05 "
+                     "times the angle it slid 1.7 times as fast as a rigid block (1.5 times with contact at nodes). At 0.9 times the angle both "
+                     f"held. Take 'points' for the stress at a contact, and 'nodes' (the default) for whether and how far parts slide."),
             details={"friction": friction}))
     steady = _steady_check(outcome, study, options)
     if steady is not None:

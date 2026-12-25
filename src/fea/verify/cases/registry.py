@@ -48,6 +48,7 @@ CASE_MODULES: tuple[str, ...] = (
     "impact_two_bars_equal",
     "impact_two_bars_unequal",
     "impact_hertz_sphere",
+    "impact_hertz_sphere_points",
     "impact_ball_drop",
     "impact_sliding_block",
     "impact_block_slope_holds",
