@@ -32,7 +32,7 @@ from fea.cooling.coupling import (
 from fea.cooling.exposure import Exposure, classify_surface
 from fea.cooling.extras import EXTRA_OPTIONS
 from fea.cooling.fluids import fluid_state
-from fea.cooling.gaps import Gap, find_gaps
+from fea.cooling.gaps import Gaps, find_gaps
 from fea.cooling.model import CoolingConditions, Environment
 from fea.core.errors import InputError, NotSupportedError, SelectionError
 from fea.core.geometry import GeometryModel
@@ -253,14 +253,16 @@ def _bodies_without_heat(study: StudySpec, geometry: GeometryModel, exposure: Ex
     return {b for group in exposure.separate_groups if not touched & set(group) for b in group}
 
 
-def _gaps_by_heated_walls(geometry: GeometryModel, cold: set[int]) -> dict[int, Gap]:
-    """The gaps of the geometry; one whose walls belong to a heated body and to one of ``cold`` has one heated wall."""
-    gaps = find_gaps(geometry)
-    if not cold:
-        return gaps
-    body_of = {f.id: f.body for f in geometry.faces}
-    return {i: replace(gap, heated_walls=1) if (body_of[gap.wall] in cold) != (body_of[gap.across] in cold) else gap
-            for i, gap in gaps.items()}
+def _gaps_by_heated_walls(geometry: GeometryModel, mesh: Mesh, cold: set[int]) -> Gaps:
+    """The gaps of the geometry, found on the mesh; one whose walls belong to a heated body and to one of ``cold`` has one
+    heated wall."""
+    gaps = find_gaps(geometry, mesh)
+    if cold:
+        body_of = {f.id: f.body for f in geometry.faces}
+        for i, gap in list(gaps.items()):
+            if (body_of[gap.wall] in cold) != (body_of[gap.across] in cold):
+                gaps[i] = replace(gap, heated_walls=1)  # in place: the answer keeps what the search knew and left open
+    return gaps
 
 
 def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
@@ -533,7 +535,7 @@ def run_cooling_study(
         environment = Environment.from_contract(study.environment, **extra)
         exposure = classify_surface(mesh)
         faces, exposed, notes = _cooled_faces(mesh, study, exposure)
-        gaps = _gaps_by_heated_walls(geometry, _bodies_without_heat(study, geometry, exposure))
+        gaps = _gaps_by_heated_walls(geometry, mesh, _bodies_without_heat(study, geometry, exposure))
         films = film_reevaluator(geometry, faces, environment, holes=options["film_holes"], gaps=gaps)
         first = films(dict.fromkeys(faces, environment.air_temperature + STARTING_RISE_K))
         if not first.films:

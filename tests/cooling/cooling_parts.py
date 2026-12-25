@@ -5,7 +5,7 @@ from cooling_models import model_of
 from scipy import ndimage
 
 from fea.core.geometry import BodyInfo, FaceInfo, GeometryModel
-from fea.core.mesh import Mesh, boundary_tris
+from fea.core.mesh import TET_EDGES, Mesh, boundary_tris
 from fea.core.testing import _KUHN, tet4_to_tet10
 
 
@@ -93,3 +93,65 @@ def faces_with(model: GeometryModel, normal, *, at: float | None = None) -> list
     """Ids of the faces with this normal, and this position along it."""
     axis = int(np.argmax(np.abs(normal)))
     return [f.id for f in model.faces if np.dot(f.normal, normal) > 0.99 and (at is None or abs(f.centroid[axis] - at) < 1e-9)]
+
+
+def rotation(axis, degrees: float) -> np.ndarray:
+    """The matrix that turns points about an axis through the origin by an angle (Rodrigues' formula)."""
+    k = np.asarray(axis, dtype=float)
+    k = k / np.linalg.norm(k)
+    cross = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    angle = np.radians(degrees)
+    return np.eye(3) + np.sin(angle) * cross + (1.0 - np.cos(angle)) * cross @ cross
+
+
+def reshaped(mesh: Mesh, model: GeometryModel, move) -> tuple[Mesh, GeometryModel]:
+    """A part with its corner nodes moved by ``move`` (points (n, 3) -> points (n, 3)), and the CAD model that belongs to it.
+
+    Mid-edge nodes go to the middle of their edges. Area, normal, middle and bounding box of every face are measured
+    anew on its triangles, as a CAD kernel would report them for the moved part; ``move`` must keep flat faces flat.
+    """
+    nodes = np.array(mesh.nodes)
+    corners = np.unique(mesh.tets[:, :4])
+    nodes[corners] = move(mesh.nodes[corners])
+    ends = mesh.tets[:, TET_EDGES]
+    nodes[mesh.tets[:, 4:]] = 0.5 * (nodes[ends[..., 0]] + nodes[ends[..., 1]])
+    moved = Mesh(nodes=nodes, tets=mesh.tets, tet_body=mesh.tet_body, tris=mesh.tris, tri_face=mesh.tri_face, tri_tet=mesh.tri_tet,
+                 tri_local=mesh.tri_local, meta=dict(mesh.meta))
+    moved.validate()
+    area, normal = moved.tri_areas_normals()
+    middle = nodes[mesh.tris[:, :3]].mean(axis=1)
+    faces = []
+    for f in model.faces:
+        own = np.flatnonzero(mesh.tri_face == f.id)
+        x = nodes[mesh.tris[own, :3]].reshape(-1, 3)
+        n = area[own] @ normal[own]
+        faces.append(f.model_copy(update={
+            "area": float(area[own].sum()), "normal": tuple((n / np.linalg.norm(n)).tolist()),
+            "centroid": tuple((area[own] @ middle[own] / area[own].sum()).tolist()), "bbox": (*x.min(axis=0).tolist(), *x.max(axis=0).tolist())}))
+    bodies = []
+    for b in model.bodies:
+        x = nodes[np.unique(mesh.tets[mesh.tet_body == b.id])]
+        bodies.append(b.model_copy(update={"bbox": (*x.min(axis=0).tolist(), *x.max(axis=0).tolist())}))
+    return moved, model.model_copy(update={"faces": faces, "bodies": bodies, "bbox": (*nodes.min(axis=0).tolist(), *nodes.max(axis=0).tolist())})
+
+
+def turned(mesh: Mesh, model: GeometryModel, matrix: np.ndarray) -> tuple[Mesh, GeometryModel]:
+    """A part turned about the origin by a rotation matrix."""
+    return reshaped(mesh, model, lambda x: x @ np.asarray(matrix).T)
+
+
+def turned_air(kind, matrix, **given):
+    """An environment (of the model or of the contract) whose gravity and air stream are turned with a part."""
+    given = dict(given)
+    given["gravity"] = tuple((matrix @ np.array(given.get("gravity", (0.0, 0.0, -9.80665)))).tolist())
+    if "velocity" in given:
+        given["velocity"] = tuple((matrix @ np.array(given["velocity"])).tolist())
+    return kind(**given)
+
+
+def pin_in_a_pocket() -> tuple[Mesh, GeometryModel]:
+    """A square pocket as wide as it is long, 30 mm, with a square pin in the middle."""
+    body = np.ones((5, 5, 3), dtype=int)
+    body[1:4, 1:4, 1:] = 0
+    body[2, 2, 1:] = 1
+    return block_part(np.linspace(0, 0.05, 6), np.linspace(0, 0.05, 6), np.linspace(0, 0.03, 4), body)
