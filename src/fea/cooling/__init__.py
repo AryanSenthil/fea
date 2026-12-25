@@ -9,6 +9,7 @@ from fea._lazy import lazy
 __getattr__, __dir__, __all__ = lazy(__name__, {
     "Correlation": "correlations",
     "FilmIteration": "coupling", "StudyThermalSolve": "coupling", "film_reevaluator": "coupling", "iterate_film": "coupling",
+    "FilmMarch": "coupling", "StudyThermalStep": "coupling", "march_film": "coupling",  # the same in time
     "FluidState": "fluids", "air": "fluids", "water": "fluids",
     "HeatSinkEstimate": "heatsink", "OperatingPoint": "heatsink", "PlateFinHeatSink": "heatsink",
     "fan_operating_point": "heatsink", "heat_sink_estimate": "heatsink", "heat_sink_pressure_drop": "heatsink",

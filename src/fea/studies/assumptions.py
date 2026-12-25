@@ -207,7 +207,9 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
     # electronics cooling with an environment: what the film-coefficient estimate (fea.cooling) takes as true
     E("cooling_films", "physics", "Heat moves by conduction inside the solid. Film coefficients on the cooled faces are "
       "estimated from published correlations at each face's average temperature; the flow itself is not solved. Expect "
-      "them to be 10 to 35 % off, and about 50 % where the flow strikes a face.", COOLING, when="cooling_environment"),
+      "them to be 10 to 30 % off where a correlation fits, about 40 % on curved faces that no formula covers, and about "
+      "50 % where the flow strikes a face or a gap is closed at an end, lies flat or is met across.", COOLING,
+      when="cooling_environment"),
     E("cooling_open_air", "physics", "Each cooled face is treated as if alone in the open: air or water already warmed "
       "by other parts, shielding, recirculation and closed boxes are not included. Inside an enclosure the part runs hotter "
       "than this model says.", COOLING, when="cooling_environment"),
@@ -949,7 +951,7 @@ def _without_effect(study: StudySpec) -> dict[str, str]:
     timed = t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient)
     if study.transient is not None and not timed:
         out[f"transient (duration {format_quantity(study.transient.duration, 'time')})"] = f"{a_study} has no time steps" + (
-            " unless thermal_options.transient is true" if t in THERMAL - COOLING else "")
+            " unless thermal_options.transient is true" if t in THERMAL else "")
     if t not in THERMAL:
         given(study.thermal_options, "thermal_options", f"{a_study} solves no temperatures")
     elif not timed and not any(isinstance(c, Radiation) for c in study.thermal):  # with radiation it is where the iteration starts

@@ -143,7 +143,8 @@ def test_a_misspelt_key_its_engine_refuses_blocks_the_run(make, own, key, right,
     (bar(solver={"tolerance": 1e-6, "linear_solver": "mumps"}), BIG, "solver.tolerance", "factors the matrix"),
     (bar(solver={"precision": "emulated"}), MESH, "solver.precision", "double precision"),
     (bar(solver={"device": "gpu"}), MESH, "solver.device", "not used for the solve: the linear solver this study gets runs on the CPU: 1,575 unknowns are few, and solved faster there. Only the matrices"),
-    (heated({"device": "gpu"}), MESH, "solver.device", "not used: the linear solver this study gets runs on the CPU"),
+    (heated({"device": "gpu"}), MESH, "solver.device", "not used for the solve: the linear solver this study gets runs on the CPU"),
+    (heated({"device": "gpu"}), MESH, "solver.device", "Only the matrices are assembled on the GPU"),
     (bar(solver={"device": "gpu", "linear_solver": "superlu"}), BIG, "solver.device", "Only the matrices are assembled on the GPU"),
     (bar(solver={"ccx_build": "conda"}), MESH, "solver.ccx_build", "in-house"),
     (bar("nonlinear_static", {"tolerance": 1e-6}), MESH, "solver.tolerance", "two tolerances of its own"),
@@ -237,10 +238,11 @@ def test_a_precision_that_is_the_default_is_information(study, mesh):
 
 
 @pytest.mark.parametrize(("study", "still"), [
-    (bar(solver={"device": "gpu"}), True), (bar("modal", {"device": "gpu"}, loads=[]), True), (bar("buckling", {"device": "gpu"}), True), (heated({"device": "gpu"}), False),
-    (bar("thermal_stress", {"device": "gpu"}, loads=[], thermal=[FixedTemperature(faces=F(1), temperature="100 degC"), Convection(faces=F(2), coefficient=20.0, ambient_temperature="20 degC")]), False)])
+    (bar(solver={"device": "gpu"}), True), (bar("modal", {"device": "gpu"}, loads=[]), True), (bar("buckling", {"device": "gpu"}), True), (heated({"device": "gpu"}), True),
+    (bar("thermal_stress", {"device": "gpu"}, loads=[], thermal=[FixedTemperature(faces=F(1), temperature="100 degC"), Convection(faces=F(2), coefficient=20.0, ambient_temperature="20 degC")]), True)])
 def test_the_gpu_is_said_to_assemble_only_where_it_does(study, still):
-    """A small thermal stress study was said to assemble its matrices on the GPU; it runs wholly on the CPU. The run is the judge."""
+    """A small thermal stress study was once said to assemble its matrices on the GPU while it ran wholly on the CPU. Heat matrices and
+    the stiffness of a thermal stress study are assembled on the run's device now, so every kind here does. The run is the judge."""
     from fea.core.gpu import gpu_allowed
     from fea.core.materials import get_material
     from fea.studies.run import run_study

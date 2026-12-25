@@ -155,9 +155,26 @@ def test_heat_source():
         assert named(check_study(cooling(thermal=[source]), mesh=MESH), "heat_source_present")[0].status == "pass"
 
 
-def test_transient_cooling_blocks():
-    study = cooling(thermal_options=ThermalOptions(transient=True), transient=TransientOptions(duration="60 s"))
-    assert ("cooling_steady_only", "fail") in problems(check_study(study, mesh=MESH, geometry=GEOMETRY))
+def test_a_cooling_study_in_time_needs_its_time_options_and_the_implicit_scheme():
+    in_time = ThermalOptions(transient=True)
+    checks = check_study(cooling(thermal_options=in_time, transient=TransientOptions(duration="60 s")), mesh=MESH, geometry=GEOMETRY)
+    assert not blocking(checks) and named(checks, "time_options_present")[0].status == "pass"
+    c, = blocking(check_study(cooling(thermal_options=in_time), mesh=MESH, geometry=GEOMETRY))
+    assert c.name == "time_options_present" and c.final and "duration" in c.hint
+    explicit = cooling(thermal_options=in_time, transient=TransientOptions(duration="60 s", scheme="explicit"))
+    c, = blocking(check_study(explicit, mesh=MESH, geometry=GEOMETRY))
+    assert c.name == "transient_options" and c.final and c.subject == "transient.scheme"
+
+
+def test_a_cool_down_needs_no_heat_source():
+    """In time the start temperature can drive the run: a part that starts warmer or colder than the air has something to show."""
+    def source_check(start):
+        study = cooling(thermal=[], thermal_options=ThermalOptions(transient=True, initial_temperature=start), transient=TransientOptions(duration="60 s"))
+        return named(check_study(study, mesh=MESH), "heat_source_present")[0]
+
+    c = source_check("90 degC")
+    assert c.status == "info" and "starts at 90 °C" in c.message and "towards 40 °C" in c.message
+    assert source_check("40 degC").status == "fail"  # at the air temperature and with no heat, nothing happens
 
 
 # ------------------------------------------------------------------------------------------------- values
@@ -436,7 +453,8 @@ def test_contacts_and_separate_parts():
 
 
 @pytest.mark.parametrize("study", [
-    cooling(None), cooling(thermal_options=ThermalOptions(transient=True), transient=TransientOptions(duration="60 s")),
+    cooling(None), cooling(thermal_options=ThermalOptions(transient=True)),
+    cooling(thermal_options=ThermalOptions(transient=True), transient=TransientOptions(duration="60 s", scheme="explicit")),
     cooling(solver=SolverOptions(backend="ccx")),
     cooling(contacts=[Contact(kind="frictional", friction=0.2, faces_a=F(2), faces_b=F(7))]),
 ])

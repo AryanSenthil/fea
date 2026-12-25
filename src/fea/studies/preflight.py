@@ -248,7 +248,7 @@ _PROPERTY_LABEL = {"density": "density", "thermal_expansion": "thermal expansion
 _EVERY_ENGINE_REFUSES = frozenset({
     "edge_not_found", "support_empty", "support_conflict", "start_velocity_conflict", "rigid_wall_side", "material_property_missing",
     "temperature_field_range", "thermal_source_present", "thermal_level_fixed", "thermal_body_level", "time_options_present",
-    "cooling_environment_present", "cooling_steady_only", "cooling_backend", "cooling_contacts", "cooled_faces_present",
+    "cooling_environment_present", "cooling_backend", "cooling_contacts", "cooled_faces_present",
     "emissivity_range", "backend_support",
 })
 _HEAT_INPUTS = (HeatFlow, HeatFluxLoad, InternalHeat)
@@ -796,7 +796,7 @@ def _check_completeness(run: _Run) -> None:
                         "temperature everywhere.",
                         "Add the heat input (heat flow, heat flux or internal heat), or the second temperature that "
                         "drives the heat flow.")
-    if t in (_S.QUASI_STATIC, _S.DYNAMIC) or (_transient_thermal(study) and t != _S.ELECTRONICS_COOLING):
+    if t in (_S.QUASI_STATIC, _S.DYNAMIC) or _transient_thermal(study):
         if study.transient is None:
             run.add("time_options_present", "fail",
                     f"The {'transient thermal' if t in THERMAL_TYPES else t.value} study has no time options, so its "
@@ -827,12 +827,6 @@ def _check_cooling(run: _Run) -> None:
     else:
         run.add("cooling_environment_present", "pass", "The study states its cooling environment.")
     _heat_source(run, env)
-    if study.thermal_options.transient:
-        run.add("cooling_steady_only", "fail",
-                "The electronics cooling study is transient, but its film coefficients are found by repeating a steady "
-                "solve until they settle. The time options would be dropped and the answer would be the final steady state.",
-                "Set thermal_options.transient to false, or use a transient thermal study with convection coefficients "
-                "taken from the steady cooling result.", subject="thermal_options")
     if study.solver.backend == "ccx":
         run.add("cooling_backend", "fail",
                 "CalculiX is chosen as the solver, but it has no film correlations, so an electronics cooling study cannot run "
@@ -885,11 +879,17 @@ def _heat_source(run: _Run, env: CoolingEnvironment | None) -> None:
         run.add("heat_source_present", "pass", f"{len(powers)} heat input(s) defined.")
     else:
         temps = _level_temperatures(study, env)
+        start = study.thermal_options.initial_temperature
         if len(temps) > 1:
             run.add("heat_source_present", "info",
                     "No heat source is given; heat flows only because fixed or ambient temperatures differ "
                     f"({', '.join(format_quantity(T, 'temperature') for T in sorted(temps))}).",
                     "Add the dissipated power if you want the temperature it causes.")
+        elif study.thermal_options.transient and temps and abs(start - next(iter(temps))) > 1e-6:  # a cool-down, or a warm-up by the air
+            run.add("heat_source_present", "info",
+                    f"No heat source is given; the part starts at {format_quantity(start, 'temperature')} and the run in time follows it "
+                    f"towards {format_quantity(next(iter(temps)), 'temperature')}.",
+                    "Add the dissipated power if the part stays switched on.")
         else:
             run.add("heat_source_present", "fail",
                     "The electronics cooling study has no heat source, so every temperature would equal the air "
@@ -1884,8 +1884,7 @@ def _unused_in_house(run: _Run, engine: str, runs_on: str, keys: list[str]) -> l
                 unused(["tolerance"], f"{how} factors the matrix, so its answer is the same whatever is asked", "Leave it out; it acts on the iterative solver (pcg_amg) and on the GPU.")
             if solver.device == "gpu":
                 small = f": {_unknowns(run):,} unknowns are few, and solved faster there" if name in (None, "auto") else ""
-                heat = run.type in THERMAL_TYPES  # their matrices are assembled on the CPU too, a thermal stress study's stiffness included
-                _gpu_not_used(run, f"{how} runs on the CPU{small}", None if heat else "the matrices are assembled", heat,
+                _gpu_not_used(run, f"{how} runs on the CPU{small}", "the matrices are assembled", False,  # heat matrices too
                               "Leave it out. To solve on the GPU all the same, set solver.extra.small_system_dofs to 0." if small else "")
         elif run.type in (_S.MODAL, _S.BUCKLING):
             same_as_default("an eigenvalue solve")

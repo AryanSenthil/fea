@@ -73,6 +73,33 @@ def test_natural_convection_in_a_gap():
     assert any("closed above or below" in f for f in blocked.flags) and any("horizontal gap" in f for f in flat.flags)
 
 
+def test_a_gap_with_one_heated_wall_uses_the_form_for_one_wall():
+    """Bar-Cohen & Rohsenow with one wall insulated: twice the film of two heated walls in a narrow gap, the open plate in a wide one."""
+    still, T = Environment(), 330.0
+    both = film_coefficient(wall(0.002), still, surface_temperature=T)
+    one = film_coefficient(wall(0.002, gap_heated_walls=1), still, surface_temperature=T)
+    s = air(one.film_temperature)
+    c = corr.vertical_channel(corr.rayleigh(T - 293.15, 0.002, s), 0.002 / 0.1, heated_walls=1)
+    assert one.coefficient == pytest.approx(c.nusselt * s.conductivity / 0.002, rel=1e-12)
+    assert one.coefficient == pytest.approx(2.0 * both.coefficient, rel=0.01)  # all the air's heat comes from one wall, not two
+    assert one.natural.inputs["heated walls"] == 1 and "heated walls" not in both.natural.inputs
+    assert any(flag.startswith("the wall across this gap gets no heat") for flag in one.flags) and not both.flags
+    assert "heated walls = 1" in one.describe()
+    free = film_coefficient(wall(), still, surface_temperature=T)
+    wide = film_coefficient(wall(0.05, gap_heated_walls=1), still, surface_temperature=T)
+    assert film_coefficient(wall(0.05), still, surface_temperature=T).coefficient <= wide.coefficient <= free.coefficient
+    assert wide.natural.name == free.natural.name and not wide.flags  # the open plate governs: nothing to say about the other wall
+
+
+def test_moving_air_in_a_gap_with_one_heated_wall_keeps_the_value_for_two_and_says_so():
+    fan = Environment(velocity=(0, 3.0, 0), gravity=(0, 0, 0))
+    both = film_coefficient(wall(0.0005), fan, surface_temperature=330.0)
+    one = film_coefficient(wall(0.0005, gap_heated_walls=1), fan, surface_temperature=330.0)
+    assert one.coefficient == both.coefficient
+    assert any("is for two heated walls, so this value is on the low side" in flag for flag in one.flags)
+    assert not any("heated walls" in flag for flag in both.flags)
+
+
 @pytest.mark.parametrize("gap", [0.003, 0.006, 0.012, 0.05])
 def test_turning_fins_on_their_side_never_looks_better(gap):
     """The value of a gap falls, or stays, as it tilts from upright to flat, and does so without a jump."""
@@ -207,6 +234,22 @@ def test_radiation_in_a_gap_uses_its_view_factor():
     as_open = conditions_for_faces(model, ids, Environment(emissivity=0.9), surface_temperature_guess=330.0, gaps={})
     assert not as_open.gaps
     assert [c.emissivity for c in as_open.conditions if c.kind == "radiation"] == pytest.approx([0.9] * len(ids))
+
+
+def test_a_gap_whose_other_wall_gets_no_heat_says_what_its_radiation_leaves_out():
+    _, model = plate_fin_part(**{**FINS, "count": 13})  # 2 mm between the fins: the channel formula governs, not the open plate
+    ids = [f.id for f in model.faces]
+    found = find_gaps(model)
+    first = min(found)
+    marked = {**found, first: dataclasses.replace(found[first], heated_walls=1)}
+    r = conditions_for_faces(model, ids, Environment(emissivity=0.9), surface_temperature_guess=330.0, gaps=marked)
+    plain = conditions_for_faces(model, ids, Environment(emissivity=0.9), surface_temperature_guess=330.0, gaps=found)
+    assert r.films[first].coefficient > plain.films[first].coefficient
+    assert all(r.films[i].coefficient == plain.films[i].coefficient for i in ids if i != first)
+    told = [a.text for a in r.face_assumptions if "radiation to it is left out" in a.text]
+    assert len(told) == 1 and told[0].startswith(f"Face {first}")
+    assert any("1 of them lie in gaps with a wall that gets no heat" in a.text for a in r.general_assumptions)
+    assert not any("gets no heat" in a.text for a in plain.assumptions)
 
 
 # ------------------------------------------------------------------ which triangles touch the air

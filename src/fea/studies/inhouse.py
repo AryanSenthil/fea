@@ -67,6 +67,12 @@ FACTOR_STATS_KEPT = ("nnz_factor", "fill_ratio", "ordering", "factorization", "m
 #: their notes differ only in the numbers. The rest are counted.
 SOLVER_NOTES_KEPT = 3
 
+#: Transient heat: equal time steps unless ``solver.extra["adaptive_time_step"]`` asks for steps that follow the solution.
+ADAPTIVE_TIME_STEP = False
+#: Transient heat with adaptive steps: error one step may add, as a fraction of the largest temperature change so far
+#: (the same number as ``fea.fem.thermal.ADAPTIVE_TOLERANCE``; a test holds the two together).
+TIME_STEP_TOLERANCE = 1e-3
+
 #: Options read from ``SolverOptions.extra``, with their defaults. Unknown keys belong to other engines.
 EXTRA_DEFAULTS: dict[str, Any] = {
     "small_system_dofs": SMALL_SYSTEM_DOFS,
@@ -74,6 +80,8 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "gpu_assembly_min_elements": GPU_ASSEMBLY_MIN_ELEMENTS,
     "error_estimate": ERROR_ESTIMATE,
     "buckling_negative_modes": BUCKLING_NEGATIVE_MODES,
+    "adaptive_time_step": ADAPTIVE_TIME_STEP,
+    "time_step_tolerance": TIME_STEP_TOLERANCE,
 }
 
 #: The options that are sizes: whole numbers, zero or more.
@@ -84,6 +92,9 @@ def option_problem(name: str, value: Any) -> str:
     """Why ``value`` cannot be used for the option ``name`` of ``EXTRA_DEFAULTS``; empty when it can."""
     if isinstance(EXTRA_DEFAULTS[name], bool):
         return "" if isinstance(value, bool) else f"solver.extra['{name}'] must be true or false, got {value!r}"
+    if isinstance(EXTRA_DEFAULTS[name], float):  # a fraction
+        ok = not isinstance(value, bool) and isinstance(value, (int, float)) and 0.0 < value < 1.0
+        return "" if ok else f"solver.extra['{name}'] must be a number between 0 and 1, got {value!r}"
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return f"solver.extra['{name}'] must be a whole number, zero or more, got {value!r}"
     return ""
@@ -341,10 +352,12 @@ def _pick_assembly_device(run: Run) -> str:
 
 
 def assemble(run: Run, kind: str, *, stress_ip: np.ndarray | None = None) -> sp.csr_matrix:
-    """Stiffness, mass or geometric stiffness of the run's mesh on the host, assembled on the run's device.
+    """Stiffness, mass, geometric stiffness, conductivity or heat capacity of the run's mesh on the host, assembled
+    on the run's device.
 
-    The GPU and CPU assemblies give the same sparsity and values to round-off, so the result does not depend
-    on the device. A GPU that is out of memory hands the matrix to the CPU, with a note.
+    The GPU and CPU assemblies give the same values to round-off, so the result does not depend on the device
+    (the two heat matrices from the GPU also store the entries that are exactly zero). A GPU that is out of
+    memory hands the matrix to the CPU, with a note.
     """
     mesh, materials, rule = run.mesh, run.materials, run.rule
     points = rule[kind]
@@ -368,6 +381,11 @@ def assemble(run: Run, kind: str, *, stress_ip: np.ndarray | None = None) -> sp.
         from fea.fem.assembly import assemble_mass
 
         return assemble_mass(mesh, materials, rule_points=points, threads=threads)
+    if kind in ("conductivity", "capacity"):
+        from fea.fem import thermal
+
+        build = thermal.assemble_conductivity if kind == "conductivity" else thermal.assemble_capacity
+        return build(mesh, materials, rule_points=points)
     from fea.fem.geometric import assemble_geometric_stiffness
 
     return assemble_geometric_stiffness(mesh, stress_ip, rule_points=points)
@@ -383,6 +401,10 @@ def _assemble_gpu(run: Run, kind: str, points: int, stress_ip: np.ndarray | None
         return gpu.assemble_stiffness(run.mesh, run.materials, **common)
     if kind == "mass":
         return gpu.assemble_mass(run.mesh, run.materials, **common)
+    if kind == "conductivity":
+        return gpu.assemble_conductivity(run.mesh, run.materials, **common)
+    if kind == "capacity":
+        return gpu.assemble_capacity(run.mesh, run.materials, **common)
     return gpu.assemble_geometric_stiffness(run.mesh, stress_ip, **common)
 
 

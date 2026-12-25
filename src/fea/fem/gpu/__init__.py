@@ -5,6 +5,7 @@ environment is applied.
 """
 
 from fea.fem.gpu.assembly import (
+    assemble_capacity,
     assemble_conductivity,
     assemble_geometric_stiffness,
     assemble_mass,
@@ -18,6 +19,7 @@ from fea.fem.gpu.runtime import release_device_memory
 __all__ = [
     "GpuPattern",
     "MemoryEstimate",
+    "assemble_capacity",
     "assemble_conductivity",
     "assemble_geometric_stiffness",
     "assemble_mass",
