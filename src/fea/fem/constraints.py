@@ -166,6 +166,16 @@ class Constraints:
             u = u + (self.u0 if u.ndim == 1 else self.u0[:, None])
         return u
 
+    def near_nullspace(self, modes: np.ndarray) -> np.ndarray:
+        """Vectors over all dofs, (n_dof,) or (n_dof, k), as the free unknowns see them: ``T^T modes``.
+
+        With rigid-body modes this is the near-null-space a multigrid solver takes for the reduced matrix.
+        """
+        modes = np.asarray(modes, dtype=np.float64)
+        if modes.shape[0] != self.n_dof:
+            raise InputError(f"the vectors must have {self.n_dof} rows", code="bad_vector")
+        return np.asarray(self.T.T @ modes)
+
     def reactions(self, K, u: np.ndarray, f: np.ndarray) -> np.ndarray:
         """Reaction forces (n_nodes, 3) in N, exactly zero away from constrained nodes."""
         return reactions(K, u, f, self)
@@ -231,7 +241,12 @@ def reactions(K, u: np.ndarray, f: np.ndarray, constraints: Constraints | None =
     With ``constraints`` only the constrained directions are kept, so the result is exactly zero away
     from constrained nodes; without it the solver's residual at free dofs is left in. ``u`` and ``f`` are
     one vector each, (n_dof,) or a single column (n_dof, 1).
+
+    A map with its own rule (one that couples nodes, whose columns are not orthonormal) answers by that
+    rule, so this function and the method agree for every kind of map.
     """
+    if constraints is not None and type(constraints).reactions is not Constraints.reactions:
+        return constraints.reactions(K, u, f)
     n = int(K.shape[0])
     r = K @ _one_vector(u, n, "the displacement vector") - _one_vector(f, n, "the load vector")
     if constraints is not None:

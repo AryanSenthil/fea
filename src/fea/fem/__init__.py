@@ -23,6 +23,12 @@ __getattr__, __dir__, __all__ = lazy(__name__, {
     "traction_vector": "loads",
     "Constraints": "constraints", "build_constraints": "constraints", "face_reactions": "constraints",
     "plane_normal": "constraints", "reaction_total": "constraints",
+    # constraints that couple several nodes, and ties between separate meshes
+    "DofRelation": "mpc", "NodeRelation": "mpc", "ScalarReduction": "mpc", "TiedConstraints": "mpc",
+    "compose": "mpc", "joint_conductance": "mpc",
+    "TieOptions": "ties", "TiePlan": "ties", "TieProblem": "ties", "TieReport": "ties",
+    "build_tied_constraints": "ties", "collocation_weights": "ties", "mortar_weights": "ties",
+    "plan_ties": "ties", "tie_options": "ties", "tie_relation": "ties", "tie_report": "ties",
     # stress recovery and error estimate
     "BodyNodalField": "recovery", "element_strain_energy": "recovery", "extrapolate_by_body": "recovery",
     "extrapolate_to_nodes": "recovery", "nodal_stress": "recovery", "patch_recover": "recovery",

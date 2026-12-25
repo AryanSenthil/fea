@@ -45,8 +45,18 @@ from fea.ccx.refusal import Refusal, raise_first
 from fea.core.errors import FeaError, InputError
 from fea.core.materials import Material, get_material
 from fea.core.mesh import Mesh
-from fea.core.study import Contact, EdgeDisplacement, StudySpec, StudyType
-from fea.fem.constraints import support_edge_nodes
+from fea.core.study import Contact, StudySpec, StudyType
+
+# The description of a side and the dependent-side rule live in ``fea.fem.ties``, so that the in-house tie
+# and the CalculiX cards choose alike; they are kept under their names here.
+from fea.fem.ties import (  # noqa: F401 - the two tolerances are part of this module's surface
+    AREA_TIE_TOL,
+    MESH_TIE_TOL,
+    _Side,
+    _side,
+    choose_dependent,
+    supported_nodes,
+)
 
 log = logging.getLogger(__name__)
 
@@ -58,10 +68,6 @@ STIFFNESS_FACTOR = 50.0
 REFERENCE_LENGTH = 1.0e-3  # m
 #: Stick slope as a fraction of the normal stiffness (manual 7.64: about 100 times smaller).
 STICK_SLOPE_RATIO = 0.01
-#: Mean triangle areas of the two sides closer than this (relative) count as equally fine.
-MESH_TIE_TOL = 0.10
-#: Total areas of the two sides closer than this (relative) count as equal.
-AREA_TIE_TOL = 0.01
 #: A bonded dependent node counts as touching when a node of the other side is within this many
 #: element edge lengths (of the other side).
 TOUCH_FACTOR = 1.0
@@ -69,6 +75,8 @@ TOUCH_FACTOR = 1.0
 CONTROLS_CONTACT_DEFAULTS = (0.001, 0.1, 100, 60)
 #: Prefix of option keys in ``study.solver.extra``.
 EXTRA_PREFIX = "ccx_contact_"
+#: What an unresolved face selector is answered with.
+_RESOLVE_HINT = "run fea.core.study.resolve_study before writing CalculiX cards"
 
 ContactType = Literal["surface_to_surface", "node_to_surface", "mortar"]
 _TYPE_TEXT = {"surface_to_surface": "SURFACE TO SURFACE", "node_to_surface": "NODE TO SURFACE", "mortar": "MORTAR"}
@@ -166,21 +174,6 @@ class ContactPlan:
     notes: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class _Side:
-    faces: tuple[int, ...]
-    tris: np.ndarray
-    nodes: np.ndarray
-    bodies: tuple[int, ...]
-    area: float
-    mean_tri_area: float
-
-    @property
-    def edge(self) -> float:
-        """Edge length of an equilateral triangle with the mean triangle area."""
-        return math.sqrt(4.0 * self.mean_tri_area / math.sqrt(3.0))
-
-
 def _fmt(value: float) -> str:
     x = float(value)
     if not math.isfinite(x):
@@ -192,18 +185,11 @@ def _fmt(value: float) -> str:
 def _face_ids(selector: Any, what: str) -> tuple[int, ...]:
     if getattr(selector, "by", None) != "id":
         raise InputError(f"{what} is an unresolved selector ('{getattr(selector, 'by', '?')}')", code="unresolved_selector",
-                         hint="run fea.core.study.resolve_study before writing CalculiX cards")
+                         hint=_RESOLVE_HINT)
     ids = tuple(sorted({int(i) for i in selector.ids}))
     if not ids:
         raise InputError(f"{what} selects no faces", code="no_faces")
     return ids
-
-
-def _side(mesh: Mesh, faces: tuple[int, ...]) -> _Side:
-    tris = mesh.face_tris(list(faces))
-    area, _ = mesh.tri_areas_normals(tris)
-    bodies = tuple(int(b) for b in np.unique(mesh.tet_body[mesh.tri_tet[tris]]))
-    return _Side(faces, tris, np.unique(mesh.tris[tris]), bodies, float(area.sum()), float(area.mean()))
 
 
 def body_materials(study: StudySpec, mesh: Mesh) -> dict[int, Material]:
@@ -223,45 +209,6 @@ def body_materials(study: StudySpec, mesh: Mesh) -> dict[int, Material]:
         for body in ids:
             out[body] = material
     return out
-
-
-def supported_nodes(study: StudySpec, mesh: Mesh) -> np.ndarray:
-    """Sorted nodes on faces and edges that carry a support (they get single-point constraints)."""
-    faces: set[int] = set()
-    nodes = [np.empty(0, dtype=np.int64)]
-    for support in study.supports:
-        if isinstance(support, EdgeDisplacement):
-            nodes.append(support_edge_nodes(mesh, support, "an edge support"))
-        else:
-            faces.update(_face_ids(support.faces, "a support"))
-    if faces:
-        nodes.append(mesh.face_nodes(sorted(faces)))
-    return np.unique(np.concatenate(nodes))
-
-
-def choose_dependent(a: _Side, b: _Side, constrained: np.ndarray, *, tie: bool) -> tuple[str, str]:
-    """Which side is the dependent (slave) surface, and why.
-
-    The rule, first match wins:
-
-    1. For a ``*TIE``: a side with nodes on supported faces should not be dependent, so the other side is.
-       Measured on 2.24: a degree of freedom that already carries a support is left out of the tie with the
-       warning "no tied constraint is generated"; the support wins and the bond is weaker there.
-    2. The side with the finer surface mesh is dependent (manual 6.7.6: the dependent mesh should be at
-       least as fine as the independent one).
-    3. Equally fine: the side with the smaller area is dependent, so each of its points faces the other side.
-    4. Otherwise side ``a``.
-    """
-    if tie and constrained.size:
-        a_hit = bool(np.isin(a.nodes, constrained, assume_unique=True).any())
-        b_hit = bool(np.isin(b.nodes, constrained, assume_unique=True).any())
-        if a_hit != b_hit:
-            return ("b", "side a has supported nodes") if a_hit else ("a", "side b has supported nodes")
-    if abs(a.mean_tri_area - b.mean_tri_area) > MESH_TIE_TOL * max(a.mean_tri_area, b.mean_tri_area):
-        return ("a", "finer mesh") if a.mean_tri_area < b.mean_tri_area else ("b", "finer mesh")
-    if abs(a.area - b.area) > AREA_TIE_TOL * max(a.area, b.area):
-        return ("a", "smaller area") if a.area < b.area else ("b", "smaller area")
-    return "a", "sides are alike; side a by convention"
 
 
 def _surface_name(index: int, side: str, faces: tuple[int, ...]) -> str:
@@ -304,7 +251,7 @@ def plan_contacts(
     if not study.contacts:
         return plans
     mats = dict(materials) if materials is not None else body_materials(study, mesh)
-    constrained = supported_nodes(study, mesh)
+    constrained = supported_nodes(study, mesh, hint=_RESOLVE_HINT)
     for index, contact in enumerate(study.contacts):
         plans.append(_plan_one(index, contact, mesh, mats, constrained, opts))
     return plans

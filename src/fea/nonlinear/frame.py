@@ -27,6 +27,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from fea.core.errors import InputError, NotSupportedError
+from fea.fem.mpc import TiedConstraints
 from fea.nonlinear.assembly import TangentPattern
 
 #: The local axes of a node must be orthonormal to this (largest entry of Q^T Q - I).
@@ -104,10 +105,42 @@ class Supports:
     n_free: int
 
 
+def _coupled() -> NotSupportedError:
+    """The refusal of a map that makes the displacement of one node depend on another node."""
+    return NotSupportedError(
+        "these constraints couple the displacements of different nodes",
+        code="multi_point_constraints",
+        hint="the in-house nonlinear solver takes supports that act on one node at a time (fixed, prescribed, "
+             "frictionless on a plane)",
+    )
+
+
+def _selected(t: Any) -> np.ndarray | None:
+    """The degree of freedom behind each unknown when ``T`` only picks single ones out; None for any other map."""
+    t = sp.csr_array(t)
+    if not t.has_canonical_format or (t.data == 0.0).any():
+        t = t.copy()
+        t.sum_duplicates()
+        t.eliminate_zeros()
+    if t.nnz != t.shape[1] or np.any(t.data != 1.0) or np.any(np.diff(t.indptr) > 1):
+        return None
+    if np.any(np.bincount(t.indices, minlength=t.shape[1]) != 1):
+        return None
+    rows = np.empty(t.shape[1], dtype=np.int64)
+    rows[t.indices] = np.flatnonzero(np.diff(t.indptr))
+    return rows
+
+
 def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
-    """Read a ``fea.fem.constraints.Constraints`` map as single-dof supports in rotated nodal axes."""
+    """Read a ``fea.fem.constraints.Constraints`` map as single-dof supports in rotated nodal axes.
+
+    A map that couples nodes raises ``NotSupportedError`` (``multi_point_constraints``), whether its supports
+    are oblique or not; so does every map with ties (``fea.fem.mpc.TiedConstraints``).
+    """
     if int(constraints.n_dof) != n_dof:
         raise InputError(f"the constraints are for {constraints.n_dof} degrees of freedom, the mesh has {n_dof}")
+    if isinstance(constraints, TiedConstraints):
+        raise _coupled()
     u0 = np.asarray(constraints.u0, dtype=np.float64).reshape(-1)
     general = np.asarray(constraints.general_nodes, dtype=np.int64)
     # nodes in no element are not unknowns of the map either: they are held at zero
@@ -120,9 +153,16 @@ def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
             held[:] = True
             held[np.asarray(constraints.free_dofs, dtype=np.int64)] = False
         fixed = np.flatnonzero(held)
+        if constraints.T.shape[0] != n_dof:
+            raise InputError(f"the constraint map T has {constraints.T.shape[0]} rows, the mesh has {n_dof} degrees of freedom")
+        unknowns = _selected(constraints.T)  # the lists above say nothing about what T does with the unknowns
+        if unknowns is None:
+            raise _coupled()
         if n_dof - fixed.size != int(constraints.n_free):
             raise InputError(f"the constraint map has {constraints.n_free} unknowns but the supports leave "
                              f"{n_dof - fixed.size} free")
+        if np.any(held[unknowns]):
+            raise InputError("the unknowns of the constraint map are not the degrees of freedom that the supports leave free")
         return Supports(fixed, u0[fixed], None, n_dof - fixed.size)
 
     n_nodes = n_dof // 3
@@ -134,12 +174,7 @@ def supports_from_constraints(constraints: Any, n_dof: int) -> Supports:
         raise InputError("the constraint map T has an empty column")
     col_node = t.indices[t.indptr[:-1]] // 3 if n_free else np.zeros(0, dtype=np.int64)
     if np.any(t.indices // 3 != np.repeat(col_node, per_column)) or np.any(np.diff(col_node) < 0):
-        raise NotSupportedError(
-            "these constraints couple the displacements of different nodes",
-            code="multi_point_constraints",
-            hint="the in-house nonlinear solver takes supports that act on one node at a time (fixed, prescribed, "
-                 "frictionless on a plane)",
-        )
+        raise _coupled()
     free_per_node = np.bincount(col_node, minlength=n_nodes)
     col_start = np.cumsum(free_per_node) - free_per_node
 

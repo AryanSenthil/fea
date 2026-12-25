@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from nonlinear_helpers import assigned, faces, rotated_mesh, rotation_matrix
 
@@ -11,6 +12,7 @@ from fea.core.study import Displacement, ForceLoad, Frictionless, NonlinearOptio
 from fea.core.testing import box_mesh
 from fea.fem.constraints import build_constraints, plane_normal
 from fea.fem.loads import assemble_loads
+from fea.fem.mpc import NodeRelation, compose
 from fea.nonlinear import NewtonControls, solve_nonlinear, tangent_and_force
 from fea.nonlinear.driver import _Solver
 from fea.nonlinear.frame import NodalFrame, supports_from_constraints
@@ -174,3 +176,69 @@ def test_constraints_that_couple_nodes_are_refused():
 def test_local_axes_must_be_orthonormal():
     with pytest.raises(InputError, match="not orthonormal"):
         NodalFrame(np.array([0]), np.array([[[1.0, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]]), 4)
+
+
+def _refused_as_coupled(constraints, n_dof: int) -> None:
+    with pytest.raises(NotSupportedError) as info:
+        supports_from_constraints(constraints, n_dof)
+    assert info.value.code == "multi_point_constraints" and "one node at a time" in info.value.hint
+
+
+def test_axis_aligned_constraints_that_couple_nodes_are_refused_too():
+    """Without an oblique support the driver read only the lists of held dofs and never looked at ``T``: a map
+    that tied two nodes went through as if it held single dofs."""
+    mesh = _block()
+    study = _study((1.0, 0.0, 0.0), large=False)
+    constraints = build_constraints(mesh, study)
+    assert constraints.general_nodes.size == 0 and constraints.free_dofs is not None
+    assert supports_from_constraints(constraints, mesh.n_dof).frame is None  # the map as it was built is taken
+    plain = constraints.T
+    column = 0
+    own = int(plain.tocsc()[:, [column]].nonzero()[0][0])
+    far = int(np.setdiff1d(constraints.free_dofs, np.arange(3 * (own // 3), 3 * (own // 3) + 3))[-1])
+    for row in (far, int(constraints.fixed_dofs[0])):  # the first unknown now also moves a free dof, or a held one
+        t = plain.tolil()
+        t[row, column] = 0.5
+        constraints.T = t.tocsr()
+        _refused_as_coupled(constraints, mesh.n_dof)
+        listed = constraints.free_dofs
+        constraints.free_dofs = None  # with the map's own list of unknowns or without it
+        _refused_as_coupled(constraints, mesh.n_dof)
+        constraints.free_dofs = listed
+    # a column that is not a plain 1 is not a selection either
+    constraints.T = sp.csr_array(plain * 2.0)
+    _refused_as_coupled(constraints, mesh.n_dof)
+    # unknowns that are single dofs, but not the ones the supports leave free, are a wrong map and not a coupling
+    rows = constraints.free_dofs.copy()
+    rows[0] = constraints.fixed_dofs[0]
+    constraints.T = sp.csr_array((np.ones(rows.size), (rows, np.arange(rows.size))), shape=plain.shape)
+    with pytest.raises(InputError, match="not the degrees of freedom"):
+        supports_from_constraints(constraints, mesh.n_dof)
+    # the same unknowns in another order are the same supports
+    order = np.random.default_rng(0).permutation(plain.shape[1])
+    constraints.T = sp.csr_array(plain.tocsc()[:, order])
+    taken = supports_from_constraints(constraints, mesh.n_dof)
+    assert taken.frame is None and np.array_equal(taken.fixed, constraints.fixed_dofs)
+
+
+@pytest.mark.parametrize("oblique", [False, True], ids=["axis", "oblique"])
+def test_constraints_with_a_tie_are_refused_until_the_driver_reduces_them(oblique):
+    """A map composed with a relation between nodes (``fea.fem.mpc``) is not single-dof supports on either branch."""
+    mesh = rotated_mesh(_block(), TURN) if oblique else _block()
+    supports = build_constraints(mesh, _study((1.0, 0.0, 0.0), large=False))
+    assert (supports.general_nodes.size > 0) == oblique
+    loose = np.setdiff1d(np.arange(mesh.n_nodes), supports.constrained_nodes)
+    follows, leads = int(loose[-1]), int(loose[0])
+    weights = sp.csr_array(([1.0], ([0], [leads])), shape=(1, mesh.n_nodes))
+    relation = NodeRelation(mesh.n_nodes, [follows], weights, [1.0], [mesh.nodes[follows] - mesh.nodes[leads]])
+    tied = compose(supports, relation, mesh=mesh)
+    assert tied.n_free == supports.n_free - 3 and tied.free_dofs is None
+    _refused_as_coupled(tied, mesh.n_dof)
+    with pytest.raises(NotSupportedError) as info:  # and so the driver refuses it
+        solve_nonlinear(mesh, {1: STEEL}, f_ext=np.zeros(mesh.n_dof), constraints=tied, model="j2_small")
+    assert info.value.code == "multi_point_constraints"
+    # a composed map is refused as such, also when its relation is empty and T is the map of the supports
+    nothing = NodeRelation(mesh.n_nodes, np.zeros(0, dtype=np.int64), sp.csr_array((0, mesh.n_nodes)), np.zeros(0), np.zeros((0, 3)))
+    empty = compose(supports, nothing)
+    assert abs(empty.T - supports.T).max() == 0.0
+    _refused_as_coupled(empty, mesh.n_dof)
