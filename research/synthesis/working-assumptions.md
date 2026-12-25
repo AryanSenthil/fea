@@ -1028,13 +1028,13 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - Shows by trying: yes. Behind it: 10,000 steps: stress within 0.1 %; 1,000 steps: 3.5 % energy of motion; 100 steps fail.
 - Set in: src/fea/explicit/extras.py: explicit_quasi_static_steps; src/fea/explicit/study.py: KINETIC_SHARE_PASS, KINETIC_SHARE_FAIL (row `quasi-static-steps`)
 
-**Pressure on a face that turns during an explicit event**: refused with pressure = auto
+**Pressure on a face that turns during an explicit event**: follows the surface when large deformation is on (pressure = auto)
 
-- What it does: The explicit solver cannot turn a pressure with the surface, so it asks.
-- Change it: Say "keep the pressure in its first direction". Field: nonlinear={"pressure": "dead"} (explicit solver; CalculiX refuses dead with large deformation).
-- Wrong if: dead on a part that turns a lot: the push goes the wrong way.
-- Shows by trying: yes. Behind it: none: a guess (the run stops and names the setting)
-- Set in: src/fea/core/study.py: pressure; src/fea/explicit/study_plan.py: PRESSURE_KEY (row `pressure-in-large-motion`)
+- What it does: At every time step the explicit solver puts the pressure on the deformed faces: square to them, on their deformed area. With large deformation off the pressure keeps its first direction and area.
+- Change it: Say "keep the pressure in its first direction". Field: nonlinear={"pressure": "dead"} (explicit solver; CalculiX refuses dead with large deformation). pressure = "follower" with large deformation off is refused.
+- Wrong if: The real load keeps its direction (weight, a cable): use a force or pressure = dead. dead on a part that turns a lot: the push goes the wrong way.
+- Shows by trying: no. Behind it: tests/explicit/test_follower_pressure.py: the nodal forces are those of the nonlinear solver's follower load to round-off; a strip bent by 0.72 of its length comes to rest within 5e-8 of the deflection of the static solver's answer (a dead pressure is 10 % away); a spinning block under a pressure on one face flies as the rigid body does to 2.4e-5.
+- Set in: src/fea/core/study.py: pressure; src/fea/explicit/study_plan.py: PRESSURE_KEY; src/fea/explicit/kernels.py: pressure_faces (row `pressure-in-large-motion`)
 
 ### Contact in events (14)
 
