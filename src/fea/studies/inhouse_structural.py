@@ -479,11 +479,18 @@ def run_buckling(run: Run) -> Output:
 
 
 def run_thermal_stress(run: Run) -> Output:
-    """Steady temperatures (or the given ones), then the stress they cause, through ``fea.fem.thermoelastic``."""
+    """Steady temperatures (or the given ones), then the stress they cause, through ``fea.fem.thermoelastic``.
+
+    A study that asks for a transient and gives no temperatures goes to ``run_transient_thermal_stress``.
+    """
     from fea.fem.thermal import heat_balance
     from fea.fem.thermoelastic import solve_thermal_stress
 
     mesh, study = run.mesh, run.study
+    if study.thermal_options.transient and run.temperature is None:
+        from fea.studies.inhouse_thermal import run_transient_thermal_stress
+
+        return run_transient_thermal_stress(run)
     # one rule for the stiffness, the thermal load and the stress recovery: the engine keeps the three together
     points, conductivity = run.rule["stiffness"], run.rule["conductivity"]
     run.info["integration_points"] = {"stiffness": points, "conductivity": conductivity, "thermal_load": points}
