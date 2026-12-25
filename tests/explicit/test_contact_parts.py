@@ -410,6 +410,12 @@ def test_general_contact_with_every_face_in_a_pair_and_a_surface_on_one_part_say
         run_explicit_study(two, study, {1: STEEL, 2: STEEL})
     assert refused.value.code == "general_contact_no_faces" and "has no face left to act on" in refused.value.message
     assert "leave general contact out" in refused.value.hint
+    # a part with every face in a pair is in no general contact: what it can pass through is named
+    three = join([box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, k * (SIDE + 1.0e-5))) for k in range(3)])
+    lone = StudySpec.model_validate(base | {"transient": base["transient"] | {"duration": 2.0e-6}, "contacts": every, "materials": [
+        {"bodies": {"by": "id", "ids": [body]}, "material": STEEL.model_dump(mode="json")} for body in (1, 2, 3)]})
+    apart = next(c for c in run_explicit_study(three, lone, {1: STEEL, 2: STEEL, 3: STEEL}).checks if c.name == "separate_parts")
+    assert apart.status == "warn" and apart.details["without_contact"] == [[[1], [3]], [[2], [3]]]
 
     # more parts than a force is recorded for: general contact runs, and its row says why it has no numbers
     monkeypatch.setattr(contact_module, "MAX_SPLIT_PARTS", 1)

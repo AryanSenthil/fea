@@ -283,6 +283,9 @@ def parts_in_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], p
     inside = [True] * len(parts)
     if general is not None and general["bodies"] is not None:
         inside = [bool(set(part) & set(general["bodies"])) for part in parts]
+    if general is not None and sliding_pairs(study):  # a part whose every outer face is in a contact pair has no face in general contact
+        left = set(np.unique(node_part[mesh.face_nodes(general_faces(mesh, study, general)[0])]).tolist())
+        inside = [inside[i] and i in left for i in range(len(parts))]
     for _, contact in sliding_pairs(study):
         side_a = np.unique(node_part[mesh.face_nodes(list(contact.faces_a.ids))])
         side_b = np.unique(node_part[mesh.face_nodes(list(contact.faces_b.ids))])
