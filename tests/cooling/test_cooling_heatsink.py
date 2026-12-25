@@ -4,19 +4,27 @@ import math
 
 import numpy as np
 import pytest
+import scipy.sparse.linalg as spla
 
 from fea.cooling import (
     PlateFinHeatSink,
     air,
+    bypass_split,
     fan_operating_point,
     heat_sink_estimate,
     heat_sink_pressure_drop,
+    split_duct_flow,
+    spreading_resistance,
     system_curve,
 )
 from fea.cooling import correlations as corr
 from fea.cooling.fluids import FluidState
-from fea.cooling.heatsink import fin_channel_friction, fin_efficiency
-from fea.core.errors import InputError
+from fea.cooling.heatsink import SMALLEST_SOURCE_RATIO, fin_channel_friction, fin_efficiency
+from fea.core.errors import InputError, NotSupportedError
+from fea.core.materials import Material
+from fea.core.mesh import Mesh
+from fea.core.testing import box_mesh
+from fea.fem import thermal
 
 CFM = 4.719474e-4  # m^3/s
 
@@ -329,3 +337,326 @@ def test_a_fan_settles_at_a_flow_that_moves_smoothly_through_the_change():
     step = np.diff(flows) / np.array(flows[1:])
     assert flows[0] == pytest.approx(0.006858, rel=1e-3) and flows[-1] == pytest.approx(0.017380, rel=1e-3)
     assert 0.0 < step.min() and step.max() < 0.02  # measured: 0.05 % to 0.54 % per step, the largest at the slow end
+
+
+# ------------------------------------------------------------------ a heat source smaller than the base
+def block_with_a_heated_patch(size, divisions, conductivity, film, patch, offset=(0.0, 0.0)):
+    """Spreading resistance [K/W] of a block by finite elements: 1 W enters evenly over ``patch`` on the face z = 0, a film
+    cools the whole face z = t, the edges are insulated. The mean temperature of the patch, less the resistance the block
+    has when the heat enters over the whole face. The patch has to end on lines of the mesh."""
+    W, L, t = size
+    mesh = box_mesh(size, divisions)
+    middle = mesh.nodes[mesh.tris[:, :3]].mean(axis=1)
+    heated = ((mesh.tri_face == 5) & (np.abs(middle[:, 0] - 0.5 * W - offset[0]) < 0.5 * patch[0])
+              & (np.abs(middle[:, 1] - 0.5 * L - offset[1]) < 0.5 * patch[1]))
+    face = mesh.tri_face.copy()
+    face[heated] = 7  # the patch as a face of its own; 5 is z = 0 and 6 is z = t
+    marked = Mesh(nodes=mesh.nodes, tets=mesh.tets, tet_body=mesh.tet_body, tris=mesh.tris, tri_face=face, tri_tet=mesh.tri_tet,
+                  tri_local=mesh.tri_local)
+    assert thermal.surface_area(marked, [7]) == pytest.approx(patch[0] * patch[1], rel=1e-12)
+    solid = Material(name="block", youngs_modulus=1e9, poisson_ratio=0.3, density=2700.0, conductivity=conductivity, specific_heat=900.0)
+    cooled, _ = thermal.convection_terms(marked, [6], film, 0.0)  # the air is at 0
+    heat = thermal.heat_flow_vector(marked, [7], 1.0)  # (1 W / area) times the integral of each shape function over the patch
+    temperature = spla.spsolve((thermal.assemble_conductivity(marked, {1: solid}) + cooled).tocsc(), heat)
+    assert float(np.ones(mesh.n_nodes) @ (cooled @ temperature)) == pytest.approx(1.0, rel=1e-9)  # the film carries the watt away
+    return float(heat @ temperature) - (t / (conductivity * W * L) + 1.0 / (film * W * L))
+
+
+@pytest.mark.parametrize("patch, offset, coarse, fine, extrapolated", [
+    ((0.02, 0.01), (0.0, 0.0), -0.0212, -0.0052, 8.7e-5),  # in the middle: series 0.119625 K/W
+    ((0.02, 0.01), (0.015, -0.01), -0.0123, -0.0030, 4.2e-5),  # towards a corner: series 0.205793 K/W
+    ((0.06, 0.01), (0.0, 0.005), -0.0149, -0.0037, 6.1e-5),  # a strip across the whole width, off the middle: series 0.037758 K/W
+])
+def test_spreading_series_against_a_block_solved_by_finite_elements(patch, offset, coarse, fine, extrapolated):
+    """A 60 x 40 x 8 mm block of 200 W/(m K) with a film of 800 W/(m^2 K), solved by the repository's own heat conduction
+    on 12 x 8 x 2 cubes of six 10-node tetrahedra (2125 nodes) and on 24 x 16 x 4 (14553 nodes). The finite elements come
+    from below and their distance to the series falls to a quarter with each halving (measured on 48 x 32 x 8 too:
+    -0.13 %, -0.07 %, -0.09 %), so the two meshes are also extrapolated."""
+    size, conductivity, film = (0.06, 0.04, 0.008), 200.0, 800.0
+    series = spreading_resistance(*size, conductivity, film, *patch, offset)
+    first = block_with_a_heated_patch(size, (12, 8, 2), conductivity, film, patch, offset)
+    second = block_with_a_heated_patch(size, (24, 16, 4), conductivity, film, patch, offset)
+    assert first / series - 1.0 == pytest.approx(coarse, abs=2e-4) and second / series - 1.0 == pytest.approx(fine, abs=1e-4)
+    assert first < second < series
+    limit = second + (second - first) / 3.0
+    assert limit == pytest.approx(series, rel=6e-4)  # measured: 8.7e-5, 4.2e-5 and 6.1e-5 above the series
+    assert limit / series - 1.0 == pytest.approx(extrapolated, abs=2e-5)
+
+
+def test_spreading_series_is_the_printed_one_for_a_source_in_the_middle():
+    """Yovanovich, Muzychka & Culham (1999) as eq. 4.64 of Hossain's thesis (University of Waterloo, 2006) prints it, typed
+    here from the print: a base 2c x 2d with a source 2a x 2b in its middle,
+
+        R = 1/(2 a^2 c d k) sum sin^2(a dm) phi(dm) / dm^3 + 1/(2 b^2 c d k) sum sin^2(b ln) phi(ln) / ln^3
+            + 1/(a^2 b^2 c d k) sum sum sin^2(a dm) sin^2(b ln) phi(bmn) / (dm^2 ln^2 bmn),
+        dm = m pi / c, ln = n pi / d, bmn = sqrt(dm^2 + ln^2), phi(z) = (r e^(2 z t) + 1) / (r e^(2 z t) - 1), r = (z + h/k) / (z - h/k).
+
+    The library's waves m pi / (2c) with odd m have no mean over a source in the middle, so its 200 waves are the first 100 here."""
+    a, b, c, d, t, k, h = 0.015, 0.010, 0.05, 0.05, 0.005, 209.0, 250.0
+    dm, ln = np.arange(1, 101) * math.pi / c, np.arange(1, 101) * math.pi / d
+
+    def phi(z):
+        r = (z + h / k) / (z - h / k)
+        return (r * np.exp(2.0 * z * t) + 1.0) / (r * np.exp(2.0 * z * t) - 1.0)
+
+    bmn = np.hypot(dm[:, None], ln[None, :])
+    printed = (float((np.sin(a * dm) ** 2 * phi(dm) / dm**3).sum()) / (2.0 * a * a * c * d * k)
+               + float((np.sin(b * ln) ** 2 * phi(ln) / ln**3).sum()) / (2.0 * b * b * c * d * k)
+               + float((np.outer(np.sin(a * dm) ** 2 / dm**2, np.sin(b * ln) ** 2 / ln**2) * phi(bmn) / bmn).sum()) / (a * a * b * b * c * d * k))
+    assert spreading_resistance(2 * c, 2 * d, t, k, h, 2 * a, 2 * b) == pytest.approx(printed, rel=1e-12)  # measured: no difference; 0.145109 K/W
+
+
+def test_no_spreading_when_the_source_covers_the_block():
+    assert spreading_resistance(0.06, 0.04, 0.008, 200.0, 800.0, 0.06, 0.04) == 0.0
+    by_elements = block_with_a_heated_patch((0.06, 0.04, 0.008), (12, 8, 2), 200.0, 800.0, (0.06, 0.04))
+    assert abs(by_elements) < 1e-12  # measured: -7e-15 K/W, against 0.0625 K/W for the block itself
+
+
+def test_spreading_series_against_a_strip_on_a_thin_plate_worked_by_hand():
+    """A strip of length l across the whole width of a thin plate: the plate is a fin along its length x, with
+    k t T'' = h T - q under the strip (|x| < a = l/2) and k t T'' = h T beside it, and no heat through the ends |x| = c.
+    T = q/h + A cosh(m x) under the strip and B cosh(m (c - x)) beside it, m^2 = h / (k t); equal value and slope at x = a
+    give A = -(q/h) sinh(m (c - a)) / sinh(m c), so the mean under the strip is (q/h) [1 - sinh(m (c - a)) sinh(m a) / (m a sinh(m c))].
+    The thin plate has no resistance through its thickness; the series comes to it as the plate gets thinner."""
+    W, L, k, h, l = 0.1, 0.1, 209.0, 50.0, 0.02
+    off = {}
+    for t in (0.0005, 0.001, 0.002):
+        m, a, c = math.sqrt(h / (k * t)), 0.5 * l, 0.5 * L
+        mean = (1.0 - math.sinh(m * (c - a)) * math.sinh(m * a) / (m * a * math.sinh(m * c))) / h
+        off[t] = spreading_resistance(W, L, t, k, h, W, l) / (mean / (l * W) - 1.0 / (h * L * W)) - 1.0
+    assert off[0.0005] == pytest.approx(7.3e-4, abs=1e-4) and off[0.001] == pytest.approx(2.7e-3, abs=2e-4) and off[0.002] == pytest.approx(1.0e-2, abs=5e-4)
+    assert 0.0 < off[0.0005] < 5e-3  # measured: 7.3e-4 at 0.5 mm (0.4623 K/W), falling as the thickness squared
+
+
+def test_spreading_in_a_plate_without_thickness_is_the_film_over_the_source_alone():
+    """Nothing spreads in a plate of no thickness: the heat leaves through the film right over the source, 1 / (h A_s), in
+    place of 1 / (h A). Wherever the source lies. Without thickness the series falls off only as one over the number of
+    waves (with thickness: squared), so it is short by 0.90 % and 0.41 % here."""
+    W, L, h = 0.1, 0.1, 250.0
+    for (w, l, offset), short in (((0.03, 0.02, (0.0, 0.0)), -0.0090), ((0.03, 0.02, (0.02, -0.03)), -0.0090), ((0.05, 0.1, (0.0, 0.0)), -0.0041)):
+        by_hand = (1.0 / (w * l) - 1.0 / (W * L)) / h
+        assert spreading_resistance(W, L, 0.0, 209.0, h, w, l, offset) / by_hand - 1.0 == pytest.approx(short, abs=2e-4)
+
+
+def test_spreading_grows_as_the_source_shrinks_or_moves_to_the_edge_and_the_series_is_summed_far_enough():
+    plate = (0.1, 0.1, 0.005, 209.0, 250.0)
+    by_size = [spreading_resistance(*plate, side, side) for side in (0.1, 0.09, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005)]
+    assert by_size[0] == 0.0 and all(a < b for a, b in zip(by_size, by_size[1:], strict=False))
+    assert by_size[2] == pytest.approx(0.048134, rel=1e-4) and by_size[4] == pytest.approx(0.32932, rel=1e-4)
+    # Against eight thousand waves each way, summed here in the plain way. The library sums 400 waves for a source of a tenth
+    # of the base and 2000, its most, for the smallest it takes. Measured: short by 5.8e-5 and by 1.21e-3. (The long sum is
+    # short itself: from 2000 to 4000 to 8000 waves it grew by 9.7e-4 and 2.5e-4 for the smallest source, so about 8e-5.)
+    def long_sum(side, waves=8000):
+        z = np.arange(1, waves + 1) * math.pi / 0.1
+        mean2 = (2.0 * np.cos(z * 0.05) * np.sin(0.5 * z * side) / (z * side)) ** 2
+
+        def weight(z):
+            tanh = np.tanh(z * 0.005)
+            return (z + 250.0 / 209.0 * tanh) / (z * tanh + 250.0 / 209.0) / z
+
+        both = sum(4.0 * mean2[i] * float((mean2 * weight(np.hypot(z[i], z))).sum()) for i in range(waves))
+        return (2.0 * 2.0 * float((mean2 * weight(z)).sum()) + both) / (209.0 * 0.1 * 0.1)
+
+    for side, short, within in ((0.01, -5.8e-5, 1e-5), (0.0005, -1.21e-3, 1e-4)):
+        assert spreading_resistance(*plate, side, side) / long_sum(side) - 1.0 == pytest.approx(short, abs=within)
+    middle, off_centre = spreading_resistance(*plate, 0.03, 0.02), spreading_resistance(*plate, 0.03, 0.02, (0.03, -0.035))
+    assert off_centre > 2.0 * middle  # measured: 0.3671 against 0.1458 K/W
+    assert spreading_resistance(*plate, 0.03, 0.02, (-0.03, 0.035)) == pytest.approx(off_centre, rel=1e-12)  # the mirror image
+    with pytest.raises(InputError, match="reaches beyond the base"):
+        spreading_resistance(*plate, 0.03, 0.02, (0.04, 0.0))
+    with pytest.raises(NotSupportedError, match="under 1/200 of the side of the base") as tiny:
+        spreading_resistance(*plate, 0.9 * SMALLEST_SOURCE_RATIO * 0.1, 0.02)
+    assert tiny.value.code == "tiny_heat_source_not_supported" and "conduction study" in tiny.value.hint
+
+
+@pytest.mark.parametrize("moving", [{"flow_rate": 0.006}, {}])
+def test_a_small_heat_source_adds_the_spreading_of_the_base_plate_and_leaves_the_fins_alone(moving):
+    """50 W into the 15-fin heat sink through 30 x 20 mm of its 100 x 100 mm base, with a fan and in still air."""
+    sink, source = plain_sink(), {"source_width": 0.03, "source_length": 0.02}
+    whole = heat_sink_estimate(sink, power=50.0, **moving)
+    small = heat_sink_estimate(sink, power=50.0, **source, **moving)
+    assert whole.spreading_resistance == 0.0 and small.spreading_resistance > 0.0
+    # the fins and the air are an even film on the plate: the film that has the resistance of everything above the plate
+    plate = 0.005 / (209.0 * 0.1 * 0.1)
+    film = 1.0 / ((whole.resistance - plate) * 0.1 * 0.1)
+    by_hand = spreading_resistance(0.1, 0.1, 0.005, 209.0, film, 0.03, 0.02)
+    assert small.spreading_resistance == pytest.approx(by_hand, rel=1e-12)  # measured: 0; 0.14546 K/W with the fan, 0.14919 in still air
+    assert small.spreading_resistance == pytest.approx(0.14546 if moving else 0.14919, rel=1e-4)
+    assert small.resistance == pytest.approx(whole.resistance + by_hand, rel=1e-12)
+    assert small.base_temperature == pytest.approx(whole.base_temperature + 50.0 * by_hand, rel=1e-12)  # the source is that much warmer
+    for name in ("film_coefficient", "fin_efficiency", "pressure_drop", "reynolds", "flow_rate", "air_temperature_rise", "optimum_spacing"):
+        assert getattr(small, name) == getattr(whole, name), name  # the fins see the base as it was
+    assert small.limits["perfect_fins"] < small.resistance < small.limits["bare_base"]  # each bound with its own spreading
+    assert small.limits["bare_base"] > whole.limits["bare_base"] and small.limits.get("air_capacity") == whole.limits.get("air_capacity")
+    said = small.assumptions[1].text
+    assert "over 30 x 20 mm, in the middle of the base" in said and "mean over the heat source" in said and "no spreading resistance" not in said
+    # the temperature of the source in place of the power gives the power back
+    back = heat_sink_estimate(sink, base_temperature=small.base_temperature, **source, **moving)
+    assert back.power == pytest.approx(50.0, rel=1e-9) and back.resistance == pytest.approx(small.resistance, rel=1e-9)  # measured: 1.3e-15, 4e-16
+    aside = heat_sink_estimate(sink, power=50.0, **source, source_offset=(0.03, -0.035), **moving)
+    assert aside.spreading_resistance > 2.0 * small.spreading_resistance  # measured: 0.3707 and 0.4126 K/W
+    assert "its middle 30 mm across the fins and -35 mm along them from the middle of the base" in aside.assumptions[1].text
+
+
+def test_other_ways_of_giving_a_heat_source():
+    sink = plain_sink()
+    strip = heat_sink_estimate(sink, flow_rate=0.01, source_width=0.03)  # the length left out: along the whole base
+    assert strip.spreading_resistance == pytest.approx(0.038758, rel=1e-4) and strip.base_temperature is None and "30 x 100 mm" in strip.assumptions[1].text
+    covering = heat_sink_estimate(sink, flow_rate=0.01, source_width=0.1, source_length=0.1)
+    assert covering.spreading_resistance == 0.0 and covering.resistance == heat_sink_estimate(sink, flow_rate=0.01).resistance
+    cold = heat_sink_estimate(sink, base_temperature=280.0, flow_rate=0.01, source_width=0.03, source_length=0.02)  # a cold plate
+    assert cold.power == pytest.approx(-24.820, rel=1e-4) and cold.power == pytest.approx((280.0 - 293.15) / cold.resistance, rel=1e-12)
+    glowing = heat_sink_estimate(sink, base_temperature=343.15, emissivity=0.9, surroundings_temperature=308.15, source_width=0.03, source_length=0.02)
+    assert glowing.power == pytest.approx(25.904, rel=1e-4) and glowing.spreading_resistance == pytest.approx(0.14929, rel=1e-4)
+    refused = {
+        "a heat source smaller than the base needs base_thickness": dict(sink=plain_sink(base_thickness=0.0), power=5.0, source_width=0.03),
+        "the heat source is larger than the base": dict(sink=sink, power=5.0, source_width=0.2),
+        "the heat source reaches beyond the base": dict(sink=sink, power=5.0, source_width=0.03, source_offset=(0.04, 0.0)),
+        "source_offset is given without a heat source": dict(sink=sink, power=5.0, source_offset=(0.01, 0.0)),
+    }
+    for words, asked in refused.items():
+        with pytest.raises(InputError, match=words) as wrong:
+            heat_sink_estimate(asked.pop("sink"), **asked)
+        assert type(wrong.value) is InputError and wrong.value.hint
+    with pytest.raises(NotSupportedError) as tiny:
+        heat_sink_estimate(sink, power=5.0, source_width=0.0004)
+    assert tiny.value.code == "tiny_heat_source_not_supported"
+
+
+# ------------------------------------------------------------------ a duct larger than the fins: air passes around them
+FT, LBF_PER_FT2, LB_PER_FT3 = 0.3048, 47.880259, 16.018463  # m, Pa, kg/m^3
+
+
+def test_bypass_worked_example_of_simons_and_schmidt():
+    """Table 1 of their article (Electronics Cooling, May 1997), a Mathcad sheet in feet and pounds: a 6 x 3.5 in duct, a heat
+    sink 4 in wide with 20 fins of 0.105 in, 3 in high, on a base of 0.625 in; air of 0.0725 lb/ft^3; 8.33 ft/s between the
+    fins lose 0.33 lb/ft^2. Printed: A_f 0.04, A_b 0.045, A_d 0.146 ft^2; duct velocity 8.2 and bypass velocity 19 ft/s;
+    71.3 CFM in the duct, 19.8 between the fins, 51.5 around them."""
+    fins, room, duct = 3 * (4 - 20 * 0.105) / 144 * FT**2, (6 * 3.5 - 4 * (3 + 0.625)) / 144 * FT**2, 6 * 3.5 / 144 * FT**2
+    assert (fins / FT**2, room / FT**2, duct / FT**2) == pytest.approx((0.04, 0.045, 0.146), abs=6e-4)  # 0.03958, 0.04514, 0.14583
+    density, speed, lost = 0.0725 * LB_PER_FT3, 8.33 * FT, 0.33 * LBF_PER_FT2
+    asked = split_duct_flow(0.0, fins, room, density, lambda flow: lost, fin_flow=speed * fins)  # their way round: the duct flow for a fin speed
+    assert asked.duct_flow / duct / FT == pytest.approx(8.2, abs=0.05) and asked.bypass_velocity / FT == pytest.approx(19.0, abs=0.5)  # 8.152 and 19.03
+    assert asked.duct_flow / CFM == pytest.approx(71.3, abs=0.05) and asked.fin_flow / CFM == pytest.approx(19.8, abs=0.05)  # 71.33 and 19.78
+    assert (asked.duct_flow - asked.fin_flow) / CFM == pytest.approx(51.5, abs=0.05) and asked.pressure_drop == lost  # 51.55
+    # the way round that the estimate needs: the fin speed for a duct flow, with fins that lose their 0.33 lb/ft^2 at their speed
+    grows = lost / (speed * fins) ** 2
+    found = split_duct_flow(asked.duct_flow, fins, room, density, lambda flow: grows * flow**2)
+    assert found.fin_flow == pytest.approx(asked.fin_flow, rel=1e-12) and found.bypass_velocity == pytest.approx(asked.bypass_velocity, rel=1e-12)  # measured: 2e-16
+    printed = split_duct_flow(71.3 * CFM, fins, room, density, lambda flow: grows * flow**2)
+    assert printed.fin_flow / fins / FT == pytest.approx(8.33, rel=1e-3) and printed.pressure_drop / LBF_PER_FT2 == pytest.approx(0.33, rel=2e-3)  # 8.326, 0.3297
+    assert printed.bypass_fraction == pytest.approx(51.5 / 71.3, rel=1e-3)  # 0.7227 against 0.7223
+
+
+#: Simons, Electronics Cooling, Feb. 2004: the 50 x 50 mm heat sink with 25 mm fins in a duct 70 mm wide and 32 mm high, "10 mm
+#: clearance on either side". (fins, duct flow in CFM read off Fig. 2 to +/- 0.1, flow between the fins and resistance of Table 2
+#: with bypass, the same two without bypass)
+SIMONS_BYPASS = [(10, 8.3, 4.9, 1.48, 6.6, 1.31), (20, 6.6, 2.6, 0.91, 4.1, 0.74), (30, 5.2, 1.1, 1.76, 2.4, 0.80)]
+
+
+@pytest.mark.parametrize("n, duct_cfm, fin_cfm, resistance, alone_cfm, alone_resistance", SIMONS_BYPASS)
+def test_simons_bypass_table(n, duct_cfm, fin_cfm, resistance, alone_cfm, alone_resistance):
+    """The article gives no room above the fins and does not print the thickness of the base, so the room is taken as the
+    two sides over the height of the duct, 2 x 10 x 32 mm. (With 70 x 32 less 50 x 25 mm the flows between the fins come
+    to 3.6, 1.8 and 0.6 CFM: not his.) His pressure drop is the library's at (N - 1) / N of the flow, as in the tests above."""
+    sink, room = simons(n, 0.025), 2 * 0.010 * 0.032
+    found = split_duct_flow(duct_cfm * CFM, sink.flow_area, room, SIMONS_AIR.density,
+                            lambda flow: heat_sink_pressure_drop(sink, flow * (n - 1) / n, SIMONS_AIR))
+    assert found.fin_flow / CFM == pytest.approx(fin_cfm, rel=0.08)  # measured: 4.56, 2.63 and 1.15 CFM: -7.0 %, +1.2 % and +4.5 %
+    # and the resistance at the flow he prints, with and without bypass: measured -4.8 %, -0.7 %, -5.9 % and -4.2 %, -5.5 %, +1.2 %
+    for flow, printed in ((fin_cfm, resistance), (alone_cfm, alone_resistance)):
+        r = heat_sink_estimate(sink, flow_rate=flow * CFM * (n - 1) / n, fluid=SIMONS_AIR, tip="adiabatic")
+        assert r.resistance == pytest.approx(printed, rel=0.07)
+
+
+def test_a_duct_the_size_of_the_fins_changes_nothing_and_a_sliver_of_room_almost_nothing():
+    sink = plain_sink()
+    for moving in ({"flow_rate": 0.006}, {"approach_velocity": 2.0}, {"channel_velocity": 2.5}):
+        alone = heat_sink_estimate(sink, power=50.0, **moving)
+        fitted = heat_sink_estimate(sink, power=50.0, duct_width=0.1, duct_height=0.03, **moving)
+        assert fitted == alone and fitted.duct_flow_rate is None and fitted.bypass_fraction is None  # every field, the words too
+    alone = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=0.006)
+    assert "All air passes between the fins" in alone.assumptions[1].text
+    sliver = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=0.006, duct_width=0.1 + 2e-6, duct_height=0.03 + 1e-6)
+    assert sliver.bypass_fraction == pytest.approx(1.11e-4, rel=0.01) and sliver.resistance == pytest.approx(alone.resistance, rel=1e-4)  # measured: 4e-5 above
+    assert sliver.flow_rate + sliver.bypass_fraction * 0.006 == pytest.approx(0.006, rel=1e-12) and sliver.duct_flow_rate == 0.006
+
+
+def test_the_air_between_the_fins_and_the_air_around_them_end_at_one_pressure():
+    """What ``split_duct_flow`` solves, worked out again from the answer: rho V_b^2 / 2 = rho V_f^2 / 2 + dp_f, with the
+    air at the mean of base and entering air as the estimate takes it. And more room sends more air around."""
+    sink, flow, shares = plain_sink(), 0.006, []
+    for room in (1e-4, 1e-3, 5e-3, 0.02, 0.1):
+        wide, high = 0.1 + 2 * room, 0.03 + room  # that much room on each side and above
+        r = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=flow, duct_width=wide, duct_height=high)
+        film_air = air(0.5 * (320.0 + 293.15), 101325.0)
+        around = (r.duct_flow_rate - r.flow_rate) / (wide * high - 0.1 * 0.03)
+        left = 0.5 * film_air.density * around**2
+        right = 0.5 * film_air.density * r.channel_velocity**2 + heat_sink_pressure_drop(sink, r.flow_rate, film_air)
+        assert left == pytest.approx(right, rel=1e-12)  # measured: at most 9e-15
+        assert r.pressure_drop == heat_sink_pressure_drop(sink, r.flow_rate, film_air) and r.duct_flow_rate == flow
+        assert r.bypass_fraction == pytest.approx(1.0 - r.flow_rate / flow, rel=1e-12) and r.channel_velocity == r.flow_rate / sink.flow_area
+        shares.append(r.bypass_fraction)
+    assert shares == pytest.approx([0.01106, 0.10293, 0.39110, 0.79516, 0.99289], rel=1e-3) and shares == sorted(shares)
+    tight = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=flow, duct_width=0.102, duct_height=0.032)
+    roomy = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=flow, duct_width=0.14, duct_height=0.05)
+    alone = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=flow)
+    assert alone.resistance < tight.resistance < roomy.resistance and alone.power > tight.power > roomy.power  # less air between the fins cools less
+    assert tight.flags == ("the room of 1 mm beside the fins and 2 mm above the fins is narrower than the gap between two fins (5.54 mm): "
+                           "friction in it, which is left out, lets less air pass around the fins than estimated",) and roomy.flags == ()
+    said = roomy.assumptions[1].text
+    assert "Of the air in the duct (140 x 50 mm at the fins), 80 % passes around the fins" in said and "Simons & Schmidt" in said
+    assert "Friction around the fins is left out, side and top room count alike, and the base lies in the floor of the duct" in said
+    assert "All air passes between the fins" not in said
+
+
+def test_in_a_very_large_duct_the_fins_take_what_the_speed_of_the_air_drives_through_them():
+    """Almost all the air passes around the fins, at the speed it came with. What passes between them is driven by the pressure
+    that this speed makes where it is stopped: rho V_f^2 / 2 + dp_f = rho V_d^2 / 2, the heat sink in an open stream."""
+    sink, entering, speed = plain_sink(), air(293.15, 101325.0), 2.0
+    off = []
+    for times in (10, 100, 1000):
+        split = bypass_split(sink, speed * 0.1 * times * 0.03 * times, entering, duct_width=0.1 * times, duct_height=0.03 * times)
+        between = split.fin_flow / sink.flow_area
+        off.append((0.5 * entering.density * between**2 + split.pressure_drop) / (0.5 * entering.density * speed**2) - 1.0)
+        assert split.bypass_velocity == pytest.approx(speed, rel=0.01) and split.pressure_drop == heat_sink_pressure_drop(sink, split.fin_flow, entering)
+    assert off == pytest.approx([1.18e-2, 1.17e-4, 1.17e-6], rel=0.02)  # the duct 10, 100 and 1000 times the fins each way
+    assert split.bypass_fraction == pytest.approx(1.0 - 4.16e-7, abs=1e-8) and between == pytest.approx(1.0738, rel=1e-4)  # 1.07 m/s from 2 m/s
+    fitted = bypass_split(sink, 0.006, entering)  # no room: everything between the fins
+    assert fitted.fin_flow == fitted.duct_flow == 0.006 and fitted.bypass_fraction == 0.0 and fitted.pressure_drop == heat_sink_pressure_drop(sink, 0.006, entering)
+    assert bypass_split(sink, 0.0, entering, duct_width=0.2).fin_flow == 0.0
+
+
+def test_the_three_ways_of_giving_the_air_in_a_duct():
+    sink, duct = plain_sink(), {"duct_width": 0.14, "duct_height": 0.04}
+    by_speed = heat_sink_estimate(sink, power=50.0, approach_velocity=2.0, **duct)  # the speed in the duct, over its whole section
+    assert by_speed.duct_flow_rate == pytest.approx(2.0 * 0.14 * 0.04, rel=1e-12) and by_speed.bypass_fraction == pytest.approx(0.66107, rel=1e-4)
+    by_flow = heat_sink_estimate(sink, power=50.0, flow_rate=by_speed.duct_flow_rate, **duct)
+    assert by_flow == by_speed
+    assert by_speed.air_temperature_rise == pytest.approx(10.907, rel=1e-4)  # of the air between the fins, which is all that is warmed
+    alone = heat_sink_estimate(sink, power=50.0, flow_rate=by_speed.flow_rate)  # the same air between the fins, no duct
+    for name in ("resistance", "film_coefficient", "base_temperature", "pressure_drop", "air_temperature_rise", "reynolds"):
+        assert getattr(by_speed, name) == pytest.approx(getattr(alone, name), rel=1e-12), name
+    # the speed between the fins is the speed between the fins, duct or not; the duct flow it takes follows, as Simons & Schmidt use it
+    between = heat_sink_estimate(sink, power=50.0, channel_velocity=2.5, **duct)
+    same = heat_sink_estimate(sink, power=50.0, channel_velocity=2.5)
+    assert between.resistance == same.resistance and between.flow_rate == same.flow_rate and same.duct_flow_rate is None
+    assert between.duct_flow_rate == pytest.approx(0.016370, rel=1e-4) and between.bypass_fraction == pytest.approx(0.64493, rel=1e-4)
+    back = heat_sink_estimate(sink, power=50.0, flow_rate=between.duct_flow_rate, **duct)
+    assert back.channel_velocity == pytest.approx(2.5, rel=1e-12) and back.resistance == pytest.approx(between.resistance, rel=1e-12)  # measured: 2e-16
+    top_only = heat_sink_estimate(sink, power=50.0, flow_rate=0.006, duct_height=0.04)  # the width left out: no room beside the fins
+    assert "(100 x 40 mm at the fins)" in top_only.assumptions[1].text and 0.0 < top_only.bypass_fraction < by_speed.bypass_fraction
+
+
+def test_ducts_that_are_refused():
+    sink = plain_sink()
+    with pytest.raises(NotSupportedError, match="a duct around the heat sink in still air is not built") as still:
+        heat_sink_estimate(sink, power=5.0, duct_width=0.2)
+    assert still.value.code == "duct_in_still_air_not_supported" and "give a fan" in still.value.hint
+    assert heat_sink_estimate(sink, power=5.0, duct_width=0.1, duct_height=0.03).resistance == heat_sink_estimate(sink, power=5.0).resistance  # no room: no duct
+    for words, asked in (("narrower than the base", {"duct_width": 0.05}), ("lower than the fins", {"duct_height": 0.01})):
+        with pytest.raises(InputError, match=words) as wrong:
+            heat_sink_estimate(sink, flow_rate=0.01, **asked)
+        assert "at least" in wrong.value.hint
+        with pytest.raises(InputError, match=words):
+            bypass_split(sink, 0.01, air(293.15, 101325.0), **asked)
