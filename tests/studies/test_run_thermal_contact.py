@@ -40,7 +40,7 @@ BOTTOM, JOINT_LOWER, JOINT_UPPER, TOP = 5, 6, 11, 12
 T_FIXED, FLUX, CONDUCTANCE = 300.0, 2.0e4, 5000.0  # K, W/m^2, W/(m^2 K)
 # Limits of round-off, each about ten times what was measured.
 EXACT_RTOL = 2e-11  # relative; face temperatures, jumps and heat flows of slabs in series, through a linear solve: measured 2e-16 to 1.8e-12
-JUMP_RTOL = 2e-11  # the jump of perfect contact, 0.016 K, as the difference of two temperatures near 311 K: measured 1.2e-12
+JUMP_RTOL = 2e-11  # the jump of perfect contact, 0.016 K, as the difference of two temperatures near 311 K: measured 1.2e-12 and 2.9e-12
 AREA_RTOL = 2e-14  # the area over which two flat faces lie against each other: measured 1.6e-15
 STORED_RTOL = 5e-12  # in time, the heat that crosses in a step against the power less what the slab stored: measured 5.3e-13 of the power
 START_ATOL = 3e-12  # W, the heat across a contact while both sides are at one temperature: measured 2.8e-13
@@ -308,6 +308,57 @@ def test_a_conductance_between_faces_that_share_their_nodes_is_refused():
     with pytest.raises(InputError) as caught:
         run_study(one, parting, {1: STEEL})
     assert caught.value.code == "contact_on_shared_nodes"
+
+
+def test_two_contacts_on_the_same_faces_are_named_before_the_run(mesh):
+    """The conductances of two contacts on the same faces add up. Beside a bonded contact with no conductance, which is
+    perfect contact, nothing is left of the 5000 W/(m^2 K) the other one gives: the joint jumps by 0.0159 K where
+    ``q / h`` is 4 K, and the assumptions still state the 5000. Nothing said so before the run; the check now fails,
+    and the check of the run warns. Two conductances are two paths side by side, 2.5 K here: a warning."""
+    cancelled = study(joint(conductance=CONDUCTANCE), joint())
+    found, = blocking(check_study(cancelled, mesh=mesh))
+    assert (found.name, found.subject, found.faces) == ("contact_on_same_faces", "contacts[1]", [JOINT_LOWER, JOINT_UPPER])
+    assert "contacts[0] and contacts[1] both join face 6 and face 11" in found.message
+    assert "nothing is left of the 5000 W/(m^2 K) that contacts[0] gives" in found.message and "contacts[0] if the joint has a resistance" in found.hint
+    assert "contact_on_same_faces" in [c.name for c in blocking(check_study(cancelled))]  # the study alone shows it
+    assert found.final is False  # a run past this check works, as the next lines show: it is offered
+    result = run_study(mesh, cancelled, MATERIALS, confidence=False)
+    given, perfect = result.steps[0].meta["contacts"]
+    jump = given["temperature_b"] - given["temperature_a"]
+    assert jump == pytest.approx(FLUX / (CONDUCTANCE + perfect["conductance"]), rel=JUMP_RTOL)  # measured 2.9e-12
+    assert jump == pytest.approx(0.0159, abs=1e-4)  # the figure itself, to what is printed
+    said = next(c for c in result.checks if c.name == "thermal_contact")
+    assert said.status == "warn" and "contacts[1] is perfect contact" in said.message
+
+    added = study(joint(conductance=CONDUCTANCE), Contact(faces_a=F(JOINT_UPPER), faces_b=F(JOINT_LOWER), conductance=3000.0))  # the sides swapped
+    warned, = (c for c in check_study(added, mesh=mesh) if c.name == "contact_on_same_faces")
+    assert (warned.status, warned.value) == ("warn", 8000.0) and "5000 + 3000 = 8000 W/(m^2 K)" in warned.message
+    assert not blocking(check_study(added, mesh=mesh))
+    row = run_study(mesh, added, MATERIALS, confidence=False).steps[0].meta["contacts"][0]
+    assert row["temperature_b"] - row["temperature_a"] == pytest.approx(FLUX / 8000.0, rel=EXACT_RTOL)  # 2.5 K
+
+    twice, = (c for c in check_study(study(joint(), Contact(faces_a=F(JOINT_LOWER), faces_b=F(JOINT_UPPER, TOP))), mesh=None) if c.name == "contact_on_same_faces")
+    assert twice.status == "warn" and "one perfect thermal contact" in twice.message
+    assert "contact_on_same_faces" not in {c.name for c in check_study(study(joint(conductance=CONDUCTANCE)), mesh=mesh)}
+
+
+def test_parts_that_touch_with_no_contact_are_named_before_the_run(mesh):
+    """The run warns of faces that lie against each other with no contact (its check on the parts). The pre-run check of
+    a thermal study said nothing; it now names the pair. A body that nothing gives a temperature level is told of the
+    contact as a way out (it was told that it 'touches no other body here', against the body it lies on)."""
+    film = Convection(faces=F(TOP), coefficient=50.0, ambient_temperature=T_FIXED)
+    own_levels = study(thermal=[*study().thermal, film])
+    found, = (c for c in check_study(own_levels, mesh=mesh, materials=MATERIALS) if c.name == "thermal_separate_parts")
+    assert (found.status, found.faces) == ("warn", [JOINT_LOWER, JOINT_UPPER]) and "face 6 and face 11 (2500 mm²)" in found.message
+    assert "No heat crosses there" in found.message and "give the study a contact between those faces" in found.hint
+    assert not blocking(check_study(own_levels, mesh=mesh, materials=MATERIALS))
+    for spec, known in ((own_levels, None), (study(joint(), thermal=own_levels.thermal), mesh)):  # nothing without the mesh, or with the contact
+        assert "thermal_separate_parts" not in {c.name for c in check_study(spec, mesh=known, materials=MATERIALS)}
+    # the upper slab with heat and no level of its own
+    level, = (c for c in blocking(check_study(study(), mesh=mesh, materials=MATERIALS)) if c.name == "thermal_body_level")
+    assert "Nothing sets the temperature of body 2: it shares no nodes with another body, no contact joins it to one" in level.message
+    assert "give the study a contact between the faces that touch (the in-house solver passes heat across it)" in level.hint
+    assert not blocking(check_study(study(joint()), mesh=mesh, materials=MATERIALS))  # the way named
 
 
 def test_without_a_mesh_the_recipe_says_that_a_conductance_will_meet_shared_nodes(mesh):

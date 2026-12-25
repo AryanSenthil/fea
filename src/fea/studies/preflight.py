@@ -849,6 +849,8 @@ def _cooling_contacts(run: _Run) -> None:
     for i, c in enumerate(study.contacts):
         if heat is not None:
             _heat_contact(run, heat, i, c, run.ids(c.faces_a), run.ids(c.faces_b), "cooling_contacts")
+    if heat is not None:
+        _contacts_on_the_same_faces(run)
     groups = run.facts.exposure.separate_groups if mesh is not None else []
     if len(groups) > 1 and not study.contacts:
         text = "; ".join(f"bod{'y' if len(g) == 1 else 'ies'} {', '.join(map(str, g))}" for g in groups[:6])
@@ -861,6 +863,93 @@ def _cooling_contacts(run: _Run) -> None:
                 f"passes from one part to another.{where}",
                 "If heat passes where the parts touch, give the study a contact between those faces: bonded for perfect thermal "
                 "contact, or with a conductance. Or mesh with mesh.conformal_interfaces on. If the parts do not touch, ignore this.")
+    elif len(groups) > 1 and (loose := _touching_with_no_contact(run, run.facts.exposure.touching)):
+        # one contact of the study said nothing about the other places where parts lie against each other
+        run.add("cooling_separate_parts", "warn",
+                f"The mesh is in {len(groups)} parts that share no nodes, and no contact of the study joins these faces, which lie "
+                f"against each other: {_pairs_text(loose)}. No heat crosses there, and the faces are not cooled there.",
+                "If heat passes there, give the study a contact between those faces: bonded for perfect thermal contact, or with a "
+                "conductance. If it does not, ignore this.", faces=sorted({f for pair in loose for f in pair}))
+
+
+#: Most pairs of faces a message names.
+_PAIRS_IN_TEXT = 6
+
+
+def _touching_with_no_contact(run: _Run, touching: Mapping[tuple[int, int], float]) -> dict[tuple[int, int], float]:
+    """Of the pairs of faces that lie against each other (with the area), those that no contact of the study names."""
+    joined = {frozenset((fa, fb)) for c in run.study.contacts for fa in run.ids(c.faces_a) for fb in run.ids(c.faces_b)}
+    return {pair: area for pair, area in sorted(touching.items()) if frozenset(pair) not in joined}
+
+
+def _pairs_text(pairs: Mapping[tuple[int, int], float]) -> str:
+    shown = "; ".join(f"face {a} and face {b} ({format_quantity(area, 'area', 3)})" for (a, b), area in list(pairs.items())[:_PAIRS_IN_TEXT])
+    return shown + (f" and {len(pairs) - _PAIRS_IN_TEXT} more pairs" if len(pairs) > _PAIRS_IN_TEXT else "")
+
+
+def _contacts_on_the_same_faces(run: _Run) -> None:
+    """Two contacts of a study whose solver passes heat across them, on the same pair of faces: their conductances add up
+    where those faces lie against each other.
+
+    A bonded contact with no conductance is perfect contact, and beside it nothing is left of a conductance that the
+    other one gives: the two contradict each other, which fails. Two conductances are two paths side by side, right
+    in arithmetic and seldom meant: a warning. The solver adds both in either case, and its own check warns as well.
+    A contact that can part and gives no conductance is left to its own finding.
+    """
+    contacts = run.study.contacts
+    sides = [(set(run.ids(c.faces_a)), set(run.ids(c.faces_b))) for c in contacts]
+    for j, (a2, b2) in enumerate(sides):
+        for i, (a1, b1) in enumerate(sides[:j]):
+            first, second = contacts[i], contacts[j]
+            if any(c.kind != "bonded" and c.conductance is None for c in (first, second)):
+                continue
+            same = (a1 & a2, b1 & b2) if a1 & a2 and b1 & b2 else (a1 & b2, b1 & a2)
+            if not same[0] or not same[1]:
+                continue
+            both = f"contacts[{i}] and contacts[{j}] both join face {min(same[0])} and face {min(same[1])}"
+            faces = sorted(same[0] | same[1])
+            given = [(k, c.conductance) for k, c in ((i, first), (j, second)) if c.conductance is not None]
+            if len(given) == 1:
+                (k, value), perfect = given[0], j if given[0][0] == i else i
+                run.add("contact_on_same_faces", "fail",
+                        f"{both}. contacts[{perfect}] is bonded and gives no conductance, which is perfect thermal contact: beside it "
+                        f"nothing is left of the {value:g} W/(m^2 K) that contacts[{k}] gives, because the conductances of two contacts "
+                        "on the same faces add up.",
+                        f"Keep one of the two: contacts[{k}] if the joint has a resistance, contacts[{perfect}] if it has none.",
+                        subject=f"contacts[{j}]", faces=faces)
+            elif given:
+                run.add("contact_on_same_faces", "warn",
+                        f"{both}. Their conductances add up where those faces lie against each other: {given[0][1]:g} + {given[1][1]:g} "
+                        f"= {given[0][1] + given[1][1]:g} W/(m^2 K).",
+                        "If that is one joint, give it once, with its own conductance. Two contacts on the same faces are two paths "
+                        "for the heat side by side.", subject=f"contacts[{j}]", faces=faces, value=float(given[0][1] + given[1][1]))
+            else:
+                run.add("contact_on_same_faces", "warn",
+                        f"{both}. Both are bonded and give no conductance: that is one perfect thermal contact, and the second only "
+                        "doubles the large conductance that stands for it.",
+                        "Remove one of the two.", subject=f"contacts[{j}]", faces=faces)
+
+
+def _thermal_separate_parts(run: _Run) -> None:
+    """A thermal study on a mesh in several parts that share no nodes: where two of them lie against each other and no
+    contact of the study joins those faces, no heat crosses. The run says so afterwards (its check ``separate_parts``);
+    this says it before, from the same search (``fea.fem.thermal_contact.touching_shares``)."""
+    mesh, heat = run.facts.mesh, _optional("fea.fem.thermal_contact")
+    if run.type is not _S.THERMAL or mesh is None or heat is None:
+        return
+    groups, part = heat.separate_groups(mesh)
+    if len(groups) <= 1:
+        return
+    _, touching, _ = heat.touching_shares(mesh, part[mesh.tri_tet])
+    loose = _touching_with_no_contact(run, touching)
+    if loose:
+        run.add("thermal_separate_parts", "warn",
+                f"The mesh is in {len(groups)} parts that share no nodes, and no contact of the study joins these faces, which lie "
+                f"against each other: {_pairs_text(loose)}. No heat crosses there: each part has its temperatures from its own "
+                "conditions alone.",
+                "If heat passes there, give the study a contact between those faces: bonded for perfect thermal contact, or with a "
+                "conductance (the in-house solver passes heat across it). Or mesh with mesh.conformal_interfaces on. If the parts "
+                "exchange no heat, ignore this.", faces=sorted({f for pair in loose for f in pair}))
 
 
 def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: list[int], name: str) -> None:
@@ -2770,6 +2859,9 @@ def _check_conflicts(run: _Run) -> None:
                     subject=f"contacts[{i}].friction")
         else:
             _friction_range(run, f"contacts[{i}]", c.friction)
+    if run.type is _S.THERMAL and study.solver.backend != "ccx" and _optional("fea.fem.thermal_contact") is not None:
+        _contacts_on_the_same_faces(run)
+    _thermal_separate_parts(run)
     for i, wall in enumerate(study.rigid_walls):
         _friction_range(run, f"rigid_walls[{i}]", wall.friction)
     if study.general_contact is not None:
@@ -3176,13 +3268,16 @@ def _check_heat_balance(run: _Run) -> None:
         level = bool(heat.fixed or heat.films or heat.radiation)
         if not level and not transient:
             if len(groups) > 1:  # with one group, thermal_level_fixed says it
+                alone = "it shares no nodes with another body" if how == "shared mesh nodes" else "it touches no other body here"
+                contact = ("give the study a contact between the faces that touch (the in-house solver passes heat across it), or "
+                           if run.type is _S.THERMAL else "")
                 run.add("thermal_body_level", "fail",
-                        f"Nothing sets the temperature of {who}: it touches no other body here, and no fixed temperature, convection or "
-                        "radiation acts on it" + (", though heat goes into it" if heat.power else "") + ". Its steady temperature does not exist. "
+                        f"Nothing sets the temperature of {who}: {alone}, no contact joins it to one, and no fixed temperature, convection "
+                        "or radiation acts on it" + (", though heat goes into it" if heat.power else "") + ". Its steady temperature does not exist. "
                         "Every solver refuses it."
                         + (f" Bodies were grouped by {how}." if how else ""),
-                        "Mesh with mesh.conformal_interfaces on if the parts touch, or give the body its own convection, radiation or "
-                        "fixed temperature.")
+                        f"Mesh with mesh.conformal_interfaces on if the parts touch, or {contact}give the body its own convection, "
+                        "radiation or fixed temperature.")
             continue
         if not heat.power:
             continue

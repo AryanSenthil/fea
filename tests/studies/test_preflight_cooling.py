@@ -470,6 +470,29 @@ def test_contacts_and_separate_parts():
     assert not names(check_study(cooling(), mesh=joined_mesh())) & {"cooling_contacts", "cooling_separate_parts"}
 
 
+def test_one_contact_does_not_silence_the_other_places_where_parts_touch():
+    """Three boxes in a row, each with its own nodes, and a contact between the first two only. The finding on parts that
+    lie against each other was made only for a study with no contact at all, so this one contact silenced it for the
+    second joint."""
+    boxes = [box_mesh((0.1, 0.1, 0.1), (2, 2, 2), (0.1 * k, 0.0, 0.0), k + 1) for k in range(3)]
+    nodes = np.cumsum([0] + [b.n_nodes for b in boxes])
+    tets = np.cumsum([0] + [b.n_tets for b in boxes])
+    mesh = Mesh(nodes=np.vstack([b.nodes for b in boxes]), tets=np.vstack([b.tets + n for b, n in zip(boxes, nodes, strict=False)]),
+                tet_body=np.concatenate([b.tet_body for b in boxes]), tris=np.vstack([b.tris + n for b, n in zip(boxes, nodes, strict=False)]),
+                tri_face=np.concatenate([b.tri_face + 6 * k for k, b in enumerate(boxes)]),
+                tri_tet=np.concatenate([b.tri_tet + t for b, t in zip(boxes, tets, strict=False)]), tri_local=np.concatenate([b.tri_local for b in boxes]))
+    first = Contact(faces_a=F(2), faces_b=F(7))
+    c, = named(check_study(cooling(contacts=[first]), mesh=mesh), "cooling_separate_parts")
+    assert (c.status, c.faces) == ("warn", [8, 13]) and "face 8 and face 13 (0.01 m²)" in c.message and "face 2" not in c.message
+    assert "no contact of the study joins these faces" in c.message and "not cooled there" in c.message
+    both = cooling(contacts=[first, Contact(faces_a=F(13), faces_b=F(8), conductance=500.0)])  # the second one written the other way round
+    assert "cooling_separate_parts" not in names(check_study(both, mesh=mesh))
+    # two contacts on the same pair of faces: the conductance given is lost beside the perfect contact
+    twice = cooling(contacts=[first, Contact(faces_a=F(2), faces_b=F(7), conductance=500.0)])
+    c, = named(check_study(twice, mesh=mesh), "contact_on_same_faces")
+    assert c.status == "fail" and "nothing is left of the 500 W/(m^2 K) that contacts[1] gives" in c.message
+
+
 @pytest.mark.parametrize("study", [
     cooling(None), cooling(thermal_options=ThermalOptions(transient=True)),
     cooling(thermal_options=ThermalOptions(transient=True), transient=TransientOptions(duration="60 s", scheme="explicit")),
