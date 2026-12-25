@@ -4,9 +4,11 @@ One time step is four launches: ``begin_step`` (bookkeeping), ``kick_drift`` (ha
 boundary conditions, displacement update), ``element_forces`` (stress update and element nodal
 forces) and ``gather_update`` (nodal assembly, acceleration, second half velocity update, energy).
 Nodal assembly is a gather over a fixed node-to-element list, so a rerun is bit-identical.
-A run with pressures that follow the surface has two more, in front of ``gather_update``: ``pressure_faces``
-(the forces of every loaded triangle on its deformed shape) and ``pressure_gather`` (their sum at the nodes,
-again a gather over a fixed list).
+A run with loads that follow the deformed shape has more, in front of ``gather_update``. For pressures:
+``pressure_faces`` (the forces of every loaded triangle on its deformed shape) and ``pressure_gather`` (their sum at
+the nodes, again a gather over a fixed list). For every moment that keeps its direction: ``moment_rows``,
+``moment_blocks``, ``moment_solve`` and ``moment_forces``; the sums a moment needs over its faces are taken block by
+block and the blocks added in one thread, both in a fixed order, so these too repeat bit for bit.
 
 Kinematics are total Lagrangian: gradients are taken with respect to the reference configuration
 and strains come from the displacement gradient ``H`` (not from ``F - I``), so float32 keeps its
@@ -416,6 +418,109 @@ def kernels(dtype: str) -> SimpleNamespace:
             f += ploc[t, s - 6 * t]
         fol[node[k]] = f
 
+    # ---- a moment that keeps its size and direction while its faces turn (FaceMoment)
+    @wp.func
+    def wide(v: V):
+        return wp.vec3d(f64(v[0]), f64(v[1]), f64(v[2]))
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def follower_clear(node: wp.array(dtype=wp.int32), fol: wp.array(dtype=V)):
+        """Zero the follower force at the nodes of the moments. It runs before ``pressure_gather``, which sets its nodes, so
+        that ``moment_forces`` can add to either."""
+        fol[node[wp.tid()]] = V()
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def moment_rows(
+        node: wp.array(dtype=wp.int32),
+        xrel: wp.array(dtype=V),
+        off: wp.array(dtype=wp.int32),
+        col: wp.array(dtype=wp.int32),
+        val: wp.array(dtype=S),
+        u: wp.array(dtype=wp.vec3d),
+        yraw: wp.array(dtype=V),
+    ):
+        """Row ``a`` of ``m x``: ``m_ab = int N_a N_b dA`` over the undeformed faces of one moment (rows ``off``, columns
+        ``col``), ``x`` the current positions of its nodes relative to the first of them."""
+        a = wp.tid()
+        u0 = u[node[0]]
+        y = V()
+        for p in range(off[a], off[a + 1]):
+            b = col[p]
+            y += val[p] * (xrel[b] + relative(u, node[b], u0))
+        yraw[a] = y
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def moment_blocks(
+        node: wp.array(dtype=wp.int32),
+        xrel: wp.array(dtype=V),
+        share: wp.array(dtype=S),
+        yraw: wp.array(dtype=V),
+        u: wp.array(dtype=wp.vec3d),
+        start: wp.array(dtype=wp.int32),
+        sums: wp.array2d(dtype=wp.vec3d),
+        outer: wp.array(dtype=wp.mat33d),
+    ):
+        """Sums over one block of the nodes of a moment, in float64 and in a fixed order: ``s_a x_a`` (``sums[b, 0]``),
+        ``y_a`` (``sums[b, 1]``) and ``x_a y_a^T`` (``outer[b]``), with ``s_a = int N_a dA`` (``share``)."""
+        b = wp.tid()
+        u0 = u[node[0]]
+        sx = wp.vec3d()
+        sy = wp.vec3d()
+        xy = wp.mat33d()
+        for a in range(start[b], start[b + 1]):
+            x = wide(xrel[a]) + u[node[a]] - u0
+            y = wide(yraw[a])
+            sx += f64(share[a]) * x
+            sy += y
+            xy += wp.outer(x, y)
+        sums[b, 0] = sx
+        sums[b, 1] = sy
+        outer[b] = xy
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def moment_solve(
+        sums: wp.array2d(dtype=wp.vec3d),
+        outer: wp.array(dtype=wp.mat33d),
+        amp: wp.array2d(dtype=S),
+        cnt: wp.array(dtype=wp.int32),
+        column: int,
+        area: f64,
+        vector: wp.vec3d,
+        par: wp.array(dtype=wp.vec3d),
+    ):
+        """The rotation vector ``w`` of the traction ``w x (x - c)`` that adds up to the moment on the current shape.
+
+        One thread; the blocks are added in their order. With ``A`` the area and ``c = (sum s_a x_a) / A`` the centroid:
+        ``Q = sum (x_a - c) y_a^T``, ``J = tr(Q) I - sym(Q)`` and ``J w = M``. ``par[0]`` is ``w``; ``par[1]`` is the mean
+        of ``y`` per unit area, which ``moment_forces`` takes off so that the forces add up to none (it is ``c`` but for
+        round-off).
+        """
+        sx = wp.vec3d()
+        sy = wp.vec3d()
+        xy = wp.mat33d()
+        for b in range(outer.shape[0]):
+            sx += sums[b, 0]
+            sy += sums[b, 1]
+            xy += outer[b]
+        mean = sy / area
+        q = xy - wp.outer(sx / area, sy)  # sum (x - c)(y - s mean)^T = sum x y^T - c (sum y)^T, as sum s (x - c) = 0
+        j = wp.trace(q) * wp.identity(3, f64) - f64(0.5) * (q + wp.transpose(q))
+        par[0] = wp.inverse(j) * (f64(amp[cnt[0], column]) * vector)
+        par[1] = mean
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def moment_forces(
+        node: wp.array(dtype=wp.int32),
+        share: wp.array(dtype=S),
+        yraw: wp.array(dtype=V),
+        par: wp.array(dtype=wp.vec3d),
+        fol: wp.array(dtype=V),
+    ):
+        """Add the nodal forces ``w x y_a`` of one moment to the follower force (a node is listed once per moment)."""
+        a = wp.tid()
+        f = wp.cross(par[0], wide(yraw[a]) - f64(share[a]) * par[1])
+        fol[node[a]] = fol[node[a]] + V(S(f[0]), S(f[1]), S(f[2]))
+
     @wp.kernel(enable_backward=False, module=mod)
     def gather_update(
         adj_off: wp.array(dtype=wp.int32),
@@ -444,8 +549,9 @@ def kernels(dtype: str) -> SimpleNamespace:
         """Assemble nodal forces, a(n+1) = (f_ext + f_contact - f_int) / m, v(n+1) = v(n+1/2) + dt/2 a(n+1), and add the work of the step.
 
         ``fcon`` is the contact object's nodal force (read only when ``has_contact`` is not zero). Its work is counted
-        by the contact object, not here. ``fol`` is the force of the pressures that follow the surface (read only when
-        ``has_follower`` is not zero): it is part of the external force, and its work part of the external work.
+        by the contact object, not here. ``fol`` is the force of the loads that follow the deformed shape (pressures, and
+        moments that keep their direction; read only when ``has_follower`` is not zero): it is part of the external force,
+        and its work part of the external work.
         ``vel`` is the velocity in float64, ``v`` its copy (see ``kick_drift``).
         """
         i = wp.tid()
@@ -704,6 +810,7 @@ def kernels(dtype: str) -> SimpleNamespace:
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, gather_update=gather_update,
-        pressure_faces=pressure_faces, pressure_gather=pressure_gather,
+        follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
+        moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,
         node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
     )

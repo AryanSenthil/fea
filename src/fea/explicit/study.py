@@ -7,10 +7,12 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
   event, and the start); ``transient.scheme`` must be ``"explicit"``; ``transient.rayleigh_alpha`` is the
   mass-proportional damping; ``rayleigh_beta`` is refused; ``initial_increment`` is not used (the step follows
   from the stability limit);
-* loads: forces, moments (not with large deformation) and, without large deformation, pressures are dead loads from
+* loads: forces and, without large deformation, pressures and moments are dead loads from
   ``fea.fem.loads.assemble_loads``, one pattern per load history. With large deformation a pressure follows the surface:
   at every step it acts normal to the deformed faces, on their deformed area (``nonlinear.pressure`` 'dead' keeps it a
-  dead load). All are scaled in time by ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
+  dead load); and a moment keeps its size and direction in space while its faces turn: its forces are worked out on the
+  deformed faces at every step, as ``fea.nonlinear.moment`` does. All are scaled in time by
+  ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
   time zero in a dynamic event and grows linearly over a quasi-static one (the platform's rule for both).
   Gravity is an acceleration of the lumped nodal masses, not the consistent load vector: with a lumped mass
   only that lets a free body fall without straining;
@@ -56,7 +58,7 @@ from fea.core.errors import InputError, JobCancelled, NotSupportedError, SolverE
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import Assumption, Check, Provenance, ResultSet, von_mises
-from fea.core.study import PressureLoad, StudySpec, StudyType, is_resolved
+from fea.core.study import MomentLoad, PressureLoad, StudySpec, StudyType, is_resolved
 from fea.explicit.options import CONTACT_ENERGY_KEYS, ENERGY_KEYS, ExplicitResult
 from fea.explicit.solver import run_explicit
 from fea.explicit.study_contact import (
@@ -80,6 +82,7 @@ from fea.explicit.study_plan import (
     PRESSURE_KEY,
     Plan,
     explicit_options,
+    face_moments,
     face_pressures,
     nodal_loads,
     option_names,
@@ -323,6 +326,14 @@ def _material_statement(body: int, model: str, material: Material) -> str:
     return text + "."
 
 
+def _moment_mode(study: StudySpec, plan: Plan) -> str | None:
+    moments = [index for index, load in enumerate(study.loads) if isinstance(load, MomentLoad) and any(load.vector)]
+    if not moments:
+        return None
+    on_shape = set(plan.deformed_moments)
+    return "deformed" if on_shape.issuperset(moments) else "mixed" if on_shape else "dead"
+
+
 def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan, outcome: ExplicitResult,
                  kinetic_share: float | None, provenance: Provenance | None = None) -> list[Assumption]:
     """The study's own list, with what does not hold for an explicit run replaced by what this run did."""
@@ -375,9 +386,15 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
             add("load", "A pressure follows the surface: at every time step it acts normal to the deformed faces, on their deformed area. "
                         "Forces keep their original direction as the part deforms (dead loads).")
         else:
-            add("load", "Loads keep their original direction and area as the part deforms (dead loads)"
+            kept = "Loads" if not plan.deformed_moments else "Forces and pressures" if has_pressure else "Forces"
+            add("load", f"{kept} keep their original direction and area as the part deforms (dead loads)"
                         + (f", pressures included, by {given_as(study, 'nonlinear.pressure', PRESSURE_KEY)} = '{PRESSURE_DEAD}'." if has_pressure else "."),
                 "owner" if has_pressure else "engine")
+        if plan.deformed_moments:
+            add("load", "A moment keeps its size and its direction in space while its faces turn: it does not turn with them. "
+                        "It is spread over the faces, which stay free to warp (not a rigid plate). It is not a conservative load: "
+                        "where its faces strain by more than about a tenth it can feed their vibration, which shows as work of the "
+                        "loads that grows while the part is at rest.", "default")
     if o["explicit_initial_velocity"]:
         where = "; ".join(f"{'every body' if body is None else f'body {body}'} at ({', '.join(f'{x:g}' for x in v)}) m/s"
                           for body, v in o["explicit_initial_velocity"].items())
@@ -486,6 +503,8 @@ def _result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], pla
         "mass_scaled_elements": outcome.mass_scaled_elements, "mass_scaling_dt": plan.mass_scaling_dt,
         "damping_alpha": float(study.transient.rayleigh_alpha),
         "pressure": plan.pressure if any(isinstance(load, PressureLoad) for load in study.loads) else None,  # "follower" or "dead"
+        # moments: "deformed" (worked out on the deformed faces at every step), "dead" (the nodal forces of the start) or "mixed"
+        "moment": _moment_mode(study, plan),
         "energy_balance_error": checks[0].value, "peak_kinetic_energy": float(energy["kinetic"].max()) if energy["kinetic"].size else 0.0,
         "kinetic_energy_share": share,
         "element_steps_per_second": outcome.element_steps_per_second,
@@ -578,7 +597,7 @@ def run_explicit_study(
             mesh, materials, duration=plan.duration, f_ext=loads or None, fixed_dofs=plan.fixed_dofs, prescribed=plan.prescribed or None,
             initial_velocity=plan.initial_velocity, output_interval=plan.output_interval, device=plan.device, dtype=plan.dtype,
             options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options),
-            pressure=face_pressures(study, plan) or None)
+            pressure=face_pressures(study, plan) or None, moment=face_moments(study, plan) or None)
     except InputError as exc:
         if exc.code == "initial_penetration":
             raise explain_start_penetration(exc, mesh, study, plan.options) from exc

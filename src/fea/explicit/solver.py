@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from fea.core import gpu
-from fea.core.errors import InputError, JobCancelled, NotSupportedError, SolverError
+from fea.core.errors import InputError, JobCancelled, MeshError, NotSupportedError, SolverError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import ResultStep
@@ -34,6 +34,7 @@ from fea.explicit.options import (
     ContactSetup,
     ExplicitOptions,
     ExplicitResult,
+    FaceMoment,
     FacePressure,
     NodalLoad,
     PrescribedMotion,
@@ -75,6 +76,9 @@ PROGRESS_PERIOD = 0.25
 #: Degree of the triangle rule of a pressure that follows the surface (6 points): its integrand on a deformed
 #: six-node triangle is a polynomial of degree 4, so the rule is exact. The same as ``fea.nonlinear.follower``.
 FOLLOWER_QUAD_DEGREE = 4
+#: Nodes per block of the sums over the faces of a moment that keeps its direction: the blocks are summed side by
+#: side and then added in one thread, so a large face costs no long loop and the sums keep one order.
+MOMENT_BLOCK = 64
 
 NOTES = (
     "No contact: bodies pass through each other and through themselves.",
@@ -207,6 +211,57 @@ def _pressures(mesh: Mesh, pressure) -> dict | None:
     }
 
 
+def _moments(mesh: Mesh, moment) -> list[dict]:
+    """What every moment that keeps its direction needs, from the undeformed faces (``FaceMoment``).
+
+    Per moment: ``node`` (n,) its nodes, ``xrel`` (n, 3) their positions relative to the first, ``share`` (n,)
+    ``s_a = int N_a dA``, the matrix ``m_ab = int N_a N_b dA`` in rows (``off``, ``col``, ``val``), ``start`` the blocks
+    of ``MOMENT_BLOCK`` nodes, ``vector`` and ``amplitude``. The rule is that of ``fea.fem.loads.moment_vector``, so at
+    no displacement the forces are those of the linear path.
+    """
+    if moment is None:
+        return []
+    from fea.fem.elemgeom import tri_geometry
+    from fea.fem.loads import MAX_INERTIA_RATIO, SURFACE_QUAD_DEGREE
+
+    points, weights = tri_rule_degree(SURFACE_QUAD_DEGREE)
+    out = []
+    for item in (moment,) if isinstance(moment, FaceMoment) else tuple(moment):
+        if not isinstance(item, FaceMoment):
+            raise InputError(f"moment must be FaceMoment records, got {type(item).__name__}")
+        vector = np.asarray(item.vector, dtype=np.float64).reshape(-1)
+        if vector.shape != (3,) or not np.isfinite(vector).all():
+            raise InputError("a moment must have three finite components in N m")
+        idx = mesh.face_tris(np.unique(np.atleast_1d(np.asarray(item.faces, dtype=np.int64))))
+        if idx.size == 0:
+            raise InputError("a moment selects no faces", code="no_faces")
+        tris = mesh.tris[idx]
+        shape, wda, _, _ = tri_geometry(np.asarray(mesh.nodes, dtype=np.float64), tris, points, weights)
+        node, local = np.unique(tris, return_inverse=True)
+        local = local.reshape(tris.shape)
+        n = node.size
+        me = np.einsum("tq,qa,qb->tab", wda, shape, shape)
+        entry = np.broadcast_to(local[:, :, None], me.shape).astype(np.int64) * n + np.broadcast_to(local[:, None, :], me.shape)
+        key, back = np.unique(entry.ravel(), return_inverse=True)
+        val = np.bincount(back.ravel(), me.ravel())
+        row, col = key // n, key % n
+        share = np.bincount(local.ravel(), weights=(wda @ shape).ravel(), minlength=n)
+        x = np.asarray(mesh.nodes, dtype=np.float64)[node]
+        centred = x - share @ x / share.sum()
+        y = np.zeros((n, 3))
+        np.add.at(y, row, val[:, None] * centred[col])
+        q = centred.T @ y
+        size = np.linalg.eigvalsh(np.trace(q) * np.eye(3) - 0.5 * (q + q.T))
+        if not size[0] * MAX_INERTIA_RATIO > size[-1]:
+            raise MeshError("the selected faces have no width, so they cannot carry a moment about their own line", code="zero_width")
+        out.append({
+            "node": node.astype(np.int32), "xrel": x - x[:1], "share": share, "off": np.searchsorted(row, np.arange(n + 1)).astype(np.int32),
+            "col": col.astype(np.int32), "val": val, "start": np.append(np.arange(0, n, MOMENT_BLOCK), n).astype(np.int32),
+            "vector": vector, "amplitude": item.amplitude,
+        })
+    return out
+
+
 def _constraints(n_nodes: int, fixed_dofs, prescribed):
     """Bit mask, amplitude index and scale of every constrained dof."""
     mask = np.zeros(n_nodes, np.int32)
@@ -291,7 +346,7 @@ class _Run:
     """Device state of one explicit run and the operations the time loop needs."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None,
-                 pressure=None):
+                 pressure=None, moment=None):
         wp, self.dev = _resolve_device(device)
         self.wp = wp
         self.k = K.kernels(dtype)
@@ -360,13 +415,28 @@ class _Run:
         self.amp_load = wp.zeros((rows, max(self.n_load, 1)), dtype=S, device=dev)
         self.amp_bc = wp.zeros((rows, max(self.n_bc, 1)), dtype=wp.float64, device=dev)
         self.grav = wp.zeros(rows, dtype=V, device=dev)
-        # pressures that follow the surface: evaluated on the deformed faces at every step (``_launch_forces``)
+        # loads that follow the deformed shape, evaluated on it at every step (``_launch_forces``): pressures that follow
+        # the surface, and moments that keep their direction. One column of amplitudes each, the pressures first.
         faces = _pressures(mesh, pressure)
+        turning = _moments(mesh, moment)
         self.press = None
-        self.press_amplitudes = [] if faces is None else faces["amplitudes"]
-        self.n_press = len(self.press_amplitudes)
-        self.fol = wp.zeros(nn if faces is not None else 1, dtype=V, device=dev)
-        self.amp_press = wp.zeros((rows, max(self.n_press, 1)), dtype=S, device=dev)
+        self.fol_amplitudes = ([] if faces is None else list(faces["amplitudes"])) + [m["amplitude"] for m in turning]
+        self.n_fol = len(self.fol_amplitudes)
+        self.has_follower = faces is not None or bool(turning)
+        self.fol = wp.zeros(nn if self.has_follower else 1, dtype=V, device=dev)
+        self.amp_fol = wp.zeros((rows, max(self.n_fol, 1)), dtype=S, device=dev)
+        self.moments = []
+        for kk, m in enumerate(turning):
+            n, blocks = len(m["node"]), len(m["start"]) - 1
+            share = m["share"].astype(npf)
+            self.moments.append(SimpleNamespace(
+                n=n, blocks=blocks, column=self.n_fol - len(turning) + kk, vector=wp.vec3d(*(float(x) for x in m["vector"])),
+                area=float(share.astype(np.float64).sum()),  # of the shares as the kernels read them: the forces then add up to none
+                node=arr(m["node"], wp.int32), xrel=arr(m["xrel"].astype(npf), V), share=arr(share, S), off=arr(m["off"], wp.int32),
+                col=arr(m["col"], wp.int32), val=arr(m["val"].astype(npf), S), start=arr(m["start"], wp.int32),
+                yraw=wp.zeros(n, dtype=V, device=dev), sums=wp.zeros((blocks, 2), dtype=wp.vec3d, device=dev),
+                outer=wp.zeros(blocks, dtype=wp.mat33d, device=dev), par=wp.zeros(2, dtype=wp.vec3d, device=dev)))
+        self.moment_nodes = arr(np.unique(np.concatenate([m["node"] for m in turning])), wp.int32) if turning else None
         if faces is not None:
             self.press = SimpleNamespace(
                 tri=arr(faces["tri"], wp.int32), xrel=arr(faces["xrel"].astype(npf), V), p=arr(faces["p"].astype(npf), S),
@@ -432,16 +502,25 @@ class _Run:
         if self.contact is not None:
             # here u is u(n+1) and v the half-step velocity; the element kernel has left its step bound in scal[2]
             self.contact.step(self.u, self.v, self.scal)
-        if self.press is not None:  # on u(n+1), with the amplitudes of t(n+1): the same instant as the element forces
+        # loads that follow the shape: on u(n+1), with the amplitudes of t(n+1), the same instant as the element forces
+        if self.moments:  # zero where a moment acts; the pressures then set their nodes, and the moments add to either
+            wp.launch(k.follower_clear, dim=self.moment_nodes.shape[0], device=dev, inputs=[self.moment_nodes, self.fol])
+        if self.press is not None:
             p = self.press
             wp.launch(k.pressure_faces, dim=self.n_press_tris, device=dev,
-                      inputs=[p.tri, p.xrel, p.p, p.hist, self.amp_press, p.shape, p.dr, p.ds, self.u, self.cnt, p.ploc])
+                      inputs=[p.tri, p.xrel, p.p, p.hist, self.amp_fol, p.shape, p.dr, p.ds, self.u, self.cnt, p.ploc])
             wp.launch(k.pressure_gather, dim=self.n_press_nodes, device=dev, inputs=[p.node, p.off, p.slot, p.ploc, self.fol])
+        for m in self.moments:
+            wp.launch(k.moment_rows, dim=m.n, device=dev, inputs=[m.node, m.xrel, m.off, m.col, m.val, self.u, m.yraw])
+            wp.launch(k.moment_blocks, dim=m.blocks, device=dev, inputs=[m.node, m.xrel, m.share, m.yraw, self.u, m.start, m.sums, m.outer])
+            wp.launch(k.moment_solve, dim=1, device=dev,
+                      inputs=[m.sums, m.outer, self.amp_fol, self.cnt, m.column, m.area, m.vector, m.par])
+            wp.launch(k.moment_forces, dim=m.n, device=dev, inputs=[m.node, m.share, m.yraw, m.par, self.fol])
         wp.launch(
             k.gather_update, dim=self.nn, device=dev,
             inputs=[self.adj_off, self.adj_slot, self.floc, self.mass, self.load_pat, self.amp_load, self.load_free,
                     self.grav, self.bc_mask, self.vel, self.v, self.acc, self.fint, self.fext, self.work, self.scal, self.cnt,
-                    self.damping, self.fcon, int(self.contact is not None), self.fol, int(self.press is not None)],
+                    self.damping, self.fcon, int(self.contact is not None), self.fol, int(self.has_follower)],
         )
 
     def _launch_step(self) -> None:
@@ -462,11 +541,11 @@ class _Run:
             for kk, amplitude in enumerate(self.load_amplitudes):
                 table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
             self.amp_load.assign(table.astype(self.npf))
-        if self.n_press:
-            table = np.zeros((self.max_chunk, self.n_press))
-            for kk, amplitude in enumerate(self.press_amplitudes):
+        if self.n_fol:
+            table = np.zeros((self.max_chunk, self.n_fol))
+            for kk, amplitude in enumerate(self.fol_amplitudes):
                 table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
-            self.amp_press.assign(table.astype(self.npf))
+            self.amp_fol.assign(table.astype(self.npf))
         if self.n_bc:
             table = np.zeros((self.max_chunk, self.n_bc))
             for kk, amplitude in enumerate(self.bc_amplitudes):
@@ -662,6 +741,30 @@ def pressure_forces(
     return run.fol.numpy().astype(np.float64)
 
 
+def moment_forces(
+    mesh: Mesh,
+    materials: dict[int, Material],
+    moment: FaceMoment | Sequence[FaceMoment],
+    displacement: np.ndarray,
+    *,
+    time: float = 0.0,
+    device: int | str | None = None,
+    dtype: str = "float64",
+    options: ExplicitOptions = ExplicitOptions(),
+) -> np.ndarray:
+    """Nodal forces (n_nodes, 3) in newtons of moments that keep their direction, on the shape moved by ``displacement``
+    and with their amplitudes at ``time``.
+
+    One evaluation of the kernels of the time loop with no time stepping, for checks against ``fea.nonlinear.moment``.
+    """
+    run = _Run(mesh, materials, None, None, None, None, device, dtype, options, None, None, moment)
+    if not run.moments:
+        raise InputError("no moment was given")
+    run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
+    run.initial_forces(time)
+    return run.fol.numpy().astype(np.float64)
+
+
 def _check_inputs(duration: float, output_interval: float, dtype: str, options: ExplicitOptions) -> None:
     if not (duration > 0.0 and math.isfinite(duration)):
         raise InputError("duration must be a positive time in seconds")
@@ -768,6 +871,7 @@ def run_explicit(
     cancel: Callable[[], bool] | None = None,
     contact: ContactSetup | None = None,
     pressure: FacePressure | Sequence[FacePressure] | None = None,
+    moment: FaceMoment | Sequence[FaceMoment] | None = None,
 ) -> ExplicitResult:
     """Integrate the motion of a TET10 mesh from rest or ``initial_velocity`` for ``duration`` seconds.
 
@@ -776,6 +880,11 @@ def run_explicit(
     the external work. A pressure that keeps its first direction and area is a nodal force in ``f_ext``.
     What the turning of the faces adds to the stiffness (the load stiffness) is not in the estimate of the stable
     step: it is to the material's stiffness as the pressure is to the modulus.
+
+    ``moment``: ``FaceMoment`` records, moments that keep their size and direction in space while their faces turn.
+    Their forces are worked out at every step on the deformed positions of the faces, add up to no force and to the
+    moment about every point, and are part of the external force and of the external work. A moment whose forces
+    stay as they are at the start is a nodal force in ``f_ext`` (``fea.fem.loads.moment_vector``).
 
     ``contact``: surface pairs and rigid walls for the contact module (``ContactSetup``). Its forces enter every
     step, its energies join the energy record (``CONTACT_ENERGY_KEYS``) and ``ExplicitResult.contact`` keeps
@@ -795,7 +904,7 @@ def run_explicit(
     """
     _check_inputs(duration, output_interval, dtype, options)
     t_setup = time.perf_counter()
-    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure)
+    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure, moment)
     wp, opts = run.wp, options
     bound = run.initial_forces()
     if not (math.isfinite(bound) and bound > 0.0):

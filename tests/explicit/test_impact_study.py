@@ -368,7 +368,6 @@ def test_new_inputs_the_engine_does_not_have_are_refused_by_name():
         ({"nonlinear": {"max_iterations": 30}}, "nonlinear.max_iterations = 30"),
         ({"nonlinear": {"load_stiffness": "full"}}, "nonlinear.load_stiffness = 'full'"),
         ({"loads": [{"kind": "temperature_linear", "temperature": 300.0, "bodies": F1}]}, "'temperature_linear'"),
-        ({"loads": [{"kind": "moment", "faces": F1, "vector": [0, 0, 1.0]}], "nonlinear": {"large_deformation": True}}, "is a moment and large deformation is on"),
     ):
         study = StudySpec.model_validate({**base, **change})
         assert not supported(study)[0] and words in supported(study)[1]
