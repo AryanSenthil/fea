@@ -31,6 +31,7 @@ from fea.cooling.coupling import (
 from fea.cooling.exposure import Exposure, classify_surface
 from fea.cooling.extras import EXTRA_OPTIONS
 from fea.cooling.fluids import fluid_state
+from fea.cooling.gaps import find_gaps
 from fea.cooling.model import CoolingConditions, Environment
 from fea.core.errors import InputError, NotSupportedError, SelectionError
 from fea.core.geometry import GeometryModel
@@ -497,7 +498,7 @@ def run_cooling_study(
         environment = Environment.from_contract(study.environment, **extra)
         exposure = classify_surface(mesh)
         faces, exposed, notes = _cooled_faces(mesh, study, exposure)
-        films = film_reevaluator(geometry, faces, environment)
+        films = film_reevaluator(geometry, faces, environment, gaps=find_gaps(geometry, mesh))
         first = films(dict.fromkeys(faces, environment.air_temperature + STARTING_RISE_K))
         if not first.films:
             raise SelectionError("none of the faces can be cooled: they are all insides of holes",
