@@ -62,7 +62,15 @@ from fea.core.errors import InputError, JobCancelled, NotSupportedError, SolverE
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import Assumption, Check, Provenance, ResultSet, von_mises
-from fea.core.study import MomentLoad, PressureLoad, StudySpec, StudyType, is_resolved
+from fea.core.study import (
+    Displacement,
+    EdgeDisplacement,
+    MomentLoad,
+    PressureLoad,
+    StudySpec,
+    StudyType,
+    is_resolved,
+)
 from fea.explicit.options import CONTACT_ENERGY_KEYS, ENERGY_KEYS, THERMAL_ENERGY_KEYS, ExplicitResult
 from fea.explicit.solver import run_explicit
 from fea.explicit.study_contact import (
@@ -412,6 +420,17 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
                     "temperature, alike in all directions; the material properties do not change with temperature."
                     + (" A temperature with no history is there in full from the first instant: a part that is free to expand "
                        "then rings about its expanded shape. Give it a history to bring it on slowly." if sudden else ""))
+    at_once = [index for index, support in enumerate(study.supports)
+               if isinstance(support, (Displacement, EdgeDisplacement)) and support.amplitude is None
+               and any(component for component in (support.ux, support.uy, support.uz))]
+    if at_once and not plan.quasi_static:
+        energy = outcome.energy["strain"]
+        add("support", f"Support{'s' if len(at_once) > 1 else ''} {', '.join(str(index) for index in at_once)} "
+                       f"{'have' if len(at_once) > 1 else 'has'} a displacement and no history, so the displacement is there in full "
+                       "from the first instant: the nodes it holds start displaced while the rest of the part starts where it is. "
+                       "That is a shock, which strains the elements next to the support far more than the same displacement brought "
+                       f"on over time (the part starts with {float(energy[0]) if energy.size else 0.0:.3g} J of strain energy). "
+                       "Give the support a history to bring it on over time.")
     if o["explicit_initial_velocity"]:
         where = "; ".join(f"{'every body' if body is None else f'body {body}'} at ({', '.join(f'{x:g}' for x in v)}) m/s"
                           for body, v in o["explicit_initial_velocity"].items())
