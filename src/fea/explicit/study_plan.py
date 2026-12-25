@@ -357,12 +357,9 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
         out.append(Problem("bad_duration", "transient.duration must be a positive time", "give the length of the event in seconds", True))
     if time.output_interval is not None and not time.output_interval > 0.0:
         out.append(Problem("bad_output_interval", "transient.output_interval must be a positive time", "", True))
-    if time.rayleigh_beta != 0.0:
-        out.append(Problem("stiffness_damping_not_supported",
-                           "stiffness-proportional damping (transient.rayleigh_beta) is not available: the explicit engine has "
-                           "mass-proportional damping only", "set rayleigh_beta to 0 and use rayleigh_alpha"))
-    if time.rayleigh_alpha < 0.0:
-        out.append(Problem("bad_damping", "transient.rayleigh_alpha cannot be negative", "", True))
+    for name in ("rayleigh_alpha", "rayleigh_beta"):
+        if not getattr(time, name) >= 0.0:
+            out.append(Problem("bad_damping", f"transient.{name} cannot be negative", "", True))
     if study.solver.backend == "ccx":
         out.append(Problem("backend_not_supported", "the study names the CalculiX backend", "use solver.backend 'auto' or 'inhouse'"))
     if study.solver.integration != "standard":
@@ -814,6 +811,7 @@ def explicit_options(study: StudySpec, plan: Plan) -> ExplicitOptions:
         bulk_viscosity_linear=o["explicit_bulk_viscosity"][0],
         bulk_viscosity_quadratic=o["explicit_bulk_viscosity"][1],
         mass_damping=float(study.transient.rayleigh_alpha),
+        stiffness_damping=float(study.transient.rayleigh_beta),
         body_acceleration=body_acceleration(study, plan),
         mass_scaling_dt=plan.mass_scaling_dt,
         energy_balance_limit=o["explicit_energy_balance_limit"],

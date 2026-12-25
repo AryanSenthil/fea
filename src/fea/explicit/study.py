@@ -5,8 +5,9 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
 
 * time: ``transient.duration``; ``transient.output_interval`` (default: ``DEFAULT_OUTPUT_STEPS`` steps over the
   event, and the start); ``transient.scheme`` must be ``"explicit"``; ``transient.rayleigh_alpha`` is the
-  mass-proportional damping; ``rayleigh_beta`` is refused; ``initial_increment`` is not used (the step follows
-  from the stability limit);
+  mass-proportional damping and ``transient.rayleigh_beta`` the stiffness-proportional one, which shortens the stable
+  step (``ExplicitOptions.stiffness_damping``); ``initial_increment`` is not used (the step follows from the
+  stability limit);
 * loads: forces and, without large deformation, pressures and moments are dead loads from
   ``fea.fem.loads.assemble_loads``, one pattern per load history. With large deformation a pressure follows the surface:
   at every step it acts normal to the deformed faces, on their deformed area (``nonlinear.pressure`` 'dead' keeps it a
@@ -372,6 +373,16 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
     if b1 or b2:
         add("solver", f"Bulk viscosity (linear {b1:g}, quadratic {b2:g}) spreads a shock over a few elements and damps ringing "
                       "behind it; what it takes out is in the energy record as 'viscous'.")
+    beta = float(study.transient.rayleigh_beta)
+    if beta > 0.0:
+        left = float(outcome.info.get("stiffness_damping_step_factor", 1.0))
+        add("physics", f"Stiffness damping (transient.rayleigh_beta = {beta:g} s) is a stress of the elastic stiffness the material "
+                       "starts with on the rate of deformation: a vibration of frequency f has the damping ratio pi * beta * f, "
+                       "and a rigid motion has none. What it takes out is in the energy record as 'damping'; its stress is not in "
+                       "the stresses of the result.")
+        add("solver", f"Stiffness damping shortened the stable time step of the smallest element to {_percent(left)} of what it is "
+                      "without it: it damps the fastest motion most, and an explicit step has to resolve that damping. Damping by "
+                      "mass (transient.rayleigh_alpha) costs no steps.")
     add("solver", (f"The setting {NO_EMULATED}, so the run took the arithmetic of 'mixed'. " if study.solver.precision == "emulated" else "")
         + ("Forces and stresses are computed in single precision; displacements, velocities and the energy sums are kept in double."
            if plan.dtype == "float32" else "Everything is computed in double precision."),
@@ -512,7 +523,9 @@ def _result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], pla
         "models": {str(b): m for b, m in sorted((plan.models or {}).items())}, "precision": plan.dtype,
         "mass": outcome.mass_total - outcome.mass_added, "mass_added": outcome.mass_added,
         "mass_scaled_elements": outcome.mass_scaled_elements, "mass_scaling_dt": plan.mass_scaling_dt,
-        "damping_alpha": float(study.transient.rayleigh_alpha),
+        "damping_alpha": float(study.transient.rayleigh_alpha), "damping_beta": float(study.transient.rayleigh_beta),
+        # what the stiffness damping left of the stable step of the smallest element (1 without it)
+        "damping_step_factor": float(outcome.info.get("stiffness_damping_step_factor", 1.0)),
         "pressure": plan.pressure if any(isinstance(load, PressureLoad) for load in study.loads) else None,  # "follower" or "dead"
         # moments: "deformed" (worked out on the deformed faces at every step), "dead" (the nodal forces of the start) or "mixed"
         "moment": _moment_mode(study, plan),

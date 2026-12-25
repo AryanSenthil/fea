@@ -25,6 +25,7 @@ DEFAULT_BULK_VISCOSITY_LINEAR, DEFAULT_BULK_VISCOSITY_QUADRATIC = default_of("ex
 
 #: Mass-proportional damping coefficient alpha [1/s]; the damping force is ``-alpha m v``. Off by default.
 DEFAULT_MASS_DAMPING = 0.0
+DEFAULT_STIFFNESS_DAMPING = 0.0
 
 #: The run stops when the energy balance is off by more than this fraction of the largest energy the run has had so far.
 #: Two balances are kept: the plain one (kinetic + internal + viscous + damping - external work against the
@@ -124,6 +125,12 @@ class ExplicitOptions:
     bulk_viscosity_linear: float = DEFAULT_BULK_VISCOSITY_LINEAR
     bulk_viscosity_quadratic: float = DEFAULT_BULK_VISCOSITY_QUADRATIC
     mass_damping: float = DEFAULT_MASS_DAMPING
+    #: Stiffness-proportional damping [s], the ``beta`` of Rayleigh damping: the stress ``beta C : d`` of the initial
+    #: elastic moduli on the rate of deformation, so a vibration of angular frequency ``omega`` has the damping ratio
+    #: ``beta omega / 2``. It shortens the stable step of every element from ``dt`` to ``dt (sqrt(1 + xi^2) - xi)`` with
+    #: ``xi = beta / dt`` (about ``dt^2 / (2 beta)`` once ``beta`` is well above ``dt``): the price of damping the
+    #: fastest motion most.
+    stiffness_damping: float = DEFAULT_STIFFNESS_DAMPING
     #: Acceleration of the whole body [m/s^2], e.g. gravity: a 3-vector or a function of time returning one.
     body_acceleration: Sequence[float] | Callable[[float], Sequence[float]] | None = None
     #: Raise the density of small elements until their usable step reaches this value [s]. Off by default;
@@ -150,11 +157,13 @@ ENERGY_KEYS = (
     "strain",  # stored elastic energy, from the energy function of each material at the current state
     "plastic",  # plastic dissipation, accumulated step by step
     "viscous",  # bulk-viscosity dissipation, accumulated step by step
-    "damping",  # mass-proportional damping dissipation
+    "damping",  # dissipation of the mass-proportional and of the stiffness-proportional damping
     "external",  # work of applied loads, body acceleration and supports with prescribed motion
     "total",  # kinetic + internal + viscous + damping - external (- thermal, with thermal strain); stays at the initial kinetic energy
     "balance_error",  # |total - initial kinetic| / largest energy so far in the run, dimensionless (the plain balance)
-    "nodal_work",  # work of the assembled internal nodal forces: an independent measure of internal + viscous
+    # work of the assembled internal nodal forces: an independent measure of internal + viscous (+ what the
+    # stiffness-proportional damping took out, whose stress is part of those forces)
+    "nodal_work",
     # total with the kinetic energy taken as the leapfrog product of the two neighbouring half-step velocities.
     # A linear model at a fixed step keeps it constant to round-off, so its drift measures the arithmetic.
     "shadow_total",

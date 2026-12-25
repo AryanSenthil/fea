@@ -296,10 +296,11 @@ def kernels(dtype: str) -> SimpleNamespace:
         v[i] = V(S(vh[0]), S(vh[1]), S(vh[2]))
         u[i] = ui
 
-    def element_kernel(heat: bool):
-        """The element kernel, without or with thermal strain. They are two kernels from one text: where ``heat`` is
-        false the lines for thermal strain are left out when the kernel is compiled, so a run without heat pays nothing
-        for them (as one kernel with a test at run time it lost a fifth of its speed on the finite-strain models)."""
+    def element_kernel(heat: bool, damp: bool):
+        """The element kernel, without or with thermal strain, and without or with stiffness damping. They are kernels
+        from one text: where ``heat`` is false the lines for thermal strain are left out when the kernel is compiled,
+        so a run without heat pays nothing for them (as one kernel with a test at run time it lost a fifth of its
+        speed on the finite-strain models); the same holds for ``damp`` and the lines for stiffness damping."""
 
         @wp.kernel(enable_backward=False, module=mod)
         def element_forces(
@@ -334,8 +335,20 @@ def kernels(dtype: str) -> SimpleNamespace:
             x_ip: wp.array2d(dtype=S),
             g_ip: wp.array2d(dtype=S),
             e_heat: wp.array(dtype=f64),
+            beta: S,
+            sd_ip: wp.array2d(dtype=V6),
+            e_damp: wp.array(dtype=f64),
         ):
             """Stress update at the four integration points, element nodal forces and the element's stable step.
+
+            Stiffness damping (the kernels made with ``damp``; ``beta`` in seconds): the stress ``beta C : d`` of the
+            initial elastic moduli ``C`` on the rate of deformation ``d`` that the material sees, added to the stress
+            of the material. For the linear model ``d`` is the rate of its strain, so the nodal forces are
+            ``beta K v`` with the stiffness matrix ``K``. For the finite-strain models ``d`` is the symmetric part of
+            the spatial velocity gradient and the stress a Kirchhoff stress: a rigid turn has no rate and is not damped.
+            The rate is that of the half step before (the velocity the central differences have), which is what
+            shortens the stable step by ``sqrt(1 + xi^2) - xi`` with ``xi = beta / (the element's step)`` on top of the
+            bulk viscosity. ``sd_ip`` keeps the damping stress for its work by the trapezoid rule, ``e_damp`` adds it up.
 
             Thermal strain (the kernel made with ``heat``; the other one has none of this in it, and its arguments for it
             are not read): the linear expansion ``x`` of a point is the
@@ -374,6 +387,7 @@ def kernels(dtype: str) -> SimpleNamespace:
             d_plast = f64(0.0)
             d_visc = f64(0.0)
             d_heat = f64(0.0)
+            d_damp = f64(0.0)
             for q in range(4):
                 jt = jit[e, q]
                 w = w4[q]
@@ -492,6 +506,21 @@ def kernels(dtype: str) -> SimpleNamespace:
                     d_heat -= f64(w * qm * (evr - evm) * dt)
                 qv_ip[e, q] = qv
                 ev_min = wp.min(ev_min, evm)
+                if wp.static(damp):
+                    # the rate of deformation the material sees (heat alone moves no material against its neighbours)
+                    rate = hdot * fwd
+                    dm = S(0.5) * (rate + wp.transpose(rate)) + ((evm - evr) / S(3.0)) * eye
+                    sd = beta * ((la * evm) * eye + (S(2.0) * mm) * dm)
+                    if wp.static(heat):
+                        if md != 0:
+                            sd = (S(1.0) + x3) * sd  # per reference volume, like the stress of the material
+                    tau = tau + sd
+                    # its work over the step by the trapezoid rule, as the nodal forces do it
+                    sm = S(0.5) * (mat6(sd_ip[e, q]) + sd)
+                    d_damp += f64(w * wp.ddot(sm, dm) * dt)
+                    if wp.static(heat):
+                        d_heat -= f64(w * wp.trace(sm) * (evr - evm) / S(3.0) * dt)
+                    sd_ip[e, q] = sym6(sd)
                 if md != 0:
                     # the current gradients are F^-T grad_X N_a, so their moment is F^-T (the stored reference moment) F^-1
                     moment += (w * wave) * (finv_t * mat6(gm[e, q]) * fwd)
@@ -509,6 +538,11 @@ def kernels(dtype: str) -> SimpleNamespace:
             xi = b1 - b2 * b2 * dt0 * ev_min
             dt_elem[e] = dt0
             step = f64(dt0 * (wp.sqrt(S(1.0) + xi * xi) - xi))
+            if wp.static(damp):
+                # the damping ratio of the element's highest frequency grows by beta omega / 2 = beta / dt0. It can be
+                # hundreds, so the factor is taken in the form that loses no digits.
+                xi = xi + beta / dt0
+                step = f64(dt0 / (wp.sqrt(S(1.0) + xi * xi) + xi))
             # The stored minimum only falls, so an element that is not below it can skip the atomic: without
             # this test a million threads contend for one address at the start of every step (measured 1.9 ms).
             if step < scal[2]:
@@ -517,11 +551,15 @@ def kernels(dtype: str) -> SimpleNamespace:
             e_visc[e] = e_visc[e] + d_visc
             if wp.static(heat):
                 e_heat[e] = e_heat[e] + d_heat
+            if wp.static(damp):
+                e_damp[e] = e_damp[e] + d_damp
 
         return element_forces
 
-    element_forces = element_kernel(False)
-    element_forces_heat = element_kernel(True)
+    #: the element kernel by (thermal strain, stiffness damping)
+    element_kernels = {(heat, damp): element_kernel(heat, damp) for heat in (False, True) for damp in (False, True)}
+    element_forces = element_kernels[False, False]
+    element_forces_heat = element_kernels[True, False]
 
     @wp.kernel(enable_backward=False, module=mod)
     def pressure_faces(
@@ -955,6 +993,7 @@ def kernels(dtype: str) -> SimpleNamespace:
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, element_forces_heat=element_forces_heat,
+        element_kernels=element_kernels,
         gather_update=gather_update,
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,

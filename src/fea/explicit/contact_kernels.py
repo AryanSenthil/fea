@@ -428,11 +428,23 @@ def kernels(dtype: str) -> SimpleNamespace:
             wp.atomic_add(stat, 2, 1)  # further than the boxes of the search tree were grown for this chunk
 
     @wp.kernel(enable_backward=False, module=mod)
-    def fold(scal: wp.array(dtype=f64), stat: wp.array(dtype=wp.int32), floor_units: int, unit_omega2: f64, inv_factor2: f64):
-        """Put the contact frequency of this step into the solver's stable-step bound: 2 / sqrt(omega_e^2 + Omega^2)."""
+    def fold(scal: wp.array(dtype=f64), stat: wp.array(dtype=wp.int32), floor_units: int, unit_omega2: f64, inv_factor2: f64,
+             b1: f64, beta: f64):
+        """Put the contact frequency of this step into the solver's stable-step bound: 2 / sqrt(omega_e^2 + Omega^2).
+
+        With stiffness damping ``beta`` of the elements (``b1``: their linear bulk viscosity) the factor between
+        ``2 / omega`` and the step depends on ``omega``. The bound of the elements is taken back to their ``2 / omega``,
+        the contact frequency added, and the factor of the sum applied: the contact stiffness is then counted as damped
+        like that of the elements, which errs to the short side."""
         units = wp.max(stat[0], floor_units)
         bound = scal[2]
-        scal[2] = f64(1.0) / wp.sqrt(f64(1.0) / (bound * bound) + f64(0.25) * f64(units) * unit_omega2 * inv_factor2)
+        if beta > f64(0.0):
+            free = bound * (b1 + wp.sqrt(f64(1.0) + b1 * b1 + f64(2.0) * beta / bound))
+            both = f64(1.0) / wp.sqrt(f64(1.0) / (free * free) + f64(0.25) * f64(units) * unit_omega2)
+            xi = b1 + beta / both
+            scal[2] = both / (wp.sqrt(f64(1.0) + xi * xi) + xi)
+        else:
+            scal[2] = f64(1.0) / wp.sqrt(f64(1.0) / (bound * bound) + f64(0.25) * f64(units) * unit_omega2 * inv_factor2)
         stat[1] = wp.max(stat[1], stat[0])
         stat[0] = 0
         # hand "the lists are stale" to the kernels at the start of the next step
