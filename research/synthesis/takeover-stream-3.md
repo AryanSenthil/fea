@@ -1,4 +1,4 @@
-# Stream 3 work list: platform, study layer and app
+# Stream 3 (A) work list: platform, study layer and app
 
 From the takeover survey of 2026-12-24. `takeover-plan.md` has the order of work; this file is the full list behind it.
 Each item was found by one reader and checked against the code by a second. Line numbers are those of the first commit.

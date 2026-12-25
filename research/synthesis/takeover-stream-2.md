@@ -1,4 +1,4 @@
-# Stream 2 work list: events, heat and cooling
+# Stream 2 (J) work list: events, heat and cooling
 
 From the takeover survey of 2026-12-24. `takeover-plan.md` has the order of work; this file is the full list behind it.
 Each item was found by one reader and checked against the code by a second. Line numbers are those of the first commit.

@@ -1,4 +1,4 @@
-# Stream 1 work list: implicit solvers and contact
+# Stream 1 (L) work list: implicit solvers and contact
 
 From the takeover survey of 2026-12-24. `takeover-plan.md` has the order of work; this file is the full list behind it.
 Each item was found by one reader and checked against the code by a second. Line numbers are those of the first commit.

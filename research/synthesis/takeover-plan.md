@@ -70,6 +70,7 @@ folders. The three streams are sized by what is left to do, not by lines owned.
 
 | | Stream 1 | Stream 2 | Stream 3 |
 |---|---|---|---|
+| Owner | **L** | **J** | **A** |
 | Name | Implicit solvers and contact | Events, heat and cooling | Platform, study layer and app |
 | Source folders | `fem` (not the thermal files), `solvers`, `nonlinear`, `ccx` | `explicit`, `cooling`, `fem/thermal.py`, `fem/thermoelastic.py`, `studies/inhouse_thermal.py` | `core`, `studies`, `verify` (harness), `geometry`, `mesh`, `engine`, `interfaces`, `commands`, `results`, `viz`, `docs`, `scripts` |
 | Engine lines owned | about 27,000 | about 12,000 | about 78,000 |
@@ -88,7 +89,7 @@ The harness that runs them belongs to Stream 3.
 
 ## 5. The three streams
 
-### Stream 1: implicit solvers and contact
+### Stream 1 (L): implicit solvers and contact
 
 The in-house solver has no contact and takes one load ramp only. Both send work to CalculiX, which is slow on
 contact (the Hertz ball did not finish its finest mesh in 35 minutes) and refuses several inputs.
@@ -116,7 +117,7 @@ Main work, in this order:
 
 Waits on the owner: material laws beyond isotropic hardening; iterative solvers in nonlinear runs.
 
-### Stream 2: events, heat and cooling
+### Stream 2 (J): events, heat and cooling
 
 The explicit engine and its contact work, and say plainly what they cannot do. The list of things refused by name
 is the longest here.
@@ -146,7 +147,7 @@ Main work, in this order (heat first: the owner ranks thermal and thermal stress
 Waits on the owner: shells, erosion and rate-dependent materials (declared out of scope by the last brief); a CFD
 route for cooling (needs OpenFOAM, whose install was never approved).
 
-### Stream 3: platform, study layer and app
+### Stream 3 (A): platform, study layer and app
 
 The most finished code and the most items, nearly all small. It also holds the two things the previous developer
 never reached: real use, and the app.
