@@ -949,7 +949,7 @@ def _without_effect(study: StudySpec) -> dict[str, str]:
     timed = t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient)
     if study.transient is not None and not timed:
         out[f"transient (duration {format_quantity(study.transient.duration, 'time')})"] = f"{a_study} has no time steps" + (
-            " unless thermal_options.transient is true" if t in THERMAL - COOLING else "")
+            " unless thermal_options.transient is true" if t in THERMAL else "")
     if t not in THERMAL:
         given(study.thermal_options, "thermal_options", f"{a_study} solves no temperatures")
     elif not timed and not any(isinstance(c, Radiation) for c in study.thermal):  # with radiation it is where the iteration starts

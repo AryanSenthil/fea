@@ -223,7 +223,7 @@ def test_cooling_checks_that_stop_every_run():
     cooled = dict(type_="electronics_cooling", supports=[], loads=[], thermal=[HEAT])
     for name, spec in {
         "cooling_environment_present": study(**cooled),
-        "cooling_steady_only": study(**cooled, environment=room, **IN_TIME),
+        "time_options_present": study(**cooled, environment=room, thermal_options=ThermalOptions(transient=True)),
         "cooling_backend": study(**cooled, environment=room, solver={"backend": CCX}),
         "cooling_contacts": study(**cooled, environment=room, contacts=[Contact(kind="frictionless", faces_a=F(1), faces_b=F(2))]),
         "cooled_faces_present": study(**{**cooled, "thermal": [HeatFlow(faces=F(1, 2, 3, 4, 5, 6), power=5.0)]}, environment=room),
