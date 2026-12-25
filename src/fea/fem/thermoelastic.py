@@ -48,6 +48,7 @@ from fea.fem.thermal import (
     reaction_heat,
     solve_steady,
     solve_transient,
+    solve_transient_adaptive,
 )
 
 log = logging.getLogger(__name__)
@@ -114,10 +115,11 @@ class TransientThermalStress:
     def result_steps(self) -> list[ResultStep]:
         """The states as ``time`` result steps, numbered from 0, with the contract's field names."""
         steps = []
+        own = self.thermal.steps  # adaptive runs: the length of the step that ended at each stored time
         for k, (time, state) in enumerate(zip(self.times, self.states, strict=True)):
             step = state.result_step(k, value=float(time), label=f"time {float(time):.6g} s")
             step.kind = "time"
-            step.meta["time_step"] = float(self.dt)
+            step.meta["time_step"] = float(self.dt if own is None or k == 0 else own[self.kept[k]])
             steps.append(step)
         return steps
 
@@ -294,6 +296,8 @@ def solve_transient_thermal_stress(
     solve: Solve | None = None,
     output_every: int = 1,
     keep_all_temperatures: bool = True,
+    time_tolerance: float | None = None,
+    max_stored_values: int | None = None,
     rule_points: int = STIFFNESS_RULE_POINTS,
     conductivity_points: int = CONDUCTIVITY_RULE_POINTS,
     capacity_points: int = CAPACITY_RULE_POINTS,
@@ -310,6 +314,11 @@ def solve_transient_thermal_stress(
     one. ``TemperatureChange`` loads add to the field as in ``solve_thermal_stress``. The temperatures of every step
     are kept in ``thermal`` (one value per node and step), which the heat balance of the last step needs; with
     ``keep_all_temperatures`` False only those of the stored times are.
+
+    With ``time_tolerance`` the time step adapts (``fea.fem.thermal.solve_transient_adaptive``, that tolerance):
+    ``transient.initial_increment`` is the first step, and the stored times are the multiples of
+    ``transient.output_interval``, or every step without one. ``output_every`` and ``keep_all_temperatures`` are
+    not used then, and ``max_stored_values`` stops a run that would store more temperatures than that.
 
     The response is static: no mass and no damping enter, so it is right while the temperatures change slowly
     against the periods of the part. (CalculiX integrates the mechanical part of its coupled step as dynamics and
@@ -341,10 +350,17 @@ def solve_transient_thermal_stress(
     system = assemble_thermal(mesh, study, materials, rule_points=conductivity_points, **face_rule)
     capacity = assemble_capacity(mesh, materials, rule_points=capacity_points)
     every = max(1, int(output_every))
-    run = solve_transient(system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
-                          dt=options.initial_increment, output_every=1 if keep_all_temperatures else every, solve=solve)
+    if time_tolerance is None:
+        run = solve_transient(system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
+                              dt=options.initial_increment, output_every=1 if keep_all_temperatures else every, solve=solve)
+    else:
+        run = solve_transient_adaptive(
+            system, capacity, initial=study.thermal_options.initial_temperature, duration=options.duration,
+            first_step=options.initial_increment, output_interval=options.output_interval, tolerance=time_tolerance,
+            solve=solve, max_stored_values=max_stored_values)
     last = len(run.times) - 1
-    kept = [k for k in range(last + 1) if k % every == 0 or k == last] if keep_all_temperatures else list(range(last + 1))
+    everything = time_tolerance is not None or not keep_all_temperatures
+    kept = list(range(last + 1)) if everything else [k for k in range(last + 1) if k % every == 0 or k == last]
 
     K = assemble_stiffness(mesh, materials, rule_points=rule_points)
     reduced, held = constraints.reduce_matrix(K), constraints.T
@@ -366,6 +382,7 @@ def solve_transient_thermal_stress(
     worst = max(state.stats["structural_residual"] for state in states)
     stats = {"scheme": "backward_euler", "response": "static", "time_step": float(run.dt), "n_steps": int(run.n_steps),
              "n_stored": len(states), "thermal_residual": float(run.stats["max_residual"]), "structural_residual": float(worst),
+             "adaptive_time_step": time_tolerance is not None,
              **{key: value for key, value in run.stats.items() if key in ("newton_iterations", "heat_input")}}
     notes = [*system.notes, *run.notes,
              "the stress of each time is the static response to the temperatures of that time; no mass enters"]

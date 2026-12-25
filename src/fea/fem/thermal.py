@@ -67,6 +67,16 @@ DEFAULT_TRANSIENT_STEPS = 100
 RESIDUAL_WARN = 1e-8
 #: A transient notes a load history whose energy, as the time steps see it, is off by more than this fraction.
 HISTORY_ENERGY_WARN = 0.05
+#: Adaptive transient: error one time step may add, as a fraction of the largest temperature change so far.
+ADAPTIVE_TOLERANCE = 1e-3
+#: Adaptive transient: the step is doubled when a step ``ADAPTIVE_SAFETY`` times shorter than the doubled one would pass.
+ADAPTIVE_SAFETY = 0.8
+#: Adaptive transient: the step can become this many times shorter than the first one (2 ** 30); there it is kept.
+ADAPTIVE_HALVINGS = 30
+#: Adaptive transient: a time step covers at most this fraction of a segment of a load history.
+ADAPTIVE_HISTORY_FRACTION = 0.5
+#: Adaptive transient: stored times and factored matrices kept for the step sizes used last.
+ADAPTIVE_KEPT_FACTORS = 3
 #: SuperLU column ordering for the default solver; minimum degree on A^T + A suits symmetric matrices.
 DEFAULT_PERMC_SPEC = "MMD_AT_PLUS_A"
 
@@ -780,6 +790,10 @@ class TransientResult:
     fixed: np.ndarray | None = None  # nodes with a fixed temperature
     fixed_heat: np.ndarray | None = None  # (n_out, n_fixed) W the fixed temperatures put in; NaN at the start
     notes: list[str] = field(default_factory=list)
+    #: Adaptive runs only: the time step that ended at each stored time (n_out,), NaN at the start; ``dt`` is the last.
+    steps: np.ndarray | None = None
+    #: Adaptive runs only: (n,) K/s, the rate of the last step, which the heat balance of the end needs.
+    final_rate: np.ndarray | None = None
 
     def reaction_heat(self, index: int = -1) -> np.ndarray:
         """The ``reaction_heat`` result field (n,) in W at a stored time, zero away from fixed temperatures.
@@ -1057,3 +1071,254 @@ __all__ = [
     "surface_vector",
     "transient_steps",
 ]
+
+
+# ------------------------------------------------------------------ a time step that adapts
+def _history_spacing(system: ThermalSystem, start: float, end: float) -> float:
+    """Shortest segment of a load history that the time span (start, end] touches; infinite without one."""
+    shortest = math.inf
+    for term in system.terms:
+        if term.history is None:
+            continue
+        times = np.unique(np.asarray([p[0] for p in term.history.points], dtype=np.float64))
+        for a, b in zip(times[:-1], times[1:], strict=True):
+            if a < end and b > start:
+                shortest = min(shortest, float(b - a))
+    return shortest
+
+
+def _heat_input_steps(system: ThermalSystem, ends: np.ndarray, sizes: np.ndarray, start: float, notes: list[str]) -> list[dict[str, Any]]:
+    """``_heat_input`` for steps of unequal length: ``ends`` are the times the steps end at, ``sizes`` their lengths."""
+    out = []
+    end = float(ends[-1])
+    for term in system.terms:
+        if term.history is None:
+            continue
+        power = float(term.f_full.sum())
+        factors = np.array([amplitude_value(term.history, t) for t in ends])
+        applied, specified = float(sizes @ factors), amplitude_integral(term.history, start, end)
+        size = max(float(sizes @ np.abs(factors)), amplitude_integral(term.history, start, end, magnitude=True))
+        error = abs(applied - specified) / size if size > 0.0 else 0.0
+        out.append({"index": term.index, "kind": term.kind, "applied": power * applied,
+                    "specified": power * specified, "relative_error": error})
+        if error > HISTORY_ENERGY_WARN:
+            notes.append(f"thermal condition {term.index} ({term.kind}): the time steps put in {power * applied:.4g} J, its "
+                         f"amplitude '{term.history.name}' asks for {power * specified:.4g} J; use a tighter tolerance")
+            log.warning(notes[-1])
+    return out
+
+
+def solve_transient_adaptive(
+    system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float,
+    first_step: float | None = None, output_interval: float | None = None, tolerance: float = ADAPTIVE_TOLERANCE,
+    solve: Solve | None = None, newton_tolerance: float = NEWTON_TOLERANCE, max_iterations: int = NEWTON_MAX_ITERATIONS,
+    start_time: float = 0.0, max_stored_values: int | None = None,
+) -> TransientResult:
+    """Backward Euler from ``initial`` to ``duration`` with a time step that follows the solution.
+
+    Each step is judged by the error it adds: ``dt^2 / 2`` times the second time derivative of the temperatures,
+    taken from the rates of this step and the one before, largest over the nodes. A step passes when that is at
+    most ``tolerance`` times the largest temperature change since the start. A step that fails is taken again
+    with half the length; when a step ``ADAPTIVE_SAFETY`` times shorter than twice the length would pass, the
+    length is doubled. So the steps are short where the temperatures bend in time (after a sudden change, at a
+    kink of a load history) and long where they drift.
+
+    While little has changed yet, the change is taken to be at least what the heating power would give the whole
+    body in one first step (``stats["scale_floor"]``, K): the sizes of the nodal powers at the start, added up, with
+    every load history at its largest (or all the heat of the history, where that is less), times ``first_step``
+    over the total heat capacity. Without that floor the first steps would be measured against nearly nothing and
+    be cut down to the shortest length for no gain.
+
+    The lengths are ``base / 2^k``: ``base`` is ``duration / round(duration / output_interval)``, or ``duration``
+    without an interval, and the first is the longest of them that is not above ``first_step`` (default: a
+    hundredth of the duration). A step always ends on a multiple of its own length, so every multiple of ``base``
+    is reached exactly and stored; without ``output_interval`` every step is stored. Only a change of length costs
+    a factorization, and the matrices of the last ``ADAPTIVE_KEPT_FACTORS`` lengths are kept.
+
+    A step covers at most ``ADAPTIVE_HISTORY_FRACTION`` of any segment of a load history it touches, so a pulse
+    cannot fall between two time levels. The first two steps are judged together and taken again from the start
+    when they fail. The length is not cut below ``first length / 2^ADAPTIVE_HALVINGS``; steps kept there although
+    they fail are counted in ``stats["steps_over_tolerance"]`` and noted.
+
+    The scheme is first order: ``tolerance`` bounds what one step adds, not the error at the end. Fixed
+    temperatures, load histories at the end of each step, radiation by Newton and ``start_time`` are as in
+    ``solve_transient``. ``max_stored_values`` stops a run that would store more than that many temperatures.
+    """
+    n = system.n
+    T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
+    if capacity.shape != (n, n):
+        raise InputError(f"capacity matrix must be ({n}, {n}), got {capacity.shape}", code="bad_shape")
+    if not duration > 0.0:
+        raise InputError(f"transient duration must be positive, got {duration}", code="invalid_input")
+    if not 0.0 < tolerance < 1.0:
+        raise InputError(f"the tolerance of the time step must be between 0 and 1, got {tolerance}", code="invalid_input")
+    if first_step is not None and not first_step > 0.0:
+        raise InputError(f"time step must be positive, got {first_step}", code="invalid_input")
+    if output_interval is not None and not output_interval > 0.0:
+        raise InputError(f"output interval must be positive, got {output_interval}", code="invalid_input")
+    start_time = float(start_time)
+    if not math.isfinite(start_time):
+        raise InputError(f"start_time must be a finite time, got {start_time}", code="invalid_input")
+    n_base = 1 if output_interval is None else max(1, int(round(duration / output_interval)))
+    base = duration / n_base
+    wanted = duration / DEFAULT_TRANSIENT_STEPS if first_step is None else float(first_step)
+    level = max(0, math.ceil(math.log2(base / wanted) - 1e-12))  # the step is base / 2^level
+    deepest = level + ADAPTIVE_HALVINGS
+
+    C = _canonical(capacity)
+    values = system.fixed_values
+    T_start = T.copy()  # before the fixed temperatures: a temperature imposed at the start counts as a change
+    free = np.ones(n, dtype=bool)
+    free[system.fixed] = False
+    steady_part = system.residual(T_start)  # W leaving each node at the start
+    for term in system.terms:
+        if term.history is not None and term.f is not None:
+            steady_part += term.f  # without the powers that follow a history: they are counted at their largest
+    horizon = min(wanted, duration)
+    heat_in = float(np.abs(steady_part[free]).sum()) * horizon  # J
+    for term in system.terms:
+        if term.history is not None:
+            inside = [p[0] for p in term.history.points if start_time < p[0] < start_time + duration]
+            largest = max(abs(amplitude_value(term.history, t)) for t in (start_time, *inside, start_time + duration))
+            whole = amplitude_integral(term.history, start_time, start_time + duration, magnitude=True)
+            heat_in += min(largest * horizon, whole) * float(np.abs(term.f_full[free]).sum())  # a short pulse holds less
+    total_capacity = float(C.sum())
+    floor = heat_in / total_capacity if total_capacity > 0.0 else 0.0
+    T[system.fixed] = values
+    solve_any = solve or default_solve
+    factors: dict[int, tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None, sp.csr_matrix]] = {}
+    counts = {"factorizations": 0, "rejected": 0, "newton_iterations": 0, "over": 0}
+    residual = 0.0
+
+    def stepper(k: int) -> tuple[_Reduced | None, Callable[[np.ndarray], np.ndarray] | None, sp.csr_matrix]:
+        """The matrices of step length base / 2^k: the reduced system, its solve, and C / dt."""
+        if k not in factors:
+            shift = C * (2.0**k / base)
+            if system.nonlinear:
+                factors[k] = (None, None, shift)
+            else:
+                red = _Reduced(_canonical(shift + system.K), system.fixed, n)
+                solver: Callable[[np.ndarray], np.ndarray] | None = None
+                if red.free.size and solve is None:
+                    try:
+                        solver = spla.splu(sp.csc_matrix(red.A_ff), permc_spec=DEFAULT_PERMC_SPEC).solve
+                    except RuntimeError as exc:
+                        raise SolverError(f"the transient system is singular: {exc}", code="singular_system") from exc
+                elif red.free.size:
+                    solver = lambda b, A=red.A_ff: solve(A, b)  # noqa: E731
+                factors[k] = (red, solver, shift)
+                counts["factorizations"] += 1
+            for old in sorted(factors, key=lambda j: abs(j - k))[ADAPTIVE_KEPT_FACTORS:]:
+                del factors[old]
+        return factors[k]
+
+    def advance(T_old: np.ndarray, k: int, end: float) -> tuple[np.ndarray, ThermalSystem]:
+        nonlocal residual
+        red, solver, shift = stepper(k)
+        now = system.at_time(end)
+        if red is None:
+            T_new, history, res = _newton(now, T_old, solve_any, newton_tolerance, max_iterations, shift=shift,
+                                          base=shift @ T_old, where=f" at t = {end:.6g} s")
+            counts["newton_iterations"] += len(history)
+            residual = max(residual, res)
+            return T_new, now
+        rhs = red.rhs(shift @ T_old + now.f, values)
+        x = _checked(solver(rhs), red.free.size) if red.free.size else np.zeros(0)
+        residual = max(residual, red.residual(x, rhs) if x.size else 0.0)
+        return red.expand(x, values), now
+
+    def fits_histories(k: int, i: int) -> bool:
+        dt = base / 2.0**k
+        begin = start_time + i * dt
+        return dt <= ADAPTIVE_HISTORY_FRACTION * _history_spacing(system, begin, begin + dt)
+
+    def keep(T_new: np.ndarray, T_old: np.ndarray, now: ThermalSystem, k: int, time: float) -> None:
+        if max_stored_values is not None and (len(fields) + 1) * n > max_stored_values:
+            raise InputError(
+                f"the run would store more than {max_stored_values} temperatures ({len(fields)} times so far, at {time:.6g} s)",
+                code="too_many_stored_times", hint="give an output interval, so that only those times are stored",
+            )
+        times.append(time)
+        fields.append(T_new.copy())
+        heat.append((now.residual(T_new) + stepper(k)[2] @ (T_new - T_old))[system.fixed])
+        lengths.append(base / 2.0**k)
+
+    times, fields, lengths = [start_time], [T.copy()], [math.nan]
+    heat = [np.full(system.fixed.size, np.nan)]
+    ends: list[float] = []
+    sizes: list[float] = []
+    i = 0  # the time is start_time + i * base / 2^level
+    scale = floor
+    rate: np.ndarray | None = None
+    rate_dt = 0.0
+    while i < n_base * 2**level:
+        while not fits_histories(level, i) and level < deepest:
+            level, i = level + 1, 2 * i
+        dt = base / 2.0**level
+        end = start_time + (i + 1) * dt
+        if rate is None:  # the start: two steps of one length, judged together
+            T1, now1 = advance(T, level, end)
+            if i + 2 <= n_base * 2**level:
+                T2, now2 = advance(T1, level, end + dt)
+                r1, r2 = (T1 - T) / dt, (T2 - T1) / dt
+                error = 0.5 * dt * float(np.abs(r2 - r1).max())
+                grown = max(scale, float(np.abs(T2 - T_start).max()), float(np.abs(T1 - T_start).max()))
+                if error > tolerance * grown and level < deepest:
+                    counts["rejected"] += 2
+                    level, i = level + 1, 2 * i
+                    continue
+                counts["over"] += 2 * int(error > tolerance * grown)
+                accepted = [(T1, T, now1, end), (T2, T1, now2, end + dt)]
+                rate, scale = r2, grown
+            else:  # a single step reaches the end: nothing to judge it with
+                accepted = [(T1, T, now1, end)]
+                rate, scale = (T1 - T) / dt, max(scale, float(np.abs(T1 - T_start).max()))
+            for T_new, T_old, now, time in accepted:
+                i += 1
+                ends.append(time)
+                sizes.append(dt)
+                if output_interval is None or i % 2**level == 0:
+                    keep(T_new, T_old, now, level, time)
+                T = T_new
+            rate_dt = dt
+            continue
+        T_new, now = advance(T, level, end)
+        r_new = (T_new - T) / dt
+        error = dt * dt * float(np.abs(r_new - rate).max()) / (dt + rate_dt)
+        grown = max(scale, float(np.abs(T_new - T_start).max()))
+        if error > tolerance * grown:
+            if level < deepest:
+                counts["rejected"] += 1
+                level, i = level + 1, 2 * i
+                continue
+            counts["over"] += 1
+        i += 1
+        ends.append(end)
+        sizes.append(dt)
+        if output_interval is None or i % 2**level == 0:
+            keep(T_new, T, now, level, end)
+        T, rate, rate_dt, scale = T_new, r_new, dt, grown
+        # twice the length: the error grows fourfold; the step must end on a multiple of the new length
+        if level > 0 and i % 2 == 0 and 4.0 * error <= ADAPTIVE_SAFETY**2 * tolerance * grown and fits_histories(level - 1, i // 2):
+            level, i = level - 1, i // 2
+
+    sizes_array = np.asarray(sizes)
+    stats: dict[str, Any] = {
+        "max_residual": residual, "scheme": "backward_euler", "time_step": "adaptive", "tolerance": float(tolerance),
+        "n_steps": len(sizes), "rejected_steps": counts["rejected"], "factorizations": counts["factorizations"],
+        "shortest_step": float(sizes_array.min()), "longest_step": float(sizes_array.max()),
+        "steps_over_tolerance": counts["over"], "scale_floor": float(floor), "scale": float(scale),
+    }
+    if system.nonlinear:
+        stats["newton_iterations"] = counts["newton_iterations"]
+    if residual > RESIDUAL_WARN:
+        log.warning("transient: max relative linear residual %.2e exceeds %.0e", residual, RESIDUAL_WARN)
+    notes: list[str] = []
+    if counts["over"]:
+        notes.append(f"{counts['over']} time step(s) were kept at the shortest length {base / 2.0**deepest:.3g} s although "
+                     f"their error was above the tolerance {tolerance:g}")
+        log.warning(notes[-1])
+    if system.time_dependent:
+        stats["heat_input"] = _heat_input_steps(system, np.asarray(ends), sizes_array, start_time, notes)
+    return TransientResult(np.array(times), np.array(fields), float(sizes[-1]), len(sizes), stats, fixed=system.fixed,
+                           fixed_heat=np.array(heat), notes=notes, steps=np.array(lengths), final_rate=rate)

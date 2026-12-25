@@ -558,6 +558,25 @@ def test_the_solver_meets_one_matrix_per_kind_in_time(moving):
     assert np.abs(last - 1.0e-5).max() < 1e-18
 
 
+def test_with_a_step_that_adapts_the_stored_times_are_those_of_the_output_interval():
+    """``time_tolerance`` hands the temperatures to the adaptive stepper; every stored time still gets its static answer."""
+    mesh = box_mesh((0.1, 0.02, 0.02), (8, 1, 1))
+    spec = timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, 400.0)], duration=240.0, dt=10.0)
+    spec = spec.model_copy(update={"transient": spec.transient.model_copy(update={"output_interval": 60.0})})
+    run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, time_tolerance=1e-3)
+    assert np.allclose(run.times, [0.0, 60.0, 120.0, 180.0, 240.0]) and run.stats["adaptive_time_step"]
+    assert run.thermal.n_steps > 24 and run.thermal.stats["shortest_step"] < 1.0 and np.array_equal(run.kept, np.arange(5))
+    for time, state in zip(run.times, run.states, strict=True):
+        alone = solve_thermal_stress(mesh, spec, {1: METAL}, temperature=state.temperature, time=float(time))
+        assert np.abs(state.stress_ip - alone.stress_ip).max() <= ROUND_OFF * np.abs(alone.stress_ip).max()
+    steps = run.result_steps()
+    assert [s.meta["time_step"] for s in steps[1:]] == list(run.thermal.steps[1:]) and steps[0].meta["time_step"] == run.dt
+    with pytest.raises(InputError) as err:  # every step stored, and more of them than allowed
+        solve_transient_thermal_stress(mesh, timed([rollers(1, 2, 3, 4, 5, 6)], [fixed_temperature(1, 400.0)], duration=240.0, dt=10.0),
+                                       {1: METAL}, time_tolerance=1e-3, max_stored_values=10 * mesh.n_nodes)
+    assert err.value.code == "too_many_stored_times"
+
+
 def test_what_the_chain_in_time_refuses():
     mesh = box_mesh((0.2, 0.1, 0.1), (2, 1, 1))
     supports, thermal = [rollers(1, 2, 3, 5)], [fixed_temperature(1, 350.0)]
