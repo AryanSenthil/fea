@@ -11,6 +11,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -36,6 +37,8 @@ class Gap:
     across: int  # face id of the wall opposite ``wall``
     closed: tuple[tuple[float, float, float], ...]  # outward normals of the faces that close its sides
     view_factor: float  # share of the walls' view that leaves through the open sides
+    #: Walls that give off heat. ``find_gaps`` sees shapes only and says 2; whoever knows that one wall gets no heat sets 1.
+    heated_walls: Literal[1, 2] = 2
 
 
 def find_gaps(model: GeometryModel) -> dict[int, Gap]:
