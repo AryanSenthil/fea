@@ -89,6 +89,39 @@ def test_a_thermal_stress_study_assembles_all_its_matrices_on_the_gpu(mesh, tran
     assert {c.name: c.status for c in gpu.checks} == {c.name: c.status for c in cpu.checks}
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("kind", ["thermal", "thermal_stress"])
+def test_bdf2_in_time_with_the_matrices_and_the_solves_on_the_gpu_gives_the_cpu_answer(mesh, kind, adaptive):
+    """``heat_time_scheme`` "bdf2" with the heat matrices from the GPU and every time step solved there (cuDSS).
+
+    BDF2 changes its matrix once in a run with equal steps (after the backward-Euler steps of the start) and at every
+    change of length with steps that adapt; the GPU solver takes the new values each time.
+    """
+    extra = {"heat_time_scheme": "bdf2", "adaptive_time_step": adaptive}
+    cpu = run_study(mesh, study(kind, "cpu", transient=True, extra=extra), {1: STEEL}, confidence=False)
+    spec = study(kind, "gpu", transient=True, extra={**extra, "small_system_dofs": 0})
+    spec = spec.model_copy(update={"solver": SolverOptions(device="gpu", extra=spec.solver.extra)})  # no solver named: the GPU's
+    gpu = run_study(mesh, spec, {1: STEEL}, confidence=False)
+    assert gpu.provenance.assembly_device.startswith("cuda") and gpu.provenance.solve_device.startswith("cuda")
+    assert gpu.provenance.linear_solver == "cudss" and cpu.provenance.solve_device == "cpu"
+    assert gpu.summary["time_scheme"] == "bdf2" == cpu.summary["time_scheme"] and gpu.summary["n_steps"] == cpu.summary["n_steps"]
+    assert gpu.provenance.model_extra["transient"]["scheme"] == "bdf2"
+    names = ("temperature", "heat_flux") if kind == "thermal" else ("temperature", "displacement", "stress")
+    worst = {name: max(float(np.abs(a.node_fields[name] - b.node_fields[name]).max() / np.abs(a.node_fields[name]).max())
+                       for a, b in zip(cpu.steps[1:], gpu.steps[1:], strict=True)) for name in names}
+    print(f"[measured] {kind}, {'steps that adapt' if adaptive else 'equal steps'}: {gpu.summary['n_steps']} steps, largest difference "
+          f"between the devices { {name: f'{value:.1e}' for name, value in worst.items()} }")
+    # measured, equal steps and steps that adapt: temperature 3.3e-12 and 2.7e-12, heat flux 3.8e-11 and 4.8e-11, displacement
+    # 1.2e-11 and 7.9e-12, stress 2.0e-11 and 1.4e-11 (a float32 factor refined in float64); the limit is the one of this file
+    same(cpu, gpu, names)
+    assert {c.name: c.status for c in gpu.checks} == {c.name: c.status for c in cpu.checks}
+    # and it is the second-order scheme that ran there: backward Euler on the same device is another answer
+    first = run_study(mesh, spec.model_copy(update={"solver": SolverOptions(device="gpu", extra={**spec.solver.extra, "heat_time_scheme": "backward_euler"})}),
+                      {1: STEEL}, confidence=False)
+    assert "time_scheme" not in first.summary
+    assert np.abs(first.steps[1].node_fields["temperature"] - gpu.steps[1].node_fields["temperature"]).max() > 1e-3
+
+
 def test_a_small_study_stays_on_the_cpu_unless_the_gpu_is_asked_for(mesh):
     """Device 'auto' sends the matrices to the GPU from ``gpu_assembly_min_elements`` elements on, as for a static study."""
     small = run_study(mesh, study("thermal", "auto"), {1: STEEL}, confidence=False)
