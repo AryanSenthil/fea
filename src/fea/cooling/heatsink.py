@@ -389,7 +389,7 @@ def heat_sink_estimate(
     elif not forced:
         raise NotSupportedError("a duct around the heat sink in still air is not built: the natural convection formula is for fins open to the room",
                                 code="duct_in_still_air_not_supported",
-                                hint="leave duct_width and duct_height out, or give a fan (flow_rate, approach_velocity or channel_velocity)")
+                                hint="leave duct_width and duct_height out, or give a fan, which moves the air through the duct")
     elif approach_velocity is not None:
         flow = approach_velocity * duct[2]
     source = _source(sink, source_width, source_length, source_offset)
