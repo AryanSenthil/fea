@@ -15,10 +15,9 @@ from fea.core.study import (
     TransientOptions,
 )
 from fea.core.testing import BOX_FACES, box_mesh
-from fea.explicit import ContactSetup, ExplicitOptions, lumped_mass, run_explicit, run_explicit_study
+from fea.explicit import ContactSetup, ExplicitOptions, contact, lumped_mass, run_explicit, run_explicit_study
 from fea.verify.analytic import bar_wall_impact, bouncing_ball, hertz_impact
 
-contact = pytest.importorskip("fea.explicit.contact")
 pytestmark = pytest.mark.gpu
 
 # ---- the bar: measured with 40 cells along 200 mm: contact 0.01 to 2.06 L/c, mean force 0.9998, impulse 0.995, rebound 0.990
