@@ -590,6 +590,7 @@ class _Run:
         # ``options.peak_stress`` off the kernel is the one compiled without those lines, and the arrays stay zero.
         self.follow_peak = bool(options.peak_stress)
         self.vm_peak = wp.zeros(ne, dtype=S, device=dev)
+        self.vm_kept = wp.zeros(ne, dtype=S, device=dev)  # ``vm_peak`` as of the last energy record that passed its checks
         self.vm_now = wp.zeros(ne, dtype=S, device=dev)
         self.vm_out = wp.zeros(1, dtype=S, device=dev)
         self.points_now = 0.0
@@ -750,6 +751,13 @@ class _Run:
     def stress_peak(self) -> float:
         """The highest von Mises stress any integration point has had at any time step so far, in Pa."""
         return self._largest(self.vm_peak)
+
+    def keep_peak(self) -> float:
+        """Take the peaks as they stand as those a result gives (``vm_kept``), and return the highest, in Pa. It is
+        called at an energy record that passed its checks: the steps after it of a run that is stopped, or the record at
+        which a run blew up, do not reach a result."""
+        self.wp.copy(self.vm_kept, self.vm_peak)
+        return self._largest(self.vm_kept)
 
     def usable_step(self, dt0: float) -> float:
         """The stable step of an element whose bound without damping, ``2 / omega``, is ``dt0``: shortened by the linear
@@ -1114,7 +1122,8 @@ def run_explicit(
     passed_through = 0  # largest number of nodes found deeper than the cut-off depth at a record
     steps: list[ResultStep] = []
     start: dict[str, float] = {}
-    peak: dict = {"time": [], "von_mises": [], "stored": 0.0}  # the highest stress at the integration points so far
+    # the highest stress at the integration points: at every energy record, and at the stored times (of all and of every element)
+    peak: dict = {"time": [], "von_mises": [], "stored": 0.0, "shown": np.zeros(mesh.n_tets)}
     largest_energy = 1e-300  # of any one kind, over the run so far: what the balance errors are measured against
     output_time = 0.0
     schedule = _schedule(duration, output_interval, opts.energy_interval)
@@ -1147,9 +1156,6 @@ def run_explicit(
         by_body = run.body_energies()
         if by_body is not None:
             body_history.append(by_body)
-        if run.follow_peak:
-            peak["time"].append(float(t))
-            peak["von_mises"].append(run.stress_peak())
         if seen is not None:
             nonlocal passed_through
             for key, name in zip(CONTACT_ENERGY_KEYS, ("nodal_work", "penalty", "friction", "wall_work", "energy_error"), strict=True):
@@ -1195,10 +1201,15 @@ def run_explicit(
                     hint=by_contact + "a collapsing element or a step close to unstable; lower dt_safety, or raise energy_balance_limit if the model is known to be sound",
                     details=details,
                 )
+        if run.follow_peak:  # after the checks: the record at which a run is stopped as unstable leaves no stress behind
+            peak["time"].append(float(t))
+            peak["von_mises"].append(run.keep_peak())
         if write_fields:
             t0 = time.perf_counter()
             node, elem = run.fields(opts.store_ip_fields, t, dt_step)
-            peak["stored"] = max(peak["stored"], run.points_now)
+            if run.follow_peak:
+                peak["stored"] = max(peak["stored"], run.points_now)
+                np.maximum(peak["shown"], run.vm_now.numpy(), out=peak["shown"])
             meta = {key: history[key][-1] for key in energy_keys} | {"n_steps": n_steps}
             if run.yield_limit is not None:
                 meta["yield_limit"] = run.yield_limit
@@ -1250,9 +1261,10 @@ def run_explicit(
             notes.append(f"the energies are recorded for the whole model only: it has {len(run.bodies)} bodies, more than {MAX_BODY_SERIES}")
         stress_peak: dict = {}
         if run.follow_peak:
-            by_element = run.vm_peak.numpy().astype(np.float64)
+            by_element = run.vm_kept.numpy().astype(np.float64)  # as of the last record: what the history ends with
             stress_peak = {"time": np.asarray(peak["time"]), "von_mises": np.asarray(peak["von_mises"]), "stored": float(peak["stored"]),
-                           "element": int(by_element.argmax()) if by_element.size else -1, "by_element": by_element}
+                           "element": int(by_element.argmax()) if by_element.size else -1, "by_element": by_element,
+                           "stored_by_element": peak["shown"].copy()}
         return ExplicitResult(
             steps=steps,
             stress_peak=stress_peak,

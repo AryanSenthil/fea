@@ -252,9 +252,11 @@ class ExplicitResult:
     info: dict[str, Any] = field(default_factory=dict)  # JSON-safe extras
     #: The highest von Mises stress of the material at the integration points, followed at every time step (the stored
     #: steps hold the stress of their own times only). ``time`` [s] and ``von_mises`` [Pa]: the highest so far at every
-    #: energy record; ``stored`` [Pa]: the highest at the stored output times alone, at the same points; ``element``:
-    #: where the highest was; ``by_element`` [Pa]: the highest of every element, (n_elements,). Empty when the run did
-    #: not follow it (``ExplicitOptions.peak_stress`` off).
+    #: energy record that passed its checks; ``by_element`` [Pa]: the highest of every element up to the last of these
+    #: records, (n_elements,), and ``element`` where the highest was (a run that stopped later than its last record does
+    #: not give the steps after it: ``time[-1]`` says how far the stress was followed); ``stored`` [Pa] and
+    #: ``stored_by_element`` [Pa]: the highest at the stored output times alone, at the same points, of all and of every
+    #: element. Empty when the run did not follow it (``ExplicitOptions.peak_stress`` off).
     stress_peak: dict[str, Any] = field(default_factory=dict)
     #: Per body id: "kinetic" and "internal" (stored elastic plus plastic) energy in J, one entry per energy record. A node that
     #: two bodies share counts for each by its share of the mass. Empty for more bodies than ``solver.MAX_BODY_SERIES``.

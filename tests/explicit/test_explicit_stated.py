@@ -111,7 +111,7 @@ def test_the_highest_stress_goes_by_the_name_the_results_summary_gives_it():
     from fea.results.query import run_numbers
 
     result = run(cube(1e-5), event(rigid_walls=[FLOOR], **DROP))
-    (text,) = [a.text for a in result.assumptions if a.text.startswith("The highest stress over the event (")]
+    (text,) = [a.text for a in result.assumptions if a.text.startswith("The highest stress over the event at the nodes (")]
     name = text.partition("(")[2].partition(")")[0]
     assert name in result.summary and run_numbers(result.summary)[name]["value"] == result.summary[name]
 

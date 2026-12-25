@@ -10,7 +10,9 @@ import math
 import numpy as np
 import pytest
 from explicit_cases import dofs, face_traction, material
+from impact_cases import join
 
+from fea.core.errors import JobCancelled, SolverError
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.study import (
     Amplitude,
@@ -153,7 +155,10 @@ def test_a_slow_pull_that_is_let_go_peaks_between_the_stored_times(dtype):
     # the record in the middle of the event is the first to hold it, and the history never falls
     first = int(np.argmax(peak["von_mises"] >= peak["von_mises"][-1]))
     assert peak["time"][first] == pytest.approx(span / 2.0, rel=1e-9) and np.all(np.diff(peak["von_mises"]) >= 0.0)
-    assert peak["von_mises"][10] == pytest.approx(PULL * math.sin(math.pi / 4.0) ** 2, rel=5.0 * PULL_TOL)  # a quarter of the way: half the load
+    # a quarter of the way: half the load (measured: 3.1e-4 off in both precisions)
+    assert peak["von_mises"][10] == pytest.approx(PULL * math.sin(math.pi / 4.0) ** 2, rel=PULL_TOL)
+    # every element's own highest at the two stored times, which the result keeps beside its highest of all steps
+    assert peak["stored_by_element"].shape == (mesh.n_tets,) and peak["stored_by_element"].max() == peak["stored"]
     # the stored steps: at the integration points and at the nodes (measured: 1.1e-4 and 1.3e-4 of the pull)
     assert peak["stored"] < PULL_TOL * PULL
     assert max(von_mises(step.node_fields["stress"]).max() for step in result.steps) < PULL_TOL * PULL
@@ -178,20 +183,91 @@ def test_a_repeated_chunk_gives_back_the_peak_it_had(dtype):
     assert np.array_equal(run.vm_peak.numpy(), kept) and run.stress_peak() == kept.max()
 
 
-#: Displacements of a run that does not follow the peak against the run that does: the element kernel is compiled
-#: without those lines, and the forces are the same (measured: equal bit for bit in both precisions).
-SWITCH_TOL = {"float64": 1e-12, "float32": 1e-5}
+def stop_after(polls):
+    """A cancel function that says stop at its ``polls + 1``-th call (the engine asks once before every chunk of steps)."""
+    asked = {"n": 0}
+
+    def cancel():
+        asked["n"] += 1
+        return asked["n"] > polls
+    return cancel
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_a_run_that_does_not_follow_the_peak_is_the_same_run_without_it(dtype):
-    """``peak_stress`` off takes the lines out of the element kernel: the run gives no peak, and nothing else changes."""
-    followed, _ = swung("neo_hookean", dtype, SWING_STEPS)
-    plain, _ = swung("neo_hookean", dtype, SWING_STEPS, options={"peak_stress": False})
-    assert followed.stress_peak["von_mises"][-1] > 1e8 and plain.stress_peak == {}
-    moved = followed.steps[-1].node_fields["displacement"]
-    assert np.abs(plain.steps[-1].node_fields["displacement"] - moved).max() <= SWITCH_TOL[dtype] * np.abs(moved).max()
-    assert plain.n_steps == followed.n_steps and plain.energy["internal"][-1] == pytest.approx(followed.energy["internal"][-1], rel=SWITCH_TOL[dtype])
+@pytest.mark.parametrize("model", ["linear", "neo_hookean", "svk", "j2"])
+def test_a_run_that_does_not_follow_the_peak_is_the_same_run_without_it(model, dtype):
+    """``peak_stress`` off takes the lines out of the element kernel: the run gives no peak, and nothing else changes.
+    The lines only read what the forces are made of, so the two runs are the same number for number: every field of
+    every stored step and every energy record (measured: equal bit for bit, four models, both precisions)."""
+    followed, _ = swung(model, dtype, SWING_STEPS // 6)
+    plain, _ = swung(model, dtype, SWING_STEPS // 6, options={"peak_stress": False})
+    assert followed.stress_peak["von_mises"][-1] > 1e7 and plain.stress_peak == {}
+    assert plain.n_steps == followed.n_steps and len(plain.steps) == len(followed.steps) == 7
+    for one, other in zip(plain.steps, followed.steps, strict=True):
+        assert set(one.node_fields) == set(other.node_fields) and set(one.elem_fields) == set(other.elem_fields)
+        for name, values in (one.node_fields | one.elem_fields).items():
+            assert np.array_equal(values, (other.node_fields | other.elem_fields)[name]), name
+    assert set(plain.energy) == set(followed.energy)
+    for key, values in plain.energy.items():
+        assert np.array_equal(values, followed.energy[key]), key
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_a_run_stopped_between_two_records_gives_the_peak_of_its_last_record(dtype):
+    """A cancelled run has taken steps after its last energy record. The peak it hands back is one thing: the history, the
+    value of every element and the element named all end at that record, and ``time`` says how far that is."""
+    mesh, held = cantilever()
+    start = dict(fixed_dofs=held, initial_velocity=swing(mesh, SWING_SPEED["linear"]), dtype=dtype)
+    bound = run_explicit(mesh, {1: STEEL}, duration=1e-9, output_interval=1e-9, options=ExplicitOptions(), **start).stable_dt_estimate
+    dt = 0.9 * bound
+    with pytest.raises(JobCancelled) as stopped:
+        run_explicit(mesh, {1: STEEL}, duration=SWING_STEPS * dt, output_interval=SWING_STEPS * dt, cancel=stop_after(2),
+                     options=ExplicitOptions(dt_fixed=dt, energy_interval=SWING_STEPS // 2 * dt), **start)
+    partial = stopped.value.partial
+    peak = partial.stress_peak
+    # two chunks of steps were taken (measured: 128 steps) and no record after the start, where the bar is at rest in shape
+    assert 0 < partial.n_steps < SWING_STEPS // 2 and partial.time_reached > 0.0 and len(partial.steps) == 1
+    assert list(peak["time"]) == [0.0] and list(peak["von_mises"]) == [0.0]
+    assert peak["by_element"].max() == 0.0 and peak["stored"] == 0.0 and not peak["stored_by_element"].any()
+
+    # stopped later, with a record behind it: the peak is that of the record, and the steps after it are left out
+    with pytest.raises(JobCancelled) as stopped:
+        run_explicit(mesh, {1: STEEL}, duration=SWING_STEPS * dt, output_interval=SWING_STEPS * dt, cancel=stop_after(6),
+                     options=ExplicitOptions(dt_fixed=dt, energy_interval=50 * dt), **start)
+    partial = stopped.value.partial
+    peak = partial.stress_peak
+    assert len(peak["time"]) >= 2 and peak["time"][-1] == pytest.approx(50 * (len(peak["time"]) - 1) * dt, rel=1e-9)
+    assert peak["time"][-1] <= partial.time_reached and len(peak["time"]) == len(partial.energy["time"])
+    assert peak["von_mises"][-1] > 1e7  # measured: 5.4e7 Pa at the record of step 50
+    assert peak["von_mises"][-1] == peak["by_element"].max() == peak["by_element"][peak["element"]]
+
+
+@pytest.mark.parametrize("limit", [0.05, None])
+def test_a_run_stopped_as_unstable_gives_no_stress_of_the_blow_up(limit):
+    """With a step above the stable one the run is stopped, by its energy balance or, without that check, when a value
+    is no longer finite. The stress of the record that stopped it is not a stress of the part: the peak ends at the
+    last record that passed its checks."""
+    mesh, held = cantilever()
+    start = dict(fixed_dofs=held, initial_velocity=swing(mesh, SWING_SPEED["linear"]), dtype="float64")
+    bound = run_explicit(mesh, {1: STEEL}, duration=1e-9, output_interval=1e-9, options=ExplicitOptions(), **start).stable_dt_estimate
+    dt = 1.3 * bound
+    with pytest.raises(SolverError) as stopped:
+        run_explicit(mesh, {1: STEEL}, duration=400 * dt, output_interval=400 * dt,
+                     options=ExplicitOptions(dt_fixed=dt, energy_interval=10 * dt, energy_balance_limit=limit), **start)
+    assert stopped.value.code == ("energy_balance" if limit is not None else "diverged")
+    peak = stopped.value.partial.stress_peak
+    by_element = peak["by_element"]
+    assert np.isfinite(by_element).all() and np.isfinite(peak["von_mises"]).all() and len(peak["time"]) >= 2
+    assert peak["von_mises"][-1] == by_element.max() == by_element[peak["element"]]
+    records = len(stopped.value.partial.energy["time"])
+    if limit is not None:
+        # the record of step 20 holds 8.3e17 Pa and breaks the energy balance: it is in the energies and not in the peak.
+        # The one before it passed (measured: 6.2e8 Pa, already on the way up)
+        assert records == 3 and len(peak["time"]) == 2 and 1e8 < peak["von_mises"][-1] < 1e9
+    else:
+        # with the energy check switched off, a record whose values are finite passes whatever their size: the same record of
+        # step 20 is now the last that passed, and the run stops inside the next steps, where the values are no longer finite
+        assert records == 3 and len(peak["time"]) == 3 and peak["von_mises"][-1] > 1e15
 
 
 # ------------------------------------------------------------------------------------------ the study
@@ -202,15 +278,20 @@ HISTORY_POINTS = 41
 STUDY_TOL = 5e-3
 
 
-def event(history, **extra) -> StudySpec:
-    """The bar pulled by a force that follows ``history`` (of the share of the event that has passed), with four stored steps."""
+def event(*histories, **extra) -> StudySpec:
+    """The bar pulled by a force that follows ``history`` (of the share of the event that has passed), with four stored
+    steps. With more than one history: as many bars side by side, bar k with the faces of ``join`` and its own history."""
     span = PULL_TRANSITS * LENGTH / math.sqrt(E / RHO)
     faces = lambda *ids: FacesById(ids=list(ids))  # noqa: E731
     shares = np.linspace(0.0, 1.0, HISTORY_POINTS)
+    bars = range(len(histories))
     return StudySpec(
-        name="pulled and let go", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material="bar")],
-        supports=[Fixed(faces=faces(X0))], loads=[ForceLoad(faces=faces(X1), vector=(PULL * SIDE**2, 0.0, 0.0), amplitude="history")],
-        amplitudes=[Amplitude(name="history", points=[(float(share * span), float(history(share))) for share in shares])],
+        name="pulled and let go", type="dynamic",
+        materials=[MaterialAssignment(bodies=BodiesById(ids=[k + 1 for k in bars]), material="bar")],
+        supports=[Fixed(faces=faces(*(X0 + 6 * k for k in bars)))],
+        loads=[ForceLoad(faces=faces(X1 + 6 * k), vector=(PULL * SIDE**2, 0.0, 0.0), amplitude=f"history {k}") for k in bars],
+        amplitudes=[Amplitude(name=f"history {k}", points=[(float(share * span), float(history(share))) for share in shares])
+                    for k, history in enumerate(histories)],
         transient=TransientOptions(scheme="explicit", duration=span, output_interval=span / 3.0),
         nonlinear=NonlinearOptions(large_deformation=False), solver=SolverOptions(precision="double", extra=extra))
 
@@ -231,6 +312,15 @@ def test_a_study_gives_the_peak_of_all_steps_and_says_what_the_stored_times_miss
     assert s["max_von_mises_over_time"] == pytest.approx(at_a_third, rel=STUDY_TOL)  # the nodal stress of the stored steps, as before
     assert s["max_von_mises_all_steps_time"] == pytest.approx(span / 2.0, rel=0.02)  # the energy record that first holds it
     assert 0 <= s["max_von_mises_all_steps_element"] < mesh.n_tets
+    assert s["max_von_mises_all_steps_until"] == pytest.approx(span, rel=1e-9) == s["time_reached"]  # followed to the end
+    # of every element's own peak the stored times show three quarters: a quarter of the top is missed
+    assert s["max_von_mises_missed"] == pytest.approx(PULL - at_a_third, rel=4.0 * STUDY_TOL) and 0 <= s["max_von_mises_missed_element"] < mesh.n_tets
+    # the summary of the results reads the same numbers under their own names
+    assert run_numbers(s)["max_von_mises_all_steps"] == {
+        "value": s["max_von_mises_all_steps"], "unit": "Pa", "time": s["max_von_mises_all_steps_time"],
+        "until": s["max_von_mises_all_steps_until"], "element": s["max_von_mises_all_steps_element"],
+        "at_stored_times": s["max_von_mises_points_stored"], "missed_most": s["max_von_mises_missed"],
+        "missed_most_element": s["max_von_mises_missed_element"], "time_steps": s["time_steps"]}
     (text,) = [a.text for a in result.assumptions if "max_von_mises_over_time" in a.text]
     missed = s["max_von_mises_all_steps"] / s["max_von_mises_points_stored"] - 1.0
     assert missed == pytest.approx(PULL / at_a_third - 1.0, rel=0.02) and missed > 30.0 * PEAK_MISSED  # a third above
@@ -239,6 +329,9 @@ def test_a_study_gives_the_peak_of_all_steps_and_says_what_the_stored_times_miss
     assert f"reached by t = {s['max_von_mises_all_steps_time']:.4g} s" in text
     assert f"That is {100.0 * missed:.1f} % above the highest of the same points at the stored times ({s['max_von_mises_points_stored']:.4g} Pa)" in text
     assert "a peak between two stored times is missed" in text and "transient.output_interval" in text
+    assert text.startswith("The highest stress over the event at the nodes (max_von_mises_over_time) is the largest of")
+    assert text.endswith("so it can be above them: the two numbers are not to be compared with each other.")
+    assert "up to t =" not in text and "The stored times hold none of it" not in text  # the run reached its end
 
 
 def test_a_study_whose_stress_is_highest_at_a_stored_time_says_that_nothing_was_missed():
@@ -248,10 +341,73 @@ def test_a_study_whose_stress_is_highest_at_a_stored_time_says_that_nothing_was_
     s = result.summary
     assert s["max_von_mises_all_steps"] == pytest.approx(PULL, rel=STUDY_TOL)
     assert s["max_von_mises_points_stored"] == pytest.approx(PULL, rel=STUDY_TOL)
-    assert 0.0 <= s["max_von_mises_all_steps"] / s["max_von_mises_points_stored"] - 1.0 < 0.1 * PEAK_MISSED
+    # the two come from two formulas for the same stress (measured: the same number here; they can differ by rounding,
+    # 2e-16 of the value in double precision)
+    assert -SAME_RUN_TOL["float64"] <= s["max_von_mises_all_steps"] / s["max_von_mises_points_stored"] - 1.0 < 0.1 * PEAK_MISSED
+    assert 0.0 <= s["max_von_mises_missed"] < 0.1 * PEAK_MISSED * PULL  # and no element had more between two stored times
     (text,) = [a.text for a in result.assumptions if "max_von_mises_over_time" in a.text]
-    assert f"The stored times hold it to within {100.0 * PEAK_MISSED:g} %: no peak between two stored times is missed." in text
+    within = f"{100.0 * PEAK_MISSED:g} %"
+    assert (f"The stored times hold it to within {within}, and the peak of every element to within {within} of it: no peak between two stored "
+            "times is missed.") in text
     assert "a peak between two stored times is missed" not in text and "transient.output_interval" not in text
+
+
+def test_a_peak_that_one_part_had_between_two_stored_times_is_not_hidden_by_another_part():
+    """Two bars side by side. The first is pulled and let go, with its top between two stored times; the second is pulled
+    to nearly the same stress and held to the end, which is a stored time. The highest stress of the model is then on
+    record to within the limit, and the peak of the first bar is still missed: the result says so and names an element of it."""
+    bar = box_mesh((LENGTH, SIDE, SIDE), (8, 1, 1))
+    mesh = join([bar, box_mesh((LENGTH, SIDE, SIDE), (8, 1, 1), origin=(0.0, 3.0 * SIDE, 0.0))])
+    rise_and_fall = lambda share: math.sin(math.pi * share) ** 2  # noqa: E731
+    held = 0.993  # of the pull: below the top of the first bar by less than PEAK_MISSED
+    result = run_explicit_study(mesh, event(rise_and_fall, lambda share: held * math.sin(0.5 * math.pi * share) ** 2), {1: BAR, 2: BAR})
+    s = result.summary
+    shares = np.linspace(0.0, 1.0, HISTORY_POINTS)
+    at_a_third = PULL * np.interp(1.0 / 3.0, shares, [rise_and_fall(share) for share in shares])
+    assert s["max_von_mises_all_steps"] == pytest.approx(PULL, rel=STUDY_TOL) and s["max_von_mises_all_steps_element"] < bar.n_tets
+    assert s["max_von_mises_points_stored"] == pytest.approx(held * PULL, rel=STUDY_TOL)
+    assert 0.0 < s["max_von_mises_all_steps"] / s["max_von_mises_points_stored"] - 1.0 < PEAK_MISSED  # measured: 0.7 %
+    assert s["max_von_mises_missed_element"] < bar.n_tets  # an element of the first bar
+    assert s["max_von_mises_missed"] == pytest.approx(PULL - at_a_third, rel=4.0 * STUDY_TOL)  # a quarter of the top
+    (text,) = [a.text for a in result.assumptions if "max_von_mises_over_time" in a.text]
+    assert (f"The stored times hold that value to within {100.0 * PEAK_MISSED:g} %, but not the peak of every element: element "
+            f"{s['max_von_mises_missed_element']} reached ") in text
+    assert "A peak between two stored times is missed there. A smaller transient.output_interval stores more of them." in text
+    assert "no peak between two stored times is missed" not in text
+
+
+def test_a_study_stopped_before_its_second_stored_time_does_not_say_that_nothing_was_missed():
+    """A cancelled run whose only stored step is the start, at rest: the stored times hold none of the stress the run
+    had, and the result says up to which time the stress was followed."""
+    mesh = box_mesh((LENGTH, SIDE, SIDE), (8, 1, 1))
+    rise_and_fall = lambda share: math.sin(math.pi * share) ** 2  # noqa: E731
+    with pytest.raises(JobCancelled) as stopped:
+        run_explicit_study(mesh, event(rise_and_fall), {1: BAR}, cancel=stop_after(30))
+    partial = stopped.value.partial
+    s = partial.summary
+    # measured: 609 time steps, the stress followed up to 7.8e6 Pa
+    assert len(partial.steps) == 1 and not s["completed"] and s["time_steps"] > 100
+    assert s["max_von_mises_points_stored"] == 0.0 and s["max_von_mises_all_steps"] > 1e6
+    assert s["max_von_mises_missed"] == s["max_von_mises_all_steps"]  # of an element's peak the stored times show nothing
+    assert 0.0 < s["max_von_mises_all_steps_until"] <= s["time_reached"]
+    (text,) = [a.text for a in partial.assumptions if "max_von_mises_over_time" in a.text]
+    assert "The stored times hold none of it: the same points are at 0 Pa there." in text
+    assert "no peak between two stored times is missed" not in text and "to within" not in text
+    cut_short = s["max_von_mises_all_steps_until"] < s["time_reached"]
+    assert (f"up to t = {s['max_von_mises_all_steps_until']:.4g} s, the last energy record before the run stopped at t = "
+            f"{s['time_reached']:.4g} s," in text) == cut_short
+    assert ("The time steps after that record are not in these numbers." in text) == cut_short
+
+    # stopped before its first energy record after the start: nothing of the steps taken is in the numbers, and it says so
+    with pytest.raises(JobCancelled) as stopped:
+        span = PULL_TRANSITS * LENGTH / math.sqrt(E / RHO)
+        run_explicit_study(mesh, event(rise_and_fall, explicit_energy_interval=span / 4.0), {1: BAR}, cancel=stop_after(4))
+    s = stopped.value.partial.summary
+    (text,) = [a.text for a in stopped.value.partial.assumptions if "max_von_mises_over_time" in a.text]
+    assert s["time_steps"] > 50 and s["time_reached"] > 0.0  # measured: 192 time steps
+    assert s["max_von_mises_all_steps"] == 0.0 and s["max_von_mises_all_steps_until"] == 0.0
+    assert f"up to t = 0 s, the last energy record before the run stopped at t = {s['time_reached']:.4g} s," in text
+    assert "The time steps after that record are not in these numbers." in text
 
 
 def test_a_study_that_does_not_follow_the_peak_says_so_and_gives_no_number():
@@ -262,7 +418,8 @@ def test_a_study_that_does_not_follow_the_peak_says_so_and_gives_no_number():
     s = result.summary
     shares = np.linspace(0.0, 1.0, HISTORY_POINTS)
     at_a_third = PULL * np.interp(1.0 / 3.0, shares, [rise_and_fall(share) for share in shares])
-    for key in ("max_von_mises_all_steps", "max_von_mises_all_steps_time", "max_von_mises_all_steps_element", "max_von_mises_points_stored"):
+    for key in ("max_von_mises_all_steps", "max_von_mises_all_steps_time", "max_von_mises_all_steps_until", "max_von_mises_all_steps_element",
+                "max_von_mises_points_stored", "max_von_mises_missed", "max_von_mises_missed_element"):
         assert key in s and s[key] is None, key
     assert s["max_von_mises_over_time"] == pytest.approx(at_a_third, rel=STUDY_TOL)  # the stored steps, as with it on
     (text,) = [a.text for a in result.assumptions if "max_von_mises_over_time" in a.text]
