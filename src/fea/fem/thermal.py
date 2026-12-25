@@ -2,10 +2,15 @@
 
 Model: ``rho c_p dT/dt - div(k grad T) = Q`` in the body. On the boundary the heat flux *into* the body,
 ``q_in = k grad T . n``, is a given flux, ``h (T_amb - T)`` (convection), ``eps sigma (T_amb^4 - T^4)``
-(radiation to an ambient at ``T_amb``, no view factors), or the temperature is fixed.
+(radiation), or the temperature is fixed. Radiation goes from each set of faces to one ambient temperature
+``T_amb``; a scalar view factor lowers ``eps`` to an effective emissivity (``Radiation.view_factor``). There is
+no exchange between surfaces.
 
 Heat flow, heat flux and internal heat may follow a load history (``amplitude``), a factor on their power.
 With no time given they act in full, like the structural loads.
+
+In time the temperatures are integrated with backward Euler (first order, the default) or BDF2 (second order),
+in equal steps (``solve_transient``) or in steps that follow the solution (``solve_transient_adaptive``).
 
 Thermal dof = node. Global matrices are SciPy CSR, float64, both triangles stored, indices sorted.
 Elements are processed ``CHUNK_ELEMENTS`` at a time to bound memory. Temperatures are kelvin.
@@ -24,7 +29,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.sparse import csgraph
 
-from fea.core.errors import ConvergenceError, InputError, SolverError
+from fea.core.errors import ConvergenceError, InputError, NotSupportedError, SolverError
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.study import (
@@ -61,8 +66,21 @@ CCX_SURFACE_RULE_DEGREE = 2
 #: Radiation (Newton) iteration stops when max|T_new - T| <= NEWTON_TOLERANCE * max|T_new|.
 NEWTON_TOLERANCE = 1e-10
 NEWTON_MAX_ITERATIONS = 50
-#: Transient runs without a time step take this many equal backward-Euler steps.
+#: Transient runs without a time step take this many equal steps.
 DEFAULT_TRANSIENT_STEPS = 100
+#: The time schemes that are built: backward Euler (first order, the default) and BDF2 (second order).
+#: Why BDF2 for the second order: it takes one solve per step with a matrix that is kept; it enforces the heat
+#: balance at the end of the step, as backward Euler does, so the balance of a step closes with the rate of the
+#: scheme; and of the second-order schemes tried on one decaying part it passes the end value least, by 0.8 % of
+#: the change at worst. TR-BDF2 passes it by 21 %, and Crank-Nicolson swings a part far faster than the step to
+#: minus its start value and rings from there (``tests/fem/test_thermal_bdf2.py`` holds the three numbers).
+BACKWARD_EULER, BDF2 = "backward_euler", "bdf2"
+TIME_SCHEMES = (BACKWARD_EULER, BDF2)
+#: BDF2 joins three temperatures, so a run starts with backward-Euler steps. Two of them, not one: they smooth a
+#: sudden start before BDF2 meets it. One decaying mode that should fall from 1 to 0 then dips to -0.008 at worst
+#: (rate times step 2.4), against -0.029 after a single backward-Euler step (rate times step 7.2); the order stays
+#: second, since the number of first-order steps does not grow with the run (tests/fem/test_thermal_bdf2.py).
+BDF2_START_STEPS = 2
 #: A relative linear residual above this is logged and noted on the system (not raised).
 RESIDUAL_WARN = 1e-8
 #: A transient notes a load history whose energy, as the time steps see it, is off by more than this fraction.
@@ -788,9 +806,35 @@ def _newton(
     )
 
 
+def check_time_scheme(name: Any) -> str:
+    """``name`` when it is a time scheme that is built (``TIME_SCHEMES``); any other is refused by name."""
+    if isinstance(name, str) and name in TIME_SCHEMES:
+        return name
+    raise NotSupportedError(
+        f"the time scheme '{name}' is not built for heat conduction", code="heat_time_scheme",
+        hint="the schemes are 'backward_euler' (first order) and 'bdf2' (second order)",
+        details={"scheme": str(name), "built": list(TIME_SCHEMES)},
+    )
+
+
+def _bdf2_weights(ratio: float) -> tuple[float, float, float]:
+    """``(a0, a1, a2)`` of BDF2 for a step that is ``ratio`` times as long as the gap between the two older temperatures.
+
+    ``(a0 T_new + a1 T_now + a2 T_before) / dt`` is the slope, at the end of the step, of the parabola through the
+    three temperatures: exact for a temperature that is a parabola in time. Equal steps give 3/2, -2, 1/2.
+    """
+    return (1.0 + 2.0 * ratio) / (1.0 + ratio), -(1.0 + ratio), ratio * ratio / (1.0 + ratio)
+
+
+def _step_rate(weights: tuple[float, float, float], T_new: np.ndarray, T_now: np.ndarray, T_before: np.ndarray, dt: float) -> np.ndarray:
+    """dT/dt at the end of a step from its three temperatures. The weights add up to zero, so it is written with the
+    two differences, which round far less than three products of whole temperatures."""
+    return (weights[0] * (T_new - T_now) - weights[2] * (T_now - T_before)) / dt
+
+
 @dataclass(eq=False)
 class TransientResult:
-    """Temperatures of a backward-Euler run at the stored times."""
+    """Temperatures of a run in time at the stored times."""
 
     times: np.ndarray  # (n_out,) s, starting at 0
     temperatures: np.ndarray  # (n_out, n) K
@@ -802,8 +846,11 @@ class TransientResult:
     notes: list[str] = field(default_factory=list)
     #: Adaptive runs only: the time step that ended at each stored time (n_out,), NaN at the start; ``dt`` is the last.
     steps: np.ndarray | None = None
-    #: Adaptive runs only: (n,) K/s, the rate of the last step, which the heat balance of the end needs.
+    #: (n,) K/s, the rate of the last step as the scheme has it, which the heat balance of the end needs.
     final_rate: np.ndarray | None = None
+    #: BDF2 runs only: for each stored time (n_out,) the gap in s between the two older temperatures that its step
+    #: joined; NaN where the step was backward Euler (the first ones) and at the start.
+    back: np.ndarray | None = None
 
     def reaction_heat(self, index: int = -1) -> np.ndarray:
         """The ``reaction_heat`` result field (n,) in W at a stored time, zero away from fixed temperatures.
@@ -814,6 +861,35 @@ class TransientResult:
         out = np.zeros(self.temperatures.shape[1])
         out[self.fixed] = self.fixed_heat[index]
         return out
+
+    def rate(self, index: int = -1) -> np.ndarray:
+        """dT/dt (n,) in K/s at a stored time, as the scheme had it there: the ``rate`` that ``heat_balance`` needs.
+
+        Backward Euler: the change over the step, over its length. BDF2: the slope at the end of the step of the
+        parabola through the three temperatures the step joined. The older temperatures of the step must be among
+        the stored ones (they are when every step is stored); the last time needs none of them (``final_rate``).
+        """
+        k = range(len(self.times))[index]
+        if k == 0:
+            raise InputError("no step ends at the start of the run, so it has no rate", code="rate_not_stored")
+        if k == len(self.times) - 1 and self.final_rate is not None:
+            return self.final_rate.copy()
+        dt = float(self.dt if self.steps is None else self.steps[k])
+        gap = math.nan if self.back is None else float(self.back[k])
+
+        def stored(time: float) -> np.ndarray:
+            j = int(np.argmin(np.abs(self.times[:k] - time)))
+            if abs(float(self.times[j]) - time) > 1e-9 * dt:
+                raise InputError(
+                    f"the rate at {float(self.times[k]):.6g} s needs the temperatures at {time:.6g} s, which were not stored",
+                    code="rate_not_stored", hint="store every step, or ask for the last time only",
+                )
+            return self.temperatures[j]
+
+        T_now = stored(float(self.times[k]) - dt)
+        if math.isnan(gap):
+            return (self.temperatures[k] - T_now) / dt
+        return _step_rate(_bdf2_weights(dt / gap), self.temperatures[k], T_now, stored(float(self.times[k]) - dt - gap), dt)
 
 
 def transient_steps(duration: float, dt: float | None = None) -> tuple[float, int]:
@@ -836,6 +912,7 @@ def solve_transient(
     system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float,
     dt: float | None = None, output_every: int = 1, solve: Solve | None = None,
     tolerance: float = NEWTON_TOLERANCE, max_iterations: int = NEWTON_MAX_ITERATIONS, start_time: float = 0.0,
+    scheme: str = BACKWARD_EULER,
 ) -> TransientResult:
     """Backward Euler ``(C/dt + K) T_{n+1} = C/dt T_n + f`` from ``initial`` to ``duration``.
 
@@ -852,7 +929,27 @@ def solve_transient(
     fits between two time levels. ``stats["heat_input"]`` compares that energy with the exact one, and a note
     is added above ``HISTORY_ENERGY_WARN``. ``start_time`` is where the run sits on the load histories (for a
     restart); ``times`` are on the same clock. The ``time`` the system was assembled at does not matter here.
+
+    ``scheme="bdf2"`` is second order: ``(3/2 C/dt + K) T_{n+1} = C/dt (2 T_n - T_{n-1}/2) + f``, after
+    ``BDF2_START_STEPS`` backward-Euler steps. It takes all of the above in the same way, with one solve per step
+    and one more matrix to factor. The heat balance is still enforced at the end of each step, with the rate
+    ``(3 T_{n+1} - 4 T_n + T_{n-1}) / (2 dt)``, so it closes as before (``TransientResult.rate`` gives that rate).
+    The error at a given time falls by four when the step is halved, where backward Euler halves it. A power on a
+    history reaches the body as its values at the step ends joined by straight lines, to within the error of the
+    scheme, so a ramp is not led by half a step; ``stats["heat_input"]`` adds up that, with the start steps as
+    backward Euler has them. A pulse that fits between two time levels is still missed.
+
+    What BDF2 gives up: backward Euler never takes a temperature past the value it is heading for, and BDF2 can.
+    It damps what a sudden change stirs up (a part that decays much faster than the step is all but gone after one
+    step, with no ringing), but a part whose own time constant is near the step passes its end value: by up to
+    0.8 % of its change after a sudden start, and by up to 2.2 % after a jump of a power later in the run. On a
+    slab whose wall temperature jumps, steps as long as the slab's own time ``L^2 / alpha`` took the far face
+    1.0 % of the jump above the wall temperature; steps short enough to follow the slab took nothing above it
+    (all measured in ``tests/fem/test_thermal_bdf2.py``).
     """
+    if check_time_scheme(scheme) == BDF2:
+        return _solve_transient_bdf2(system, capacity, initial=initial, duration=duration, dt=dt, output_every=output_every,
+                                     solve=solve, tolerance=tolerance, max_iterations=max_iterations, start_time=start_time)
     n = system.n
     T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
     if capacity.shape != (n, n):
@@ -907,7 +1004,85 @@ def solve_transient(
     if system.time_dependent:
         stats["heat_input"] = _heat_input(system, start_time, step, n_steps, notes)
     return TransientResult(np.array(times), np.array(fields), step, n_steps, stats, fixed=system.fixed,
-                           fixed_heat=np.array(heat), notes=notes)
+                           fixed_heat=np.array(heat), notes=notes, final_rate=(T - T_old) / step)
+
+
+def _step_system(system: ThermalSystem, matrix: sp.csr_matrix, solve: Solve | None) -> tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None]:
+    """The free block of the matrix of a time step and its solve: factored here (SuperLU) unless ``solve`` is given."""
+    red = _Reduced(matrix, system.fixed, system.n)
+    if not red.free.size:
+        return red, None
+    if solve is not None:
+        return red, lambda b, A=red.A_ff: solve(A, b)
+    try:
+        return red, spla.splu(sp.csc_matrix(red.A_ff), permc_spec=DEFAULT_PERMC_SPEC).solve
+    except RuntimeError as exc:
+        raise SolverError(f"the transient system is singular: {exc}", code="singular_system") from exc
+
+
+def _solve_transient_bdf2(
+    system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float, dt: float | None,
+    output_every: int, solve: Solve | None, tolerance: float, max_iterations: int, start_time: float,
+) -> TransientResult:
+    """``solve_transient`` with BDF2: equal steps, the first ``BDF2_START_STEPS`` of them backward Euler."""
+    n = system.n
+    T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
+    if capacity.shape != (n, n):
+        raise InputError(f"capacity matrix must be ({n}, {n}), got {capacity.shape}", code="bad_shape")
+    step, n_steps = transient_steps(duration, dt)
+    output_every = max(1, int(output_every))
+    start_time = float(start_time)
+    if not math.isfinite(start_time):
+        raise InputError(f"start_time must be a finite time, got {start_time}", code="invalid_input")
+    C = _canonical(capacity)
+    values = system.fixed_values
+    T[system.fixed] = values
+    times, fields = [start_time], [T.copy()]
+    heat, back = [np.full(system.fixed.size, np.nan)], [math.nan]
+    residual, newton_total = 0.0, 0
+    weights = {False: (1.0, -1.0, 0.0), True: _bdf2_weights(1.0)}  # backward Euler in the same form, then BDF2
+    made: tuple[bool, _Reduced, Callable[[np.ndarray], np.ndarray] | None] | None = None  # the matrix factored last
+    T_before = T
+    rate = np.zeros(n)
+    for k in range(1, n_steps + 1):
+        second = k > BDF2_START_STEPS
+        a0, a1, a2 = weights[second]
+        end = start_time + k * step
+        now = system.at_time(end)
+        shift = C * (a0 / step)
+        base = C @ ((a1 * T + a2 * T_before) * (-1.0 / step))  # the older temperatures' part of C dT/dt, on the right
+        if system.nonlinear:
+            T_new, history, res = _newton(now, T, solve or default_solve, tolerance, max_iterations, shift=shift, base=base,
+                                          where=f" at step {k} (t = {end:.6g} s)")
+            newton_total += len(history)
+            residual = max(residual, res)
+        else:
+            if made is None or made[0] != second:  # two matrices in a run; the first is let go before the second
+                made = None
+                made = (second, *_step_system(system, _canonical(shift + system.K), solve))
+            red, step_solve = made[1], made[2]
+            rhs = red.rhs(base + now.f, values)
+            x = _checked(step_solve(rhs), red.free.size) if red.free.size else np.zeros(0)
+            residual = max(residual, red.residual(x, rhs) if x.size else 0.0)
+            T_new = red.expand(x, values)
+        rate = _step_rate(weights[second], T_new, T, T_before, step)
+        if k % output_every == 0 or k == n_steps:
+            times.append(end)
+            fields.append(T_new.copy())
+            heat.append((now.residual(T_new) + C @ rate)[system.fixed])
+            back.append(step if second else math.nan)
+        T_before, T = T, T_new
+    stats: dict[str, Any] = {"max_residual": residual, "scheme": BDF2, "start_steps": min(BDF2_START_STEPS, n_steps)}
+    if system.nonlinear:
+        stats["newton_iterations"] = newton_total
+    if residual > RESIDUAL_WARN:
+        log.warning("transient: max relative linear residual %.2e exceeds %.0e", residual, RESIDUAL_WARN)
+    notes: list[str] = []
+    if system.time_dependent:
+        stats["heat_input"] = _heat_input_bdf2(system, start_time + step * np.arange(1, n_steps + 1), np.full(n_steps, step),
+                                               start_time, notes, "use a shorter time step")
+    return TransientResult(np.array(times), np.array(fields), step, n_steps, stats, fixed=system.fixed,
+                           fixed_heat=np.array(heat), notes=notes, final_rate=rate, back=np.array(back))
 
 
 def _heat_input(system: ThermalSystem, start: float, step: float, n_steps: int, notes: list[str]) -> list[dict[str, Any]]:
@@ -1044,6 +1219,9 @@ _surface_matrix, _surface_vector = surface_matrix, surface_vector
 _RadiationSurface, _floating_bodies = RadiationSurface, floating_bodies
 
 __all__ = [
+    "BACKWARD_EULER",
+    "BDF2",
+    "BDF2_START_STEPS",
     "CAPACITY_RULE_POINTS",
     "CCX_SURFACE_RULE_DEGREE",
     "CONDUCTIVITY_RULE_POINTS",
@@ -1053,6 +1231,7 @@ __all__ = [
     "NEWTON_TOLERANCE",
     "STEFAN_BOLTZMANN",
     "SURFACE_RULE_DEGREE",
+    "TIME_SCHEMES",
     "HeatBalance",
     "RadiationSurface",
     "ThermalSystem",
@@ -1061,6 +1240,7 @@ __all__ = [
     "assemble_capacity",
     "assemble_conductivity",
     "assemble_thermal",
+    "check_time_scheme",
     "convection_terms",
     "default_solve",
     "element_capacity",
@@ -1122,7 +1302,7 @@ def solve_transient_adaptive(
     system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float,
     first_step: float | None = None, output_interval: float | None = None, tolerance: float = ADAPTIVE_TOLERANCE,
     solve: Solve | None = None, newton_tolerance: float = NEWTON_TOLERANCE, max_iterations: int = NEWTON_MAX_ITERATIONS,
-    start_time: float = 0.0, max_stored_values: int | None = None,
+    start_time: float = 0.0, max_stored_values: int | None = None, scheme: str = BACKWARD_EULER,
 ) -> TransientResult:
     """Backward Euler from ``initial`` to ``duration`` with a time step that follows the solution.
 
@@ -1153,7 +1333,30 @@ def solve_transient_adaptive(
     The scheme is first order: ``tolerance`` bounds what one step adds, not the error at the end. Fixed
     temperatures, load histories at the end of each step, radiation by Newton and ``start_time`` are as in
     ``solve_transient``. ``max_stored_values`` stops a run that would store more than that many temperatures.
+
+    ``scheme="bdf2"`` is second order, on the same grid of lengths and with the same rules for storing, load
+    histories and the shortest length. What changes with the order:
+
+    - The first ``BDF2_START_STEPS`` steps are backward Euler, judged together as above. From then on a step is
+      BDF2 and is judged by its own error, ``dt^2 (dt + g)^2 / (6 (2 dt + g))`` times the third time derivative of
+      the temperatures (``g`` is the gap between the two older temperatures the step joins; ``2/9 dt^3`` for equal
+      steps), the derivative taken from the last four temperatures.
+    - That error grows eightfold with twice the length, so the length is doubled when eight times the error is at
+      most ``ADAPTIVE_SAFETY^3`` of what is allowed, and only after two steps of one length: the doubled step
+      then joins temperatures that are evenly spaced and needs no matrix of its own.
+    - The first step after the length was cut joins unevenly spaced temperatures and has a matrix of its own, used
+      once: a cut costs two factorizations where backward Euler pays one.
+    - A step that joins temperatures from both sides of a point of a load history, where the power bends or jumps,
+      is no better than first order. It is judged as a backward-Euler step is as well, and the larger error counts.
+
+    A tolerance ten times tighter costs about the cube root of ten times the steps, where backward Euler pays the
+    square root. ``stats["heat_input"]`` counts a power on a history as BDF2 takes it (``solve_transient``).
     """
+    if check_time_scheme(scheme) == BDF2:
+        return _solve_transient_adaptive_bdf2(
+            system, capacity, initial=initial, duration=duration, first_step=first_step, output_interval=output_interval,
+            tolerance=tolerance, solve=solve, newton_tolerance=newton_tolerance, max_iterations=max_iterations,
+            start_time=start_time, max_stored_values=max_stored_values)
     n = system.n
     T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
     if capacity.shape != (n, n):
@@ -1332,3 +1535,258 @@ def solve_transient_adaptive(
         stats["heat_input"] = _heat_input_steps(system, np.asarray(ends), sizes_array, start_time, notes)
     return TransientResult(np.array(times), np.array(fields), float(sizes[-1]), len(sizes), stats, fixed=system.fixed,
                            fixed_heat=np.array(heat), notes=notes, steps=np.array(lengths), final_rate=rate)
+
+
+def _heat_input_bdf2(system: ThermalSystem, ends: np.ndarray, sizes: np.ndarray, start: float, notes: list[str],
+                     advice: str) -> list[dict[str, Any]]:
+    """``_heat_input`` for a BDF2 run: ``ends`` are the times the steps end at, ``sizes`` their lengths.
+
+    A BDF2 step does not put in its length times the power at its end, as a backward-Euler step does. Over a run
+    the body receives the power at the step ends joined by straight lines, to within the error of the scheme, and
+    the backward-Euler steps of the start give their own share (measured on a body that loses no heat, in
+    ``tests/fem/test_thermal_bdf2.py``). That is what is added up here.
+    """
+    first = min(BDF2_START_STEPS, len(sizes))
+    levels = np.concatenate([[start], ends])
+    seconds = np.zeros(len(levels))  # how long the power at each time level counts for
+    seconds[1:first + 1] += sizes[:first]
+    seconds[first:-1] += 0.5 * sizes[first:]
+    seconds[first + 1:] += 0.5 * sizes[first:]
+    out = []
+    end = float(ends[-1])
+    for term in system.terms:
+        if term.history is None:
+            continue
+        power = float(term.f_full.sum())
+        factors = np.array([amplitude_value(term.history, t) for t in levels])
+        applied, specified = float(seconds @ factors), amplitude_integral(term.history, start, end)
+        size = max(float(seconds @ np.abs(factors)), amplitude_integral(term.history, start, end, magnitude=True))
+        error = abs(applied - specified) / size if size > 0.0 else 0.0
+        out.append({"index": term.index, "kind": term.kind, "applied": power * applied,
+                    "specified": power * specified, "relative_error": error})
+        if error > HISTORY_ENERGY_WARN:
+            notes.append(f"thermal condition {term.index} ({term.kind}): the time steps put in {power * applied:.4g} J, its "
+                         f"amplitude '{term.history.name}' asks for {power * specified:.4g} J; {advice}")
+            log.warning(notes[-1])
+    return out
+
+
+def _scale_floor(system: ThermalSystem, C: sp.csr_matrix, T_start: np.ndarray, horizon: float, start_time: float,
+                 duration: float) -> float:
+    """The floor of the error scale of an adaptive run (K): what the heating power gives the body in ``horizon`` seconds.
+
+    As ``solve_transient_adaptive`` describes it: the sizes of the nodal powers at the start, added up over the free
+    nodes, with every load history at its largest (or all the heat of the history, where that is less).
+    """
+    free = np.ones(system.n, dtype=bool)
+    free[system.fixed] = False
+    steady_part = system.residual(T_start)  # W leaving each node at the start
+    for term in system.terms:
+        if term.history is not None and term.f is not None:
+            steady_part += term.f  # without the powers that follow a history: they are counted at their largest
+    heat_in = float(np.abs(steady_part[free]).sum()) * horizon  # J
+    for term in system.terms:
+        if term.history is not None:
+            inside = [p[0] for p in term.history.points if start_time < p[0] < start_time + duration]
+            largest = max(abs(amplitude_value(term.history, t)) for t in (start_time, *inside, start_time + duration))
+            whole = amplitude_integral(term.history, start_time, start_time + duration, magnitude=True)
+            heat_in += min(largest * horizon, whole) * float(np.abs(term.f_full[free]).sum())  # a short pulse holds less
+    total_capacity = float(C.sum())
+    return heat_in / total_capacity if total_capacity > 0.0 else 0.0
+
+
+def _solve_transient_adaptive_bdf2(
+    system: ThermalSystem, capacity: sp.spmatrix, *, initial: np.ndarray | float, duration: float, first_step: float | None,
+    output_interval: float | None, tolerance: float, solve: Solve | None, newton_tolerance: float, max_iterations: int,
+    start_time: float, max_stored_values: int | None,
+) -> TransientResult:
+    """``solve_transient_adaptive`` with BDF2; the rules are stated there."""
+    n = system.n
+    T = np.broadcast_to(np.asarray(initial, dtype=np.float64), (n,)).copy()
+    if capacity.shape != (n, n):
+        raise InputError(f"capacity matrix must be ({n}, {n}), got {capacity.shape}", code="bad_shape")
+    if not duration > 0.0:
+        raise InputError(f"transient duration must be positive, got {duration}", code="invalid_input")
+    if not 0.0 < tolerance < 1.0:
+        raise InputError(f"the tolerance of the time step must be between 0 and 1, got {tolerance}", code="invalid_input")
+    if first_step is not None and not first_step > 0.0:
+        raise InputError(f"time step must be positive, got {first_step}", code="invalid_input")
+    if output_interval is not None and not output_interval > 0.0:
+        raise InputError(f"output interval must be positive, got {output_interval}", code="invalid_input")
+    start_time = float(start_time)
+    if not math.isfinite(start_time):
+        raise InputError(f"start_time must be a finite time, got {start_time}", code="invalid_input")
+    n_base = 1 if output_interval is None else max(1, int(round(duration / output_interval)))
+    base = duration / n_base
+    wanted = duration / DEFAULT_TRANSIENT_STEPS if first_step is None else float(first_step)
+    level = max(0, math.ceil(math.log2(base / wanted) - 1e-12))  # the step is base / 2^level
+    deepest = level + ADAPTIVE_HALVINGS
+
+    C = _canonical(capacity)
+    values = system.fixed_values
+    T_start = T.copy()  # before the fixed temperatures: a temperature imposed at the start counts as a change
+    floor = _scale_floor(system, C, T_start, min(wanted, duration), start_time, duration)
+    T[system.fixed] = values
+    solve_any = solve or default_solve
+    even = _bdf2_weights(1.0)
+    # where a load history bends or jumps the temperatures are not smooth in time
+    bends = np.unique(np.asarray([p[0] for term in system.terms if term.history is not None for p in term.history.points],
+                                 dtype=np.float64))
+    factors: dict[int, tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None]] = {}  # of evenly spaced BDF2 steps, by level
+    counts = {"factorizations": 0, "rejected": 0, "newton_iterations": 0, "over": 0}
+    residual = 0.0
+
+    def matrix_of(k: int, lead: float) -> tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None] | None:
+        """The system ``lead C / dt + K`` of a step of length base / 2^k and its solve; None with radiation (Newton builds its own)."""
+        if system.nonlinear:
+            return None
+        counts["factorizations"] += 1
+        return _step_system(system, _canonical(C * (lead * 2.0**k / base) + system.K), solve)
+
+    def kept_matrix(k: int) -> tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None] | None:
+        """``matrix_of`` an evenly spaced BDF2 step, kept for the ``ADAPTIVE_KEPT_FACTORS`` lengths used last."""
+        if system.nonlinear:
+            return None
+        if k not in factors:
+            factors[k] = matrix_of(k, even[0])
+            for old in sorted(factors, key=lambda j: abs(j - k))[ADAPTIVE_KEPT_FACTORS:]:
+                del factors[old]
+        return factors[k]
+
+    def advance(T_now: np.ndarray, T_before: np.ndarray, weights: tuple[float, float, float], k: int, end: float,
+                made: tuple[_Reduced, Callable[[np.ndarray], np.ndarray] | None] | None) -> tuple[np.ndarray, np.ndarray, ThermalSystem]:
+        """One step of length base / 2^k that ends at ``end``: the new temperatures, their rate, and the system at ``end``."""
+        nonlocal residual
+        a0, a1, a2 = weights
+        dt, per_dt = base / 2.0**k, 2.0**k / base
+        now = system.at_time(end)
+        rhs_part = C @ ((a1 * T_now + a2 * T_before) * -per_dt)  # the older temperatures' part of C dT/dt, on the right
+        if made is None:
+            T_new, history, res = _newton(now, T_now, solve_any, newton_tolerance, max_iterations, shift=C * (a0 * per_dt),
+                                          base=rhs_part, where=f" at t = {end:.6g} s")
+            counts["newton_iterations"] += len(history)
+            residual = max(residual, res)
+        else:
+            red, solver = made
+            rhs = red.rhs(rhs_part + now.f, values)
+            x = _checked(solver(rhs), red.free.size) if red.free.size else np.zeros(0)
+            residual = max(residual, red.residual(x, rhs) if x.size else 0.0)
+            T_new = red.expand(x, values)
+        return T_new, _step_rate(weights, T_new, T_now, T_before, dt), now
+
+    def fits_histories(k: int, i: int) -> bool:
+        dt = base / 2.0**k
+        begin = start_time + i * dt
+        return dt <= ADAPTIVE_HISTORY_FRACTION * _history_spacing(system, begin, begin + dt)
+
+    def keep(T_new: np.ndarray, rate: np.ndarray, now: ThermalSystem, time: float, dt: float, gap: float) -> None:
+        if max_stored_values is not None and (len(fields) + 1) * n > max_stored_values:
+            raise InputError(
+                f"the run would store more than {max_stored_values} temperatures ({len(fields)} times so far, at {time:.6g} s)",
+                code="too_many_stored_times", hint="give an output interval, so that only those times are stored",
+            )
+        times.append(time)
+        fields.append(T_new.copy())
+        heat.append((now.residual(T_new) + C @ rate)[system.fixed])
+        lengths.append(dt)
+        back.append(gap)
+
+    times, fields, lengths, back = [start_time], [T.copy()], [math.nan], [math.nan]
+    heat = [np.full(system.fixed.size, np.nan)]
+    ends: list[float] = []
+    sizes: list[float] = []
+    i = 0  # the time is start_time + i * base / 2^level
+    scale = floor
+    euler = (1.0, -1.0, 0.0)  # backward Euler in the form of the BDF2 weights
+    rate: np.ndarray | None = None  # of the last step, as its scheme has it
+    # the two temperatures before T with the levels of the steps that followed them, the mean rate of the last step
+    # and half the second time derivative over the last two steps: what the next step and its error need
+    T1 = T2 = T
+    k1 = k2 = level
+    slope = curve = np.zeros(n)
+    while i < n_base * 2**level:
+        while not fits_histories(level, i) and level < deepest:
+            level, i = level + 1, 2 * i
+        dt = base / 2.0**level
+        end = start_time + (i + 1) * dt
+        if rate is None:  # the start: backward-Euler steps of one length, judged together
+            made = matrix_of(level, 1.0)
+            Ta, rate_a, now_a = advance(T, T, euler, level, end, made)
+            if i + 2 <= n_base * 2**level:
+                Tb, rate_b, now_b = advance(Ta, Ta, euler, level, end + dt, made)
+                error = 0.5 * dt * float(np.abs(rate_b - rate_a).max())
+                grown = max(scale, float(np.abs(Tb - T_start).max()), float(np.abs(Ta - T_start).max()))
+                if error > tolerance * grown and level < deepest:
+                    counts["rejected"] += 2
+                    level, i = level + 1, 2 * i
+                    continue
+                counts["over"] += 2 * int(error > tolerance * grown)
+                accepted = [(Ta, rate_a, now_a, end), (Tb, rate_b, now_b, end + dt)]
+                T2, T1, slope, curve, scale = T, Ta, rate_b, (rate_b - rate_a) / (2.0 * dt), grown
+            else:  # a single step reaches the end: nothing to judge it with
+                accepted = [(Ta, rate_a, now_a, end)]
+                T1, slope, scale = T, rate_a, max(scale, float(np.abs(Ta - T_start).max()))
+            for T_new, rate, now, time in accepted:
+                i += 1
+                ends.append(time)
+                sizes.append(dt)
+                if output_interval is None or i % 2**level == 0:
+                    keep(T_new, rate, now, time, dt, math.nan)
+                T = T_new
+            k1 = k2 = level
+            continue
+        dt1, dt2 = base / 2.0**k1, base / 2.0**k2
+        if k1 == k2 == level + 1:  # the length was doubled: the temperatures one whole step back are at hand
+            T_before, gap = T2, dt
+        else:
+            T_before, gap = T1, dt1
+        even_step = gap == dt
+        made = kept_matrix(level) if even_step else matrix_of(level, _bdf2_weights(dt / gap)[0])
+        T_new, rate_new, now = advance(T, T_before, even if even_step else _bdf2_weights(dt / gap), level, end, made)
+        slope_new = (T_new - T) / dt
+        curve_new = (slope_new - slope) / (dt + dt1)
+        third = float(np.abs(curve_new - curve).max()) / (dt + dt1 + dt2)  # a sixth of the third time derivative
+        error = dt * dt * (dt + gap) ** 2 / (2.0 * dt + gap) * third
+        if np.any((bends > end - dt - gap) & (bends < end)):  # the step joins temperatures across a bend: first order there
+            error = max(error, dt * dt * float(np.abs(slope_new - slope).max()) / (dt + dt1))
+        grown = max(scale, float(np.abs(T_new - T_start).max()))
+        if error > tolerance * grown:
+            if level < deepest:
+                counts["rejected"] += 1
+                level, i = level + 1, 2 * i
+                continue
+            counts["over"] += 1
+        i += 1
+        ends.append(end)
+        sizes.append(dt)
+        if output_interval is None or i % 2**level == 0:
+            keep(T_new, rate_new, now, end, dt, gap)
+        T2, T1, T, k2, k1 = T1, T, T_new, k1, level
+        rate, slope, curve, scale = rate_new, slope_new, curve_new, grown
+        # twice the length: the error grows eightfold; the step must end on a multiple of the new length, and the
+        # temperatures two steps back must be one new length away
+        if (level > 0 and i % 2 == 0 and k1 == k2 and 8.0 * error <= ADAPTIVE_SAFETY**3 * tolerance * grown
+                and fits_histories(level - 1, i // 2)):
+            level, i = level - 1, i // 2
+
+    sizes_array = np.asarray(sizes)
+    stats: dict[str, Any] = {
+        "max_residual": residual, "scheme": BDF2, "start_steps": min(BDF2_START_STEPS, len(sizes)), "time_step": "adaptive",
+        "tolerance": float(tolerance), "n_steps": len(sizes), "rejected_steps": counts["rejected"],
+        "factorizations": counts["factorizations"], "shortest_step": float(sizes_array.min()),
+        "longest_step": float(sizes_array.max()), "steps_over_tolerance": counts["over"], "scale_floor": float(floor),
+        "scale": float(scale),
+    }
+    if system.nonlinear:
+        stats["newton_iterations"] = counts["newton_iterations"]
+    if residual > RESIDUAL_WARN:
+        log.warning("transient: max relative linear residual %.2e exceeds %.0e", residual, RESIDUAL_WARN)
+    notes: list[str] = []
+    if counts["over"]:
+        notes.append(f"{counts['over']} time step(s) were kept at the shortest length {base / 2.0**deepest:.3g} s although "
+                     f"their error was above the tolerance {tolerance:g}")
+        log.warning(notes[-1])
+    if system.time_dependent:
+        stats["heat_input"] = _heat_input_bdf2(system, np.asarray(ends), sizes_array, start_time, notes, "use a tighter tolerance")
+    return TransientResult(np.array(times), np.array(fields), float(sizes[-1]), len(sizes), stats, fixed=system.fixed,
+                           fixed_heat=np.array(heat), notes=notes, steps=np.array(lengths), final_rate=rate, back=np.array(back))
