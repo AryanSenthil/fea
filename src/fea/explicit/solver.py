@@ -1104,11 +1104,14 @@ def run_explicit(
         seen = run.contact.record() if run.contact is not None else None
         w_contact = float(seen["nodal_work"]) if seen is not None else 0.0  # work of the contact forces on the free dofs
         total = ke + strain + w_plast + w_visc + w_damp - external - w_contact - w_heat
+        # what the run starts with: its kinetic energy, and the strain energy of a body that starts strained (a support that
+        # holds a displacement from the first instant puts its nodes there before the first step)
+        start.setdefault("total", total)
         # The largest so far, not the energies of this moment: at the top of a bounce, or when a body comes back to rest, all of
         # them are near zero together, and the round-off left over would read as an error of 100 %.
         largest_energy = max(largest_energy, abs(ke), abs(strain) + abs(w_plast), abs(external), abs(w_damp), abs(w_visc), abs(w_contact),
                              abs(w_heat))
-        error = abs(total - start["kinetic"]) / largest_energy
+        error = abs(total - start["total"]) / largest_energy
         # the same balance with the leapfrog kinetic energy: free of the O((omega dt)^2) ripple of central differences
         leap_error = abs(total - leap - start["leapfrog"]) / largest_energy
         values = (t, ke, strain + w_plast, strain, w_plast, w_visc, w_damp, external, total, error, w_nodal, total - leap, leap_error)
@@ -1148,7 +1151,7 @@ def run_explicit(
             if seen is not None:
                 made = abs(history["contact_energy_error"][-1])
                 details |= {"contact_energy_error": history["contact_energy_error"][-1], "max_penetration": touching["max_penetration"][-1]}
-                if made > CONTACT_BLAME_SHARE * abs(total - start["kinetic"]):
+                if made > CONTACT_BLAME_SHARE * abs(total - start["total"]):
                     by_contact = (f"contact created or lost {made:.3g} J of it: lower the contact penalty or dt_safety, and look for a part "
                                   "that is wedged between surfaces; ")
             if error > UNSTABLE_BALANCE and n_steps >= UNSTABLE_MIN_STEPS:
