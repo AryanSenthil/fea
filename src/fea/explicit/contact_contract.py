@@ -191,7 +191,7 @@ NOT_READ = "not read"
 class RecordKey(NamedTuple):
     """One key of the dict ``record()`` returns."""
 
-    unit: str  # "J", "m", "N", "N s", or "1" for a count or a ratio
+    unit: str  # "J", "m", "N", "N s", "count" for a whole number, or "1" for a ratio
     without: str  # what the solver takes when the key is left out; ``NEEDED``; ``NOT_READ``
     goes_to: str  # the key of ``ExplicitResult.energy`` ("energy: ...") or ``ExplicitResult.contact`` ("contact: ...") it becomes
     meaning: str
@@ -215,19 +215,19 @@ RECORD_KEYS: dict[str, RecordKey] = {
     "max_penetration": RecordKey("m", "0", "contact: max_penetration",
                                  "The deepest contact that is closed now. A depth the contact carries without force (a start overlap taken as "
                                  "touching) is part of it."),
-    "active": RecordKey("1", "0", "contact: active",
+    "active": RecordKey("count", "0", "contact: active",
                         "Contacts that are closed now: nodes against a surface or a wall, with the scheme \"points\" contact points."),
-    "released": RecordKey("1", "0", "contact: released",
+    "released": RecordKey("count", "0", "contact: released",
                           "Contacts that are now deeper than the cut-off depth and went there during the run: they get no force."),
-    "missed": RecordKey("1", "0", "contact: missed",
+    "missed": RecordKey("count", "0", "contact: missed",
                         "Times since the last record that the search could not stand for its lists: overrun + dropped + too_fast. "
                         "Above zero the run stops."),
-    "overrun": RecordKey("1", "0", "", "Of those: nodes, in a step, further from where the chunk began than the search tree was grown for. "
+    "overrun": RecordKey("count", "0", "", "Of those: nodes, in a step, further from where the chunk began than the search tree was grown for. "
                                        "Read for the reason of a stop only."),
-    "dropped": RecordKey("1", "0", "", "Of those: candidate lists that were too short for the facets near a node. Read for the reason of a stop only."),
-    "too_fast": RecordKey("1", "0", "", "Of those: chunks in which two sides closing at the largest nodal speed could cross the smallest cut-off "
+    "dropped": RecordKey("count", "0", "", "Of those: candidate lists that were too short for the facets near a node. Read for the reason of a stop only."),
+    "too_fast": RecordKey("count", "0", "", "Of those: chunks in which two sides closing at the largest nodal speed could cross the smallest cut-off "
                                         "depth within one step. Read for the reason of a stop only."),
-    "searches": RecordKey("1", NOT_READ, "", "Steps since the last record in which the candidate lists were built anew inside a chunk."),
+    "searches": RecordKey("count", NOT_READ, "", "Steps since the last record in which the candidate lists were built anew inside a chunk."),
     "wall_force": RecordKey("N", "no rows", "contact: wall_force", "Force on the model from every rigid wall now, (n_walls, 3)."),
     "pair_force": RecordKey("N", "no rows", "contact: pair_force",
                             "Force on side a from side b of every surface pair now, (n_pairs, 3). One surface against itself has both "

@@ -1,8 +1,8 @@
 """The contract between the explicit solver and a contact object (``fea.explicit.contact_contract``), held against the
 code: the calls, the state and the record of the contact module in both schemes and of the two stand-ins of the tests,
-and what ``run_explicit`` takes from a contact object that notes what it is asked for. Every name is read from the
-contract, none is written here a second time: a call, a state array or a record key that changes in the code or in
-the contract and not in both fails.
+and what ``run_explicit`` takes from a contact object that notes what it is asked for. The names of the calls, of the
+state arrays and of the record keys are read from the contract and not written here a second time: one that changes in
+the code or in the contract and not in both fails.
 """
 
 import inspect
@@ -46,8 +46,9 @@ A_BOTTOM, B_BOTTOM, B_TOP = 5, 11, 12  # CAD faces: z0 of the first box, z0 and 
 PAIR = SurfacePair([A_BOTTOM], [B_TOP], friction=0.3)
 BELT = RigidWall((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), velocity=(0.5, 0.0, 0.0), friction=0.3, faces=[B_BOTTOM])
 GRAVITY = 2.0e6  # m/s^2: strong, so that the masses on the wall press on it within a few steps
-#: Keys of the record the solver reads only to say why it stops a run whose search missed.
-STOP_REASONS = ("overrun", "dropped", "too_fast")
+#: Keys of the record the solver reads only to say why it stops a run whose search missed: the contract gives them no place
+#: in the result.
+STOP_REASONS = tuple(key for key, row in contract.RECORD_KEYS.items() if not row.goes_to and row.without != contract.NOT_READ)
 
 
 def stacked():
@@ -129,14 +130,14 @@ def test_the_record_has_the_keys_of_the_contract(kind):
     else:  # a stand-in may leave out what the solver has a value for
         assert set(seen) <= set(contract.RECORD_KEYS)
         assert {key for key, row in contract.RECORD_KEYS.items() if row.without == contract.NEEDED} <= set(seen)
-    rows = {"wall_force": 1, "pair_force": 1, "wall_impulse": 1, "pair_impulse": 1} if kind in SCHEMES else {"wall_force": int(kind == "WallContact")}
+    walls, pairs = (1, 1) if kind in SCHEMES else (int(kind == "WallContact"), 0)  # ``falling`` has one of each
     for key, value in seen.items():
         row = contract.RECORD_KEYS[key]
         if row.unit in ("N", "N s"):  # one row of three components per wall or pair
-            assert np.shape(value) == (rows.get(key, 0), 3), key
+            assert np.shape(value) == (walls if key.startswith("wall") else pairs, 3), key
         else:
             assert np.ndim(value) == 0 and math.isfinite(value), key
-            assert isinstance(value, float if row.unit in ("J", "m") or key == "frequency_ratio" else int), key
+            assert isinstance(value, int if row.unit == "count" else float), key
 
 
 # ------------------------------------------------------------------------------------------------ the rollback
@@ -287,16 +288,28 @@ class Noting:
         return noted
 
 
+#: The key that stops a run when it is above zero, and the key whose largest value the notes of the result name.
+MISSED, RELEASED = "missed", "released"
+
+
+def marks() -> dict:
+    """A value of its own for every key of the record that the solver hands on as it is: a number in the unit the contract
+    gives, or one row of three for a force or an impulse."""
+    out = {}
+    for n, (key, row) in enumerate(contract.RECORD_KEYS.items(), start=1):
+        if row.goes_to and row.without != contract.NEEDED and key != MISSED:
+            out[key] = [[n + 0.25, n + 0.5, n + 0.75]] if row.unit in ("N", "N s") else n if row.unit == "count" else n * 1.0e-9
+    return out
+
+
 class Marked(FakeContact):
     """The springs of ``FakeContact`` with a record that has every key the solver reads, each with a value of its own."""
 
-    MARKS = {"penalty": 1.0e-9, "friction": 2.0e-9, "wall_work": 3.0e-9, "energy_error": 4.0e-9, "max_penetration": 5.0e-9, "active": 6,
-             "released": 7, "frequency_ratio": 0.25, "wall_force": [[1.0, 2.0, 3.0]], "pair_force": [[4.0, 5.0, 6.0]],
-             "wall_impulse": [[7.0, 8.0, 9.0]], "pair_impulse": [[1.5, 2.5, 3.5]]}
+    MARKS = marks()
     missed = 0
 
     def record(self):
-        return super().record() | self.MARKS | {"missed": self.missed, "overrun": self.missed, "dropped": 0, "too_fast": 0}
+        return super().record() | self.MARKS | dict.fromkeys(STOP_REASONS, 0) | {MISSED: self.missed, STOP_REASONS[0]: self.missed}
 
 
 class Missing(Marked):
@@ -396,7 +409,7 @@ def test_the_solver_reads_from_the_record_the_keys_the_contract_says_it_reads():
     result = run_explicit(block(), {1: MAT}, contact=noting(made, Marked), device="cpu", **COMMON)
     with pytest.raises(SolverError) as stopped:
         run_explicit(block(), {1: MAT}, contact=noting(made, Missing), device="cpu", **COMMON)
-    assert stopped.value.code == "contact_search" and stopped.value.details["overrun"] == Missing.missed
+    assert stopped.value.code == "contact_search" and stopped.value.details[STOP_REASONS[0]] == Missing.missed
     assert made[0].read == read_by_the_solver() - set(STOP_REASONS)
     assert made[0].read | made[1].read == read_by_the_solver()
     # and puts each where the contract says: every record of the run has the value the contact object gave
@@ -408,11 +421,11 @@ def test_the_solver_reads_from_the_record_the_keys_the_contract_says_it_reads():
             continue
         got = {"energy": result.energy, "contact": result.contact}[place][name]
         (energy if place == "energy" else history).append(name)
-        if key not in ("nodal_work", "missed"):  # the work of the springs changes from record to record
+        if key in Marked.MARKS:  # all but the work of the springs, which changes from record to record, and the count that stops a run
             assert len(got) == len(result.energy["time"]) and all(np.array_equal(value, Marked.MARKS[key]) for value in got), key
     assert tuple(energy) == CONTACT_ENERGY_KEYS and {"time", *history} == set(CONTACT_HISTORY_KEYS)
     assert result.contact["impulse_every_step"] is True
-    assert any(f"{Marked.MARKS['released']} node(s) went deeper" in note for note in result.notes)  # the largest ``released`` is named
+    assert any(f"{Marked.MARKS[RELEASED]} node(s) went deeper" in note for note in result.notes)  # the largest ``released`` is named
 
 
 def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what_the_contract_says():
