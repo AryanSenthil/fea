@@ -74,6 +74,12 @@ MAX_BODY_SERIES = 50
 #: Nodes or elements in one block of the sums over a body.
 BODY_BLOCK = 256
 
+#: A plastic state is taken when the volume of its elastic shape is one as closely as the element kernel keeps it
+#: (``_shape_faults``). This is the share of itself by which each of the six numbers of the shape may be rounded: ten
+#: times what the states that the kernel hands back in single precision need (measured: 1.6e-7 at the strains of steel,
+#: 2.2e-7 at most up to elastic stretches of 2.5; 7.3e-16 in double precision).
+SHAPE_ROUNDING = 2.0e-6
+
 #: Seconds between two calls of the progress callback.
 PROGRESS_PERIOD = 0.25
 
@@ -97,6 +103,13 @@ CONTACT_BLAME_SHARE = 0.5
 
 
 # ------------------------------------------------------------------------------------------------ inputs
+def _check_dtype(dtype: str) -> None:
+    """The two precisions the kernels are built in. Every other name is refused: the kernels would take it as single
+    precision without a word."""
+    if dtype not in ("float32", "float64"):
+        raise InputError(f"dtype must be 'float32' or 'float64', got {dtype!r}")
+
+
 def _resolve_device(device: int | str | None):
     """Warp and the device to run on: a CUDA card (default: the configured one) or ``"cpu"``.
 
@@ -421,6 +434,7 @@ class _Run:
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None,
                  pressure=None, moment=None, thermal=None, sliding=None):
+        _check_dtype(dtype)  # here, so that the single evaluations (internal_forces and the like) refuse it as a run does
         wp, self.dev = _resolve_device(device)
         self.wp = wp
         self.k = K.kernels(dtype)
@@ -902,6 +916,41 @@ class _Run:
         return node, elem
 
 
+def _shape_faults(shape: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Where an elastic shape ``bbar_e - I`` (..., 6) is one that no material holds, how far the volume of ``bbar_e`` is
+    from one, and how far it may be.
+
+    ``bbar_e`` is ``F_e F_e^T`` of the elastic part of the deformation at unit volume: positive definite, with a
+    determinant of one. The element kernel keeps the determinant by a series: it stores the deviator ``d`` with the
+    trace ``3 t``, ``t = |d|^2 / 6 - det(d) / 3``, which gives ``det(bbar_e) = 1 + t^3 - t det(d)``, and it stores the six
+    numbers in the working precision. A state is taken when its determinant is as close to one as that: within
+    ``|t|^3 + |t det(d)|``, and within what rounding each of the six numbers by the share ``SHAPE_ROUNDING`` of itself
+    can move the determinant (that share of the sum of every number times its cofactor in ``bbar_e``). So a state made
+    by hand at a determinant of exactly one is taken, and so is every state the kernel hands back in either precision
+    while its series holds: above an elastic stretch of two it leaves a ``bbar_e`` that is not positive definite
+    (measured in a stretch at unit volume: the smallest eigenvalue is 0.03 at a stretch of 2.05 and -0.09 at 2.1), which
+    is refused like any other. Material that yields is far from there: the stress of a stretch of two at unit volume is
+    3.5 times the shear modulus."""
+    a, b, c, d, e, f = (shape[..., k] for k in range(6))
+
+    def determinant(a, b, c):
+        return a * (b * c - e * e) - d * (d * c - e * f) + f * (d * e - b * f)
+
+    # det(I + h) - 1 from the invariants of h, as the kernel has it: no digits are lost to the one
+    volume = (a + b + c) + (a * b + a * c + b * c - d * d - e * e - f * f) + determinant(a, b, c)
+    mean = (a + b + c) / 3.0
+    size2 = (a - mean) ** 2 + (b - mean) ** 2 + (c - mean) ** 2 + 2.0 * (d * d + e * e + f * f)
+    twist = determinant(a - mean, b - mean, c - mean)
+    series = size2 / 6.0 - twist / 3.0
+    p, q, r = 1.0 + a, 1.0 + b, 1.0 + c  # the diagonal of bbar_e, and below its cofactors
+    lower = p * q - d * d
+    rounding = (np.abs(a * (q * r - e * e)) + np.abs(b * (p * r - f * f)) + np.abs(c * lower)
+                + 2.0 * (np.abs(d * (e * f - d * r)) + np.abs(e * (d * f - p * e)) + np.abs(f * (d * e - q * f))))
+    allowed = np.abs(series) ** 3 + np.abs(series * twist) + SHAPE_ROUNDING * rounding
+    positive = (p > 0.0) & (lower > 0.0) & (1.0 + volume > 0.0)
+    return ~positive | (np.abs(volume) > allowed), volume, allowed
+
+
 def _plastic_start(state: PlasticState | None, mesh: Mesh, plastic_bodies) -> PlasticState:
     """The state a step of the plastic model starts from, checked and as float64 arrays. None: material that has not
     yielded, at no displacement. ``plastic_bodies``: the ids of the bodies with the plastic model."""
@@ -917,15 +966,26 @@ def _plastic_start(state: PlasticState | None, mesh: Mesh, plastic_bodies) -> Pl
         raise InputError(
             f"the plastic state must hold elastic_shape ({ne}, 4, 6) and plastic_strain ({ne}, 4) for this mesh, got "
             f"{shape.shape} and {strain.shape}", hint="a state belongs to the mesh it was made on")
-    if not (np.isfinite(shape).all() and np.isfinite(strain).all()):
-        raise InputError("the plastic state must hold finite values")
+    at = _node_vectors(state.displacement, nn, "the displacement of the plastic state")
+    if not (np.isfinite(at).all() and np.isfinite(shape).all() and np.isfinite(strain).all()):
+        raise InputError("the plastic state must hold finite values",
+                         hint="its displacement, its elastic shape and its plastic strain are all read by the step")
     if strain.min(initial=0.0) < 0.0:
         raise InputError("the equivalent plastic strain of a plastic state cannot be negative")
     elastic = ~np.isin(mesh.tet_body, list(plastic_bodies))  # the kernel reads no state there: say so, do not drop it
     if shape[elastic].any() or strain[elastic].any():
         raise InputError("the plastic state holds values in elements of a body that does not use the j2 model",
                          hint="a state belongs to the material models it was made with; those elements hold zeros")
-    return PlasticState(_node_vectors(state.displacement, nn, "the displacement of the plastic state"), shape, strain)
+    faulty, volume, allowed = _shape_faults(shape)
+    if faulty.any():
+        element, point = (int(i) for i in np.argwhere(faulty)[0])
+        raise InputError(
+            f"the elastic shape of the plastic state is one that no material holds at {int(faulty.sum())} of {faulty.size} "
+            f"integration points: I + elastic_shape must be positive definite and at unit volume, and at point {point} of "
+            f"element {element} its determinant less one is {volume[element, point]:.3g} (taken up to {allowed[element, point]:.3g})",
+            hint="pass the state an earlier call of internal_forces returned, or one made by hand that holds bbar_e - I with "
+                 "det(bbar_e) = 1; a state the kernel made at an elastic stretch above two is none (its series for the volume ends there)")
+    return PlasticState(at, shape, strain)
 
 
 def internal_forces(
@@ -979,7 +1039,9 @@ def internal_forces(
 
     The plastic model takes no ``velocity`` here (refused by name): the kernel reads the change of displacement of
     the step where a time step has its velocity, so the forces of a call with the plastic model are those of the
-    material alone. ``state`` without a body of the plastic model is refused too.
+    material alone. ``state`` without a body of the plastic model is refused too, and so is a step of the plastic model
+    that could not hand back a state: a displacement, of the call or of ``state``, that is not finite, and a ``state``
+    that no material holds (``PlasticState`` says what is checked). ``dtype`` is ``"float64"`` or ``"float32"``.
     """
     run = _Run(mesh, materials, None, None, None, velocity, device, dtype, options, thermal=thermal)
     if not run.has_j2:
@@ -997,6 +1059,9 @@ def internal_forces(
             hint="leave velocity out for the forces of the material alone; a run (run_explicit) has the viscous forces of every model")
     start = _plastic_start(state, mesh, run.yield_laws)
     end = _node_vectors(displacement, mesh.n_nodes, "displacement")
+    if not np.isfinite(end).all():
+        raise InputError("the displacement of a step of the j2 model must hold finite values",
+                         hint="the step would hand back a state that is none: the next call starts from what this one ends in")
     run.material_step(start, end)
     node, _ = run.fields(False)
     reached = PlasticState(end.copy(), run.ebar.numpy().astype(np.float64), run.alpha.numpy().astype(np.float64))
@@ -1056,8 +1121,7 @@ def _check_inputs(duration: float, output_interval: float, dtype: str, options: 
         raise InputError("duration must be a positive time in seconds")
     if not (output_interval > 0.0):
         raise InputError("output_interval must be a positive time in seconds")
-    if dtype not in ("float32", "float64"):
-        raise InputError(f"dtype must be 'float32' or 'float64', got {dtype!r}")
+    _check_dtype(dtype)
     if not (0.0 < options.dt_safety <= 1.0):
         raise InputError("dt_safety must be in (0, 1]")
     if (options.bulk_viscosity_linear < 0.0 or options.bulk_viscosity_quadratic < 0.0 or options.mass_damping < 0.0

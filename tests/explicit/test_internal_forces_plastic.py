@@ -603,3 +603,99 @@ def test_what_a_step_of_the_plastic_model_refuses():
         internal_forces(mesh, {1: STEEL}, u, options=J2, state=dataclasses.replace(state, plastic_strain=state.plastic_strain - 1e-3))
     with pytest.raises(InputError, match="finite"):
         internal_forces(mesh, {1: STEEL}, u, options=J2, state=dataclasses.replace(state, elastic_shape=np.full_like(state.elastic_shape, np.nan)))
+    # a displacement that is not finite at one node, of the call or of the state: the step would hand back a state that
+    # is none (measured before it was refused: the elastic shape not a number in all 48 elements, the plastic strain as
+    # it went in, and forces that are not numbers at all 125 nodes)
+    for value in (np.nan, np.inf):
+        broken = u.copy()
+        broken[3, 1] = value
+        with pytest.raises(InputError, match="finite"):
+            internal_forces(mesh, {1: STEEL}, broken, options=J2, state=state)
+        with pytest.raises(InputError, match="finite"):
+            internal_forces(mesh, {1: STEEL}, broken, options=J2)
+        with pytest.raises(InputError, match="finite"):
+            internal_forces(mesh, {1: STEEL}, u, options=J2, state=dataclasses.replace(state, displacement=broken))
+    # a precision that is none of the two (it was taken as single precision without a word)
+    with pytest.raises(InputError, match="dtype must be 'float32' or 'float64'"):
+        internal_forces(mesh, {1: STEEL}, u, options=J2, dtype="double")
+
+
+def test_a_state_that_no_material_holds_is_refused():
+    """The elastic shape of a state is ``bbar_e - I`` of a tensor that is positive definite and at unit volume. A state
+    that is not is refused, where it was taken as it is: the kernel reads the trace of what it is given into the
+    stiffness of the return to the yield surface and stores a shape at unit volume again (measured with 0.2 I added, a
+    volume of 1.73: the forces 1.3 % from those of the state as it was, the plastic strain 0.010501 against 0.010446,
+    and nothing of the added volume in the state handed back)."""
+    mesh = bar()
+    first = homogeneous(mesh, np.eye(3) + np.diag([0.01, -0.004, -0.004]))
+    second = homogeneous(mesh, np.eye(3) + np.diag([0.012, -0.004, -0.005]) + 0.004 * np.outer([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+    _, _, state = internal_forces(mesh, {1: STEEL}, first, options=J2)
+    assert state.plastic_strain.min() > 0.005  # all of it has yielded (measured: 0.0080)
+
+    def step(shape):
+        return internal_forces(mesh, {1: STEEL}, second, options=J2, state=dataclasses.replace(state, elastic_shape=shape))
+
+    eye, size = six(np.eye(3)), np.abs(state.elastic_shape).max()
+    everywhere = (mesh.n_tets, 4, 1)
+    no_state = {
+        "a volume of 1.73": state.elastic_shape + 0.2 * eye,
+        "not positive": np.tile(-2.0 * eye, everywhere),
+        # det(bbar_e) is one, and two of its directions are turned inside out
+        "inside out at unit volume": np.tile(np.array([-2.0, -2.0, 0.0, 0.0, 0.0, 0.0]), everywhere),
+        # twice the elastic strain deviator, with the trace that keeps the volume left out: its volume is off by half the
+        # square of its size (measured: 5.6e-6, where 1.1e-8 is taken)
+        "the deviator alone": deviator(state.elastic_shape),
+        # measured: a volume off by 8.2e-8, where 1.1e-8 is taken
+        "a trace off by 1e-5 of the largest number": state.elastic_shape + 1e-5 * size * eye,
+    }
+    for what, shape in no_state.items():
+        with pytest.raises(InputError, match="no material holds"):
+            step(shape)
+            pytest.fail(f"a state with {what} was taken")
+    # what rounding to single precision does to the numbers is taken: a trace off by 1e-7 of the largest number (a volume
+    # off by 8.2e-10), and the forces are those of the state as it was (measured: to 2.0e-11 of the largest)
+    forces, _, _ = step(state.elastic_shape)
+    rounded, _, _ = step(state.elastic_shape + 1e-7 * size * eye)
+    check(np.abs(rounded - forces).max() / np.abs(forces).max(), 2e-10, "forces of a state with a rounded trace")
+
+
+#: A step of no length from a state at large elastic strain, the state the kernel made and one made by hand at a
+#: determinant of exactly one: the stress against that of the call before, over its largest (measured: 5.6e-16 and
+#: 8.0e-15 in double precision; 2.5e-6 and 3.1e-6 where the state or the call is in single precision).
+SAME_STATE_TOL = {"float64": 8e-14, "float32": 3.1e-5}
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_the_states_of_the_kernel_are_taken_and_so_is_one_at_exactly_unit_volume(dtype):
+    """The check of a state takes what the kernel itself hands back, in either precision and at elastic strains far
+    above those of any metal, where the series the kernel keeps the volume with leaves the determinant visibly off one
+    (measured: by 1.0e-4 at stretches of 1.25, 0.9 and 1.1, and by 1.5 at 0.4, 1.5 and 1.6). And it takes the tensor
+    of the definition, whose determinant is one. The series ends at an elastic stretch of two: the state the kernel
+    makes beyond it is not positive definite, and the next call says so."""
+    mesh = bar()
+    turn = rotation((0.3, -1.0, 0.7), np.deg2rad(75.0))
+    for stretches, off_one in (((1.25, 0.9, 1.1), 5e-5), ((0.4, 1.5, 1.6), 1.0)):
+        gradient = turn @ np.diag(stretches)
+        u = homogeneous(mesh, gradient)
+        _, stress, state = internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2)
+        assert not state.plastic_strain.any()
+        assert np.abs(np.linalg.det(np.eye(3) + matrix(state.elastic_shape)) - 1.0).min() > off_one
+        for other in DTYPES:  # a state made in one precision goes into a call of the other
+            _, again, _ = internal_forces(mesh, {1: STRONG}, u, dtype=other, options=J2, state=state)
+            check(np.abs(again - stress).max() / np.abs(stress).max(), SAME_STATE_TOL["float32" if "float32" in (dtype, other) else "float64"],
+                  f"stretches {stretches}, the state of the kernel into a call in {other}")
+        exact = np.linalg.det(gradient) ** (-2.0 / 3.0) * gradient @ gradient.T - np.eye(3)
+        by_hand = PlasticState(u, np.tile(six(exact), (mesh.n_tets, 4, 1)), np.zeros((mesh.n_tets, 4)))
+        _, same, _ = internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2, state=by_hand)
+        check(np.abs(same - stress).max() / np.abs(stress).max(), SAME_STATE_TOL[dtype], f"stretches {stretches}, a state made by hand")
+    # where the series ends (measured: the smallest eigenvalue of I + elastic_shape is 0.30 at a stretch of 1.9 at unit
+    # volume, 0.03 at 2.05, -0.09 at 2.1 and -0.41 at 2.2)
+    for stretch, taken in ((1.9, True), (2.2, False)):
+        u = homogeneous(mesh, np.diag([stretch, stretch**-0.5, stretch**-0.5]))
+        _, _, state = internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2)
+        assert not state.plastic_strain.any()
+        if taken:
+            internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2, state=state)
+        else:
+            with pytest.raises(InputError, match="no material holds"):
+                internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2, state=state)

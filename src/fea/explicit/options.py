@@ -132,6 +132,12 @@ class PlasticState:
 
     The three arrays belong together. The elastic shape change is a tensor on the shape that ``displacement`` gives,
     and the next step carries it on from that shape. Elements of a body with another model hold zeros.
+
+    ``internal_forces`` refuses a state that is none: arrays of another size, values that are not finite, a negative
+    plastic strain, values in elements of a body with another model, and an elastic shape that no material holds
+    (``I + elastic_shape`` not positive definite, or its determinant not one as closely as the element kernel keeps
+    it: to fifth order in the size of the shape, and to 2e-6 of its numbers for rounding). It does not check that the
+    state is one the material could have reached: a plastic strain that does not go with the stress, say.
     """
 
     #: (n_nodes, 3) in metres: the displacement at which the material is in this state.

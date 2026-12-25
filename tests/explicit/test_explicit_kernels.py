@@ -111,3 +111,7 @@ def test_internal_forces_takes_the_plastic_model_and_refuses_bad_input():
         internal_forces(mesh, {1: MAT}, np.zeros(5))
     with pytest.raises(InputError):
         internal_forces(mesh, {1: MAT}, np.zeros((mesh.n_nodes, 3)), options=ExplicitOptions(material_model="rubber"))
+    # a precision that is none of the two, as a run refuses it (any other name was computed in single precision)
+    for name in ("double", "float", "Float64", "float16"):
+        with pytest.raises(InputError, match="dtype must be 'float32' or 'float64'"):
+            internal_forces(mesh, {1: MAT}, np.zeros((mesh.n_nodes, 3)), dtype=name)

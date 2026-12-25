@@ -130,6 +130,8 @@ def test_a_record_that_is_no_moment_is_refused():
     assert err.value.code == "unknown_face"
     with pytest.raises(InputError, match="no moment was given"):
         moment_forces(mesh, {1: STEEL}, [], still)
+    with pytest.raises(InputError, match="dtype must be 'float32' or 'float64'"):  # it was taken as single precision
+        moment_forces(mesh, {1: STEEL}, FaceMoment([X1], (0.0, 0.0, 1.0)), still, dtype="double")
 
 
 # ------------------------------------------------------------------------------------------ the time loop

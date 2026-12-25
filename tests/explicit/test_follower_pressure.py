@@ -132,6 +132,8 @@ def test_what_a_pressure_record_refuses():
         pressure_forces(mesh, {1: STEEL}, [([X1], 1.0e5)], still)
     with pytest.raises(InputError, match="no pressure"):
         pressure_forces(mesh, {1: STEEL}, [], still)
+    with pytest.raises(InputError, match="dtype must be 'float32' or 'float64'"):  # it was taken as single precision
+        pressure_forces(mesh, {1: STEEL}, FacePressure([X1], 1.0e5), still, dtype="double")
 
 
 # ------------------------------------------------------------------------------------------ the time loop
