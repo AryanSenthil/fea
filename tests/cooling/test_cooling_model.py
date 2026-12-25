@@ -227,3 +227,23 @@ def test_bad_faces_are_refused():
         conditions_for_faces(model, [], STILL, surface_temperature_guess=HOT)
     with pytest.raises(InputError):
         conditions_for_faces(model, [1, 2], STILL, surface_temperature_guess={1: HOT})
+
+
+def test_the_stated_accuracy_is_what_a_study_applies():
+    """The module text and the study's assumption give the range of the table rows a study reaches, and the judgement values."""
+    import inspect
+
+    from fea.cooling import model
+    from fea.studies.assumptions import ENGINE_ASSUMPTIONS
+
+    out_of_reach = {"air_layer": "corr.air_layer(", "jet": "corr.jet_", "duct_laminar": "corr.duct(", "duct_transition": "corr.duct(",
+                    "duct_turbulent": "corr.duct("}
+    source = inspect.getsource(model)
+    assert not [call for call in set(out_of_reach.values()) if call in source]  # a study calls none of these: update the texts if it does
+    reached = [u for key, (u, _) in corr.UNCERTAINTY.items() if key not in out_of_reach]
+    by_formula = f"{100 * min(reached):.0f} to {100 * max(reached):.0f} %"
+    assert by_formula == "10 to 30 %" and model.BLOCKED_GAP_UNCERTAINTY == model.STRUCK_FACE_UNCERTAINTY
+    said = next(e.text for e in ENGINE_ASSUMPTIONS if e.key == "cooling_films")
+    for text in (" ".join(model.__doc__.split()), said):
+        assert by_formula in text
+        assert f"{100 * model.CURVED_FACE_UNCERTAINTY:.0f} %" in text and f"{100 * model.STRUCK_FACE_UNCERTAINTY:.0f} %" in text

@@ -1240,7 +1240,7 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - Shows by trying: no. Behind it: Textbook value for calm flow; at 1e5 a face with Reynolds number 3e5 gets about twice the cooling (by formula).
 - Set in: src/fea/core/study.py: critical_reynolds; src/fea/studies/preflight.py: critical_reynolds_range (row `turbulence-onset`)
 
-**Stated accuracy of the cooling formulas**: 10 to 35 % by formula; 50 % where air strikes a face, 40 % on curved faces; warns above 35 % or when the band passes 25 % of the temperature rise
+**Stated accuracy of the cooling formulas**: 10 to 30 % by formula; 50 % where air strikes a face or a gap is closed, lies flat or is met across, 40 % on curved faces; warns above 35 % or when the band passes 25 % of the temperature rise
 
 - What it does: Becomes the plus or minus of the hottest temperature.
 - Change it: Leave the band out: solver={"extra": {"film_band": false}} (tried). The shares: code only.

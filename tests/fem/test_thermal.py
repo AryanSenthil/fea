@@ -433,3 +433,36 @@ def test_orphan_nodes_and_zero_film_coefficient():
     still = th.assemble_thermal(base, _study([
         {"kind": "convection", "faces": _faces(2), "coefficient": 0.0, "ambient_temperature": 300.0}]), {1: _mat()})
     assert still.floating_bodies == [1] and not still.anchored
+
+
+def test_a_conductivity_matrix_that_is_given_is_used_and_not_changed():
+    """``conductivity=`` hands in a matrix assembled elsewhere (a GPU): the same system, and the caller's arrays stay as they were."""
+    mesh, mats = box_mesh((0.2, 0.1, 0.1), (4, 2, 2)), {1: _mat()}
+    study = _study([{"kind": "fixed_temperature", "faces": _faces(1), "temperature": 350.0},
+                    {"kind": "convection", "faces": _faces(2), "coefficient": 25.0, "ambient_temperature": 300.0},
+                    {"kind": "radiation", "faces": _faces(3), "emissivity": 0.8, "ambient_temperature": 300.0}])
+    K = th.assemble_conductivity(mesh, mats)
+    own, given = th.assemble_thermal(mesh, study, mats), th.assemble_thermal(mesh, study, mats, conductivity=K)
+    assert (own.K != given.K).nnz == 0 and np.array_equal(own.f, given.f) and (own.K_linear != given.K_linear).nnz == 0
+    assert np.array_equal(th.solve_steady(own), th.solve_steady(given))
+
+    # in another order of columns, as a matrix from elsewhere may come: taken as the same matrix, and left as it came
+    shuffled = sp.csr_matrix((K.data.copy(), K.indices.copy(), K.indptr.copy()), shape=K.shape)
+    for row in range(K.shape[0]):
+        span = slice(K.indptr[row], K.indptr[row + 1])
+        shuffled.data[span], shuffled.indices[span] = shuffled.data[span][::-1], shuffled.indices[span][::-1]
+    shuffled.has_sorted_indices = False
+    before = shuffled.data.copy(), shuffled.indices.copy()
+    again = th.assemble_thermal(mesh, study, mats, conductivity=shuffled)
+    assert abs(again.K_linear - own.K_linear).max() == 0.0  # (K itself moves with the radiation of the last solve)
+    assert np.array_equal(shuffled.data, before[0]) and np.array_equal(shuffled.indices, before[1])
+
+    # it is the matrix that is used: twice the conductivity is twice the heat through a slab between two fixed temperatures
+    slab = _study([{"kind": "fixed_temperature", "faces": _faces(1), "temperature": 350.0},
+                   {"kind": "fixed_temperature", "faces": _faces(2), "temperature": 300.0}])
+    one, two = (th.assemble_thermal(mesh, slab, mats, conductivity=factor * K) for factor in (1.0, 2.0))
+    heat = [th.heat_balance(system, th.solve_steady(system)).power_in for system in (one, two)]
+    assert heat[1] == pytest.approx(2.0 * heat[0], rel=1e-12) and heat[0] > 0.0
+    with pytest.raises(InputError) as err:
+        th.assemble_thermal(mesh, study, mats, conductivity=K[:-1, :-1])
+    assert err.value.code == "bad_shape"

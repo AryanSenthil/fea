@@ -34,10 +34,15 @@ LINEAR_OPTIONS: dict[str, tuple[Any, str]] = {
     "error_estimate": (True, "Estimate the stress error of a static or thermal stress study; false leaves out the error of every element in the result, "
                              "and the confidence card then gives no error band for stress and displacement."),
     "buckling_negative_modes": (0, "Buckling: also look for this many load factors of the reversed load."),
+    "adaptive_time_step": (False, "Transient thermal and thermal stress: true lets the time step follow the temperatures, short after a sudden change "
+                                  "and long where they drift, from transient.initial_increment as the first step; false keeps equal steps."),
+    "time_step_tolerance": (1e-3, "With adaptive_time_step: the error one time step may add, as a fraction of the largest temperature change so far; "
+                                  "between 0 and 1. A tighter one costs more steps."),
 }
 
 _SIZES = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements")
-_LINEAR_ONLY = {"error_estimate": ("static", "thermal_stress"), "buckling_negative_modes": ("buckling",)}
+_LINEAR_ONLY = {"error_estimate": ("static", "thermal_stress"), "buckling_negative_modes": ("buckling",),
+                "adaptive_time_step": ("thermal", "thermal_stress"), "time_step_tolerance": ("thermal", "thermal_stress")}
 
 
 def option_tables() -> dict[str, Options]:

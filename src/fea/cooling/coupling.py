@@ -106,12 +106,13 @@ class StudyThermalSolve:
     nodes pass heat as ``fea.fem.thermal.assemble_thermal`` puts them in. ``solve(A, b)`` is
     the linear solver. After a call ``temperature`` holds the nodal field [K] and ``system`` the assembled system.
     ``tolerance`` [K] is how closely radiation is solved while the films still change (default: to round-off, always);
-    then call ``finish`` once at the end.
+    then call ``finish`` once at the end. ``conductivity`` is the conductivity matrix of the mesh when the caller has
+    it already (assembled on a GPU); without it the matrix is assembled here, on the CPU.
     """
 
     def __init__(self, mesh: Mesh, study: StudySpec, materials: dict[int, Material], face_ids: Iterable[int], *,
                  exposed: np.ndarray | None = None, solve: Callable[..., np.ndarray] | None = None, rule_points: int | None = None,
-                 tolerance: float | None = None):
+                 tolerance: float | None = None, conductivity: Any = None):
         from fea.fem import thermal
         from fea.fem.elemgeom import tri_geometry
         from fea.fem.shape import tri_rule_degree
@@ -130,7 +131,8 @@ class StudyThermalSolve:
         self._area = self._per_face(self._weight)
         if not (self._area > 0.0).all():
             raise InputError(f"face {self._ids[np.argmin(self._area)]} has no surface that touches the fluid", code="empty_selection")
-        self._own = thermal.assemble_thermal(mesh, study, materials, rule_points=rule_points or thermal.CONDUCTIVITY_RULE_POINTS)
+        self._own = thermal.assemble_thermal(mesh, study, materials, rule_points=rule_points or thermal.CONDUCTIVITY_RULE_POINTS,
+                                             conductivity=conductivity)
         reached = (thermal.floating_bodies(mesh, np.unique(self._tris).astype(np.int64), self._own.contact_links())
                    if self._own.floating_bodies else [])
         self._floating = sorted(set(self._own.floating_bodies) & set(reached))

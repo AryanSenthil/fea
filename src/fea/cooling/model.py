@@ -2,11 +2,13 @@
 
 This is the standard first pass in thermal design: every face is treated as if it stood alone in open air, and a
 published correlation gives its average film coefficient. No air flow is solved, so air that is heated by one
-part and then passes another, recirculation, shielding and closed boxes are not seen. Expect 10-30 % where a
-correlation fits and 50 % where the flow strikes a face. Flat faces that face each other across a gap (fins,
-slots) use channel correlations instead of open-air ones, whatever their direction in space; see ``fea.cooling.gaps``.
-Given the mesh of the part, the lengths of a flat face are measured on its outline there; without it they come from
-its bounding box, which fits only a face square to the coordinate axes. SI units.
+part and then passes another, recirculation, shielding and closed boxes are not seen. Expect 10 to 30 % where a
+correlation fits (``UNCERTAINTY`` in ``fea.cooling.correlations``), 40 % on a curved face that is treated as a
+plate, and 50 % where the flow strikes a face or a gap is closed at an end, lies flat or is met across (the
+constants below). Flat faces that face each other across a gap (fins, slots) use channel correlations instead of
+open-air ones, whatever their direction in space; see ``fea.cooling.gaps``. Given the mesh of the part, the lengths
+of a flat face are measured on its outline there; without it they come from its bounding box, which fits only a
+face square to the coordinate axes. SI units.
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ BLOCKED_GAP_UNCERTAINTY = 0.50
 BLOCKED_GAP_SHARE = 1.0 / (1.0 + BLOCKED_GAP_UNCERTAINTY)
 #: How the caution of a gap across the air begins.
 ACROSS_GAP_NOTE = "the air meets the walls of this gap"
+#: How the caution of a gap with one heated wall begins.
+ONE_WALL_NOTE = "the wall across this gap gets no heat"
 #: Relative uncertainty given to a curved face that is treated as a vertical plate.
 CURVED_FACE_UNCERTAINTY = 0.40
 #: In opposing flow the combined coefficient is kept above this fraction of the larger one.
@@ -109,6 +113,7 @@ class Surface(BaseModel):
     gap_closed: tuple[Direction, ...] = ()  # plate: outward normals of the faces that close the sides of the gap
     #: plate: walls that lean have no one distance; ``gap`` is its mean, and this the largest departure from it as a share of it
     gap_variation: float = 0.0
+    gap_heated_walls: Literal[1, 2] = 2  # plate: walls of the gap that give off heat; 1 = the wall across gets none
     view_factor: float = 1.0  # share of its view that is surroundings, for radiation
     minimum_uncertainty: float = 0.0
     notes: tuple[str, ...] = ()
@@ -291,8 +296,10 @@ def _natural(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mod
             H += (longest - H) * lying  # lying down it breathes no better than standing on its longest side
             share = max(steep, math.sqrt(1.0 - flat * flat))
             # air only moves along the gap; a wide one tends to the open upright plate
-            best = min(mode(corr.vertical_plate(Ra(H, share), Pr), H, share),
-                       mode(corr.vertical_channel(Ra(S, share), S / H), S, share), key=lambda o: o.h)
+            channel = mode(corr.vertical_channel(Ra(S, share), S / H, heated_walls=s.gap_heated_walls), S, share)
+            best = min(mode(corr.vertical_plate(Ra(H, share), Pr), H, share), channel, key=lambda o: o.h)
+            if best is channel and s.gap_heated_walls == 1:
+                best.notes.append(f"{ONE_WALL_NOTE}: the channel formula for one heated wall was used")
             if lying > 0.0:
                 best.hold_back(1.0 - lying * (1.0 - BLOCKED_GAP_SHARE), "the face lies in a horizontal gap, which no correlation here covers")
             elif _blocked(s, up):
@@ -349,6 +356,8 @@ def _forced(s: Surface, env: Environment, Ts: float, state: FluidState) -> _Mode
         h = c.nusselt * k / S
         if Re_star <= corr.FIN_CHANNEL_MAX_REYNOLDS or h > best.h:  # beyond its range it tends to the open plate
             best = _Mode(h, c, S, corr.reynolds(U, L, state), L)
+            if s.gap_heated_walls == 1:
+                best.notes.append(f"{ONE_WALL_NOTE}; the formula for moving air is for two heated walls, so this value is on the low side")
         if _blocked(s, way):
             best.hold_back(BLOCKED_GAP_SHARE, "the gap is closed at an end the air should pass, so less air gets through than assumed")
         elif turned > 0.0:
@@ -499,7 +508,7 @@ def surface_from_face(face: FaceInfo, environment: Environment, *, holes: Litera
         if gap is None:
             return plate
         return plate.model_copy(update={"gap": gap.width, "gap_closed": gap.closed, "view_factor": gap.view_factor,
-                                        "gap_variation": gap.variation})
+                                        "gap_variation": gap.variation, "gap_heated_walls": gap.heated_walls})
     if face.surface_type == "cylinder" and face.radius and face.axis_direction and face.axis_origin:
         axis = _unit(face.axis_direction, f"axis of face {face.id}")
         i = int(np.argmax(np.abs(axis)))
@@ -661,7 +670,8 @@ def conditions_for_faces(
     ``surface_temperature_guess`` [K] is one value or one per face; refine it with ``iterate_film``.
     ``emissivity`` (one value or one per face) adds radiation to the surroundings; ``None`` takes the
     environment's value, and with none there either radiation is left out. Flat faces that face each other are treated
-    as channels (fins); ``gaps`` takes the answer of ``find_gaps`` if you have it, or ``{}`` to treat every face as open. ``view_factors`` gives, per face, the share of its view that is surroundings;
+    as channels (fins); ``gaps`` takes the answer of ``find_gaps`` if you have it, or ``{}`` to treat every face as open. A gap with
+    ``heated_walls=1`` is cooled as a channel whose other wall gets no heat. ``view_factors`` gives, per face, the share of its view that is surroundings;
     the default is 1 in open air and the gap's own value in a gap. It is passed on as ``Radiation.view_factor``.
     ``mesh`` is the mesh of the part: with it (or with gaps that ``find_gaps`` found on it) the shape of each flat face is
     taken from its triangles, so gaps are found and lengths measured whatever the direction of the faces. Without it
@@ -688,6 +698,7 @@ def conditions_for_faces(
     films: dict[int, FilmResult] = {}
     used: dict[int, float] = {}
     skipped: list[int] = []
+    inside: list[int] = []
     per_face: list[Assumption] = []
     for i in ids:
         face = known[i]
@@ -697,6 +708,8 @@ def conditions_for_faces(
         if surface is None:
             skipped.append(i)
             continue
+        if face.is_hole and surface.kind == "cylinder":
+            inside.append(i)
         if gap is None:
             surface = _in_a_row(surface, face, rows, way, shapes.get(i))
         Ts = _per_face(surface_temperature_guess, i, "surface temperature")
@@ -719,6 +732,8 @@ def conditions_for_faces(
             conditions.append(radiation)
             seen = ("sees only the surroundings" if F == 1.0 else
                     f"sees the surroundings over {100 * F:.0f} % of its view and surfaces at its own temperature over the rest")
+            if F < 1.0 and gap is not None and gap.heated_walls == 1:
+                seen += f" ({ONE_WALL_NOTE} and is cooler: radiation to it is left out)"
             per_face.append(Assumption(
                 text=f"{label}: emissivity {eps:g}, radiates to {environment.radiation_temperature - 273.15:.1f} degC and {seen}; "
                      f"applied as emissivity {radiation.effective_emissivity:.3g}.", source="owner", topic="physics"))
@@ -754,6 +769,10 @@ def conditions_for_faces(
         if leaning:
             air += (f" {len(leaning)} of them lie in gaps whose walls lean, by up to {max(g.lean for g in leaning):.1f} deg to each other: "
                     "the mean width of such a gap was used, and the uncertainty raised by the square of the share by which its width varies.")
+        one = sum(g.heated_walls == 1 for g in in_gap.values())
+        if one:
+            air += (f" {one} of them lie in gaps with a wall that gets no heat: in still {environment.fluid} they are cooled as channels "
+                    "with one heated wall.")
         shared.append(Assumption(
             text=f"{len(in_gap)} flat faces that face each other across a gap are treated as channels.{air}", source="engine", topic="physics"))
     shared += _left_open(found, films, known)
@@ -764,4 +783,9 @@ def conditions_for_faces(
     if skipped:
         shared.append(Assumption(text=f"The insides of holes (faces {', '.join(map(str, skipped))}) get no cooling.",
                                  source="engine", topic="physics"))
+    if inside:
+        shared.append(Assumption(
+            text=f"The insides of holes (faces {', '.join(map(str, inside))}) are cooled like the outside of a cylinder of the same size, as "
+                 "asked for. That is a ceiling: less air reaches the inside of a hole, so these film coefficients carry 100 % uncertainty.",
+            source="owner", topic="physics"))
     return CoolingConditions(conditions, shared, films, used, tuple(skipped), per_face, in_gap)

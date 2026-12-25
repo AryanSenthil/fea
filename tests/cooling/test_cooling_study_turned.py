@@ -2,12 +2,27 @@
 
 import numpy as np
 import pytest
-from cooling_parts import faces_with, pin_in_a_pocket, plate_fin_part, rotation, turned, turned_air
+from cooling_parts import (
+    block_part,
+    faces_with,
+    pin_in_a_pocket,
+    plate_fin_part,
+    rotation,
+    turned,
+    turned_air,
+)
 
 from fea.cooling.study import run_cooling_study
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.materials import get_material
-from fea.core.study import CoolingEnvironment, HeatFlow, MaterialAssignment, SolverOptions, StudySpec
+from fea.core.study import (
+    CoolingEnvironment,
+    HeatFlow,
+    InternalHeat,
+    MaterialAssignment,
+    SolverOptions,
+    StudySpec,
+)
 
 pytest.importorskip("fea.fem.thermal")
 pytest.importorskip("fea.studies.inhouse")
@@ -58,3 +73,34 @@ def test_a_turned_part_reaches_the_same_temperatures(part, air):
             if row["gap"] is not None:
                 assert (other[i]["gap"]["wall"], other[i]["gap"]["across"]) == (row["gap"]["wall"], row["gap"]["across"])
                 assert other[i]["gap"]["width"] == pytest.approx(row["gap"]["width"], rel=1e-12)
+
+
+@pytest.mark.parametrize("turn", ROTATIONS)
+def test_a_wall_that_gets_no_heat_is_known_as_such_on_a_turned_part(turn):
+    """A 4 mm plate with 3 W in it stands 3 mm from a second plate that shares no node with it and gets no heat. The gap
+    between them is found on the mesh in any direction, and it is still a channel with one heated wall: same faces,
+    same film, same temperatures as before the part was turned."""
+    mesh, model = block_part([0, 0.004, 0.007, 0.011], np.linspace(0, 0.06, 4), np.linspace(0, 0.08, 5),
+                             np.array([1, 0, 2]).reshape(3, 1, 1).repeat(3, 1).repeat(4, 2))
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]  # the heated plate's side of the gap
+    across = faces_with(model, (-1, 0, 0), at=0.007)[0]
+    materials = {1: ALUMINIUM, 2: ALUMINIUM}
+    results = []
+    for matrix in (np.eye(3), ROTATIONS[turn]):
+        study = StudySpec(name="turned", type="electronics_cooling", thermal=[InternalHeat(bodies=BodiesById(ids=[1]), power=3.0)],
+                          materials=[MaterialAssignment(bodies=BodiesById(ids=[1, 2]), material="aluminum_6061_t6")],
+                          environment=turned_air(CoolingEnvironment, matrix), solver=SolverOptions(device="cpu"))
+        part = (mesh, model) if not results else turned(mesh, model, matrix)
+        result = run_cooling_study(part[0], study, materials, part[1])
+        results.append((result, {row["face"]: row for row in result.steps[0].meta["films"]}))
+    (straight, rows), (askew, other) = results
+    assert rows[inner]["gap"]["across"] == across and rows[inner]["gap"]["heated_walls"] == 1
+    assert rows[inner]["correlations"][0]["inputs"]["heated walls"] == 1
+    for i in (inner, across):
+        assert (other[i]["gap"]["wall"], other[i]["gap"]["across"], other[i]["gap"]["heated_walls"]) == (
+            rows[i]["gap"]["wall"], rows[i]["gap"]["across"], 1)
+        assert other[i]["gap"]["width"] == pytest.approx(0.003, rel=1e-9)
+        assert other[i]["film_coefficient"] == pytest.approx(rows[i]["film_coefficient"], rel=1e-9)
+    assert askew.summary["max_temperature"] == pytest.approx(straight.summary["max_temperature"], abs=1e-7)
+    for result in (straight, askew):
+        assert any("2 of them lie in gaps with a wall that gets no heat" in a.text for a in result.assumptions)

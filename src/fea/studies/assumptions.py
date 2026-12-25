@@ -207,7 +207,9 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
     # electronics cooling with an environment: what the film-coefficient estimate (fea.cooling) takes as true
     E("cooling_films", "physics", "Heat moves by conduction inside the solid. Film coefficients on the cooled faces are "
       "estimated from published correlations at each face's average temperature; the flow itself is not solved. Expect "
-      "them to be 10 to 35 % off, and about 50 % where the flow strikes a face.", COOLING, when="cooling_environment"),
+      "them to be 10 to 30 % off where a correlation fits, about 40 % on curved faces that no formula covers, and about "
+      "50 % where the flow strikes a face or a gap is closed at an end, lies flat or is met across.", COOLING,
+      when="cooling_environment"),
     E("cooling_open_air", "physics", "Each cooled face is treated as if alone in the open: air or water already warmed "
       "by other parts, shielding, recirculation and closed boxes are not included. Inside an enclosure the part runs hotter "
       "than this model says.", COOLING, when="cooling_environment"),

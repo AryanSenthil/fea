@@ -5,7 +5,13 @@ import pytest
 from gpu_helpers import curved, rel_diff, straight_mesh, two_body_mesh
 
 from fea.core.testing import box_mesh
-from fea.fem.gpu import assemble_conductivity, assemble_mass, assemble_stiffness, element_matrices
+from fea.fem.gpu import (
+    assemble_capacity,
+    assemble_conductivity,
+    assemble_mass,
+    assemble_stiffness,
+    element_matrices,
+)
 
 pytestmark = pytest.mark.gpu
 
@@ -67,3 +73,32 @@ def test_conductivity_matches_cpu_thermal_module(mesh, two_materials, dtype):
     C = assemble_conductivity(mesh, two_materials, dtype=dtype)
     assert _same_pattern(C, reference)
     assert rel_diff(C, reference) < TOL[dtype]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_heat_capacity_matches_cpu_thermal_module(mesh, two_materials, dtype):
+    thermal = pytest.importorskip("fea.fem.thermal")
+    reference = thermal.assemble_capacity(mesh, two_materials)
+    C = assemble_capacity(mesh, two_materials, dtype=dtype)
+    assert _same_pattern(C, reference) and C.shape == (mesh.n_nodes, mesh.n_nodes)
+    assert rel_diff(C, reference) < TOL[dtype]
+    # all entries summed are the heat the mesh takes per kelvin: with one material, c_p times its mass
+    one = dict.fromkeys(two_materials, two_materials[1])
+    mass = assemble_mass(mesh, one, lumped=True).sum() / 3.0
+    assert assemble_capacity(mesh, one, dtype=dtype).sum() == pytest.approx(one[1].specific_heat * mass, rel=10 * TOL[dtype])
+
+
+def test_heat_capacity_with_the_calculix_rule_and_what_it_refuses(mesh, two_materials):
+    thermal = pytest.importorskip("fea.fem.thermal")
+    from fea.core.errors import InputError
+
+    reference = thermal.assemble_capacity(mesh, two_materials, rule_points=4)
+    C = assemble_capacity(mesh, two_materials, rule_points=4)
+    assert _same_pattern(C, reference) and rel_diff(C, reference) < TOL["float64"]
+    for value, code in ((None, "missing_property"), (0.0, "invalid_property")):
+        bad = {**two_materials, 1: two_materials[1].model_copy(update={"specific_heat": value})}
+        with pytest.raises(InputError) as gpu_error:
+            assemble_capacity(mesh, bad)
+        with pytest.raises(InputError) as cpu_error:
+            thermal.assemble_capacity(mesh, bad)
+        assert gpu_error.value.code == cpu_error.value.code == code and str(gpu_error.value) == str(cpu_error.value)

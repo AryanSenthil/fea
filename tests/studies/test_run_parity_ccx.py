@@ -332,7 +332,8 @@ def test_transient_temperature(transient_heat):
 @pytest.mark.parametrize("expansion_scale", [1.0, 1.0e-3])
 def test_transient_thermal_stress(mesh, transient_heat, expansion_scale):
     """CalculiX's temperature-displacement step against the in-house chain: the transient heat run, then the
-    thermal stress of the temperatures at each time (``temperature=``), which is what the in-house path offers.
+    thermal stress of the temperatures at each time (``temperature=``). The in-house thermal stress study in time
+    does that by itself, and gives the same numbers to rounding.
 
     The two do not solve the same heat problem. The temperatures of CalculiX's step differ from those of its own
     heat step by an amount in proportion to the expansion coefficient: with steel (1.2e-5 /K, largest rise 12 K,
@@ -343,9 +344,11 @@ def test_transient_thermal_stress(mesh, transient_heat, expansion_scale):
     """
     material = STEEL.model_copy(update={"thermal_expansion": STEEL.thermal_expansion * expansion_scale})
     spec = study("thermal_stress", supports=HOLD, thermal=HEATING, **TIMED)
-    assert {b: c.status for b, c in supported(spec, mesh)["thermal_stress"].items()} == {"inhouse": "no", "ccx": "yes"}
+    assert {b: c.status for b, c in supported(spec, mesh)["thermal_stress"].items()} == {"inhouse": "yes", "ccx": "yes"}
     ccx = run_study(mesh, spec, {1: material}, backend="ccx", confidence=False)
     assert [s.value for s in ccx.steps] == [40.0, 80.0, 120.0, 160.0, 200.0]
+    in_time = by_time(run_study(mesh, spec, {1: material}, backend="inhouse", confidence=False))
+    assert sorted(in_time) == [0.0, 40.0, 80.0, 120.0, 160.0, 200.0]
     heat = by_time(transient_heat[1])
     strain = material.thermal_expansion * float(rise(heat[200.0]).max())
     limit = COUPLED_STEP_FACTOR * strain + RTOL["json"]
@@ -353,6 +356,10 @@ def test_transient_thermal_stress(mesh, transient_heat, expansion_scale):
     for theirs in ccx.steps[-2:]:
         temperature = heat[round(float(theirs.value), 9)].node_fields["temperature"]
         own = run_study(mesh, spec, {1: material}, backend="inhouse", temperature=temperature, confidence=False).steps[0]
+        whole = in_time[round(float(theirs.value), 9)]  # the same time of the in-house run in time
+        assert difference(rise(whole), temperature - T_START) < 1e-12
+        assert difference(whole.node_fields["displacement"], own.node_fields["displacement"]) < 1e-9
+        assert difference(whole.elem_fields["stress_ip"], own.elem_fields["stress_ip"]) < 1e-9
         worst["temperature"] = max(worst["temperature"], difference(temperature - T_START, rise(theirs)))
         for name in ("displacement", "reaction_force"):
             worst[name] = max(worst[name], difference(own.node_fields[name], theirs.node_fields[name]))

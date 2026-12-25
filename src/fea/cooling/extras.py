@@ -16,6 +16,7 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "film_max_iterations": (50, "Updates of the film coefficients allowed before the run gives up; in a run in time, in each time step."),
     "film_relaxation": (0.8, "Share of each temperature change that is passed on to the next film update (above 0, up to 1); lower it when the films do not settle."),
     "film_band": (True, "Solve twice more with every film at the low and at the high end of its uncertainty, and report the hottest temperature of both; false leaves that check out."),
+    "film_holes": ("skip", "What the inside of a hole gets: 'skip' leaves it without cooling; 'external' cools it like the outside of a cylinder of its size, which is a ceiling and is reported with 100 % uncertainty."),
     "critical_reynolds": (None, "Reynolds number at which the flow along a flat face turns turbulent (older name of environment.critical_reynolds). Not given: the value there, 5e5."),
 }
 

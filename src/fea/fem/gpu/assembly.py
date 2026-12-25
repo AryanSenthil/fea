@@ -1,4 +1,4 @@
-"""GPU assembly of TET10 global matrices: stiffness, mass, conductivity and geometric stiffness.
+"""GPU assembly of TET10 global matrices: stiffness, mass, conductivity, heat capacity and geometric stiffness.
 
 Each call runs, per chunk of elements, one geometry kernel (Jacobians and physical gradients at the
 quadrature points), one element kernel, and one gather that adds the element entries into the CSR
@@ -75,6 +75,19 @@ def _conductivity_of(mat: Material) -> float:
                          hint="set 'conductivity' on the material, e.g. '167 W/(m*K)'",
                          details={"material": mat.name, "property": "conductivity"})  # fmt: skip
     return float(mat.conductivity)
+
+
+def _heat_capacity_of(mat: Material) -> float:
+    """rho c_p in J/(m^3 K), refused as ``fea.fem.thermal`` refuses it."""
+    c = mat.specific_heat
+    if c is None:
+        raise InputError(f"material '{mat.name}' has no specific heat", code="missing_property",
+                         hint="set 'specific_heat' on the material, e.g. '900 J/(kg*K)'; transient runs need it",
+                         details={"material": mat.name, "property": "specific_heat"})  # fmt: skip
+    if not c > 0.0:
+        raise InputError(f"material '{mat.name}' has a non-positive specific heat ({c} J/(kg*K))", code="invalid_property",
+                         details={"material": mat.name, "property": "specific_heat"})  # fmt: skip
+    return float(mat.density) * float(c)
 
 
 def _stress_at_points(stress_ip: Any, n_tets: int, nq: int) -> np.ndarray:
@@ -334,6 +347,29 @@ def assemble_conductivity(
     """Thermal conductivity matrix (n, n), ``K_ab = int k grad N_a . grad N_b dV`` in W/K."""
     constants = {"kappa": _per_element(mesh, materials, _conductivity_of)}
     return _assemble(mesh, "conductivity", "node", constants=constants, rule=_rule(rule, rule_points), device=device, dtype=dtype,
+                     out=out, pattern=pattern, chunk_elements=chunk_elements, memory_limit=memory_limit, stats=stats)  # fmt: skip
+
+
+def assemble_capacity(
+    mesh: Mesh,
+    materials: dict[int, Material],
+    *,
+    device: int | str | None = None,
+    dtype: str = "float64",
+    out: str = "scipy",
+    pattern: GpuPattern | None = None,
+    rule_points: int = MASS_RULE_POINTS,
+    rule: Rule | None = None,
+    chunk_elements: int | None = None,
+    memory_limit: int | None = None,
+    stats: dict | None = None,
+):
+    """Heat capacity matrix (n, n), ``C_ab = int rho c_p N_a N_b dV`` in J/K, on the sparsity of the conductivity matrix.
+
+    The consistent matrix only: the diagonal form of ``fea.fem.thermal.assemble_capacity`` costs next to nothing on the CPU.
+    """
+    constants = {"rho": _per_element(mesh, materials, _heat_capacity_of)}
+    return _assemble(mesh, "mass", "node", constants=constants, rule=_rule(rule, rule_points), device=device, dtype=dtype,
                      out=out, pattern=pattern, chunk_elements=chunk_elements, memory_limit=memory_limit, stats=stats)  # fmt: skip
 
 
