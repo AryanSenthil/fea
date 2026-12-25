@@ -15,7 +15,9 @@ state to go on from is in that result.
   (``INPUT_GROUPS``). Where the run tied bonded contacts between separate meshes (``nl_tie_method``), the mark of the
   contacts also holds the tie plan (``tie_marks``: which nodes follow, and a hash of their weights), so a continuation
   with another tie method or another dependent side, or with a position tolerance that ties other nodes, is refused as
-  one with other contacts.
+  one with other contacts. Where the run solved contacts without friction (``nl_contact_method``), that mark also holds how each was set
+  up (``ContactSet.marks``: the side with the points, the stiffness, the reach, the slip limit and a hash of the points). No state of a
+  contact is stored: which points are closed, and how far they slid, follows from the displacement.
 * A run with load histories (``fea.nonlinear.timeline``) adds the histories it used and the length of the event to the marks of its loads and
   supports, and its record has the study type and ``step_value``, the time of the state in s: the steps of such a run are
   known by their time, and the load factor of the record is the fraction of the event. A run without a history has the marks and
@@ -107,16 +109,19 @@ def tie_marks(constraints: Any) -> list[dict[str, Any]] | None:
 
 
 def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules: Mapping[str, Any],
-                ties: list[dict[str, Any]] | None = None, history: Mapping[str, Any] | None = None) -> dict[str, str]:
+                ties: list[dict[str, Any]] | None = None, history: Mapping[str, Any] | None = None,
+                sliding: list[dict[str, Any]] | None = None) -> dict[str, str]:
     """One short hash for each group of ``INPUT_GROUPS``, of the inputs as the solver takes them.
 
     ``load_rules`` is what the adapter decides about the loads beyond their definition (what a pressure and a moment
     do when the part deforms, the stress-free temperature of a temperature field, the rules of the load integrals); it
     counts with the loads. ``materials`` are the materials given to the run, by body. ``ties`` is the tie plan of a run
     that ties bonded contacts between separate meshes (``tie_marks``); it counts with the contacts, and a run
-    without a tie has the mark it had before ties existed. ``history`` is what the load histories of an event add to the
-    marks of the "loads" and of the "supports" (``Timeline.marks``); a run without one has the marks it had. Increments,
-    tolerances, output and solver settings are in no group: a continuation may change them.
+    without a tie has the mark it had before ties existed. ``sliding`` is how the contacts without friction were set up
+    (``fea.nonlinear.contact.ContactSet.marks``); it counts with the contacts too, and a run without one has the mark it
+    had. ``history`` is what the load histories of an event add to the marks of the "loads" and of the "supports"
+    (``Timeline.marks``); a run without one has the marks it had. Increments, tolerances, output and solver settings are in
+    no group: a continuation may change them.
     """
     data = study.model_dump(mode="json")
     parts = {
@@ -125,18 +130,22 @@ def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules:
         "contacts": [data["contacts"], list(ties)] if ties else data["contacts"],
         "materials": {str(int(body)): material.model_dump(mode="json") for body, material in sorted(materials.items())},
     }
+    if sliding:
+        parts["contacts"] = [data["contacts"], list(ties or []), {"sliding": list(sliding)}]
     for name, added in (history or {}).items():
         parts[name] = [parts[name], added]
     return {name: content_id(name, parts[name]) for name in INPUT_GROUPS}
 
 
 def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapping[str, str],
-               event: tuple[str, float] | None = None) -> tuple[dict[str, Any] | None, str]:
+               event: tuple[str, float] | None = None, first_increment: tuple[float, bool] | None = None) -> tuple[dict[str, Any] | None, str]:
     """Put what a continuation needs on the result of a stopped run.
 
     Returns the record for ``summary["restart"]``, or ``None`` and the reason when this run cannot be continued.
     The last step of ``nl`` gets ``RESTART_FIELD`` when the model is plastic. ``event`` is, for a run with load histories, the study
-    type and the time of the state in s, which the last step gets as its value afterwards.
+    type and the time of the state in s, which the last step gets as its value afterwards. ``first_increment`` says of such a run at which
+    fraction of the event its first increment from time zero ended and whether the part yielded in it; the run that goes on may have other
+    increments and cannot find that out.
     """
     if nl.summary.get("arc_length"):
         return None, "it followed its path by arc length, and only a run under load control can be continued"
@@ -159,6 +168,8 @@ def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapp
     }
     if event is not None:
         record["study_type"], record["step_value"] = event[0], float(event[1])
+        if first_increment is not None:
+            record["first_increment"] = {"load_factor": float(first_increment[0]), "yielded": bool(first_increment[1])}
     return record, ""
 
 
@@ -177,8 +188,8 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
     """The state a stopped run left in the stored result ``where``, for a run of ``model`` on ``mesh`` to go on from.
 
     ``where`` is the folder of the result (``<workspace>/results/<result id>``). ``marks`` are the ``input_marks`` of
-    the run that asks and ``study_type`` its type. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id`` and
-    ``stored_as`` (the float type of the stored fields). Raises ``NotFoundError``, ``InputError`` or
+    the run that asks and ``study_type`` its type. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id``,
+    ``stored_as`` (the float type of the stored fields) and, for an event whose record has it, ``first_increment`` (see ``keep_state``). Raises ``NotFoundError``, ``InputError`` or
     ``NotSupportedError`` with one of the codes above when the result is not there or does not fit.
     """
     from fea.results import store, vtkhdf
@@ -276,4 +287,7 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
     state = NonlinearState(u.reshape(-1), plastic, peeq, load_factor=factor, next_increment=following, force_scale=force)
     about = {"load_factor": factor, "folder": str(folder), "result_id": doc.get("result_id"),
              "stored_as": str(storage.get("float_dtype") or "unknown")}
+    first = record.get("first_increment")  # a record from before it was kept does not have it
+    if isinstance(first, Mapping) and isinstance(first.get("load_factor"), (int, float)) and 0.0 < first["load_factor"] <= factor:
+        about["first_increment"] = {"load_factor": float(first["load_factor"]), "yielded": bool(first.get("yielded", True))}
     return state, about

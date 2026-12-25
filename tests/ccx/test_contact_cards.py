@@ -85,13 +85,28 @@ def test_materials_come_from_the_study_when_not_passed():
     assert plan_contacts(study, h.two_blocks())[0].normal_stiffness == plan_contacts(study, h.two_blocks(), materials)[0].normal_stiffness
 
 
+def tie_tolerance_written(model: str) -> float:
+    """The position tolerance on the one ``*TIE`` card, which ends the model cards and must keep CalculiX from moving nodes."""
+    card, sides = model.splitlines()[-2:]
+    head, value, adjust = card.rsplit(", ", 2)
+    assert (head, adjust, sides) == ("*TIE, NAME=TIE1", "ADJUST=NO", "SF11, SF6")
+    return float(value.removeprefix("POSITION TOLERANCE="))
+
+
 def test_bonded_is_a_tie_by_default_and_tied_contact_on_request():
     study, materials = study_with([pair("bonded")])
     mesh = h.two_blocks()
     model, step = contact_cards(study, mesh, materials)
-    assert model.endswith("*TIE, NAME=TIE1\nSF11, SF6\n") and step == ""
+    assert step == "" and "*SURFACE" not in model  # every node of the side is tied: the card names the faces
+    # 2.5 % of the edge of an equilateral triangle of the mean area of the dependent side, as the in-house tie takes it
+    edge = np.sqrt(4.0 * (0.02 / 3) ** 2 / 2.0 / np.sqrt(3.0))
+    assert tie_tolerance_written(model) == pytest.approx(0.025 * edge, rel=2e-9)
     model, _ = contact_cards(study, mesh, materials, ContactOptions(tie_position_tolerance=1e-4))
-    assert "*TIE, NAME=TIE1, POSITION TOLERANCE=0.0001\n" in model
+    assert 1e-4 < tie_tolerance_written(model) == pytest.approx(1e-4, rel=2e-9)  # a hair more: a gap of just that much is tied
+    study.solver.extra["nl_tie_position_tolerance"] = 3e-4  # the key of the in-house tie counts when the own one is not given
+    assert tie_tolerance_written(contact_cards(study, mesh, materials)[0]) == pytest.approx(3e-4, rel=2e-9)
+    study.solver.extra["ccx_contact_tie_position_tolerance"] = 2e-4
+    assert tie_tolerance_written(contact_cards(study, mesh, materials)[0]) == pytest.approx(2e-4, rel=2e-9)
     model, step = contact_cards(study, mesh, materials, ContactOptions(bonded_method="tied_contact"))
     assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED\n1e+16\n*FRICTION\n1., 100000000000000.0\n" in model
     assert "*CONTACT PAIR, INTERACTION=CI1, TYPE=SURFACE TO SURFACE\nSF11, SF6\n" in model
@@ -114,7 +129,7 @@ def test_several_contacts_are_numbered_in_study_order():
     materials = {1: STEEL, 2: STEEL, 3: STEEL}
     study, _ = study_with([pair("bonded"), pair("frictional", a=(12,), b=(17,), friction=0.1)], materials=materials)
     model, step = contact_cards(study, mesh, materials)
-    assert "*TIE, NAME=TIE1\n" in model and "*SURFACE INTERACTION, NAME=CI2\n" in model
+    assert "*TIE, NAME=TIE1, POSITION TOLERANCE=" in model and ", ADJUST=NO\nSF11, SF6\n" in model and "*SURFACE INTERACTION, NAME=CI2\n" in model
     assert step.count("*CONTACT PRINT") == 1 and step.count("*CONTACT FILE") == 1
 
 

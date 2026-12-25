@@ -77,7 +77,7 @@ def test_b12_a_run_stopped_on_the_way_back_goes_on_to_the_same_end(tmp_path, stu
 
 
 def test_a_continued_run_still_warns_of_a_factor_that_fell_from_time_zero(tmp_path):
-    """The stopped run and the one that goes on from it: the second cannot know where the first increment ended, only the latest it can have."""
+    """The stopped run and the one that goes on from it: the second takes the end of the first increment from the record of the stopped run."""
     falls = ((0.0, 1.0), (T, 0.0))
     folder, error = _stop(tmp_path, _study(points=falls, nonlinear={"max_increments": 8}))
     rest = ec.run(_mesh(), _study(folder=folder, points=falls), controls=TIGHT)
@@ -178,3 +178,30 @@ def test_a_tied_event_goes_on_within_its_history(tmp_path):
     off = _apart(rest.steps[-1], whole.steps[-1])
     print("\ntied event, continued: " + ", ".join(f"{k} {v:.1e}" for k, v in off.items()))
     assert max(off.values()) <= EXACT_TOL
+
+
+def _said(result) -> tuple[float, float]:
+    check = next(c for c in result.checks if c.name == "load_at_time_zero")
+    assert check.status == "warn"
+    return check.details["first_increment_ends"], check.details["factors"]["loads[0]"][1]
+
+
+def test_a_continued_run_with_smaller_increments_names_the_first_increment_of_the_stopped_one(tmp_path):
+    """The pressure falls from 1 to 0. The first increment ended at 0.2 of the event, whatever the runs that go on from there use, also when
+    one of them stops again. A record that does not say it is answered with the latest it can be."""
+    kind, falls = "nonlinear_static", ((0.0, 1.0), (T, 0.0))  # it keeps every increment, so the limit of increments is taken as given
+    folder, error = _stop(tmp_path / "one", _study(kind, points=falls, step=0.2, nonlinear={"max_increments": 2, "max_increment": 0.2}))
+    assert _said(error.partial) == pytest.approx((0.2 * T, 0.8))
+    assert error.partial.summary["restart"]["first_increment"] == {"load_factor": pytest.approx(0.2), "yielded": True}
+    fine = {"max_increment": 0.02}
+    again, second = _stop(tmp_path / "two", _study(kind, folder, points=falls, step=0.02, nonlinear={**fine, "max_increments": 3}))
+    rest = ec.run(_mesh(), _study(kind, again, points=falls, step=0.02, nonlinear=fine), controls=TIGHT)
+    for result in (second.partial, rest):
+        assert _said(result) == pytest.approx((0.2 * T, 0.8))
+    path = folder / store.RESULT_JSON
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    del doc["summary"]["restart"]["first_increment"]
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    rest = ec.run(_mesh(), _study(kind, folder, points=falls, step=0.02, nonlinear=fine), controls=TIGHT)
+    assert _said(rest)[0] == pytest.approx(error.details["time_reached"])
+    assert any("at the latest, in the stopped run" in note for note in rest.provenance.notes)

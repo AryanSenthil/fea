@@ -1072,3 +1072,30 @@ def test_tie_relation_takes_the_method_of_the_plan():
     with pytest.raises(InputError) as caught:
         ties.tie_relation(mesh, plan)
     assert caught.value.code == "bad_tie_plan"
+
+
+@pytest.mark.parametrize("method", ["mortar", "collocation"])
+@pytest.mark.parametrize("side", ["a", "b"])
+@pytest.mark.parametrize("share", [0.5, 0.3, 0.0], ids=["middle of an edge", "on a line", "on a neighbour"])
+def test_a_facet_without_area_is_refused_by_name(share, side, method):
+    """An inner corner node of the joint is put onto the line between two of its neighbours: the facet of the three has no normal and no area.
+    Before, the plan was made and the covered share of that facet was zero over zero."""
+    mesh = tc.two_blocks(lower=(3, 3, 1), upper=(3, 3, 1) if side == "a" else (4, 4, 1))
+    face = {"a": tc.LOWER_TOP, "b": tc.UPPER_BOTTOM}[side]
+    corners, plane = tc.side_tris(mesh, [face])[:, :3], mesh.nodes[:, :2]
+    inside = ((plane > 1e-9) & (plane < SIDE - 1e-9)).all(axis=1)
+    tri = next(t for t in corners if inside[t].any())
+    k = int(np.flatnonzero(inside[tri])[0])
+    node, first, second = int(tri[k]), int(tri[k - 1]), int(tri[k - 2])
+    nodes = mesh.nodes.copy()
+    nodes[node] = nodes[first] + share * (nodes[second] - nodes[first])
+    nodes[mesh.tets[:, 4:]] = nodes[mesh.tets[:, tc.TET_EDGES]].mean(axis=2)  # all edges stay straight
+    broken = dataclasses.replace(mesh, nodes=nodes, meta={})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        error = refused("tie_facet_without_area", broken, tie_method=method)
+    assert error.details["side"] == side and error.details["facets"] >= 1 and f"side {side} have no area" in error.message
+    assert ties.unsupported(tc.tie_study(extra={"tie_method": method}), broken) is not None
+    plan, _, _ = tc.build_tie(mesh, tie_method=method)  # the same joint before the node was moved
+    pairing = ties.tie_pairing(mesh, plan)
+    assert np.isfinite(pairing.cover_dependent).all() and np.isfinite(pairing.cover_independent).all()

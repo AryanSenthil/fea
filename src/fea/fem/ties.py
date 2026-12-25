@@ -114,7 +114,8 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
                                      "Not given: 2.5 % of the element edge length of the dependent side."),
 }
 
-#: Default position tolerance as a share of the edge length of the dependent side (the CalculiX default for ``*TIE``).
+#: Default position tolerance as a share of the edge length of the dependent side. The CalculiX path writes the same distance
+#: on its ``*TIE`` card; CalculiX's own default is smaller (3.7e-5 m was measured where this rule gives 1.79e-4 m).
 POSITION_TOLERANCE_FACTOR = 0.025
 #: Round-off allowed on the position tolerance, so that a gap of exactly the tolerance is inside it.
 TOLERANCE_SLACK = 1e-9
@@ -676,11 +677,8 @@ def _outline_error(poly: np.ndarray, facet: np.ndarray, ref: np.ndarray, corners
     """How far (m) each tile puts the outline segments that cross it from their true place, at right angles to them (t,);
     zero where none does. ``middle`` and ``half`` are the middles of the segments and half their lengths."""
     out = np.zeros(facet.size)
-    origin, g1, g2, normal, _ = _frames(corners)
     centre = corners.mean(axis=1)
     tile, line = _candidate_pairs(centre, np.linalg.norm(corners - centre[:, None], axis=2).max(axis=1), middle, half, reach)
-    if not tile.size:
-        return out
 
     def missed(of: np.ndarray, r: np.ndarray, s: np.ndarray) -> np.ndarray:
         """The point of the facet less the point of the tile at reference coordinates ``r``, ``s`` (n, q) of the tile."""
@@ -689,26 +687,31 @@ def _outline_error(poly: np.ndarray, facet: np.ndarray, ref: np.ndarray, corners
         at = share @ mine
         return _positions(poly[:, facet[of], None], at[:, :, :1], at[:, :, 1:]) - share @ x
 
-    # the tile is taken wider by what it misses of its facet, so that an outline between two tiles is not overlooked
-    every = np.arange(facet.size)
-    side = missed(every, np.tile([0.5, 0.5, 0.0], (facet.size, 1)), np.tile([0.0, 0.5, 0.5], (facet.size, 1)))
-    wide = np.maximum(np.abs(np.einsum("tqi,ti->tq", side, g1)), np.abs(np.einsum("tqi,ti->tq", side, g2))).max(axis=1)[tile]
-    rel = outline[line] - origin[tile][:, None]
-    r, s = np.einsum("pci,pi->pc", rel, g1[tile]), np.einsum("pci,pi->pc", rel, g2[tile])
-    begin, end = np.zeros(tile.size), np.ones(tile.size)
-    for value in (r + wide[:, None], s + wide[:, None], 1.0 - r - s + 2.0 * wide[:, None]):
-        change = value[:, 1] - value[:, 0]
-        where = -value[:, 0] / np.where(change != 0.0, change, 1.0)
-        begin = np.where(change > 0.0, np.maximum(begin, where), begin)
-        end = np.where(change < 0.0, np.minimum(end, where), end)
-        end = np.where((change == 0.0) & (value[:, 0] < 0.0), -1.0, end)
-    hit = np.flatnonzero(end > begin)
-    tile, along = tile[hit], outline[line[hit], 1] - outline[line[hit], 0]
-    t = np.stack([begin[hit], 0.5 * (begin[hit] + end[hit]), end[hit]], axis=1)
-    off = missed(tile, r[hit, :1] + t * (r[hit, 1:] - r[hit, :1]), s[hit, :1] + t * (s[hit, 1:] - s[hit, :1]))
-    across = np.cross(normal[tile], along)
-    across /= np.maximum(np.linalg.norm(across, axis=1), np.finfo(np.float64).tiny)[:, None]
-    np.maximum.at(out, tile, np.abs(np.einsum("pqi,pi->pq", off, across)).max(axis=1))
+    # An outline comes near few of the tiles of a large side: only these are worked out, those of so many pairs at a time. ``back`` is
+    # the row of each pair in them.
+    for start in range(0, tile.size, PAIR_CHUNK):
+        every, back = np.unique(tile[start : start + PAIR_CHUNK], return_inverse=True)
+        segment = line[start : start + PAIR_CHUNK]
+        origin, g1, g2, normal, _ = _frames(corners[every])
+        # the tile is taken wider by what it misses of its facet, so that an outline between two tiles is not overlooked
+        side = missed(every, np.tile([0.5, 0.5, 0.0], (every.size, 1)), np.tile([0.0, 0.5, 0.5], (every.size, 1)))
+        wide = np.maximum(np.abs(np.einsum("tqi,ti->tq", side, g1)), np.abs(np.einsum("tqi,ti->tq", side, g2))).max(axis=1)[back]
+        rel = outline[segment] - origin[back][:, None]
+        r, s = np.einsum("pci,pi->pc", rel, g1[back]), np.einsum("pci,pi->pc", rel, g2[back])
+        begin, end = np.zeros(back.size), np.ones(back.size)
+        for value in (r + wide[:, None], s + wide[:, None], 1.0 - r - s + 2.0 * wide[:, None]):
+            change = value[:, 1] - value[:, 0]
+            where = -value[:, 0] / np.where(change != 0.0, change, 1.0)
+            begin = np.where(change > 0.0, np.maximum(begin, where), begin)
+            end = np.where(change < 0.0, np.minimum(end, where), end)
+            end = np.where((change == 0.0) & (value[:, 0] < 0.0), -1.0, end)
+        hit = np.flatnonzero(end > begin)
+        own, along = every[back[hit]], outline[segment[hit], 1] - outline[segment[hit], 0]
+        t = np.stack([begin[hit], 0.5 * (begin[hit] + end[hit]), end[hit]], axis=1)
+        off = missed(own, r[hit, :1] + t * (r[hit, 1:] - r[hit, :1]), s[hit, :1] + t * (s[hit, 1:] - s[hit, :1]))
+        across = np.cross(normal[back[hit]], along)
+        across /= np.maximum(np.linalg.norm(across, axis=1), np.finfo(np.float64).tiny)[:, None]
+        np.maximum.at(out, own, np.abs(np.einsum("pqi,pi->pq", off, across)).max(axis=1))
     return out
 
 
@@ -811,7 +814,7 @@ class _Interface:
         return float(self.cover.min()) if self.cover.size else 0.0
 
 
-@np.errstate(divide="ignore", invalid="ignore")  # a tile of a folded facet can have no area; the joint is refused after this
+@np.errstate(divide="ignore", invalid="ignore")  # a tile of a folded facet can have no area (a whole facet cannot: ``_check_areas``); the joint is refused after this
 def _interface(mesh: Mesh, dep: _Side, ind: _Side, tolerance: float, divisions: int | None = None) -> _Interface:
     """Find the facets of ``ind`` under every facet of ``dep`` and cut them to it. ``divisions`` takes the place of
     ``CURVED_DIVISIONS``."""
@@ -1033,6 +1036,23 @@ def _check_flat(mesh: Mesh, label: str, geo: _Interface) -> None:
         )
 
 
+def _check_areas(mesh: Mesh, label: str, sides: dict[str, _Side]) -> None:
+    """Refuse a side with a facet whose corners lie on one line (``tie_facet_without_area``), wherever on the side it is: it has no
+    normal, and a share of it is zero over zero. What is left of its height by the round-off of the coordinates is no height."""
+    for name, side in sides.items():
+        corners = mesh.nodes[mesh.tris[side.tris][:, :3]]
+        longest = np.linalg.norm(corners - corners[:, [1, 2, 0]], axis=2).max(axis=1)
+        height = 2.0 * mesh.tri_areas_normals(side.tris)[0]  # times the longest edge
+        flat = np.flatnonzero(height <= ROUND_OFF_FACTOR * np.finfo(np.float64).eps * np.abs(corners).max(axis=(1, 2)) * longest)
+        if flat.size:
+            nodes = mesh.tris[side.tris[flat[0]], :3].tolist()
+            raise _refuse(
+                "tie_facet_without_area", f"{label}: {flat.size} facet(s) of side {name} have no area: their corners lie on one line or on each "
+                f"other (the first one has the corner nodes {nodes})",
+                "the mesh is broken there: mesh the bodies again, with a smaller element size at the joint", side=name, facets=int(flat.size),
+                first_nodes=nodes)
+
+
 def _partial(label: str, name: str, other: str, cover: float, opts: TieOptions, *, forced: bool, other_cover: float | None = None) -> NotSupportedError:
     tried = "" if other_cover is None else f", and side {other} is not covered by side {name} either (least {other_cover:.4f})"
     return _refuse(
@@ -1091,6 +1111,7 @@ def _plan_one(mesh: Mesh, index: int, contact: Any, constrained: Any, opts: TieO
     if isinstance(found, TiePlan):
         return found
     a, b = found
+    _check_areas(mesh, label, {"a": a, "b": b})
     forced = opts.dependent != "auto"
     name, reason = (opts.dependent, f"set by {opts.prefix}dependent") if forced else choose_dependent(a, b, constrained(), tie=True)
     other = "b" if name == "a" else "a"
@@ -1148,7 +1169,7 @@ def plan_ties(mesh: Mesh, study: StudySpec, options: TieOptions | None = None) -
     1. The two sides share every node of the smaller side (also one face named on both sides): the plan has the
        method ``shared_nodes`` and nothing is built.
     2. A face on both sides: ``tie_same_face``. Both sides on one body: ``tie_same_body``. Some nodes shared but
-       not all: ``tie_partly_shared_nodes``.
+       not all: ``tie_partly_shared_nodes``. A facet of either side whose corners lie on one line: ``tie_facet_without_area``.
     3. The dependent side is the one ``tie_dependent`` names, else the one ``choose_dependent`` picks (the rule
        the CalculiX cards use).
     4. The facets of the other side under every dependent facet are found and cut to it. No overlap within the
@@ -1757,9 +1778,15 @@ def _refuse_sliding(study: StudySpec) -> None:
                           "make the contact bonded", contact=index)
 
 
+def _without_sliding(study: StudySpec) -> StudySpec:
+    """The study with its bonded contacts alone, for what must not take the two sides of a sliding contact as one rigid piece. The
+    numbers of the contacts are lost: what names a contact takes the whole study."""
+    return study.model_copy(update={"contacts": [contact for contact in study.contacts if contact.kind == "bonded"]})
+
+
 def _refuse_thermal(mesh: Mesh, study: StudySpec) -> None:
     for index, contact in enumerate(study.contacts):
-        if not isinstance(_sides(mesh, index, contact), TiePlan):
+        if contact.kind == "bonded" and not isinstance(_sides(mesh, index, contact), TiePlan):
             raise _refuse("thermal_tie_not_supported",
                           f"bonded contact {index} joins separate meshes, and the heat solver has no tie: no heat would cross the joint",
                           "mesh the bodies as one mesh at the joint (mesh.conformal_interfaces true). A thermal_stress study whose "
@@ -1799,24 +1826,26 @@ def _refuse_uneven_gaps(mesh: Mesh, study: StudySpec, ties: _Ties) -> None:
                       free_motions=list(motions), **details)
 
 
-def _judge(study: StudySpec, mesh: Mesh | None, given_temperature: bool) -> _Ties | TieProblem:
+def _judge(study: StudySpec, mesh: Mesh | None, given_temperature: bool, sliding_elsewhere: bool = False) -> _Ties | TieProblem:
     """The ties of a study, or why it cannot have them: the one rule behind ``unsupported`` and ``build_tied_constraints``."""
     try:
         opts = tie_options(study, option_prefix(study))
-        _refuse_sliding(study)
+        if not sliding_elsewhere:
+            _refuse_sliding(study)
         if mesh is None or not study.contacts:
             return _Ties()
         study_type = StudyType(study.type)
         if study_type in THERMAL_TYPES and not (study_type is StudyType.THERMAL_STRESS and given_temperature):
             _refuse_thermal(mesh, study)
         ties = _ties(mesh, study, opts)
-        _refuse_uneven_gaps(mesh, study, ties)
+        _refuse_uneven_gaps(mesh, _without_sliding(study) if sliding_elsewhere else study, ties)
         return ties
     except FeaError as error:
         return TieProblem.of(error)
 
 
-def unsupported(study: StudySpec, mesh: Mesh | None, *, given_temperature: bool = False) -> TieProblem | None:
+def unsupported(study: StudySpec, mesh: Mesh | None, *, given_temperature: bool = False,
+                sliding_elsewhere: bool = False) -> TieProblem | None:
     """Why the contacts of a resolved study cannot be solved as ties, or None when nothing stands in the way.
 
     The answer has the ``code``, the ``reason`` and the ``hint`` of the error that ``build_tied_constraints`` raises
@@ -1825,13 +1854,16 @@ def unsupported(study: StudySpec, mesh: Mesh | None, *, given_temperature: bool 
     mechanical map alone can be built. ``given_temperature`` says that the temperatures are passed in; a study with
     ``temperature_from`` counts as such. Supports that are wrong by themselves, or that leave a rigid-body motion
     free, are not judged here. Without a mesh only the options and the kinds of contact are.
+
+    ``sliding_elsewhere`` says that the caller solves the contacts that are not bonded itself (``fea.nonlinear.contact``): they are
+    then left out in place of refused. The bonded contacts keep their numbers.
     """
-    found = _judge(study, mesh, given_temperature or study.temperature_from is not None)
+    found = _judge(study, mesh, given_temperature or study.temperature_from is not None, sliding_elsewhere)
     return found if isinstance(found, TieProblem) else None
 
 
 def build_tied_constraints(
-    mesh: Mesh, study: StudySpec, *, time: float | None = None, require_restraint: bool | None = None
+    mesh: Mesh, study: StudySpec, *, time: float | None = None, require_restraint: bool | None = None, sliding_elsewhere: bool = False
 ) -> Constraints:
     """The constraints of a resolved study: its supports and its ties as one map.
 
@@ -1841,10 +1873,15 @@ def build_tied_constraints(
     so a body that only a tie holds is held. The report of a tie says how many of its nodes a support holds across the
     joint. A free motion raises ``InputError`` (``unconstrained``) under the same
     conditions as in ``build_constraints``. A contact that cannot be tied raises what ``unsupported`` answers.
+
+    With ``sliding_elsewhere`` the contacts that are not bonded are left out and hold nothing: the free motions are those of
+    the supports and the ties alone, so a body that such a contact holds counts as loose (pass ``require_restraint=False`` then).
     """
-    ties = _judge(study, mesh, True)
+    ties = _judge(study, mesh, True, sliding_elsewhere)
     if isinstance(ties, TieProblem):
         raise ties.error()
+    if sliding_elsewhere:
+        study = _without_sliding(study)
     if not ties.relations:
         return build_constraints(mesh, study, time=time, require_restraint=require_restraint)
     supports = build_constraints(mesh, study, time=time, require_restraint=False)

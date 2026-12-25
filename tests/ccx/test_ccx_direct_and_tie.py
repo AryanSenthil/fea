@@ -1,6 +1,5 @@
-"""CalculiX: a tie that moved nodes names its way out, fixed increments are not said to be cut back, and a modal result says how many
-modes it found. Since the fourth round a tie left to its default is run again as a stiff contact (``test_ccx_fourth_round.py``); the
-way out is still named for a tie that was asked for by name."""
+"""CalculiX: a tie holds across a small gap and tied contact is there on request, fixed increments are not said to be cut back, and a modal
+result says how many modes it found."""
 
 from __future__ import annotations
 
@@ -9,7 +8,8 @@ from test_steps_nonlinear_helpers import two_blocks
 
 from fea.ccx import run_ccx_study
 from fea.ccx.extras import unused_settings
-from fea.ccx.solve import MESH_MISMATCH, _tie_advice
+from fea.ccx.runner import CcxRun
+from fea.ccx.solve import _read_failure
 from fea.core.errors import SolverError
 from fea.core.geometry import FacesById
 from fea.core.materials import get_material
@@ -58,22 +58,20 @@ def cubes(gap: float, extra: dict | None = None):
 
 
 @pytest.mark.ccx
-def test_a_tie_that_moved_nodes_names_tied_contact_which_works_there(tmp_path):
-    """Faces 5 µm apart are inside the tolerance of a tie: CalculiX moves the nodes of one side, and its result then does not fit the mesh.
-    Before, the hint held only the folder and the log."""
-    mesh, spec = cubes(5.0e-6, {"ccx_contact_bonded_method": "tie"})  # changed in the fourth round: asked for by name, else it is run again
-    with pytest.raises(SolverError) as caught:
-        run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path / "tie")
-    assert caught.value.code == MESH_MISMATCH and "of the result file is at" in caught.value.message
-    hint = caught.value.hint
-    assert hint.startswith("The bonded contact contacts[0] is written as a tie, and CalculiX moves the nodes of one side of a tie onto the other side")
-    assert "set solver.extra['ccx_contact_bonded_method'] to 'tied_contact' and run again." in hint
-    assert "Last lines of the CalculiX log" in hint  # the folder and the log still follow
-    # the way out that the hint names does work on this mesh
-    mesh, spec = cubes(5.0e-6, {"ccx_contact_bonded_method": "tied_contact"})
-    result = run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path / "tied")
-    assert [row["method"] for row in result.provenance.contact_methods] == ["tied_contact"]
-    assert result.summary["max_displacement"] > 0.0
+def test_a_tie_holds_across_a_gap_where_tied_contact_pulls_it_shut(tmp_path):
+    """Faces 5 micrometres apart are inside the tolerance of a tie. Before, CalculiX moved the nodes of one side, the run ended with
+    frd_mesh_mismatch and its hint named tied contact as the way out. Tied contact asked for by name works there as before, and now
+    says what it does to the gap."""
+    out = {}
+    for method in ("tie", "tied_contact"):
+        mesh, spec = cubes(5.0e-6, {"ccx_contact_bonded_method": method})
+        out[method] = run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path / method)
+        assert [row["method"] for row in out[method].provenance.contact_methods] == [method]
+        assert out[method].summary["max_displacement"] > 0.0
+    said = {c.name: c for c in out["tied_contact"].checks}["bonded_gap_closed"]
+    assert said.status == "warn" and said.value == pytest.approx(5.0e-6, rel=1e-6) and "'tied_contact'" in said.message
+    assert "bonded_gap_closed" not in {c.name for c in out["tie"].checks}
+    assert out["tie"].summary["max_displacement"] < 0.1 * 5.0e-6 < 0.5 * out["tied_contact"].summary["max_displacement"]
 
 
 @pytest.mark.ccx
@@ -83,13 +81,13 @@ def test_faces_that_lie_on_each_other_are_tied_as_before(tmp_path):
     assert [row["method"] for row in result.provenance.contact_methods] == ["tie"]
 
 
-def test_the_advice_is_for_a_tie_and_for_that_error_only():
-    moved = SolverError("node 7 of the result file is at ..., the mesh has ...", code=MESH_MISMATCH)
-    tie, pair, shared = {"index": 0, "method": "tie"}, {"index": 1, "method": "tied_contact"}, {"index": 2, "method": "shared_nodes"}
-    assert _tie_advice(moved, [tie]).startswith("The bonded contact contacts[0] is written as a tie")
-    assert _tie_advice(moved, [pair, {"index": 3, "method": "tie"}, tie]).startswith("The bonded contact contacts[3] and contacts[0] is written as a tie")
-    assert _tie_advice(moved, [pair, shared]) == "" and _tie_advice(moved, []) == ""
-    assert _tie_advice(SolverError("cut off", code="frd_truncated"), [tie]) == ""
+def test_a_result_that_does_not_fit_the_mesh_is_not_blamed_on_a_tie(tmp_path):
+    """Before, the hint began with the way out for a tie that moved nodes. No tie moves nodes any more: the folder and the log are left."""
+    (tmp_path / "job.log").write_text("the last line")
+    run = CcxRun("job", str(tmp_path), "multisolver", "ccx", [], 1, log_path=str(tmp_path / "job.log"))
+    for code in ("frd_mesh_mismatch", "frd_truncated"):
+        failed = _read_failure(SolverError("node 7 of the result file is at ..., the mesh has ...", code=code), run, tmp_path, True)
+        assert failed.hint == f"The work folder was kept: {tmp_path}. Last lines of the CalculiX log:\nthe last line"
 
 
 # --------------------------------------------------------------------------------- fixed increments

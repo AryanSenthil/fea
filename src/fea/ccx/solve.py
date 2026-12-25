@@ -211,6 +211,7 @@ class _Plan:
     supports: rx.SupportMap | None = None
     tie_points: rx.TiePoints | None = None  # set when a support holds nodes of a bonded contact written as *TIE
     fixed_t_nodes: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    contacts: list[ContactPlan] = field(default_factory=list)  # every contact, as it is written
     pairs: list[ContactPlan] = field(default_factory=list)  # the contacts written as contact pairs
     contact_nodes: np.ndarray | None = None  # mask of the nodes on their dependent sides
     notes: list[str] = field(default_factory=list)
@@ -532,15 +533,15 @@ def _id_lines(ids: np.ndarray) -> str:
                    for i in range(0, len(values), MAX_SET_ENTRIES))
 
 
-def _model_kind(study: StudySpec, mesh: Mesh, table: Mapping[int, Material]) -> tuple[bool | None, list[dict[str, Any]]]:
+def _model_kind(study: StudySpec, mesh: Mesh, table: Mapping[int, Material], contacts: list[ContactPlan]) -> tuple[bool | None, list[dict[str, Any]]]:
     """Whether a nonlinear or event study has nothing nonlinear in it, and how each contact is written; (None, []) for the linear types."""
     if study.type not in EVENT_TYPES:
         return None, []
     from fea.ccx.steps_nonlinear import is_linear_model
 
     rows = [{"index": p.index, "kind": p.kind, "method": p.method, "dependent": p.dependent, "reason": p.reason,
-             "normal_stiffness": p.normal_stiffness, "stick_slope": p.stick_slope, "notes": list(p.notes)}
-            for p in (plan_contacts(study, mesh, table) if study.contacts else [])]
+             "normal_stiffness": p.normal_stiffness, "stick_slope": p.stick_slope, "tie_tolerance": p.tie_tolerance, "notes": list(p.notes)}
+            for p in contacts]
     return is_linear_model(study, mesh, table), rows
 
 
@@ -549,11 +550,11 @@ def _option(study: StudySpec, key: str, default: bool) -> bool:
     return default if value is None else bool(value)
 
 
-def _tie_sides(study: StudySpec, contacts: list[ContactPlan]) -> list[tuple[Any, Any]]:
-    """The faces of the dependent and of the other side of every joint written as ``*TIE``."""
+def _joint_sides(study: StudySpec, contacts: list[ContactPlan], method: str = "tie") -> list[tuple[Any, Any]]:
+    """The faces of the dependent and of the other side of every contact written by ``method``."""
     ties = []
     for contact in contacts:
-        if contact.method == "tie":
+        if contact.method == method:
             sides = {"a": study.contacts[contact.index].faces_a.ids, "b": study.contacts[contact.index].faces_b.ids}
             ties.append((sides[contact.dependent], sides["b" if contact.dependent == "a" else "a"]))
     return ties
@@ -563,10 +564,10 @@ def _tie_points(study: StudySpec, mesh: Mesh, contacts: list[ContactPlan], suppo
     """The joints written as ``*TIE``, when a support holds a node of one: only then do reactions pass through a tie."""
     if supports is None or supports.empty:
         return None
-    ties = _tie_sides(study, contacts)
+    ties = _joint_sides(study, contacts)
     if not ties or not np.isin(supports.nodes, mesh.face_nodes([f for tie in ties for side in tie for f in side])).any():
         return None
-    return rx.tie_points(mesh, ties, contact_options(study).tie_position_tolerance)
+    return rx.tie_points(mesh, ties, max(contact.tie_tolerance for contact in contacts if contact.method == "tie"))
 
 
 def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
@@ -590,7 +591,7 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
     if thermal:
         plan.fixed_t_nodes = rx.fixed_temperature_nodes(mesh, study)
     if study.type in EVENT_TYPES and study.contacts:
-        contacts = plan_contacts(study, mesh, table)
+        contacts = plan.contacts = plan_contacts(study, mesh, table)
         plan.tie_points = _tie_points(study, mesh, contacts, plan.supports)
         plan.pairs = contact_pairs(contacts)
         plan.contact_nodes = dependent_nodes(study, mesh, plan.pairs) if plan.pairs else None
@@ -1710,86 +1711,74 @@ def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, 
     return type(exc)(message, code=exc.code, hint=_hint(run_dir, str(details.get("log_tail", "")), kept, advice), details=details)
 
 
-#: The code of the reader when a node of the result file is not where the mesh has it (``fea.ccx.frd``).
-MESH_MISMATCH = "frd_mesh_mismatch"
+#: What CalculiX says of a node of the dependent side of a ``*TIE`` that it leaves out of the tie, once for each tie.
+NOT_TIED_MESSAGE = re.compile(r"no tied MPC\s+generated for node\s+(\d+)")
 
 
-def _tie_advice(exc: SolverError, contact_methods: list[dict[str, Any]]) -> str:
-    """The way out when the nodes of a result no longer fit the mesh and the run has a bonded contact written as a tie.
+def _tied_nodes_check(contacts: list[ContactPlan], mesh: Mesh, run: CcxRun) -> Check | None:
+    """Whether CalculiX tied the nodes of the ``*TIE`` joints that lie within the position tolerance; None when it tied them all.
 
-    CalculiX moves the nodes of the dependent side of a ``*TIE`` onto the other side before it solves; where the two faces
-    do not lie exactly on each other its result file then has those nodes elsewhere than the mesh."""
-    ties = [f"contacts[{row['index']}]" for row in contact_methods if row.get("method") == "tie"]
-    if exc.code != MESH_MISMATCH or not ties:
-        return ""
-    return (f"The bonded contact {' and '.join(ties)} is written as a tie, and CalculiX moves the nodes of one side of a tie onto the other side before "
-            "it solves: where the faces do not lie exactly on each other, its result no longer fits the mesh. Bond them as a stiff contact that moves "
-            "no node: set solver.extra['ccx_contact_bonded_method'] to 'tied_contact' and run again.")
-
-
-#: The option that says how a bonded contact is written, and the value that moves no node.
-BONDED_METHOD_KEY = "ccx_contact_bonded_method"
-BONDED_AS_CONTACT = "tied_contact"
-
-
-def _bonded_as_contact(exc: SolverError, study: StudySpec, contact_methods: list[dict[str, Any]]) -> StudySpec | None:
-    """The study to run instead when a tie moved nodes off the mesh: the same with its bonds as a stiff contact; else None.
-
-    Only when the owner left the method to its default. A tie that was asked for by name is not replaced: its failure is
-    reported with the way out (``_tie_advice``)."""
-    if exc.code != MESH_MISMATCH or BONDED_METHOD_KEY in study.solver.extra:
+    It fails when a node that should be tied was left out, and warns when nodes face the other side across a gap wider
+    than the tolerance: those are tied by neither engine, so the joint is bonded in part only. Nodes that do not lie on the
+    other side at all are no gap and are not named."""
+    ties = [plan for plan in contacts if plan.method == "tie"]
+    if not ties:
         return None
-    if not any(row.get("method") == "tie" for row in contact_methods):
+    said = np.zeros(mesh.n_nodes, dtype=np.int64)  # how often CalculiX says it left a node out: once for each tie
+    for message in run.warnings:
+        np.add.at(said, [int(number) - 1 for number in NOT_TIED_MESSAGE.findall(message)], 1)
+    for plan in ties:
+        if not plan.tie_by_nodes:  # the card names the faces: CalculiX speaks of the nodes outside the tolerance too
+            said[plan.tie_nodes[plan.tie_distance > plan.tie_tolerance]] -= 1
+    lost = said > 0
+    rows, wide = [], 0
+    for plan in ties:
+        near = plan.tie_distance <= plan.tie_tolerance
+        apart = np.isfinite(plan.tie_distance) & ~near
+        wide += int(apart.sum())
+        rows.append({"contact": plan.index, "nodes": int(near.size), "within_tolerance": int(near.sum()), "left_out": int(lost[plan.tie_nodes[near]].sum()),
+                     "across_a_wider_gap": int(apart.sum()), "tolerance": float(plan.tie_tolerance)})
+    missing = sum(row["left_out"] for row in rows)
+    if not missing and not wide:
         return None
-    extra = {**study.solver.extra, BONDED_METHOD_KEY: BONDED_AS_CONTACT}
-    return study.model_copy(update={"solver": study.solver.model_copy(update={"extra": extra})})
+    names_ = " and ".join(f"contacts[{row['contact']}]" for row in rows if row["left_out" if missing else "across_a_wider_gap"])
+    if missing:
+        text = (f"CalculiX left {missing} node(s) of the bonded contact {names_} out of the tie although they lie within its position tolerance: the "
+                "joint is weaker than the study says, or open, and the result is not that of the bonded bodies. The log of the run names the nodes")
+    else:
+        largest = max(float(plan.tie_tolerance) for plan in ties)
+        text = (f"{wide} node(s) of the bonded contact {names_} face the other side across a gap wider than the position tolerance ({largest:.3g} m) and "
+                "are not tied: the joint is bonded in part only. Set solver.extra['ccx_contact_tie_position_tolerance'] (in m) above the gap if the "
+                "whole face is meant, or make the two faces parallel")
+    return Check(name="tied_nodes", status="fail" if missing else "warn", value=float(missing or wide), limit=0.0, message=text, details={"ties": rows})
 
 
 #: A gap of a bonded joint below this share of the size of the part is round-off of its coordinates.
 BONDED_GAP_FLOOR = 1e-9
 
 
-def _bonded_gap_check(result: ResultSet, study: StudySpec, mesh: Mesh, table: Mapping[int, Material]) -> Check | None:
-    """Warns that a stiff contact in the place of a tie pulled a gap (or pushed an overlap) of the joint shut.
+def _bonded_gap_check(contacts: list[ContactPlan], study: StudySpec, mesh: Mesh, largest: float | None) -> Check | None:
+    """Warns that a bonded contact written as a stiff contact (``tied_contact``) pulled a gap, or pushed an overlap, of the joint shut.
 
     A tie leaves a gap as it is; the contact closes it, which strains the part without any load. The balance of the
-    forces does not show it. None when the two sides lie on each other."""
-    points = rx.tie_points(mesh, _tie_sides(study, plan_contacts(study, mesh, table)), contact_options(study).tie_position_tolerance)
-    onto = ~points.moved  # dropped at right angles onto a facet: the distance is the gap, not a way along the face
-    nearest = np.full(mesh.n_nodes, np.inf)
-    np.minimum.at(nearest, points.node[onto], points.distance[onto])
-    gap = float(nearest[np.isfinite(nearest)].max(initial=0.0))
+    forces does not show it. ``largest`` is the largest displacement of the result. None when the sides lie on each other."""
+    gap = 0.0
+    for dependent, other in _joint_sides(study, contacts, "tied_contact"):
+        area = mesh.tri_areas_normals(mesh.face_tris(list(other)))[0]
+        distance = rx.side_distance(mesh, dependent, other, 2.0 * math.sqrt(float(area.max())))[1]  # farther than a facet is wide
+        gap = max(gap, float(distance[np.isfinite(distance)].max(initial=0.0)))
     if gap <= BONDED_GAP_FLOOR * float(np.linalg.norm(np.ptp(mesh.nodes, axis=0))):
         return None
-    largest = result.summary.get("max_displacement")
     beside = "" if largest is None else f" The largest displacement of the result is {float(largest):.3g} m."
     return Check(
         name="bonded_gap_closed", status="warn", value=gap, unit="m", details={"gap": gap, "max_displacement": largest},
-        message=f"the two sides of a bonded joint are up to {gap:.3g} m apart (a gap or an overlap), and the stiff contact that took the place of "
-                "the tie pulled them together: displacements of up to that size and the stresses that go with them are in the result and come from no load. "
-                f"The force balance does not show them.{beside} Mesh the bodies so that the bonded faces lie on each other, or as one mesh")
+        message=f"the two sides of a bonded joint are up to {gap:.3g} m apart (a gap or an overlap), and the stiff contact that bonds them "
+                "(ccx_contact_bonded_method 'tied_contact') pulled them together: displacements of up to that size and the stresses that go with them "
+                f"are in the result and come from no load. The force balance does not show them.{beside} Bond them as a tie (the default), which leaves "
+                "the gap as it is, or mesh the bodies so that the bonded faces lie on each other")
 
 
-def _say_bonded_as_contact(result: ResultSet, study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
-                           contact_methods: list[dict[str, Any]]) -> ResultSet:
-    """The result of the second run, with the owner's study and the statement of what was done by itself."""
-    from fea.core.results import Assumption
-    from fea.studies.assumptions import collect_assumptions  # at run time: that package is above this one
-
-    ties = " and ".join(f"contacts[{row['index']}]" for row in contact_methods if row.get("method") == "tie")
-    text = (f"The bonded contact {ties} was first written as a constraint (*TIE), the default. CalculiX moved the nodes of one side onto the "
-            "other, so its result no longer fitted the mesh, and the study was run again by itself with the bond as a stiff contact that never "
-            f"opens and moves no node (solver.extra['{BONDED_METHOD_KEY}'] = '{BONDED_AS_CONTACT}'). The sides then overlap by the contact "
-            "pressure over the contact stiffness instead of following each other exactly. Set that option in the study to skip the first run.")
-    provenance = result.provenance.model_copy(update={
-        "notes": [*result.provenance.notes, text], "bonded_run_again": {"from": "tie", "to": BONDED_AS_CONTACT, "contacts": ties}})
-    rows = collect_assumptions(study, mesh=mesh, materials=table, provenance=provenance, modes_found=result.summary.get("modes_found"))
-    closed = _bonded_gap_check(result, study, mesh, table)
-    return replace(result, study=study.model_dump(mode="json"), provenance=provenance, checks=[*result.checks, *([] if closed is None else [closed])],
-                   assumptions=[*rows, Assumption(text=text, source="engine", topic="contact")])
-
-
-def _read_failure(exc: SolverError, run: CcxRun, run_dir: Path, kept: bool, advice: str = "") -> SolverError:
+def _read_failure(exc: SolverError, run: CcxRun, run_dir: Path, kept: bool) -> SolverError:
     if exc.code.endswith("_missing"):
         code = "ccx_output_missing"
     elif exc.code in ("frd_truncated", "frd_incomplete", "frd_empty", "frd_no_nodes", "frd_parse_error",
@@ -1799,7 +1788,7 @@ def _read_failure(exc: SolverError, run: CcxRun, run_dir: Path, kept: bool, advi
         code = exc.code
     details = {"cause": exc.to_dict(), "run": run.to_dict(), "workdir": str(run_dir)}
     return SolverError(f"CalculiX finished but its results could not be read: {exc.message}", code=code,
-                       hint=_hint(run_dir, run.log_tail(), kept, advice), details=details)
+                       hint=_hint(run_dir, run.log_tail(), kept), details=details)
 
 
 def _remove_job_files(run_dir: Path, jobname: str) -> None:
@@ -1841,8 +1830,7 @@ def run_ccx_study(
     The CalculiX run has no time limit unless one is given: ``study.solver.extra["ccx_time_limit"]`` (seconds, the
     setting a study started through ``fea.studies.run.run_study`` carries) or ``timeout`` (seconds, for a caller such as
     the verification harness); the smaller one counts when both are given. A run that reaches the limit is stopped and
-    raises ``SolverError`` with code ``ccx_timeout``, which names the limit and says how long the run had. The limit is
-    for one CalculiX run: a study that is run a second time (a tie that had to become a stiff contact) has it again.
+    raises ``SolverError`` with code ``ccx_timeout``, which names the limit and says how long the run had.
 
     ``temperatures`` holds, by result id, the nodal temperatures (K, on this mesh) of every stored result a
     ``temperature_result`` load names (``fea.fem.loads.stored_temperature``); a study with such a load is refused without it.
@@ -1878,7 +1866,7 @@ def run_ccx_study(
                                 f"amplitude(s) {', '.join(ignored)} are ignored in a {study.type.value} study: "
                                 "the full value is applied", amplitudes=ignored))
     checks += plan.checks
-    linear_model, contact_methods = _model_kind(study, mesh, table)
+    linear_model, contact_methods = _model_kind(study, mesh, table, plan.contacts)
     unused = unused_settings(study, linear_model=linear_model, event_limits=True)
     if unused:
         checks.append(Check(name="settings_not_used", status="warn", kind="note", details={"settings": unused},
@@ -1944,14 +1932,7 @@ def run_ccx_study(
             raise outside from exc
         if stopped is not None:
             raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from exc
-        again = _bonded_as_contact(exc, study, contact_methods)
-        if again is None:
-            raise _read_failure(exc, run, run_dir, keep_files, _tie_advice(exc, contact_methods)) from exc
-        log.info("the tie moved nodes off the mesh (%s): running again with the bond as a stiff contact", exc.message)
-        report(0.05, "the tie moved nodes off the mesh: running again with the bond as a stiff contact")
-        second = run_ccx_study(mesh, again, materials, workdir=workdir, jobname=jobname, build=build, threads=threads, timeout=timeout,
-                               cancel=cancel, progress=progress, keep_files=keep_files, temperatures=temperatures)
-        return _say_bonded_as_contact(second, study, mesh, table, contact_methods)
+        raise _read_failure(exc, run, run_dir, keep_files) from exc
     if not steps:
         if stopped is not None:
             raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from stopped
@@ -1977,6 +1958,8 @@ def run_ccx_study(
     summary = _summary(study, steps, totals, dat, stop, plan)
     if _yield_laws(study, table) and not study.nonlinear.large_deformation and "max_plastic_strain" in summary:
         extra.append(small_strain_check(float(summary["max_plastic_strain"])))
+    joints = (_tied_nodes_check(plan.contacts, mesh, run), _bonded_gap_check(plan.contacts, study, mesh, summary.get("max_displacement")))
+    extra += [check for check in joints if check is not None]
     checks = [_run_check(run, stop), *extra, *balance, *_buckling_checks(steps, table), *checks]
     notes = ["nodal stress, strain and heat flux are CalculiX's own extrapolation from the integration points "
              "(0.99999 times the integration-point value on a uniform field)",

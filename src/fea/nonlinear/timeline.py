@@ -12,7 +12,9 @@ The rules, the same as those of the CalculiX path (``fea.ccx.steps_nonlinear``):
 * the factor of an item with an amplitude is linear between the points, and constant before the first and after the last one.
   An item without an amplitude grows in proportion to time, to its full value at the end of the event;
 * at time zero the part is unloaded. A factor that is not zero there is put on within the first increment, at its value at the
-  end of that increment: one that falls from time zero is never applied at its value there (``passed_over`` finds these);
+  end of that increment: one that falls from time zero is never applied at its value there (``passed_over`` finds these). The loads together go straight from
+  zero to where they are at that end, so the state they give at time zero is passed over unless they all grow from it in proportion
+  (``start_left_out``);
 * every corner of a used amplitude ends an increment. Results are kept at the times of ``output_times`` of the CalculiX path:
   multiples of ``transient.output_interval``, the corners of every amplitude and the end. A ``nonlinear_static`` event
   without an ``output_interval`` keeps every increment;
@@ -68,6 +70,14 @@ def _items(study: StudySpec) -> list[tuple[str, Any]]:
     """The supports and loads that can follow a history, with their paths in the study."""
     groups = (("supports", study.supports), ("loads", study.loads))
     return [(f"{group}[{k}]", item) for group, items in groups for k, item in enumerate(items) if "amplitude" in type(item).model_fields]
+
+
+def _acts(item: Any, reference_temperature: float) -> bool:
+    """Whether a load or a support that can follow a history has a value to scale. One of zero does nothing at any factor."""
+    if hasattr(item, "gradient"):  # a temperature that varies in space strains by its difference to the stress-free one
+        return item.temperature != reference_temperature or any(item.gradient)
+    values = [getattr(item, name) for name in ("ux", "uy", "uz", "vector", "magnitude", "acceleration", "delta") if hasattr(item, name)]
+    return not values or bool(np.any(np.concatenate([np.ravel(v) for v in values if v is not None] or [np.zeros(1)])))
 
 
 def _named(items: Sequence[Any]) -> list[str]:
@@ -192,6 +202,7 @@ class Timeline:
         self.used = _named((*study.supports, *study.loads))
         self.study, _ = with_ramps(study)
         self.histories = {path: item.amplitude for path, item in _items(self.study)}
+        self.acting = {path for path, item in _items(self.study) if _acts(item, float(study.reference_temperature))}
         points = {amplitude.name: [(float(t), float(v)) for t, v in amplitude.points] for amplitude in self.study.amplitudes}
         self.points = {name: points[name] for name in sorted(set(self.histories.values()))}
         self.factors = {name: self._factor(given) for name, given in self.points.items()}
@@ -284,6 +295,20 @@ class Timeline:
                 out[path] = (start, end)
         return out
 
+    def start_left_out(self, first: float) -> dict[str, tuple[float, float]]:
+        """The items to name when the loads and moved supports together do not grow in proportion from time zero to ``first``, the fraction
+        at which the first increment ends: their factors at both, by path. Empty when nothing acts at time zero, or when everything grows
+        from there by one factor of at least 1: the run then goes through that state on its way. Judged together and not one by one, because
+        a load that stays while another one starts to act against it leaves behind a larger state than the run ever sees."""
+        pairs = {path: (float(self.factors[name](0.0)), float(self.factors[name](first))) for path, name in self.histories.items() if path in self.acting}
+        start, end = max(pairs.values(), key=lambda pair: abs(pair[0]), default=(0.0, 0.0))
+        if start == 0.0:
+            return {}
+        growth = end / start
+        if growth * _SLACK >= 1.0 and all(abs(b - growth * a) <= (_SLACK - 1.0) * max(abs(b), abs(growth * a)) for a, b in pairs.values()):
+            return {}
+        return {path: pair for path, pair in pairs.items() if pair != (0.0, 0.0)}
+
     def label(self, steps: Sequence[Any]) -> None:
         """Turn the driver's steps (kind ``increment``, value the fraction) into states at a time, as CalculiX's are."""
         for step in steps:
@@ -375,6 +400,15 @@ class EventLoads:
         if by_point:  # one field of the full shape, so that a sum of constants never comes out narrower
             points = max(strain.shape[1] for _, strain in self.strains)
             self.strains = [(factor, np.broadcast_to(strain, (len(strain), points))) for factor, strain in self.strains]
+
+    def at_start(self, held: Callable[[float], np.ndarray] | None) -> tuple[Callable[[float], np.ndarray], LoadHistory]:
+        """The dead load and the history of a run that puts on what acts at time zero, ``held`` of the supports included, in proportion."""
+        dead = self.dead(0.0)
+        strain = self.thermal(0.0) if self.strains else None
+        moved = held(0.0) if held is not None else None
+        return (lambda share: share * dead), LoadHistory(
+            follower=tuple(PiecewiseLinear([0.0, 1.0], [0.0, factor(0.0)]) for factor in self.follower),
+            thermal=None if strain is None else lambda share: share * strain, held=None if moved is None else lambda share: share * moved)
 
     @property
     def thermal_strain(self) -> bool | None:

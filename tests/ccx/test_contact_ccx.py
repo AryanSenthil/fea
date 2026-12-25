@@ -225,7 +225,8 @@ def test_bonded_blocks_transmit_tension(method):
         f"contact_bonded_tension_{method}", steel(), options=options,
         supports=[SLIDING], loads=[PressureLoad(faces=h.faces(TOP), magnitude=-PRESSURE)], contacts=[contact("bonded")],
     )
-    assert ("*TIE, NAME=TIE1\n" in deck.model_cards) == (method == "tie")
+    assert ("*TIE, NAME=TIE1, POSITION TOLERANCE=" in deck.model_cards) == (method == "tie")
+    assert deck.model_cards.count(", ADJUST=NO\n") == (method == "tie")
     assert ("PRESSURE-OVERCLOSURE=TIED" in deck.model_cards) == (method == "tied_contact")
     stretch = 2.0 * HEIGHT * PRESSURE / E
     reaction = run.last("total force", h.names.face_node_set(BOTTOM)).data[0]

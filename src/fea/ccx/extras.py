@@ -53,7 +53,8 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
     "ccx_contact_reference_length": (1.0e-3, "The length the stiffness factor refers to, in m; None takes the element edge length."),
     "ccx_contact_stick_slope": (None, "Stiffness of a sticking contact in Pa/m. Not given: ccx_contact_stick_slope_ratio times the contact stiffness."),
     "ccx_contact_stick_slope_ratio": (0.01, "Stiffness of a sticking contact as a share of the contact stiffness."),
-    "ccx_contact_tie_position_tolerance": (None, "Nodes farther than this from the other side are not tied, in m. Not given: 2.5 % of the element size."),
+    "ccx_contact_tie_position_tolerance": (None, "Nodes farther than this from the other side are not tied, in m. Not given: nl_tie_position_tolerance, "
+                                                 "else 2.5 % of the element edge length of the dependent side."),
     "ccx_contact_adjust": (None, "Nodes closer than this to the other side are moved onto it before the run, in m. Not given: none is moved."),
     "ccx_contact_dependent": (None, "Side a or b whose nodes are held to the other side. Not given: the finer mesh, then the smaller face."),
     "ccx_contact_delcon": (None, "Contact control of CalculiX: change in the number of contact elements that still counts as settled, as a share. Not given: 0.001."),
@@ -75,6 +76,8 @@ _LINE_SEARCH = ("ccx_line_search_min", "ccx_line_search_max")
 _TIE_KEYS = ("ccx_contact_tie_position_tolerance",)
 _STICK_KEYS = ("ccx_contact_stick_slope", "ccx_contact_stick_slope_ratio")
 _EVERY_CONTACT_KEYS = ("ccx_contact_dependent",)
+#: The key of the in-house tie that this path reads too, when its own is not given (``fea.ccx.contact.tie_tolerance``).
+_INHOUSE_TOLERANCE = "nl_tie_position_tolerance"
 #: Study types a key acts in; a key that is not here acts in every type (or is tied to the contacts).
 _TYPES: dict[str, frozenset[StudyType]] = {
     "ccx_frequency_storage": frozenset({_S.MODAL}), "ccx_buckle_accuracy": frozenset({_S.BUCKLING}),
@@ -173,6 +176,12 @@ def _why_not_contact(key: str, study: StudySpec) -> str | None:
     return None
 
 
+def _tolerance_is_read(study: StudySpec) -> bool:
+    """Whether the position tolerance of the in-house tie is the one on the ``*TIE`` cards of this study."""
+    return (StudyType(study.type) in _NONLINEAR and study.solver.extra.get(_TIE_KEYS[0]) is None
+            and _why_not_contact(_TIE_KEYS[0], study) is None)
+
+
 def _why_no_increment_limit(study: StudySpec, explicit: bool) -> str | None:
     """Why a given ``nonlinear.max_increments`` does not limit an event, or None when it does."""
     from fea.ccx.steps_nonlinear import increments_always_allowed
@@ -209,7 +218,7 @@ def unused_settings(study: StudySpec, *, linear_model: bool = False, solver: str
     if s.integration == "full":
         out["solver.integration = 'full'"] = "CalculiX has its own integration rule, 4 points per element"
     for key, value in s.extra.items():
-        why = None if key in SHARED_KEYS else "it is an option of another solver"
+        why = None if key in SHARED_KEYS or (key == _INHOUSE_TOLERANCE and _tolerance_is_read(study)) else "it is an option of another solver"
         if key.startswith(PREFIX):
             why = _why_not(key, study, linear_model) if key in EXTRA_OPTIONS and value != EXTRA_OPTIONS[key][0] else None
         if why:

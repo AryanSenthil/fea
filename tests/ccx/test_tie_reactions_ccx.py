@@ -8,6 +8,7 @@ where the two engines make different equations, the weights read off separate Ca
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -18,11 +19,14 @@ import tie_parity_cases as pc
 from fea.ccx import _reactions as rx
 from fea.ccx import run_ccx_study
 from fea.ccx import solve as solve_module
-from fea.ccx.contact import plan_contacts
+from fea.ccx.contact import ContactPlan, contact_cards, plan_contacts
+from fea.ccx.runner import CcxRun
+from fea.core.errors import InputError, NotSupportedError
 from fea.core.study import Fixed, ForceLoad, Frictionless, PressureLoad, TransientOptions
 from fea.core.testing import box_mesh
 from fea.fem.loads import assemble_loads
 from fea.fem.shape import tri6_shape
+from fea.fem.ties import plan_ties
 from fea.studies.run import run_study
 
 BALANCE_TOL = 1e-8  # of the load, force and moment (gate of the plan)
@@ -66,16 +70,30 @@ def turned(mesh, angle):
     return replace(mesh, nodes=mesh.nodes @ np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]))
 
 
-@pytest.fixture
-def nothing_moves(monkeypatch):
-    """The product's decks with ``ADJUST=NO`` on their ``*TIE`` card."""
-    write = solve_module.write_deck
+def couple(mesh, study, result, side, folder) -> tuple[np.ndarray, np.ndarray, tuple]:
+    """The moment (3,) that load and reactions must be left with, the internal forces of the run, and the equations of CalculiX.
 
-    def patched(path, mesh, study, table, text, **more):
-        assert text.count("*TIE, NAME=TIE1\n") == 1
-        return write(path, mesh, study, table, text.replace("*TIE, NAME=TIE1\n", "*TIE, NAME=TIE1, ADJUST=NO\n"), **more)
+    A tie hands the force of a node to the point it is tied to. Where that point is not the place of the node (a gap, or a node
+    put on an edge) the two make a couple that no support carries: the offset crossed with the force, summed over the tied
+    nodes. The points come from the weights read off separate runs of CalculiX, the forces from the printed ``RF``."""
+    free = pc.tied_study(extra={"tie_method": "collocation", "tie_dependent": side})
+    slave, master, weights, _ = pc.recovered_weights(mesh, free, folder)
+    internal = np.zeros((mesh.n_nodes, 3))
+    for table in solve_module.read_ccx_json(result.provenance.files["json"]).tables:
+        if table.name == "forces" and not table.total and table.set_name in ("NSUPPORT", solve_module.TIE_NODES):
+            internal[table.ids[:, 0] - 1] = table.values
+    applied = assemble_loads(mesh, study, pc.materials_of(study)).reshape(-1, 3)
+    free_nodes = ~np.isin(slave, mesh.face_nodes(list(study.supports[0].faces.ids)))  # a held node is no part of the tie
+    offset = weights[free_nodes] @ mesh.nodes[master] - mesh.nodes[slave[free_nodes]]
+    force = (internal - applied)[slave[free_nodes]]
+    return np.cross(offset, force).sum(axis=0), internal, (slave, master, weights)
 
-    monkeypatch.setattr(solve_module, "write_deck", patched)
+
+def moment_off(mesh, study, step, want=0.0) -> float:
+    """How far the moment of load and reactions is from ``want``, as a share of the load times the size of the part."""
+    f = assemble_loads(mesh, study, pc.materials_of(study)).reshape(-1, 3)
+    got = np.cross(mesh.nodes, f + step.node_fields["reaction_force"]).sum(axis=0)
+    return float(np.linalg.norm(got - want) / (np.linalg.norm(f.sum(axis=0)) * np.linalg.norm(np.ptp(mesh.nodes, axis=0))))
 
 
 # ------------------------------------------------------------------------------------------- through the product
@@ -149,25 +167,21 @@ ON_AN_EDGE = {(0, "b"), (1, "a"), (2, "a"), (2, "b"), (5, "a"), (7, "b")}
 
 @pytest.mark.ccx
 @pytest.mark.parametrize(("seed", "side"), [(seed, side) for seed in range(8) for side in "ab"])
-def test_a_patched_deck_on_irregular_meshes_where_calculix_puts_nodes_on_an_edge(tmp_path, nothing_moves, seed, side):
+def test_irregular_meshes_where_calculix_puts_nodes_on_an_edge(tmp_path, seed, side):
     """The in-face band: in some of these joints CalculiX ties a node to a point on an edge and the in-house tie does not, so
-    the judge is the balance and the weights read off separate runs of CalculiX. ``ADJUST=NO``, because CalculiX would move
-    those nodes too, and the product then takes a stiff contact in the place of the tie. A node that is tied to a point beside it
-    leaves a couple in CalculiX's own answer: the moment is off by that much (its gate here is 1e-5, that of the total force 1e-8)."""
+    the judge is the balance and the weights read off separate runs of CalculiX. A node that is tied to a point beside it leaves a
+    couple in CalculiX's own answer: the moment is that couple (``couple``), to the gate of the plan."""
     mesh = pc.irregular(seed)
     study, _ = tied("clamp across", side)
     result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path / "run")
     step, said = result.steps[-1], check(result, "tie_reactions")
-    force, moment = imbalance(mesh, study, step)
+    assert [row["method"] for row in result.provenance.contact_methods] == ["tie"] and "tied_nodes" not in {c.name for c in result.checks}
+    want_moment, internal, (slave, master, weights) = couple(mesh, study, result, side, tmp_path / "weights")
+    force, plain_moment = imbalance(mesh, study, step)
+    moment = moment_off(mesh, study, step, want_moment)
     # the reactions by hand: the printed RF less the load, handed over by CalculiX's own weights
-    free = pc.tied_study(extra={"tie_method": "collocation", "tie_dependent": side})
-    slave, master, weights, _ = pc.recovered_weights(mesh, free, tmp_path / "weights")
     held = np.zeros(mesh.n_nodes, dtype=bool)
     held[mesh.face_nodes([1, 7])] = True
-    internal = np.zeros((mesh.n_nodes, 3))
-    for table in solve_module.read_ccx_json(result.provenance.files["json"]).tables:
-        if table.name == "forces" and not table.total and table.set_name in ("NSUPPORT", solve_module.TIE_NODES):
-            internal[table.ids[:, 0] - 1] = table.values
     applied = assemble_loads(mesh, study, pc.materials_of(study)).reshape(-1, 3)
     want = np.where(np.isin(np.arange(mesh.n_nodes), np.r_[slave, master]) | held, 1.0, 0.0)[:, None] * (internal - applied)
     moving = np.where(held[slave][:, None], 0.0, want[slave])
@@ -175,11 +189,13 @@ def test_a_patched_deck_on_irregular_meshes_where_calculix_puts_nodes_on_an_edge
     want[master] += weights.T @ moving
     want[~held] = 0.0
     nodal = pc.apart(step.node_fields["reaction_force"], want)
-    print(f"\n[measured] seed {seed}, side {side}: force {force:.1e}, moment {moment:.1e}, nodal {nodal:.1e}, left over {said.value:.1e}, "
-          f"{said.details['nodes_on_an_edge']} nodes on an edge")
-    assert force <= BALANCE_TOL and moment <= 1e-5 and nodal <= PARITY_TOL
+    print(f"\n[measured] seed {seed}, side {side}: force {force:.1e}, moment {plain_moment:.1e}, off the couple {moment:.1e}, nodal {nodal:.1e}, "
+          f"left over {said.value:.1e}, {said.details['nodes_on_an_edge']} nodes on an edge")
+    assert force <= BALANCE_TOL and moment <= BALANCE_TOL and nodal <= PARITY_TOL
     assert said.status == "pass" and said.details["nodes_unexplained"] == 0
     assert (said.details["nodes_on_an_edge"] > 0) == ((seed, side) in ON_AN_EDGE)
+    assert (plain_moment > 100.0 * BALANCE_TOL) == ((seed, side) in ON_AN_EDGE)  # the couple is there
+    assert plain_moment <= 1e-5  # and it is small
     if (seed, side) in ON_AN_EDGE:  # the plain collocation weights: they do not explain the result, and the check would say so
         sides = ([pc.LOWER_TOP], [pc.UPPER_BOTTOM])
         points = rx.tie_points(mesh, [sides if side == "a" else sides[::-1]])
@@ -194,30 +210,49 @@ def test_a_patched_deck_on_irregular_meshes_where_calculix_puts_nodes_on_an_edge
 
 
 @pytest.mark.ccx
+@pytest.mark.parametrize("side", ["a", "b"])
 @pytest.mark.parametrize("held", ["fixed base", "clamp across"])
-@pytest.mark.parametrize("gap", [1.0e-6, 1.0e-5])
-def test_a_patched_deck_that_moves_no_node_gives_the_in_house_joint_across_a_gap(tmp_path, nothing_moves, gap, held):
-    """What the product would give with ``ADJUST=NO`` on its card. Its own card has not got it: CalculiX then moves the nodes, and
-    the study is run again as a stiff contact, which pulls the gap shut (``test_ccx_fourth_round.py`` holds that behaviour)."""
-    mesh = h.two_blocks(gap=gap)
-    study, twin = tied(held, "b")
+@pytest.mark.parametrize("gap", [1.0e-8, 1.0e-6, 1.0e-5, 1.0e-4])
+@pytest.mark.parametrize("divisions", [((2, 2, 1), (3, 3, 1)), ((3, 3, 1), (5, 5, 1))], ids=["2:3", "3:5"])
+def test_the_joint_across_a_gap_is_that_of_the_in_house_tie(tmp_path, divisions, gap, held, side):
+    """Before, CalculiX moved the nodes of a gap, and the product ran the study again as a stiff contact, which pulled the gap shut."""
+    mesh = h.two_blocks(lower=divisions[0], upper=divisions[1], gap=gap)
+    study, twin = tied(held, side)
     result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
     assert [row["method"] for row in result.provenance.contact_methods] == ["tie"]
+    assert not {"tied_nodes", "bonded_gap_closed"} & {c.name for c in result.checks}
     step, ours = result.steps[-1], pc.solve_tied(mesh, twin)
     displacement = pc.apart(step.node_fields["displacement"], ours.u)
     nodal, stress = pc.apart(step.node_fields["reaction_force"], ours.reaction), pc.apart(step.elem_fields["stress_ip"], ours.stress)
-    print(f"\n[measured] gap {gap:.0e}, {held}: displacement {displacement:.1e}, nodal reaction {nodal:.1e}, stress {stress:.1e}")
+    print(f"\n[measured] gap {gap:.0e}, {held}, side {side}: displacement {displacement:.1e}, nodal reaction {nodal:.1e}, stress {stress:.1e}")
     assert displacement <= PARITY_TOL and nodal <= PARITY_TOL and stress <= PARITY_TOL
+    assert imbalance(mesh, study, step)[0] <= BALANCE_TOL
 
 
 @pytest.mark.ccx
 @pytest.mark.parametrize("held", ["fixed base", "clamp across"])
-@pytest.mark.parametrize("gap", [1.0e-6, 1.0e-5])
-def test_the_product_warns_when_the_second_run_pulled_a_gap_shut(tmp_path, gap, held):
-    """The deck as the product writes it: the joint becomes a stiff contact, the force balance passes, and the answer is that of closing the
-    gap. Only this check says so."""
+def test_the_moment_left_over_across_a_gap_is_the_couple_of_the_tie(tmp_path, held):
+    mesh = h.two_blocks(gap=1.0e-4)
+    study, _ = tied(held, "b")
+    result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path / "run")
+    if held == "fixed base":  # by hand: the whole load crosses the gap, and the tied nodes lie straight above their points
+        want = np.cross([0.0, 0.0, -1.0e-4], np.negative(LOAD))
+    else:
+        want = couple(mesh, study, result, "b", tmp_path / "weights")[0]
+    plain, moment = moment_off(mesh, study, result.steps[-1]), moment_off(mesh, study, result.steps[-1], want)
+    print(f"\n[measured] {held}: moment {plain:.1e}, off the couple {moment:.1e}")
+    assert plain > 1e-4 and moment <= BALANCE_TOL
+
+
+@pytest.mark.ccx
+@pytest.mark.parametrize("held", ["fixed base", "clamp across"])
+@pytest.mark.parametrize("gap", [1.0e-6, 1.0e-5, 1.0e-3])
+def test_the_product_warns_when_tied_contact_pulled_a_gap_shut(tmp_path, gap, held):
+    """Tied contact is there for a study that asks for it by name: the force balance passes, and the answer is that of closing the gap. Only
+    this check says so."""
     mesh = h.two_blocks(gap=gap)
-    study, twin = tied(held, "b")
+    study, twin = tied(held, "b", extra={"ccx_contact_bonded_method": "tied_contact"})
+    twin.solver.extra["tie_position_tolerance"] = 2.0 * gap
     result = run_study(mesh, study, pc.materials_of(study), backend="ccx", workdir=tmp_path)
     assert [row["method"] for row in result.provenance.contact_methods] == ["tied_contact"]
     said, ours = check(result, "bonded_gap_closed"), np.abs(pc.solve_tied(mesh, twin).stress).max()
@@ -230,11 +265,149 @@ def test_the_product_warns_when_the_second_run_pulled_a_gap_shut(tmp_path, gap, 
 
 @pytest.mark.ccx
 def test_the_product_does_not_speak_of_a_gap_where_there_is_none(tmp_path):
-    """Nodes moved along the face onto an edge make the second run too; the two sides lie on each other, so nothing is pulled shut."""
+    """Two sides that lie on each other, with meshes that do not match: tied contact pulls nothing shut."""
     mesh = pc.irregular(0)
-    study, _ = tied("clamp across", "b")
+    study, _ = tied("clamp across", "b", extra={"ccx_contact_bonded_method": "tied_contact"})
     result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
-    assert result.provenance.bonded_run_again["to"] == "tied_contact" and "bonded_gap_closed" not in {c.name for c in result.checks}
+    assert [row["method"] for row in result.provenance.contact_methods] == ["tied_contact"]
+    assert "bonded_gap_closed" not in {c.name for c in result.checks}
+
+
+# ------------------------------------------------------------------------------------------- which nodes are tied
+def default_tolerance(cell: float) -> float:
+    """2.5 % of the edge of an equilateral triangle as large as half a square cell."""
+    return 0.025 * float(np.sqrt(4.0 * (cell**2 / 2.0) / np.sqrt(3.0)))
+
+
+@pytest.mark.ccx
+@pytest.mark.parametrize(("key", "share"), [(None, 1.0), (None, 0.99), ("ccx_contact_tie_position_tolerance", 1.0), ("nl_tie_position_tolerance", 1.0)])
+def test_a_gap_inside_the_position_tolerance_is_tied_by_both_engines(tmp_path, key, share):
+    """A gap of just the tolerance is inside it for both: CalculiX alone would leave the joint open there by round-off."""
+    tolerance = default_tolerance(pc.SIDE / 3) if key is None else 1.0e-3
+    mesh = h.two_blocks(gap=share * tolerance)
+    study, twin = tied("fixed base", "b", extra={} if key is None else {key: tolerance})
+    if key is not None:
+        twin.solver.extra["tie_position_tolerance"] = tolerance
+    pairing, plan = plan_ties(mesh, twin)[0], plan_contacts(study, mesh)[0]
+    assert np.array_equal(pairing.nodes, plan.tie_nodes[plan.tie_distance <= plan.tie_tolerance]) and pairing.nodes.size == 49
+    result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
+    apart = pc.apart(result.steps[-1].node_fields["displacement"], pc.solve_tied(mesh, twin).u)
+    print(f"\n[measured] {key or 'default'}, gap {share:g} of the tolerance: displacement apart {apart:.1e}")
+    assert apart <= PARITY_TOL and "tied_nodes" not in {c.name for c in result.checks}
+    assert result.provenance.contact_methods[0]["tie_tolerance"] == plan.tie_tolerance
+    assert not any("tie_position_tolerance" in name for name in getattr(result.provenance, "settings_not_used", None) or {})
+
+
+@pytest.mark.parametrize("key", [None, "ccx_contact_tie_position_tolerance", "nl_tie_position_tolerance"])
+def test_a_gap_outside_the_position_tolerance_is_refused_by_both_engines(tmp_path, key):
+    """CalculiX would only warn, solve two loose bodies and end as if all were well (measured: a displacement of 8e8 m)."""
+    tolerance = default_tolerance(pc.SIDE / 3) if key is None else 1.0e-5
+    mesh = h.two_blocks(gap=1.001 * tolerance)
+    study, twin = tied("fixed base", "b", extra={} if key is None else {key: tolerance})
+    if key is not None:
+        twin.solver.extra["tie_position_tolerance"] = tolerance
+    with pytest.raises(NotSupportedError) as theirs:
+        plan_ties(mesh, twin)
+    with pytest.raises(InputError) as ours:
+        run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
+    assert (theirs.value.code, ours.value.code) == ("tie_faces_apart", "contact_gap")
+    assert "nothing would be tied" in ours.value.message and "ccx_contact_tie_position_tolerance" in ours.value.hint
+    assert ours.value.details["nearest"] == pytest.approx(1.001 * tolerance, rel=1e-9) and not list(tmp_path.rglob("*.frd"))
+
+
+@pytest.mark.ccx
+def test_a_wedge_gap_is_tied_as_far_as_the_tolerance_reaches_and_the_result_says_so(tmp_path):
+    """The upper block tilted so that the gap grows from nothing to twice the tolerance."""
+    tolerance = default_tolerance(pc.SIDE / 3)
+    mesh = h.two_blocks()
+    x, up = mesh.nodes.copy(), np.unique(mesh.tets[mesh.tet_body == 2])
+    x[up, 2] += 2.0 * tolerance * x[up, 0] / pc.SIDE
+    mesh = replace(mesh, nodes=x)
+    study, twin = tied("fixed base", "b")
+    result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
+    said, n_tied = check(result, "tied_nodes"), plan_ties(mesh, twin)[0].nodes.size
+    apart = pc.apart(result.steps[-1].node_fields["displacement"], pc.solve_tied(mesh, twin).u)
+    print(f"\n[measured] wedge: {n_tied} of 49 nodes tied, displacement apart {apart:.1e}")
+    assert n_tied == 28 and said.status == "warn" and said.value == 49 - n_tied and "bonded in part only" in said.message
+    assert said.details["ties"][0]["within_tolerance"] == n_tied and apart <= PARITY_TOL
+
+
+@pytest.mark.ccx
+def test_a_node_that_calculix_leaves_out_of_the_tie_fails_the_result(tmp_path, monkeypatch):
+    """A card with a smaller tolerance than the study's: CalculiX ties fewer nodes than were counted on, and ends as if all were well."""
+    tolerance = default_tolerance(pc.SIDE / 3)
+    mesh = h.two_blocks()
+    x, up = mesh.nodes.copy(), np.unique(mesh.tets[mesh.tet_body == 2])
+    x[up, 2] += 0.9 * tolerance * x[up, 0] / pc.SIDE
+    mesh, write = replace(mesh, nodes=x), solve_module.write_deck
+    study, _ = tied("fixed base", "b")
+
+    def smaller(path, mesh, study, table, text, **more):
+        text, n = re.subn(r"POSITION TOLERANCE=[^,]+", f"POSITION TOLERANCE={0.5 * tolerance:.6e}", text)
+        assert n == 1
+        return write(path, mesh, study, table, text, **more)
+
+    monkeypatch.setattr(solve_module, "write_deck", smaller)
+    result = run_study(mesh, study, pc.materials_of(study), backend="ccx", workdir=tmp_path)
+    said = check(result, "tied_nodes")
+    # the columns of nodes at x = 4/6, 5/6 and 6/6 of the side stand higher than 5/9 of it
+    assert said.status == "fail" and said.value == 21 and "contacts[0]" in said.message and said.details["ties"][0]["left_out"] == 21
+
+
+def test_a_node_left_out_of_one_tie_counts_beside_another_that_does_not_reach_it():
+    """CalculiX speaks once for each tie of a node it leaves out. A node of two ties that lies outside the tolerance of one is
+    lost only when it is said once more than that; where the card names nodes, it is not asked about the others at all."""
+    mesh = h.two_blocks()
+    nodes = np.array([3, 4, 5])
+    near = ContactPlan(0, "bonded", "tie", tie_tolerance=1.0, tie_nodes=nodes, tie_distance=np.zeros(3))
+    far = ContactPlan(1, "bonded", "tie", tie_tolerance=1.0, tie_nodes=nodes, tie_distance=np.array([0.0, np.inf, np.inf]))
+
+    def said(plans, *numbers):
+        warnings = [f"*WARNING in gentiedmpc: no tied MPC generated for node {n + 1} no opposite master face found" for n in numbers]
+        return solve_module._tied_nodes_check(plans, mesh, CcxRun("job", "", "", "", [], 1, warnings=warnings))
+
+    assert said([near, far], 4, 5) is None and said([near]) is None and said([], 4) is None
+    assert said([near, far], 4, 4, 5).status == "fail" and said([near, far], 4, 4, 5).value == 1
+    assert said([near, replace(far, tie_by_nodes=True)], 4).value == 1
+
+
+@pytest.mark.ccx
+def test_nodes_that_do_not_lie_on_the_other_side_are_no_fault(tmp_path):
+    """A small block on the middle of a big one with the big one dependent: most of its nodes have nothing to follow, none near by."""
+    low = box_mesh((0.02, 0.02, 0.01), (6, 6, 1), body=1)
+    mesh = h.merge_meshes([low, h.shift_faces(box_mesh((0.01, 0.01, 0.01), (2, 2, 1), origin=(0.005, 0.005, 0.01), body=2), 6)])
+    study, twin = tied("fixed base", "a")
+    plan = plan_contacts(study, mesh)[0]
+    assert np.isinf(plan.tie_distance).sum() > 100 and not plan.tie_by_nodes
+    result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path)
+    apart = pc.apart(result.steps[-1].node_fields["displacement"], pc.solve_tied(mesh, twin).u)
+    print(f"\n[measured] small block on a big one: displacement apart {apart:.1e}")
+    assert apart <= PARITY_TOL and "tied_nodes" not in {c.name for c in result.checks}
+
+
+@pytest.mark.ccx
+def test_a_node_just_outside_the_other_side_is_tied_by_neither(tmp_path, monkeypatch):
+    """The lower block reaches out from under the upper one by 1e-5 m, 0.2 % of a facet edge. Given the faces, CalculiX ties the row of
+    nodes outside as well (its in-face tolerance is 0.4 %); the card names the nodes that lie on the other side."""
+    mesh = pc.irregular(3)  # no other node lies near an edge of the upper facets
+    x, up = mesh.nodes.copy(), np.unique(mesh.tets[mesh.tet_body == 2])
+    x[up, 0] += 1.0e-5 * (1.0 - x[up, 0] / pc.SIDE)  # the outlines still meet at the other end
+    mesh = replace(mesh, nodes=x)
+    study, twin = tied("fixed base", "a")
+    pairing, plan = plan_ties(mesh, twin)[0], plan_contacts(study, mesh)[0]
+    inside = plan.tie_distance <= plan.tie_tolerance
+    assert np.array_equal(pairing.nodes, plan.tie_nodes[inside]) and 0 < (~inside).sum() < inside.sum()
+    cards = contact_cards(study, mesh)[0]
+    assert "*SURFACE, NAME=TN1, TYPE=NODE\n" in cards and cards.endswith("ADJUST=NO\nTN1, SF11\n")
+    ours = pc.solve_tied(mesh, twin).u
+    result = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path / "nodes")
+    write = solve_module.write_deck
+    monkeypatch.setattr(solve_module, "write_deck", lambda path, mesh, study, table, text, **more: write(
+        path, mesh, study, table, text.replace("ADJUST=NO\nTN1, SF11\n", "ADJUST=NO\nSF6, SF11\n"), **more))
+    by_faces = run_ccx_study(mesh, study, pc.materials_of(study), workdir=tmp_path / "faces")
+    apart, faces_apart = (pc.apart(r.steps[-1].node_fields["displacement"], ours) for r in (result, by_faces))
+    print(f"\n[measured] overhang: {(~inside).sum()} nodes outside, displacement apart {apart:.1e}, with the faces on the card {faces_apart:.1e}")
+    assert apart <= PARITY_TOL < 1e-3 < faces_apart and "tied_nodes" not in {c.name for c in result.checks}
 
 
 @pytest.mark.ccx

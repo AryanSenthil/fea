@@ -865,3 +865,39 @@ In this stream:
 The repair of this batch: the check `load_at_time_zero` and the note about factors at time 0
 (`Timeline.first_end`, `Timeline.passed_over`). Its author ran tests/fem, tests/nonlinear and tests/ccx afterwards
 (2354 passed) and the whole suite named at the top ran after that.
+
+## As built: the second look at the repair, and what it changed
+
+Added on 2026-12-25. An agent that could not edit took commit ebd22b1 as an export and tried to break the repair of this
+batch with studies of its own (88 bar runs for the check `load_at_time_zero`; 888 joints for the tie builder under hidden
+warnings; 352 joints for the hand-over error against a reference by Green's theorem). The repair of the contact batch then
+fixed what it found.
+
+Whole suite after this batch: 10612 passed, 5 failed, 5 skipped, 1 xfailed in 589 s (10336 passed before this batch). Four failures are the old ones in the platform stream's folders (two in tests/core/test_units_one_number.py, tests/interfaces/test_cli_fields.py, tests/interfaces/test_engine_stop.py), fixed on that stream's branch. The fifth is one case of tests/commands/test_mesh_jobs.py in which the fTetWild process crashed (access violation); it passed alone in two of three runs, and this batch touched no code of the mesher.
+
+- **Loads that fall together from time 0 (must fix).** `Timeline.passed_over` judged each item alone. A constant pull of
+  1.2 Y with an opposing ramp of 1.0 Y ended at a plastic strain of 2.5e-3 with a first increment of 0.1 and 4.75e-3 with
+  0.01, against 5.0e-3 by hand, and nothing was said. New `Timeline.start_left_out` judges all factors together: nothing is
+  passed over only if nothing acts at time 0, or if everything grows from there by one common factor of at least 1.
+  Otherwise a note names every item that acts, with its factors at time 0 and at the end of the first increment. The check
+  warns only if the part yields in the first increment or yields under the loads of time 0. That second state is solved
+  once more in proportion (`EventLoads.at_start`), for plastic runs whose first increment stayed elastic; it costs one
+  extra solve that `summary["linear_solves"]` does not count. If that solve finds no equilibrium the check warns and says so.
+- **A continued run named the wrong first increment.** It worked the bound out from the increments of the continued
+  study, which may differ (0.24 s and 0.98 where 2.4 s and 0.8 were true). The restart record of an event now holds
+  `first_increment` (where it ended and whether the part yielded in it), handed on through a second stop. A record without
+  it is answered with the earlier of the start of the continuation and the first corner above 0, worded "at the latest".
+- **Wording.** The warning says "can depend", items whose value in the study is zero are left out (`Timeline.acting`), and
+  a load of 0.6 Y that falls to zero gives the note and no warning.
+- **A facet without area** gave NaN in the covered shares of `tie_pairing` on a joint that was built (only for a mesh that
+  `Mesh.validate` refuses). It is refused by name now, `tie_facet_without_area`, before the interface is worked out.
+- **Memory of `_outline_error`** (left from the tie batch): mid-side misses and frames are worked out for candidate tiles
+  only, in chunks. Peak up to and including that step on 7200 against 5000 curved facets: 9088 MB before, 6304 MB after;
+  the peak of the whole `_interface` on that joint (20963 MB) is set later, by the pairs, and is unchanged. Weights, areas,
+  shifts, covers and hand-over errors are bit for bit the same on 124 joints.
+- **Confirmed without a finding:** the numbers in the note and the details in every run not continued; the converged first
+  increment is the one named when the driver cuts back; reported over true hand-over error 0.71 to 17.4 (inside the stated
+  0.47 to 31; where below 1 the true error is at most 6.3e-6); covered shares within 1.33e-4 (the stated 2e-4 holds).
+
+More events carry the note about time 0 now, elastic ones too: any load that is constant from time 0 beside one that
+changes gets it, for example weight beside a ramped pressure.

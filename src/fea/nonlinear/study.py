@@ -20,6 +20,13 @@ refuses rather than approximates. ``run_nonlinear_study`` maps the contract onto
   (``fea.fem.ties.unsupported``); what it refuses keeps its own code when it is all that stands in the way. A gap that
   varies over the joint is refused where the bodies can turn far (``tie_shift_large_rotation``). The summary then holds
   ``ties`` (one entry per tie, measured by the tie builder) and ``tie`` (the unknowns and the tangent of the driver);
+* contact without friction: refused, unless the study gives ``solver.extra["nl_contact_method"] = "stiffness"``. Then every
+  frictionless contact is solved here (``fea.nonlinear.contact``): the sides press on each other through a stiff layer, part, and slide a
+  small part of an element. ``plan_contacts`` alone judges them, for ``supported`` and for the run, and a refusal keeps its code when the
+  contacts are all that stands in the way. With a mesh the rigid motions are counted too: one that is free even with every contact
+  closed is refused (``contact_free_motion``), one that contact alone holds is a note. The supports are then built without the contacts.
+  The steps have the node fields ``contact_pressure`` and ``contact_opening``, ``meta["contacts"]`` and the summary (``contact``, for an
+  event ``contact_history``) what the two sides do to each other, and the checks ``contact_force_balance`` and ``contact_slip`` grade it;
 * increments, tolerances and method: ``NonlinearOptions`` (the increments, ``large_deformation``, ``plasticity``,
   ``residual_tolerance``, ``correction_tolerance``, ``max_iterations``, ``arc_length``, ``pressure``,
   ``load_stiffness``). The last six may also come as ``solver.extra["nl_<name>"]`` (older studies), not both ways;
@@ -81,6 +88,7 @@ result is graded.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import math
@@ -124,7 +132,15 @@ from fea.nonlinear.driver import (
     resumed_increment,
     solve_nonlinear,
 )
-from fea.nonlinear.extras import EXTRA_OPTIONS, RESTART_OPTION, TIE_OPTION, TIE_PREFIX
+from fea.nonlinear.extras import (
+    CONTACT_METHOD,
+    CONTACT_OPTION,
+    CONTACT_PREFIX,
+    EXTRA_OPTIONS,
+    RESTART_OPTION,
+    TIE_OPTION,
+    TIE_PREFIX,
+)
 from fea.nonlinear.follower import LOAD_STIFFNESS, LOAD_STIFFNESS_MODES, FollowerPressure
 from fea.nonlinear.gpu_element import ELEMENT_DEVICES
 from fea.nonlinear.linsolve import GPU_PRECISIONS, REFUSED_BACKENDS, SESSION_BACKENDS, SessionSolve
@@ -157,8 +173,24 @@ _WHOLE_NUMBER_FIELDS = frozenset({"arc_increments"})
 GATE_CONVERGED = "nonlinear_converged"
 #: Code with which the tie builder refuses a gap that varies over a joint of bodies that turn (``fea.fem.ties``).
 TIE_LARGE_ROTATION = "tie_shift_large_rotation"
+#: Checks of a run with contact: the forces on the two sides against each other, the slide, the scatter of the pressure.
+CHECK_CONTACT_FORCE = "contact_force_balance"
+CHECK_CONTACT_SLIP = "contact_slip"
+CHECK_CONTACT_ROUGHNESS = "contact_roughness"
+#: The forces on the two sides of a contact cancel by construction: what is left is round-off.
+CONTACT_FORCE_TOL = 1.0e-9
+#: Scatter of the point pressures about the nodal ones, over the mean pressure: above it the mesh is too coarse for the shape of the
+#: faces (measured: 0.03 on rings with a fair mesh, 0.04 to 0.08 on a ball on a flat, 6 on curved faces meshed with straight edges).
+CONTACT_ROUGHNESS_WARN = 0.25
+#: Units of the numbers in ``summary["contact"]`` and ``summary["contact_history"]``.
+CONTACT_UNITS = {"time": "s", "pair_force": "N", "force": "N", "force_b": "N", "peak_force": "N", "max_pressure": "Pa", "max_point_pressure": "Pa",
+                 "max_overlap": "m", "min_gap": "m", "closed_area": "m^2", "max_slip": "m", "slip_over_edge": "1", "stiffness": "Pa/m", "edge": "m", "reach": "m", "roughness": "1"}
 #: The study types this path runs.
 STUDY_TYPES = (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC)
+#: Code of a wrong or idle contact option (``fea.nonlinear.contact.OPTION``).
+CONTACT_OPTION_CODE = "contact_option"
+#: What a refusal of the contacts, by its code, says already: an input of ``added_inputs``, or the type of the study.
+CONTACT_SAYS = {"contact_general": "general_contact", "contact_rigid_wall": "rigid_walls", "contact_linear_study": "type"}
 _SUPPORT_KINDS = (Fixed, Displacement, Frictionless, EdgeDisplacement)
 _LOAD_KINDS = (ForceLoad, PressureLoad, MomentLoad, Gravity, TemperatureChange, *TEMPERATURE_FIELD_LOADS)
 #: Inputs of ``fea.core.study.added_inputs`` that this path uses. Any other one is refused by name, never left out.
@@ -183,6 +215,12 @@ class Plan:
     restart_error: FeaError | None = None  # what is wrong with that request itself; its message is in ``problems`` too
     ties: bool = False  # the study gives ``nl_tie_method``: bonded contacts between separate meshes are tied here
     tie_error: FeaError | None = None  # why they cannot be tied, or not under arc-length control (``_contact_problems``)
+    contacts: bool = False  # the study gives ``nl_contact_method``: its contacts without friction are solved here
+    contact_options: dict[str, Any] = dataclasses.field(default_factory=dict)  # fields of ``fea.nonlinear.contact.ContactOptions``
+    contact_error: FeaError | None = None  # the first thing that stops them, options included
+    contact_problems: int = 0  # how many of the problems are about them
+    contact_set: Any = dataclasses.field(default=None, repr=False, compare=False)  # ``ContactSet`` of the mesh the study was judged with
+    contact_motions: Any = dataclasses.field(default=None, repr=False, compare=False)  # its ``FreeMotions``
     event_error: FeaError | None = None  # the first thing wrong with the time axis of an event (``fea.nonlinear.timeline``)
     notes: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)  # why the study cannot run; empty when it can
@@ -191,6 +229,12 @@ class Plan:
     def called(self, name: str) -> str:
         """A control as the study gave it: the field of ``NonlinearOptions``, or the older key."""
         return f"nonlinear.{name}" if name in self.typed else OPTION_PREFIX + name
+
+    def stop_contact(self, error: FeaError) -> None:
+        """Count a problem of the contacts and keep the error of the first."""
+        self.contact_problems += 1
+        if self.contact_error is None:
+            self.contact_error = error
 
 
 def option_names() -> list[str]:
@@ -224,6 +268,39 @@ def _control_value(name: str, value: Any, default: Any) -> tuple[Any, str]:
     if value <= 0.0:
         return None, f"{key} must be positive, got {value!r}"
     return float(value), ""
+
+
+def _read_contact_options(plan: Plan, given: Mapping[str, Any]) -> None:
+    """The ``nl_contact_`` keys of a study: each is checked by ``ContactOptions``, and one that would be left unread is a problem."""
+    plan.contacts = CONTACT_OPTION in given
+
+    def wrong(message: str, hint: str) -> None:
+        plan.stop_contact(InputError(message, code=CONTACT_OPTION_CODE, hint=hint))
+        plan.problems.append(message)
+
+    others = {key: value for key, value in given.items() if key != CONTACT_OPTION}
+    if not plan.contacts:  # a key at its default says nothing
+        idle = sorted(key for key, value in others.items() if value != EXTRA_OPTIONS[key][0])
+        if idle:
+            wrong(f"{', '.join(idle)} {'applies' if len(idle) == 1 else 'apply'} only with {CONTACT_OPTION}: set {CONTACT_OPTION} to '{CONTACT_METHOD}' "
+                  "to solve frictionless contacts in this solver", f"set {CONTACT_OPTION}, or take the other contact keys out of solver.extra")
+        return
+    if given[CONTACT_OPTION] != CONTACT_METHOD:
+        wrong(f"{CONTACT_OPTION} must be '{CONTACT_METHOD}', got {given[CONTACT_OPTION]!r}",
+              f"set {CONTACT_OPTION} to '{CONTACT_METHOD}', or leave it out to run the study on CalculiX")
+    from fea.nonlinear.contact import ContactOptions  # loaded only for a study that asks for contact
+
+    for key, value in others.items():
+        name = key[len(CONTACT_PREFIX):]
+        try:
+            ContactOptions.of({name: value})
+        except InputError as exc:
+            wrong(f"solver.extra['{key}']: {exc.message}", exc.hint)
+        else:
+            plan.contact_options[name] = value
+    if others.get("nl_contact_stiffness") is not None and others.get("nl_contact_stiffness_factor", 10.0) != EXTRA_OPTIONS["nl_contact_stiffness_factor"][0]:
+        wrong("nl_contact_stiffness and nl_contact_stiffness_factor both set the contact stiffness, and the first would win",
+              "give one of the two")
 
 
 def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan:
@@ -263,6 +340,7 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
     known = set(option_names())
     changes: dict[str, Any] = {}
     tie_given: dict[str, Any] = {}
+    contact_given: dict[str, Any] = {}
     options = dict(study.solver.extra)
     for name in NONLINEAR_CONTROLS:  # the typed fields go through the same checks as the older keys
         value = getattr(study.nonlinear, name)
@@ -284,6 +362,9 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
             continue
         if str(key).startswith(TIE_PREFIX):
             tie_given[str(key)] = value  # the tie builder reads and checks these, once the study asks for a tie (below)
+            continue
+        if str(key).startswith(CONTACT_PREFIX):
+            contact_given[str(key)] = value
             continue
         name = str(key)[len(OPTION_PREFIX):]
         key = plan.called(name)
@@ -357,6 +438,8 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
             plan.problems.append(f"{', '.join(idle)} {'applies' if len(idle) == 1 else 'apply'} only with {TIE_OPTION}: set "
                                  f"{TIE_OPTION} to 'mortar' or 'collocation' to tie bonded contacts between separate meshes in this solver")
 
+    _read_contact_options(plan, contact_given)
+
     has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
     if plan.model in MODELS and has_pressure and plan.pressure == PRESSURE_FOLLOWER and plan.model not in FINITE_MODELS:
         plan.problems.append(f"{OPTION_PREFIX}model = '{plan.model}' is a small-deformation model and cannot carry a "
@@ -368,6 +451,67 @@ def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan
 
 
 # --------------------------------------------------------------------------------------- what can run
+def _large(study: StudySpec, plan: Plan) -> bool:
+    """Whether the model of the run is one of large deformation (the rule of ``resolve_model``, which needs the materials)."""
+    return bool(study.nonlinear.large_deformation) if plan.model == AUTO else plan.model in FINITE_MODELS
+
+
+def _held_without_contact(mesh: Mesh, study: StudySpec, plan: Plan, seconds: float | None = None) -> Any:
+    """The map of the supports, and of the ties when the study asks for them, with nothing of the contacts that can open or slide: a body
+    that only such a contact holds counts as loose in it. ``seconds`` is the time of an event at which its supports are taken."""
+    if plan.ties:
+        from fea.fem.ties import build_tied_constraints
+
+        return build_tied_constraints(mesh, _tie_study(study, plan)[0], time=seconds, require_restraint=False, sliding_elsewhere=True)
+    from fea.fem.constraints import build_constraints
+
+    if seconds is not None:
+        study, _ = with_ramps(study)
+    bonded = [contact for contact in study.contacts if contact.kind == "bonded"]
+    return build_constraints(mesh, study.model_copy(update={"contacts": bonded}), time=seconds, require_restraint=False)
+
+
+def _sliding_problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Material] | None, plan: Plan) -> tuple[list[str], set[str]]:
+    """What stops the contacts that can open or slide in a study that asks for them here, and the codes of it.
+
+    ``fea.nonlinear.contact.plan_contacts`` judges them. When it has nothing against them, the mesh is there and the faces are ids, the
+    set is made and the rigid motions are counted; both are kept in ``plan`` for the run. Without materials a stand-in is taken,
+    which the answer does not depend on.
+    """
+    if not plan.contacts:
+        return [], set()
+    from fea.nonlinear.contact import ARC_LENGTH, ContactSet, arc_length_refusal, plan_contacts
+
+    table = None
+    if mesh is not None:
+        stand_in = Material(name="stand-in", youngs_modulus=1.0e11, poisson_ratio=0.3, density=1.0e3)
+        table = {int(body): (materials or {}).get(int(body), stand_in) for body in mesh.body_ids()}  # a missing one is said elsewhere
+    plans = plan_contacts(mesh if plan.contact_error is None else None, study, table, finite=_large(study, plan),
+                          options=plan.contact_options if plan.contact_error is None else None)
+    errors = [item.problem.error() for item in plans if item.problem is not None]
+    if plan.controls.arc_length and any(item.index >= 0 for item in plans) and not any(error.code == ARC_LENGTH for error in errors):
+        errors.append(arc_length_refusal())  # the caller's controls ask for it, not the study
+    if not errors and plans and mesh is not None and all(item.points is not None for item in plans):
+        plan.contact_set = ContactSet(mesh, plans)
+        try:
+            held = _held_without_contact(mesh, study, plan)
+        except FeaError:
+            held = None  # the supports or the ties are wrong by themselves; that is said in its own place
+        if held is not None:
+            plan.contact_motions = plan.contact_set.free_motions(held)
+            if plan.contact_motions.problem is not None:
+                errors.append(plan.contact_motions.problem.error())
+    out, seen = [], set()
+    for error in errors:
+        text = f"{error.message} ({error.hint})"
+        same = (error.code, tuple(error.details["contacts"])) if "contacts" in error.details else text  # two contacts with one face say it twice
+        if same not in seen:
+            seen.add(same)
+            out.append(text)
+            plan.stop_contact(error)
+    return out, {error.code for error in errors}
+
+
 def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = None) -> list[str]:
     """Contacts the solver cannot honour. A bonded contact between faces that share their nodes needs nothing.
 
@@ -382,7 +526,8 @@ def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = N
     out = []
     for index, contact in enumerate(study.contacts):
         if contact.kind != "bonded":
-            out.append(f"contact {index} is {contact.kind}: the in-house nonlinear solver has no contact")
+            if plan is None or not plan.contacts:  # else ``_sliding_problems`` judges it
+                out.append(f"contact {index} is {contact.kind}: the in-house nonlinear solver has no contact")
             continue
         if tying or mesh is None or getattr(contact.faces_a, "by", "") != "id" or getattr(contact.faces_b, "by", "") != "id":
             continue  # judged again with the mesh when the study runs
@@ -398,7 +543,7 @@ def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = N
 
     # a contact that is not bonded was refused above, in the words of this path; the tie options are judged all the same
     asked, named = _tie_study(study.model_copy(update={"contacts": []}) if out else study, plan)
-    problem = tie_builder.unsupported(asked, mesh if is_resolved(asked) else None)
+    problem = tie_builder.unsupported(asked, mesh if is_resolved(asked) else None, sliding_elsewhere=plan.contacts)
     if problem is not None:
         if named and problem.code == TIE_LARGE_ROTATION:  # the builder's hint names the field that is off already
             problem = dataclasses.replace(problem, hint=(
@@ -407,7 +552,7 @@ def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = N
                 "nonlinear.large_deformation false"))
         plan.tie_error = problem.error()
         out.append(f"{problem.reason} ({problem.hint})")
-    elif not out and plan.controls.arc_length and mesh is not None and is_resolved(asked):
+    elif not out and plan.contact_error is None and plan.controls.arc_length and mesh is not None and is_resolved(asked):
         refusal = _moved_master(asked, mesh)
         if refusal is not None:
             plan.tie_error = refusal
@@ -463,9 +608,12 @@ def _problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Mater
               controls: NewtonControls | None) -> tuple[list[str], Plan]:
     plan = plan_study(study, controls)
     out: list[str] = []
-    if StudyType(study.type) not in STUDY_TYPES:
+    sliding, codes = _sliding_problems(study, mesh, materials, plan)
+    said = {name for code, name in CONTACT_SAYS.items() if code in codes}
+    if StudyType(study.type) not in STUDY_TYPES and "type" not in said:
         out.append(f"it runs nonlinear_static studies and quasi_static events, and this is a {StudyType(study.type).value} study")
-    out += [f"it cannot use {text}" for name, text in added_inputs(study).items() if name not in HANDLED]
+    out += [f"it cannot use {text}" for name, text in added_inputs(study).items() if name not in HANDLED and name not in said]
+    out += sliding
     out += _contact_problems(study, mesh, plan)
     for index, support in enumerate(study.supports):
         if not isinstance(support, _SUPPORT_KINDS):
@@ -525,13 +673,20 @@ def _heated_bodies(study: StudySpec, bodies: list[int]) -> list[int]:
 
 def _refusal(problems: list[str], plan: Plan) -> FeaError:
     """The error of a study this path cannot run; a wrong request to continue a stopped run keeps its own type and code,
-    and so does a tie that cannot be built, or a time axis that cannot be followed, when it is all that stands in the way."""
+    and so does a tie that cannot be built, a contact, or a time axis that cannot be followed, when it is all that stands in the way."""
     if plan.restart_error is not None:
         plan.restart_error.details["reasons"] = problems
         return plan.restart_error
     if plan.tie_error is not None and len(problems) == 1:  # the one problem is the tie's
         plan.tie_error.details["reasons"] = problems
         return plan.tie_error
+    if plan.contact_error is not None and len(problems) == plan.contact_problems:  # all of them are about the contacts
+        error = plan.contact_error
+        if len(problems) > 1:
+            error.message = "; ".join(problems)
+            error.args = (error.message,)
+        error.details["reasons"] = problems
+        return error
     if plan.event_error is not None and len(problems) == 1:  # the one problem is that of the time axis
         plan.event_error.details["reasons"] = problems
         return plan.event_error
@@ -552,7 +707,9 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
     without a thermal expansion coefficient); ``run_nonlinear_study`` asks again with both. A bonded contact between
     separate meshes is a "no" unless the study gives ``nl_tie_method``; with it the answer is that of the tie builder
     for this mesh (``fea.fem.ties.unsupported``), which builds the ties to give it and keeps them for the run. Under
-    arc-length control it is also a "no" when the tied nodes follow a face with a prescribed displacement.
+    arc-length control it is also a "no" when the tied nodes follow a face with a prescribed displacement. A contact without
+    friction is a "no" unless the study gives ``nl_contact_method``; with it the answer is that of ``fea.nonlinear.contact`` for this
+    mesh, the count of the free rigid motions included. ``refusal`` gives the same answer as the error of the run, with its code.
 
     A study that asks to go on from a stopped run (``nl_restart_from``) and cannot is not answered but refused, with the
     error of the run: to a "no" backend 'auto' would answer with CalculiX, which would run the study again from no load.
@@ -564,6 +721,13 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
     if problems and plan.continues and study.solver.backend != "ccx":
         raise _refusal(problems, plan)
     return (not problems, "; ".join(problems))
+
+
+def refusal(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[int, Material] | None = None,
+            controls: NewtonControls | None = None) -> FeaError | None:
+    """The error ``run_nonlinear_study`` would refuse this study with, or None: ``supported`` with the code, the hint and the details."""
+    problems, plan = _problems(study, mesh, materials, controls)
+    return _refusal(problems, plan) if problems else None
 
 
 # --------------------------------------------------------------------------------------- small helpers
@@ -911,15 +1075,21 @@ class _Run:
         self.loads: _Loads | EventLoads | None = None
         self.constraints: Any = None
         self.solver: Any = None
+        #: The contacts that can open and slide (``fea.nonlinear.contact.ContactSet``); None without one.
+        self.sliding: Any = plan.contact_set
         #: Load factor the run starts at, and what it went on from: 0 and nothing, unless a stopped run is continued.
         self.start = 0.0
         self.continued: dict[str, Any] | None = None
+        self.started_plastic = False  # the state a continued run starts in has plastic strain
 
     def hold(self) -> Any:
         """The map of the supports, built once; with the ties of the study when it asks for them (``nl_tie_method``)."""
         if self.constraints is None:
             if self.timeline is not None:
-                self.constraints = self.timeline.hold(self.mesh, self._tied_at if self.plan.ties else None)
+                build = self._held_at if self.sliding is not None else self._tied_at if self.plan.ties else None
+                self.constraints = self.timeline.hold(self.mesh, build)
+            elif self.sliding is not None:  # ``_problems`` counted the motions that are left free
+                self.constraints = _held_without_contact(self.mesh, self.study, self.plan)
             elif self.plan.ties:
                 from fea.fem.ties import build_tied_constraints
 
@@ -937,14 +1107,18 @@ class _Run:
 
         return build_tied_constraints(self.mesh, _tie_study(self.study, self.plan)[0], time=seconds, require_restraint=True)
 
+    def _held_at(self, seconds: float) -> Any:
+        """The map of an event beside contacts that can open or slide, its supports at a time."""
+        return _held_without_contact(self.mesh, self.study, self.plan, seconds)
+
     def tie_reports(self) -> list[Any]:
         """The reports of the tie builder, one per tie that was built; empty without a tie."""
         return list(getattr(self.constraints, "reports", None) or ())
 
     def contact_notes(self) -> list[str]:
-        """What became of the bonded contacts of the study, for the notes of the run."""
+        """What became of the contacts of the study, for the notes of the run."""
         reports = self.tie_reports()
-        shared = len(self.study.contacts) - len(reports)
+        shared = sum(contact.kind == "bonded" for contact in self.study.contacts) - len(reports)
         out = []
         if shared:
             out.append(f"{shared} bonded contact(s) join faces that share their nodes: the bodies are "
@@ -959,17 +1133,39 @@ class _Run:
             out += [f"tie: {text}" for text in self.constraints.summary().get("tie_notes", [])]
         elif self.plan.ties:
             out.append(f"{TIE_OPTION} is set and no bonded contact of the study joins separate meshes: nothing was tied")
+        return out + self._sliding_notes()
+
+    def _sliding_notes(self) -> list[str]:
+        """How the contacts without friction are solved, and what they alone hold."""
+        if self.sliding is None:
+            return [f"{CONTACT_OPTION} is set and the study has no contact that can open or slide: nothing was added"] if self.plan.contacts else []
+        out = []
+        for item in self.sliding.plans:
+            why = f"set by {CONTACT_PREFIX}following" if self.plan.contact_options.get("following", "auto") != "auto" else item.reason
+            of = (f"set by {CONTACT_PREFIX}stiffness" if item.stiffness_given else
+                  f"{item.stiffness * item.edge / item.soft_modulus:.3g} times the softer Young's modulus over the edge length {item.edge:.3g} m of the contact mesh")
+            out.append(
+                f"contact {item.index} is {item.kind} and was solved with a finite stiffness ({CONTACT_OPTION}): {item.n_points} points on side "
+                f"{item.following} ({why}) are measured against side {'a' if item.following == 'b' else 'b'}. The stiffness is {item.stiffness:.4g} Pa/m ({of}); "
+                f"the sides overlap by the pressure over it. Faces up to {item.reach:.3g} m apart at the start are paired")
+            out += item.notes
+        out.append("the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one "
+                   f"({CONTACT_PREFIX}stiffness here, ccx_contact_normal_stiffness there)")
+        if self.plan.contact_motions is not None and self.plan.contact_motions.note:
+            out.append(f"the model is {self.plan.contact_motions.note}")
         return out
 
     def marks(self) -> dict[str, str]:
         """The marks of the inputs that a run going on from this one must share (``fea.nonlinear.restart``).
 
-        A run that ties bonded contacts has its tie plan among them, so its map is built here if it was not yet.
+        A run that ties bonded contacts has its tie plan among them, so its map is built here if it was not yet. A run with contact has
+        the way each contact was set up among them.
         """
         bodies = {int(b) for b in self.mesh.body_ids()}
         return input_marks(self.study, {b: m for b, m in self.materials.items() if int(b) in bodies},
                            _load_rules(self.study, self.plan), tie_marks(self.hold()) if self.plan.ties else None,
-                           self.timeline.marks() if self.timeline is not None else None)
+                           self.timeline.marks() if self.timeline is not None else None,
+                           self.sliding.marks() if self.sliding is not None else None)
 
     def at(self, factor: float) -> str:
         """Where on the way the run is, in words: the load factor, or the time of an event."""
@@ -981,6 +1177,8 @@ class _Run:
             return
         fraction = float(exc.details.pop("last_load_factor", self.start))
         seconds = self.timeline.time(fraction)
+        if "load_factor" in exc.details:  # a contact that stopped the run: where the increment would have ended
+            exc.details["time_stopped"] = self.timeline.time(float(exc.details.pop("load_factor")))
         exc.details.update({"time_reached": seconds, "event_fraction": fraction, "duration": self.timeline.duration})
         exc.message = f"{exc.message} (the last converged state is at {seconds:.6g} s of the {self.timeline.duration:.6g} s of the event)"
         exc.args = (exc.message,)
@@ -990,6 +1188,7 @@ class _Run:
         state, about = read_state(where, self.mesh, model=self.model, rule_points=self.plan.rule_points, marks=self.marks(),
                                   study_type=StudyType(self.study.type).value)
         self.start, self.continued = float(state.load_factor), about
+        self.started_plastic = bool(np.any(state.peeq > 0.0))
         self.notes.append(
             f"the run continued from {self.at(self.start)}: it started in the last converged state of the stopped run "
             f"stored in '{about['folder']}' ({RESTART_OPTION}), and its steps and its increment history are those after that state")
@@ -1008,28 +1207,59 @@ class _Run:
                 f"in {close}; the increments of this run are converged to the tolerances of the study all the same")
         return state
 
+    def _first_increment(self, good: list[Any]) -> tuple[float, bool] | None:
+        """Where the first increment of the event ended, as a fraction of it, and whether the part yielded in it. A continued run takes both
+        from the record of the stopped one; None when that does not say, or when nothing converged."""
+        if self.continued is None:
+            return (float(good[0].load_factor), good[0].plastic_points > 0) if good else None
+        said = self.continued.get("first_increment")
+        return None if said is None else (float(said["load_factor"]), bool(said["yielded"]))
+
+    def _yields_at_start(self) -> bool | None:
+        """Whether the part yields under what acts at time zero, put on in proportion; None when no equilibrium was found. The run itself
+        never sees that state, so it is solved here."""
+        dead, history = self.loads.at_start(self.timeline.held)
+        options = self.options.model_copy(update={"initial_increment": 1.0, "max_increment": 1.0, "min_increment": 0.2})
+        try:
+            found = solve_nonlinear(
+                self.mesh, self.materials, f_ext=dead, constraints=self.constraints, model=self.model, options=options, linear_solve=self.solver,
+                controls=dataclasses.replace(self.plan.controls, load_points=()), follower=self.loads.turning, history=history, contact=self.sliding)
+        except ConvergenceError:
+            return None
+        return bool(found.summary["plastic_points"])
+
     def _from_zero(self, good: list[Any]) -> Check | None:
-        """Say which factors are smaller at the end of the first increment than at time zero: that value is never applied. A
-        warning where the material yields, because what a load leaves behind then depends on its largest value."""
-        timeline = self.timeline
-        if self.continued is None and not good:
+        """Say when the state that the loads give at time zero is passed over by the first increment. A warning where the part yields in
+        that increment or would yield in that state: what the loads leave behind can then depend on it."""
+        timeline, known = self.timeline, self._first_increment(good)
+        if known is not None:
+            first, yielded = known
+        elif self.continued is not None:  # a record that does not say it: an increment ended at the first corner, if not before
+            first, yielded = min(self.start, *(t for t in timeline.corners if t > 0.0)), self.started_plastic
+        else:
             return None
-        # a continued run does not know where the first increment of the stopped one ended: this is the latest it can be
-        first = min(self.start, timeline.first_end()) if self.continued is not None else float(good[0].load_factor)
-        missed = timeline.passed_over(first)
-        if not missed:
+        named = timeline.start_left_out(first)
+        if not named:
             return None
-        seconds, at = timeline.time(first), "at the latest" if self.continued is not None else "in this run"
-        text = (f"The part is unloaded at time 0 and the first state solved is the end of the first increment ({seconds:.6g} s {at}). A factor that "
-                "falls from time 0 is therefore never applied at its value there: "
-                + ", ".join(f"{path} has {start:.6g} at time 0 and {end:.6g} at {seconds:.6g} s" for path, (start, end) in missed.items()))
+        seconds = timeline.time(first)
+        at = ("in this run" if self.continued is None else "at the latest, in the stopped run this one goes on from" if known is None else
+              "in the stopped run this one goes on from; a load that is to count must act by then at the latest")
+        falls = set(named) & set(timeline.passed_over(first))
+        why = ("A factor that falls from time 0 is therefore never applied at its value there" if falls else
+               "What acts at time 0 is therefore never applied alone: all loads go straight from zero to their values at that time")
+        text = (f"The part is unloaded at time 0 and the first state solved is the end of the first increment ({seconds:.6g} s {at}). {why}: "
+                + ", ".join(f"{path} has {start:.6g} at time 0 and {end:.6g} at {seconds:.6g} s" for path, (start, end) in named.items()))
         self.notes.append(text)
         if self.model not in PLASTIC_MODELS:
             return None
+        found = True if yielded else self._yields_at_start()
+        if found is False:  # elastic at time zero and in the first increment, so also on the way between the two
+            return None
+        unsure = "" if found else " (no equilibrium was found under the loads of time 0, so whether the part yields there is not known)"
         return Check(
-            name="load_at_time_zero", status="warn", details={"first_increment_ends": seconds, "factors": {k: list(v) for k, v in missed.items()}},
-            message=f"{text}. With plasticity the end state depends on that, and so on the size of the first increment. Let the factor rise "
-                    "from zero over a short time, with a point at its largest value")
+            name="load_at_time_zero", status="warn", details={"first_increment_ends": seconds, "factors": {k: list(v) for k, v in named.items()}},
+            message=f"{text}. With plasticity the end state can depend on that, and so on the size of the first increment{unsure}. Let what acts at "
+                    "time 0 rise from zero over a short time, with a point at its largest value, before anything else changes")
 
     def _path(self, nl: NonlinearResult, summary: dict[str, Any], checks: list[Check], completed: bool) -> None:
         """Add what an arc-length run found to the summary and the notes; grade a trace that ends away from the full load."""
@@ -1054,6 +1284,61 @@ class _Run:
             else:
                 checks.insert(0, grade)
 
+    def _restraint(self) -> Check | None:
+        """The rigid motions the supports leave free, and beside a contact that it alone holds them."""
+        check = _restraint_check(self.constraints) if self.constraints is not None else None
+        if check is None or self.sliding is None or not check.value:
+            return check
+        return check.model_copy(update={"message": f"{check.message} Contact holds them, as long as it is closed."})
+
+    def _contact(self, nl: NonlinearResult, summary: dict[str, Any], checks: list[Check]) -> None:
+        """Add what the contacts did to the summary, the checks and the notes. The steps carry their values already."""
+        from fea.nonlinear.contact import SLIP_WARN
+
+        said = dict(nl.summary["contact"])
+        last, steps, timed = said.pop("contacts"), nl.steps, self.timeline is not None
+        rows, unbalanced = [], 0.0
+        for k, now in enumerate(last):
+            seen = [(float(step.value), step.meta["contacts"][k]) for step in steps]
+            row = {"name": f"contacts[{now['contact']}] ({self.sliding.plans[k].kind})", "index": now["contact"], **now}
+            if seen:
+                at, top = max(seen, key=lambda item: float(np.linalg.norm(item[1]["force"])))
+                size = float(np.linalg.norm(top["force"]))
+                row.update({"peak_force": size, "peak_force_vector": top["force"], "peak_time" if timed else "peak_load_factor": at})
+                off = max(float(np.linalg.norm(np.add(r["force"], r["force_b"]))) for _, r in seen)
+                unbalanced = max(unbalanced, off / size if size > 0.0 else off)
+                if top["roughness"] > CONTACT_ROUGHNESS_WARN:
+                    text = (f"contact {now['contact']}: the pressure at the points scatters by {top['roughness']:.2g} of its mean about the nodal values at {top['closed_area']:.3g} m^2 "
+                            "of closed area: the mesh is too coarse for the shape of the faces there, or its mid-side nodes do not lie on the curved faces")
+                    self.notes.append(text)
+                    checks.append(Check(name=CHECK_CONTACT_ROUGHNESS, status="warn", value=top["roughness"], limit=CONTACT_ROUGHNESS_WARN, message=text))
+            rows.append(row)
+        everything = [row for step in steps for row in step.meta["contacts"]] or last
+        largest = {name: max(float(row[name]) for row in everything) for name in ("max_pressure", "max_point_pressure", "max_overlap", "max_slip", "slip_over_edge")}
+        summary["contact"] = {"pairs": rows, **largest, **said}
+        summary["contact_units"] = dict(CONTACT_UNITS)
+        if timed:
+            summary["contact_history"] = {"time": [float(step.value) for step in steps],
+                                          "pair_force": [[row["force"] for row in step.meta["contacts"]] for step in steps]}
+        if not steps:
+            return
+        moved = float(summary["max_displacement"])
+        for row in last:
+            share = f" ({100.0 * row['max_overlap'] / moved:.2g} % of the largest displacement)" if moved > 0.0 else ""
+            force = ", ".join(f"{value:.6g}" for value in row["force"])
+            self.notes.append(f"contact {row['contact']} at the end: {row['status']}, force on side a ({force}) N, largest nodal pressure {row['max_pressure']:.4g} Pa "
+                              f"({row['max_point_pressure']:.4g} Pa at a point), "
+                              f"largest overlap {row['max_overlap']:.3g} m{share}, largest slide {row['slip_over_edge']:.2g} of an element edge")
+        checks.append(Check(
+            name=CHECK_CONTACT_FORCE, status="pass" if unbalanced <= CONTACT_FORCE_TOL else "fail", value=unbalanced, limit=CONTACT_FORCE_TOL,
+            message=f"The forces on the two sides of every contact cancel to {unbalanced:.1e} of the largest force of that contact."))
+        slid = largest["slip_over_edge"]
+        text = f"The closed sides slid at most {slid:.3g} of an element edge along each other ({largest['max_slip']:.3g} m)."
+        if slid > SLIP_WARN:
+            text += (" Each point keeps the place it had on the other side at the start, so the stress beside the contact is wrong by a share of the "
+                     "pressure that grows with the slide (measured at 0.03 of an edge: up to 3.5 %).")
+        checks.append(Check(name=CHECK_CONTACT_SLIP, status="warn" if slid > SLIP_WARN else "pass", value=slid, limit=SLIP_WARN, message=text))
+
     def result(self, nl: NonlinearResult, *, completed: bool, stop_reason: str = "") -> ResultSet:
         """The ``ResultSet`` of a driver result, complete or stopped early."""
         mesh, study, plan = self.mesh, self.study, self.plan
@@ -1061,7 +1346,7 @@ class _Run:
         good = [r for r in nl.reports if r.converged]
         reached = float(good[-1].load_factor) if good else self.start
         timeline, factors = self.timeline, [float(s.value) for s in nl.steps]
-        stats = getattr(self.solver, "stats", None) or {}
+        stats = copy.deepcopy(getattr(self.solver, "stats", None) or {})  # of the run: ``_from_zero`` may solve once more
         used = stats.get("by_backend", {})
         main = max(used, key=used.get) if used else str(nl.summary.get("linear_solver", "")) or None
         solve_device = f"cuda:{stats['gpu_device']}" if "cudss" in used and stats.get("gpu_device") is not None else "cpu"
@@ -1115,7 +1400,8 @@ class _Run:
                            {"stop_reason": stop_reason, "reached": timeline.time(reached), "reached_quantity": "time"})
             # the state to go on from: on the last step, and where on the load path it is in the summary
             summary["restart"], why_not = keep_state(nl, model=self.model, rule_points=plan.rule_points, marks=self.marks(),
-                                                     event=None if timeline is None else (StudyType(study.type).value, timeline.time(reached)))
+                                                     event=None if timeline is None else (StudyType(study.type).value, timeline.time(reached)),
+                                                     first_increment=self._first_increment(good))
             self.notes.append(
                 f"the last step is the state the run stopped in, at {self.at(reached)}: once this result is stored, a run of "
                 f"this study on this mesh goes on from it with solver.extra['{RESTART_OPTION}'], the folder of the stored result"
@@ -1130,7 +1416,7 @@ class _Run:
         passed_over = self._from_zero(good) if timeline is not None else None
         if passed_over is not None:
             checks.append(passed_over)
-        restraint = _restraint_check(self.constraints) if self.constraints is not None else None
+        restraint = self._restraint()
         if restraint is not None:
             checks.append(restraint)
         if nl.steps:
@@ -1166,6 +1452,9 @@ class _Run:
             if balance is not None:
                 checks.append(balance)
 
+        if self.sliding is not None:
+            self._contact(nl, summary, checks)
+
         used_stiffness = sorted(set(nl.summary.get("load_stiffness") or []))
         summary["load_stiffness"] = used_stiffness or None
         if not nl.summary.get("symmetric_tangent", True):
@@ -1194,7 +1483,8 @@ class _Run:
                                                                       "geometric": plan.rule_points},
             options=_plain({"model": self.model, "pressure": plan.pressure, "load_stiffness": plan.load_stiffness,
                             "load_stiffness_used": used_stiffness,
-                            "controls": dataclasses.asdict(plan.controls)}),
+                            "controls": dataclasses.asdict(plan.controls),
+                            **({"contact": {"method": CONTACT_METHOD, **plan.contact_options}} if self.sliding is not None else {})}),
             constraints=_plain(self.constraints.summary()) if self.constraints is not None else None,
         )
         return ResultSet(study=study.model_dump(mode="json"), steps=list(nl.steps), provenance=provenance,
@@ -1261,6 +1551,11 @@ def run_nonlinear_study(
     (``tie_faces_apart``, ``tie_shift_large_rotation``, ``tie_option_invalid`` and the others) when it is all that
     stands in the way; ``summary["ties"]`` holds what was tied. The tie plan is one of the inputs a continued run must
     share with the run it goes on from.
+
+    With ``solver.extra["nl_contact_method"] = "stiffness"`` contacts without friction are solved (``fea.nonlinear.contact``). A contact that
+    cannot be is raised with its own code (``contact_friction``, ``contact_free_motion``, ``contact_option`` and the others) when the contacts
+    are all that stands in the way. A run that loses a body which contact alone holds, slides too far or closes a gap from the end of its
+    reach stops with ``contact_lost``, ``contact_slid_too_far`` or ``contact_reach_too_small`` and keeps what it reached in ``partial``.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)
@@ -1308,7 +1603,7 @@ def run_nonlinear_study(
                 options=run.options, linear_solve=solver, progress=report, cancel=_cancel_fn(cancel),
                 controls=plan.controls, follower=run.loads.turning,
                 thermal_strain=run.loads.thermal_strain if history is None else None,
-                initial_state=state, resume=state is not None, history=history)
+                initial_state=state, resume=state is not None, history=history, contact=run.sliding)
         except ConvergenceError as exc:
             run.stopped(exc)
             partial = getattr(exc, "partial", None)

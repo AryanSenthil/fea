@@ -1507,3 +1507,67 @@ Findings (one should-fix, three nits) and what the repair did:
 The repair of this batch on the CalculiX path: the check `bonded_gap_closed` and `fea.ccx.solve.BONDED_GAP_FLOOR`.
 After its full run of tests/fem, tests/nonlinear and tests/ccx (2354 passed) its author changed two words in the
 message of that check and ran three test files again (71 passed). The whole suite named at the top ran after that.
+
+## As built: `ADJUST=NO` on the `*TIE` card, and one position tolerance for both engines
+
+Built on 2026-12-25 beside the frictionless contact (research/synthesis/stream-1-contact-design.md) by one builder, checked by
+the reviewer of that batch on blocks of its own, and touched once more by its repair. This closes the defect left open in the
+section above: a default tie across a small gap moved nodes, failed with `frd_mesh_mismatch` and was run again as a stiff
+contact that pulled the gap shut.
+
+Whole suite after this batch: 10612 passed, 5 failed, 5 skipped, 1 xfailed in 589 s (10336 passed before this batch). Four failures are the old ones in the platform stream's folders (two in tests/core/test_units_one_number.py, tests/interfaces/test_cli_fields.py, tests/interfaces/test_engine_stop.py), fixed on that stream's branch. The fifth is one case of tests/commands/test_mesh_jobs.py in which the fTetWild process crashed (access violation); it passed alone in two of three runs, and this batch touched no code of the mesher.
+
+### What the CalculiX path does now
+
+- Every `*TIE` card carries `ADJUST=NO`. A bonded joint across a gap is tied across the gap in one run, as the in-house tie
+  does. Removed from `src/fea/ccx/solve.py`: the automatic second run, `_tie_advice`, `_bonded_as_contact`,
+  `_say_bonded_as_contact`, the constants `MESH_MISMATCH`, `BONDED_METHOD_KEY` and `BONDED_AS_CONTACT`, and
+  `provenance.bonded_run_again`. Tied contact is still there by name (`ccx_contact_bonded_method = "tied_contact"`), and
+  the check `bonded_gap_closed` belongs to that case only; it now finds gaps up to two facet widths.
+- `POSITION TOLERANCE` is written on every card (`fea.ccx.contact.tie_tolerance`): `ccx_contact_tie_position_tolerance`,
+  else `nl_tie_position_tolerance`, else 2.5 % of the edge length of the dependent side, taken from the functions of
+  `fea.fem.ties` with the in-house round-off slack. Without the slack CalculiX left a gap of exactly the tolerance open
+  (0 of 49 nodes tied).
+- A joint with no node in reach is refused before the run with `contact_gap`; the in-house engine refuses the same joint with
+  `tie_faces_apart`. New check `tied_nodes`: it fails when CalculiX leaves out a node that lies within the tolerance (read
+  from its log), and warns when part of the joint has a wider gap and neither engine ties it.
+- The same tolerance is not enough for both engines to tie the same nodes: CalculiX has a separate tolerance in the plane of
+  the face and ties nodes just outside the outline of the other side. On a joint of the mesher one such node changed the
+  displacement by 23 %. Where such a node exists the card names the nodes to tie (`*SURFACE, TYPE=NODE`) in place of the
+  faces.
+- CalculiX's own default tolerance, measured on a raw deck with a gap of 1e-4 m: 3.7e-5 m where 2.5 % of the edge is
+  1.79e-4 m. No node was tied, the displacement was 8e8 m, and the run ended without an error. The 2.5 % is therefore this
+  project's rule and not CalculiX's default; the comment in `src/fea/fem/ties.py` that said otherwise is corrected.
+
+### Measured
+
+- Product against the in-house tie, blocks 2:3 and 3:5, both sides, two sets of supports, gaps 0 to 1e-4 m (40 joints):
+  displacement 1.4e-11 to 2.3e-9, nodal reaction 6.6e-12 to 3.6e-9, stress 1.2e-7 to 2.6e-7; gate 1e-6. The reviewer, on its
+  own blocks under a load with shear (8 joints): 1.5e-9, 1.7e-10 and 3.1e-7 at most.
+- Joints of the mesher (box on box and boss on plate, both sides; pad on pad, side b), gaps 0 and 1e-5 m: displacement
+  4.1e-10 to 2.4e-9, stress 8.5e-8 to 4.6e-7; gate 1e-6, same node numbers tied.
+- Moment across a gap of 1e-4 m: 1.3e-3 plain, and 1.1e-10 against the couple of the tie worked out from CalculiX's own
+  weights; gate 1e-8 (it was 1e-5 on the plain moment).
+- Tied contact by name on the same joints gives a largest stress 13.9 times that of the tie at a gap of 1e-6 m, 138 times at
+  1e-5 m and 5.6e4 times at 1e-3 m, while its force balance passes. `bonded_gap_closed` warns with the right gap each time.
+
+### What changes for existing studies
+
+- A bonded joint with a small gap is tied across the gap in one run. Before, the gap was pulled shut by a stiff contact,
+  with stresses that came from no load.
+- A bonded joint without a gap can change where nodes lie just beside the outline of the other side: CalculiX no longer
+  ties them. On two parts of the mesher that moved the displacement by 10 to 23 %, to the in-house answer.
+- A bonded joint wider than 2.5 % of the element edge is refused unless a larger tolerance is set. Before, CalculiX applied
+  its own default there and could finish with two loose bodies.
+
+### Left open
+
+- Even with the same nodes tied the engines do not agree to 1e-6 on every mesh: CalculiX puts a tied node that lies near an
+  edge of a facet onto that edge. Measured up to 6.6e-4 in displacement and 5.9e-3 in stress on six of sixteen irregular
+  joints; no card option for it was found. Those joints are judged by the balance and by CalculiX's own weights, and pad on
+  pad (side a) and the two boxes are left out of the parity test in place of getting a wider gate.
+- The refusal uses the existing code `contact_gap` (an `InputError`), not a new `NotSupportedError`.
+- Titles for the checks `tied_nodes`, `tie_reactions` and `bonded_gap_closed` belong in `CHECK_TITLES` of
+  `src/fea/studies/gates.py`, another stream's file.
+- The time of planning was measured (0.9 s for 106,010 nodes) before the last change, which adds a search when some
+  dependent nodes are not tied; that addition was not timed.

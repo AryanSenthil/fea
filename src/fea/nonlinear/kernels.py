@@ -111,6 +111,9 @@ class Evaluation:
     f_follower: np.ndarray | None = None
     #: Load stiffness that is not in ``blocks``: ``U, V`` (n_dof, k) in the driver's axes, to be added as ``U V^T``.
     low_rank: tuple[np.ndarray, np.ndarray] | None = None
+    #: What the sliding contacts do at this displacement (``fea.nonlinear.contact.ContactEvaluation``) in the driver's axes; their
+    #: force is already in ``f_int``. None in a run without one.
+    contact: Any = None
 
 
 def checked_expansion(thermal: Any, n_tets: int, n_ip: int) -> np.ndarray:

@@ -1,0 +1,1272 @@
+{
+ "made": "2026-12-25, with the study adapter as it was before it knew of sliding contacts: contact_study_cases.record_of(run_nonlinear_study(...)) for every study of RECORDED. CPU, one thread. Floats of 'picked' are in hexadecimal.",
+ "machine": {
+  "processor": "AMD64 Family 23 Model 49 Stepping 0, AuthenticAMD",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1"
+ },
+ "runs": {
+  "elastic": {
+   "sha256": "39d2d3df9e0edbf882e8783a4d9ecbec02e7fba05a882c0638e17d0b55bf67f3",
+   "picked": {
+    "displacement": [
+     [
+      37,
+      "0x1.6e65257e5c01fp-2"
+     ],
+     [
+      40,
+      "0x1.7062b1e0d2230p-2"
+     ],
+     [
+      46,
+      "0x1.63a9e826d7168p-2"
+     ],
+     [
+      199,
+      "0x1.714a59fe5414bp-2"
+     ],
+     [
+      202,
+      "0x1.662f3abe60a89p-2"
+     ],
+     [
+      205,
+      "0x1.695e148bc41fdp-2"
+     ],
+     [
+      208,
+      "0x1.690051aebdb9ep-2"
+     ],
+     [
+      211,
+      "0x1.637fb5db2222ap-2"
+     ]
+    ],
+    "reaction_force": [
+     [
+      54,
+      "-0x1.99c46046e3589p+30"
+     ],
+     [
+      55,
+      "-0x1.aa2ee30ae6879p+29"
+     ],
+     [
+      60,
+      "-0x1.824e44d0583fap+30"
+     ],
+     [
+      75,
+      "-0x1.505c4e6490f28p+30"
+     ],
+     [
+      87,
+      "0x1.f1494006a23b3p+29"
+     ],
+     [
+      90,
+      "0x1.78ee8fd89d296p+30"
+     ],
+     [
+      114,
+      "0x1.a87a7abd9c001p+30"
+     ],
+     [
+      115,
+      "-0x1.c45073f05c776p+29"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.3333333333333p-2",
+     true,
+     4
+    ],
+    [
+     "0x1.6666666666666p-1",
+     true,
+     4
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     4
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain"
+   ],
+   "summary": {
+    "applied_force": [
+     -55630650.43535544,
+     2020436750.6408439,
+     -1505124817.1923149
+    ],
+    "applied_moment": [
+     6636813.938709542,
+     -517126206.50743884,
+     1933547955.1548803
+    ],
+    "applied_total": [
+     -55630650.43535544,
+     2020436750.6408439,
+     -1505124817.1923149
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 3,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 12,
+    "large_deformation": true,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.3,
+     0.7,
+     1.0
+    ],
+    "load_stiffness": [
+     "full"
+    ],
+    "max_displacement": 0.3747083425853959,
+    "max_displacement_node": 13,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 25255951869.066586,
+    "max_von_mises_ip": 21717674358.590042,
+    "max_von_mises_ip_element": 4,
+    "max_von_mises_node": 1,
+    "model": "svk",
+    "n_dof": 225,
+    "n_elements": 24,
+    "n_free": 180,
+    "n_nodes": 75,
+    "n_steps": 3,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": "follower",
+    "reaction_force": [
+     55630650.43534088,
+     -2020436750.6408448,
+     1505124817.1923149
+    ],
+    "reaction_total": [
+     55630650.43534088,
+     -2020436750.6408448,
+     1505124817.1923149
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      55630650.43534088,
+      -2020436750.6408448,
+      1505124817.1923149
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false
+   },
+   "step_names": [
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "the full load stiffness of the follower pressure is in the tangent (it is not symmetric on this model (unsymmetric part 2 of its largest entry: a free edge of the loaded surface, or a pressure that varies over it)): the tangent is unsymmetric and the linear solver factors it as a general matrix"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 3 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (45 of 225 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ]
+   ]
+  },
+  "plastic": {
+   "sha256": "83682741bdf7f94601ccfc81f90e23588f39db1a7533d8c83f7d0eb0ccc08644",
+   "picked": {
+    "displacement": [
+     [
+      38,
+      "0x1.773e78b01ab06p-6"
+     ],
+     [
+      44,
+      "0x1.83db4b524678dp-6"
+     ],
+     [
+      50,
+      "0x1.81aecae24cea8p-6"
+     ],
+     [
+      203,
+      "0x1.7f7899d15e79fp-6"
+     ],
+     [
+      206,
+      "0x1.6d05a7b6cc3cbp-6"
+     ],
+     [
+      212,
+      "0x1.707be95d68cf8p-6"
+     ],
+     [
+      215,
+      "0x1.84550c6f25ec4p-6"
+     ],
+     [
+      218,
+      "0x1.6f14d9dc81a4dp-6"
+     ]
+    ],
+    "reaction_force": [
+     [
+      1,
+      "-0x1.bb27b977ab847p+24"
+     ],
+     [
+      57,
+      "-0x1.d2c3bcda3367fp+24"
+     ],
+     [
+      59,
+      "-0x1.bc629c030088fp+24"
+     ],
+     [
+      60,
+      "-0x1.0627e5e73fe04p+26"
+     ],
+     [
+      84,
+      "-0x1.cfa1b14d4f570p+25"
+     ],
+     [
+      86,
+      "0x1.ce18f147a01c0p+24"
+     ],
+     [
+      90,
+      "-0x1.b3abdcc921c80p+25"
+     ],
+     [
+      114,
+      "-0x1.52ead5d5e7c19p+25"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.3333333333333p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.6666666666666p-1",
+     true,
+     5
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     7
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain",
+    "yield_limit"
+   ],
+   "summary": {
+    "applied_force": [
+     275000000.00000006,
+     0.0,
+     25000000.000000004
+    ],
+    "applied_moment": [
+     -1.280568540096283e-09,
+     -24999999.999999996,
+     1.1175870895385742e-08
+    ],
+    "applied_total": [
+     275000000.00000006,
+     0.0,
+     25000000.000000004
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 3,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 13,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.3,
+     0.7,
+     1.0
+    ],
+    "load_stiffness": null,
+    "max_displacement": 0.0314690654073536,
+    "max_displacement_node": 16,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.009526900931036298,
+    "max_von_mises": 345269009.31036264,
+    "max_von_mises_ip": 345269009.3103628,
+    "max_von_mises_ip_element": 6,
+    "max_von_mises_node": 8,
+    "model": "j2_small",
+    "n_dof": 225,
+    "n_elements": 24,
+    "n_free": 180,
+    "n_nodes": 75,
+    "n_steps": 3,
+    "peak_stress_source": "integration_points",
+    "plasticity": true,
+    "pressure": null,
+    "reaction_force": [
+     -275000000.0,
+     -9.872019290924072e-08,
+     -25000000.000000082
+    ],
+    "reaction_total": [
+     -275000000.0,
+     -9.872019290924072e-08,
+     -25000000.000000082
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      -275000000.0,
+      -9.872019290924072e-08,
+      -25000000.000000082
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false,
+    "yield_limit": {
+     "yielded": true,
+     "plastic_strain": 0.009526900931036298,
+     "nodes_limited": 8,
+     "limit": {
+      "1": 345269009.3103628
+     },
+     "limit_from": {
+      "1": "integration_points"
+     },
+     "nodal_peak_before": 371654271.8883872,
+     "nodal_peak": 345269009.31036264,
+     "peak_stress_source": "integration_points"
+    }
+   },
+   "step_names": [
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yield_limit",
+    "yielding_points"
+   ],
+   "notes": [
+    "Body 1 ('hardening'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "Material has yielded, and the fit that carries stresses to the nodes overshoots there: 8 nodal von Mises stresses, the largest 371.7 MPa, were above what the material can carry and were cut back to 345.3 MPa in body 1 (the largest stress at its integration points), or to what the elements at the node can carry where that is less (at the edge of the yielded zone). Nodal stresses below that are unchanged."
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 3 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (45 of 225 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "small_strain_range",
+     "pass",
+     "The plastic strain reached 0.95 % at most, within the 5 % that plasticity without large deformation holds for."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ]
+   ]
+  },
+  "tie": {
+   "sha256": "5fba5c4cbd42e3d4b37d6ce66813d3c08f99296b1ba28f46919053d44c6a90e4",
+   "picked": {
+    "displacement": [
+     [
+      230,
+      "0x1.48a7a97a03cf5p-14"
+     ],
+     [
+      254,
+      "0x1.4c9ce83968418p-14"
+     ],
+     [
+      278,
+      "0x1.4cd464decb1b2p-14"
+     ],
+     [
+      302,
+      "0x1.4e0db1dcee9dcp-14"
+     ],
+     [
+      347,
+      "0x1.4ad33b643b856p-14"
+     ],
+     [
+      449,
+      "0x1.4c1e74a96e21bp-14"
+     ],
+     [
+      551,
+      "0x1.4c45f6a00c5bcp-14"
+     ],
+     [
+      638,
+      "0x1.2381961b269d2p-14"
+     ]
+    ],
+    "reaction_force": [
+     [
+      71,
+      "-0x1.1e4bcf5b3b19ep+13"
+     ],
+     [
+      95,
+      "-0x1.d18b2ac17a6c4p+12"
+     ],
+     [
+      101,
+      "-0x1.d32744fc48c64p+12"
+     ],
+     [
+      131,
+      "-0x1.0915cc3cb5158p+13"
+     ],
+     [
+      143,
+      "-0x1.1aad76236cc79p+13"
+     ],
+     [
+      161,
+      "-0x1.a323d85b50b12p+12"
+     ],
+     [
+      167,
+      "-0x1.a42d29c1ff503p+12"
+     ],
+     [
+      173,
+      "-0x1.b6a6544ecd504p+12"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.999999999999ap-2",
+     true,
+     1
+    ],
+    [
+     "0x1.999999999999ap-1",
+     true,
+     4
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     6
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain",
+    "tie",
+    "ties",
+    "yield_limit"
+   ],
+   "summary": {
+    "applied_force": [
+     0.0,
+     5000.000000000001,
+     104999.99999999999
+    ],
+    "applied_moment": [
+     -50.0,
+     5.684341886080802e-14,
+     -3.219646771412954e-15
+    ],
+    "applied_total": [
+     0.0,
+     5000.000000000001,
+     104999.99999999999
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 3,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 11,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.4,
+     0.8,
+     1.0
+    ],
+    "load_stiffness": null,
+    "max_displacement": 9.581951258737187e-05,
+    "max_displacement_node": 100,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0029345475497190537,
+    "max_von_mises": 279345475.4971905,
+    "max_von_mises_ip": 279345475.49719054,
+    "max_von_mises_ip_element": 46,
+    "max_von_mises_node": 92,
+    "model": "j2_small",
+    "n_dof": 666,
+    "n_elements": 78,
+    "n_free": 444,
+    "n_nodes": 222,
+    "n_steps": 3,
+    "peak_stress_source": "integration_points",
+    "plasticity": true,
+    "pressure": null,
+    "reaction_force": [
+     -6.821210263296962e-13,
+     -4999.999999999996,
+     -105000.00000000001
+    ],
+    "reaction_total": [
+     -6.821210263296962e-13,
+     -4999.999999999996,
+     -105000.00000000001
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      -6.821210263296962e-13,
+      -4999.999999999996,
+      -105000.00000000001
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false,
+    "ties": [
+     {
+      "n_dependent_nodes": 49,
+      "n_master_nodes": 25,
+      "area": 0.0004000000000000009,
+      "max_shift": 1.7865335880841073e-17,
+      "index": 0,
+      "method": "mortar",
+      "dependent": "b",
+      "reason": "finer mesh",
+      "swapped": false,
+      "n_tied": 49,
+      "n_total": 49,
+      "least_cover": 0.9999999999999997,
+      "edge": 0.00716379954549028,
+      "tolerance": 0.000179094988637257,
+      "shift_spread": 4.6347074955369246e-17,
+      "transfer_defect": 1.8935917546860875e-15,
+      "weights_per_row": [
+       1,
+       22
+      ],
+      "largest_weight": 1.0,
+      "warnings": [],
+      "notes": []
+     }
+    ],
+    "yield_limit": {
+     "yielded": true,
+     "plastic_strain": 0.0029345475497190537,
+     "nodes_limited": 21,
+     "limit": {
+      "1": 278397444.6688123,
+      "2": 279345475.49719054
+     },
+     "limit_from": {
+      "1": "integration_points",
+      "2": "integration_points"
+     },
+     "nodal_peak_before": 284367194.861302,
+     "nodal_peak": 279345475.4971905,
+     "peak_stress_source": "integration_points"
+    }
+   },
+   "step_names": [
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yield_limit",
+    "yielding_points"
+   ],
+   "notes": [
+    "Body 1 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "Body 2 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "bonded contact 0 joins separate meshes and was tied by mortar (nl_tie_method): 49 of the 49 nodes of side b follow side a (finer mesh); the largest distance a node bridges is 1.79e-17 m (position tolerance 0.000179 m)",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "tie: with a tie the tangent is reduced to its unknowns on the host (four gathers and three small sparse products per tangent), also when the elements are evaluated on the GPU",
+    "Material has yielded, and the fit that carries stresses to the nodes overshoots there: 21 nodal von Mises stresses, the largest 284.4 MPa, were above what the material can carry and were cut back to 278.4 MPa in body 1 (the largest stress at its integration points); 279.3 MPa in body 2 (the largest stress at its integration points), or to what the elements at the node can carry where that is less (at the edge of the yielded zone). Nodal stresses below that are unchanged."
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 3 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (75 of 666 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "small_strain_range",
+     "pass",
+     "The plastic strain reached 0.29 % at most, within the 5 % that plasticity without large deformation holds for."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ]
+   ]
+  },
+  "history": {
+   "sha256": "d48d7576ad1d3d123208535ecaae29ad240a75c75f473327a28eabf5123a2774",
+   "picked": {
+    "displacement": [
+     [
+      39,
+      "0x1.1a25eefd330c9p-9"
+     ],
+     [
+      45,
+      "0x1.2c3fd0449bae6p-9"
+     ],
+     [
+      51,
+      "0x1.18046b6985142p-9"
+     ],
+     [
+      204,
+      "0x1.10ffdf177cbf5p-9"
+     ],
+     [
+      207,
+      "0x1.2709c70d1a2fbp-9"
+     ],
+     [
+      210,
+      "0x1.140db8b070ebap-9"
+     ],
+     [
+      216,
+      "0x1.08a95ebd5b657p-9"
+     ],
+     [
+      219,
+      "0x1.266e70e21f39fp-9"
+     ]
+    ],
+    "reaction_force": [
+     [
+      54,
+      "0x1.4d8092c1d34bcp+23"
+     ],
+     [
+      57,
+      "0x1.6c72ce7c8922ap+23"
+     ],
+     [
+      60,
+      "0x1.8807a37cf6510p+24"
+     ],
+     [
+      84,
+      "0x1.924cbd604e8a6p+24"
+     ],
+     [
+      87,
+      "0x1.566aba6fd355cp+23"
+     ],
+     [
+      90,
+      "0x1.8e1b31f088ee6p+24"
+     ],
+     [
+      105,
+      "0x1.6042b2ac2601ap+23"
+     ],
+     [
+      114,
+      "0x1.4dde804170a4ap+23"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.9999999999999p-5",
+     true,
+     1
+    ],
+    [
+     "0x1.9999999999999p-4",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-3",
+     true,
+     1
+    ],
+    [
+     "0x1.9999999999999p-3",
+     true,
+     1
+    ],
+    [
+     "0x1.0000000000000p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.6666666666667p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.9999999999999p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.cccccccccccccp-2",
+     true,
+     5
+    ],
+    [
+     "0x1.0000000000000p-1",
+     true,
+     6
+    ],
+    [
+     "0x1.1999999999999p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.4cccccccccccdp-1",
+     true,
+     1
+    ],
+    [
+     "0x1.6666666666667p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.8000000000000p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.9999999999999p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.b333333333333p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.cccccccccccccp-1",
+     true,
+     1
+    ],
+    [
+     "0x1.e666666666667p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     1
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "cuts",
+    "duration",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_histories",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_displacement",
+    "peak_displacement_time",
+    "peak_stress_source",
+    "peak_von_mises_ip",
+    "peak_von_mises_ip_time",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "tangent_refreshes",
+    "target",
+    "thermal_strain",
+    "times",
+    "yield_limit"
+   ],
+   "summary": {
+    "applied_force": [
+     -137500000.00000003,
+     0.0,
+     0.0
+    ],
+    "applied_moment": [
+     0.0,
+     -2.7939677238464355e-09,
+     -5.587935447692871e-09
+    ],
+    "applied_total": [
+     -137500000.00000003,
+     0.0,
+     0.0
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "cuts": 0,
+    "duration": 12.0,
+    "element_device": "cpu",
+    "increments": 20,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 29,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_histories": [
+     "aside",
+     "force"
+    ],
+    "load_stiffness": null,
+    "max_displacement": 0.002315605968969738,
+    "max_displacement_node": 15,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0030364600827896587,
+    "max_von_mises": 204551044.08086497,
+    "max_von_mises_ip": 182964358.13964444,
+    "max_von_mises_ip_element": 10,
+    "max_von_mises_node": 11,
+    "model": "j2_small",
+    "n_dof": 225,
+    "n_elements": 24,
+    "n_free": 165,
+    "n_nodes": 75,
+    "n_steps": 20,
+    "peak_displacement": 0.0062653079635190765,
+    "peak_displacement_time": 6.0,
+    "peak_stress_source": "integration_points",
+    "peak_von_mises_ip": 280364600.8278965,
+    "peak_von_mises_ip_time": 6.0,
+    "plasticity": true,
+    "pressure": null,
+    "reaction_force": [
+     137499999.99999997,
+     -9.12696123123169e-08,
+     -2.7939677238464355e-09
+    ],
+    "reaction_total": [
+     137499999.99999997,
+     -9.12696123123169e-08,
+     -2.7939677238464355e-09
+    ],
+    "study_type": "quasi_static",
+    "support_reactions": [
+     [
+      137499999.99999997,
+      -9.12696123123169e-08,
+      175839.0304345867
+     ],
+     [
+      0.0,
+      0.0,
+      -175839.03043459076
+     ]
+    ],
+    "tangent_refreshes": 1,
+    "target": 12.0,
+    "thermal_strain": false,
+    "times": [
+     0.6,
+     1.2,
+     1.7999999999999998,
+     2.4,
+     3.0,
+     3.5999999999999996,
+     4.2,
+     4.8,
+     5.3999999999999995,
+     6.0,
+     6.6,
+     7.199999999999999,
+     7.8,
+     8.4,
+     9.0,
+     9.6,
+     10.2,
+     10.799999999999999,
+     11.4,
+     12.0
+    ],
+    "yield_limit": {
+     "yielded": true,
+     "plastic_strain": 0.0030364600827896587,
+     "nodes_limited": 14,
+     "limit": {
+      "1": 280364600.8278965
+     },
+     "limit_from": {
+      "1": "integration_points"
+     },
+     "nodal_peak_before": 286724226.6490538,
+     "nodal_peak": 280364600.82789636,
+     "peak_stress_source": "integration_points"
+    }
+   },
+   "step_names": [
+    "converged",
+    "cut_backs",
+    "displacement",
+    "event_fraction",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "load_factors",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "time",
+    "yield_limit",
+    "yielding_points"
+   ],
+   "notes": [
+    "the event lasts 12 s and is solved without inertia: time only orders the states. Increments end on 2 corner(s) of the load histories, and the result holds the states at 20 times",
+    "Body 1 ('hardening'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "Material has yielded, and the fit that carries stresses to the nodes overshoots there: 14 nodal von Mises stresses, the largest 286.7 MPa, were above what the material can carry and were cut back to 280.4 MPa in body 1 (the largest stress at its integration points), or to what the elements at the node can carry where that is less (at the edge of the yielded zone). Nodal stresses below that are unchanged."
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 20 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (60 of 225 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "small_strain_range",
+     "pass",
+     "The plastic strain reached 0.3 % at most, within the 5 % that plasticity without large deformation holds for."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ]
+   ]
+  }
+ }
+}

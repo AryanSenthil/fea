@@ -4,7 +4,8 @@ This table is the one place these defaults are written: ``fea.nonlinear.driver``
 the unknown-key check and the descriptions read it. It imports nothing, so reading it costs nothing. Its keys act in
 ``nonlinear_static`` studies on the in-house path only; a key that starts with ``nl_`` and is not here is refused.
 The ``nl_tie_`` keys are not controls of the driver: the tie builder (``fea.fem.ties``) reads them, and only a study
-that gives ``nl_tie_method`` has its bonded contacts between separate meshes tied here.
+that gives ``nl_tie_method`` has its bonded contacts between separate meshes tied here. The ``nl_contact_`` keys are those of
+``fea.nonlinear.contact.ContactOptions``, and only a study that gives ``nl_contact_method`` has its contacts without friction solved here.
 """
 
 from __future__ import annotations
@@ -17,6 +18,11 @@ RESTART_OPTION = "nl_restart_from"
 #: (``fea.fem.ties.NONLINEAR_PREFIX``). Without ``TIE_OPTION`` such a contact is refused and the other tie keys do nothing.
 TIE_OPTION = "nl_tie_method"
 TIE_PREFIX = "nl_tie_"
+#: The key that asks this solver for contact without friction, the one value it takes, and the start of every contact key: what follows
+#: it is a field of ``fea.nonlinear.contact.ContactOptions``. Without ``CONTACT_OPTION`` a contact that can open or slide is refused.
+CONTACT_OPTION = "nl_contact_method"
+CONTACT_METHOD = "stiffness"
+CONTACT_PREFIX = "nl_contact_"
 
 #: key -> (default, what it does). ``None``: the text says what happens when it is not given.
 EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
@@ -54,6 +60,19 @@ EXTRA_OPTIONS: dict[str, tuple[Any, str]] = {
                                  "supports, else the finer mesh, else the smaller area)."),
     "nl_tie_position_tolerance": (None, "Tie (with nl_tie_method): largest distance in m between the two sides of a bonded contact that still "
                                         "counts as touching. Not given: 2.5 % of the element edge length of the dependent side."),
+    # contact without friction (fea.nonlinear.contact): only with nl_contact_method
+    CONTACT_OPTION: (None, "Solve frictionless contacts here: stiffness (the sides press through a stiff layer, may part, and slide a little). "
+                           "Not given: refused here. If refused, backend 'auto' runs the study on CalculiX; backend 'inhouse' says why instead."),
+    "nl_contact_following": ("auto", "Contact (with nl_contact_method): the side that carries the contact points: a, b, or auto (the finer mesh, else the "
+                                     "smaller area, else a)."),
+    "nl_contact_stiffness": (None, "Contact (with nl_contact_method): contact stiffness in Pa/m; the sides overlap by the pressure over it. Not given: "
+                                   "nl_contact_stiffness_factor sets it."),
+    "nl_contact_stiffness_factor": (10.0, "Contact (with nl_contact_method): the stiffness is this many times the softer Young's modulus over the edge length of "
+                                          "the contact mesh."),
+    "nl_contact_reach": (None, "Contact (with nl_contact_method): largest starting gap in m at which two faces are paired. Not given: one mean element edge "
+                               "of the following side."),
+    "nl_contact_slip_limit": (None, "Contact (with nl_contact_method): the run stops when closed sides have slid farther than this share of an element edge "
+                                    "(at most 0.3). Not given: 0.03."),
     # arc length: only with nonlinear.arc_length
     "nl_arc_length_initial": (None, "Arc length: first arc in m (norm of the displacement change of all nodes). Not given: what nonlinear.initial_increment would make it."),
     "nl_arc_length_max": (None, "Arc length: largest arc in m. Not given: only nonlinear.max_increment limits it."),

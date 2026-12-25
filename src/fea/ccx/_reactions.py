@@ -69,8 +69,10 @@ CCX_BODY_RULE_DEGREE = 2
 #: band; the displacements of the run decide.
 TIE_EDGE_BAND = 0.02
 #: How far from the other side a node may be and still be looked at, as a share of the radius of a facet, when the study
-#: gives no position tolerance (CalculiX: 2.5 % of the typical element size).
+#: gives no position tolerance.
 TIE_REACH = 0.1
+#: Two sides look at each other at a node when the cosine of the angle between their normals is below this (-1: face to face).
+TIE_FACING = -0.1
 #: A point of a facet explains where a tied node went when the two displacements agree to this many units of the last
 #: printed digit of the largest displacement.
 TIE_FIT_DIGITS = 100.0
@@ -264,10 +266,65 @@ def _nearest_on_facet(x: np.ndarray, corners: np.ndarray, start: np.ndarray, alo
     return at
 
 
+@dataclass(eq=False)
+class _Feet:
+    """Pairs of a node and a facet it may sit on: the nearest point of the facet, continued beyond its edges."""
+
+    pair_node: np.ndarray  # (p,) the node
+    pair_facet: np.ndarray  # (p,) row of the facets
+    x: np.ndarray  # (p, 3) m: the node
+    facet: np.ndarray  # (p, 6, 3) m: the nodes of the facet
+    size: np.ndarray  # (p,) m: radius of the facet
+    at: np.ndarray  # (p, 2) reference coordinates of the point
+    foot: np.ndarray  # (p, 3) m: the point
+    within: np.ndarray  # (p,) bool: the point lies on the facet itself
+    distance: np.ndarray  # (p,) m
+
+
+def _feet(mesh: Mesh, slave: np.ndarray, tris: np.ndarray, reach: float) -> _Feet:
+    """Where the nodes ``slave`` come down on the 6-node facets ``tris`` (n, 6), for all pairs closer than ``reach`` m."""
+    corners = mesh.nodes[tris]
+    centre = corners.mean(axis=1)
+    radius = np.linalg.norm(corners - centre[:, None], axis=2).max(axis=1)
+    s, f = _candidate_pairs(mesh.nodes[slave], np.zeros(slave.size), centre, radius, reach)
+    # where the node lies on the plane of the corners: most pairs are far outside the facet and need no search
+    flat = np.stack([corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]], axis=2)
+    at = np.einsum("nki,ni->nk", np.linalg.pinv(flat)[f], mesh.nodes[slave[s]] - corners[f, 0])
+    beside = np.minimum(at.min(axis=1), 1.0 - at.sum(axis=1)) > -1.0
+    s, f, at = s[beside], f[beside], at[beside]
+    x, facet = mesh.nodes[slave[s]], corners[f]
+    at = _nearest_on_facet(x, facet, at, np.broadcast_to(np.eye(2), (s.size, 2, 2)))
+    foot = np.einsum("na,nai->ni", tri6_shape(at), facet)
+    distance = np.linalg.norm(x - foot, axis=1)
+    keep = distance <= reach
+    return _Feet(slave[s][keep], f[keep], x[keep], facet[keep], radius[f][keep], at[keep], foot[keep],
+                 np.minimum(at.min(axis=1), 1.0 - at.sum(axis=1))[keep] >= -1e-9, distance[keep])
+
+
+def side_distance(mesh: Mesh, dependent: Sequence[int], other: Sequence[int], reach: float) -> tuple[np.ndarray, np.ndarray]:
+    """The nodes of the dependent faces and how far (m) each is from the point of the other faces straight across from it.
+
+    Infinite for a node that does not lie on the other side: there is no such point, it is farther away than ``reach``, or the
+    faces there do not look at each other (a side of several faces has nodes on faces that stand on the joint).
+    """
+    below, above = mesh.face_tris(list(dependent)), mesh.face_tris(list(other))
+    nodes = mesh.face_nodes(list(dependent))
+    area, normal = mesh.tri_areas_normals(below)
+    mean = np.zeros((nodes.size, 3))
+    np.add.at(mean, np.searchsorted(nodes, mesh.tris[below]), (area[:, None] * normal)[:, None, :])
+    mean /= np.maximum(np.linalg.norm(mean, axis=1), np.finfo(np.float64).tiny)[:, None]
+    feet = _feet(mesh, nodes, mesh.tris[above].astype(np.int64), reach)
+    at = np.searchsorted(nodes, feet.pair_node)
+    use = feet.within & (np.einsum("pi,pi->p", mean[at], mesh.tri_areas_normals(above)[1][feet.pair_facet]) < TIE_FACING)
+    distance = np.full(nodes.size, np.inf)
+    np.minimum.at(distance, at[use], feet.distance[use])
+    return nodes, distance
+
+
 def tie_points(mesh: Mesh, ties: Sequence[tuple[Sequence[int], Sequence[int]]], tolerance: float | None = None) -> TiePoints:
     """Candidate points for ``ties``, each a pair (faces of the dependent side, faces of the other side).
 
-    ``tolerance`` is the ``POSITION TOLERANCE`` of the cards in m, when one was given.
+    ``tolerance`` is the largest ``POSITION TOLERANCE`` of the cards in m.
     """
     parts: list[tuple[np.ndarray, ...]] = []
     both: list[np.ndarray] = [np.zeros(0, dtype=np.int64)]
@@ -275,36 +332,25 @@ def tie_points(mesh: Mesh, ties: Sequence[tuple[Sequence[int], Sequence[int]]], 
         slave, tris = mesh.face_nodes(list(dependent)), mesh.tris[mesh.face_tris(list(other))].astype(np.int64)
         both += [slave, tris.ravel()]
         corners = mesh.nodes[tris]
-        centre = corners.mean(axis=1)
-        radius = np.linalg.norm(corners - centre[:, None], axis=2).max(axis=1)
-        reach = max(TIE_REACH * float(radius.max()), 1.01 * (tolerance or 0.0))
-        s, f = _candidate_pairs(mesh.nodes[slave], np.zeros(slave.size), centre, radius, reach)
-        # where the node lies on the plane of the corners: most pairs are far outside the facet and need no search
-        flat = np.stack([corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]], axis=2)
-        inside = np.einsum("nki,ni->nk", np.linalg.pinv(flat)[f], mesh.nodes[slave[s]] - corners[f, 0])
-        beside = np.minimum(inside.min(axis=1), 1.0 - inside.sum(axis=1)) > -1.0
-        s, f, inside = s[beside], f[beside], inside[beside]
-        x, facet, size = mesh.nodes[slave[s]], corners[f], radius[f]
-        inside = _nearest_on_facet(x, facet, inside, np.broadcast_to(np.eye(2), (s.size, 2, 2)))
-        least = np.minimum(inside.min(axis=1), 1.0 - inside.sum(axis=1))
-        found = [(inside, least >= -1e-9, False)]
+        radius = np.linalg.norm(corners - corners.mean(axis=1)[:, None], axis=2).max()
+        feet = _feet(mesh, slave, tris, max(TIE_REACH * float(radius), 1.01 * (tolerance or 0.0)))
+        node, f, x, facet = feet.pair_node, feet.pair_facet, feet.x, feet.facet
+        found = [(feet.at, feet.within, False)]
         corner = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         for k in range(3):
             start, way = corner[k], corner[(k + 1) % 3] - corner[k]
-            line = np.broadcast_to(way[:, None], (s.size, 2, 1))
-            at = _nearest_on_facet(x, facet, np.broadcast_to(start + 0.5 * way, (s.size, 2)).copy(), line)
+            line = np.broadcast_to(way[:, None], (node.size, 2, 1))
+            at = _nearest_on_facet(x, facet, np.broadcast_to(start + 0.5 * way, (node.size, 2)).copy(), line)
             share = np.clip((at - start) @ way / (way @ way), 0.0, 1.0)
-            found += [(start + share[:, None] * way, np.ones(s.size, dtype=bool), True),
-                      (np.broadcast_to(start, (s.size, 2)), np.ones(s.size, dtype=bool), True)]
-        foot = np.einsum("na,nai->ni", tri6_shape(inside), facet)
-        above = np.linalg.norm(x - foot, axis=1) <= reach
+            found += [(start + share[:, None] * way, np.ones(node.size, dtype=bool), True),
+                      (np.broadcast_to(start, (node.size, 2)), np.ones(node.size, dtype=bool), True)]
         for at, use, moved in found:
             shape = tri6_shape(at)
             point = np.einsum("na,nai->ni", shape, facet)
-            keep = use & above
+            keep = use
             if moved:
-                keep &= np.linalg.norm(point - foot, axis=1) <= TIE_EDGE_BAND * size
-            parts.append((slave[s[keep]], tris[f[keep]], shape[keep], np.full(int(keep.sum()), moved),
+                keep = use & (np.linalg.norm(point - feet.foot, axis=1) <= TIE_EDGE_BAND * feet.size)
+            parts.append((node[keep], tris[f[keep]], shape[keep], np.full(int(keep.sum()), moved),
                           np.linalg.norm(x - point, axis=1)[keep]))
     empty = (np.zeros(0, dtype=np.int64), np.zeros((0, 6), dtype=np.int64), np.zeros((0, 6)), np.zeros(0, dtype=bool), np.zeros(0))
     joined = [np.concatenate(column) for column in zip(empty, *parts, strict=True)]

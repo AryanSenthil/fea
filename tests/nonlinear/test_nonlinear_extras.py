@@ -17,7 +17,9 @@ def test_the_table_holds_every_option_and_the_defaults_of_the_driver():
     fields = {f"nl_{f.name}" for f in dataclasses.fields(NewtonControls)} - {"nl_threads"}  # solver.threads is the place
     others = {"nl_model", "nl_pressure", "nl_load_stiffness", "nl_restart_from"}
     ties = {"nl_tie_method", "nl_tie_dependent", "nl_tie_position_tolerance"}
-    assert set(EXTRA_OPTIONS) == set(option_names()) == fields | others | ties
+    contacts = {"nl_contact_method", "nl_contact_following", "nl_contact_stiffness", "nl_contact_stiffness_factor", "nl_contact_reach",
+                "nl_contact_slip_limit"}
+    assert set(EXTRA_OPTIONS) == set(option_names()) == fields | others | ties | contacts
     for name in fields:
         assert EXTRA_OPTIONS[name][0] == getattr(NewtonControls(), name[3:]), name
     plan = plan_study(_bar_study(0.5 * SY))

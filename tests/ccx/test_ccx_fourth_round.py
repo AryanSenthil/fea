@@ -1,4 +1,4 @@
-"""CalculiX, fourth round: a tie that moved nodes is run again as a stiff contact and the result says so, the job progress
+"""CalculiX, fourth round: a tie moves no node and is run once, across a gap too (until then it was run again as a stiff contact), the job progress
 shows the time reached (also for the explicit solver), and the energy of a dynamic run is bounded by what its result holds."""
 
 from __future__ import annotations
@@ -8,16 +8,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_ccx_direct_and_tie import STEEL, cubes
+from test_steps_nonlinear_helpers import merge_meshes, shift_faces
 
 from fea.ccx import run_ccx_study
 from fea.ccx import runner as runner_mod
-from fea.ccx.solve import (
-    BONDED_AS_CONTACT,
-    BONDED_METHOD_KEY,
-    MESH_MISMATCH,
-    _bonded_as_contact,
-    _energy_bound,
-)
+from fea.ccx import solve as solve_module
+from fea.ccx.solve import _energy_bound
 from fea.core.errors import SolverError
 from fea.core.materials import get_material
 from fea.core.results import ResultStep
@@ -29,47 +25,56 @@ ALU = get_material("aluminum_6061_t6")
 
 
 # --------------------------------------------------------------------------------------------- the tie
+@pytest.fixture
+def runs(monkeypatch):
+    """The decks written: one for each run of CalculiX."""
+    write, seen = solve_module.write_deck, []
+    monkeypatch.setattr(solve_module, "write_deck", lambda path, *rest, **more: (seen.append(path), write(path, *rest, **more))[1])
+    return seen
+
+
 @pytest.mark.ccx
-def test_a_default_tie_that_moved_nodes_is_run_again_as_a_stiff_contact_and_the_result_says_so(tmp_path):
-    """Before: the default bond of two separately meshed bodies stopped with frd_mesh_mismatch; only the hint knew the way out."""
+def test_a_default_tie_across_a_gap_is_run_once_and_stays_a_tie(tmp_path, runs):
+    """Before: CalculiX moved the nodes of one side onto the other, the result did not fit the mesh, and the study was run again by itself
+    as a stiff contact, which pulled the gap shut."""
     mesh, spec = cubes(5.0e-6)
-    seen: list[str] = []
-    result = run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path, progress=lambda fraction, message: seen.append(message))
-    assert [row["method"] for row in result.provenance.contact_methods] == [BONDED_AS_CONTACT]
-    assert result.summary["max_displacement"] > 0.0 and result.summary["completed"]
-    assert "the tie moved nodes off the mesh: running again with the bond as a stiff contact" in seen
-    said = ("The bonded contact contacts[0] was first written as a constraint (*TIE), the default. CalculiX moved the nodes of one side onto "
-            "the other, so its result no longer fitted the mesh, and the study was run again by itself with the bond as a stiff contact")
-    notes = [note for note in result.provenance.notes if note.startswith(said)]
-    rows = [a for a in result.assumptions if a.text.startswith(said)]
-    assert len(notes) == 1 and len(rows) == 1 and rows[0].source == "engine" and rows[0].topic == "contact"
-    assert "solver.extra['ccx_contact_bonded_method'] = 'tied_contact'" in rows[0].text
-    assert result.provenance.bonded_run_again == {"from": "tie", "to": "tied_contact", "contacts": "contacts[0]"}
-    # the study of the result is the owner's: the option was not written into it, and the default stays a tie
-    assert BONDED_METHOD_KEY not in result.study["solver"]["extra"] and BONDED_METHOD_KEY not in spec.solver.extra
-    # how the bond was written in the end is among the assumptions, and no row says it follows the other side exactly
-    assert any("contacts[0] is a stiff contact that never opens" in a.text for a in result.assumptions)
-    assert not any("follow the other side exactly" in a.text for a in result.assumptions)
+    result = run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path)
+    assert len(runs) == 1 and [row["method"] for row in result.provenance.contact_methods] == ["tie"]
+    assert result.summary["completed"] and 0.0 < result.summary["max_displacement"] < 5.0e-7  # the gap is left as it is
+    assert not {"tied_nodes", "bonded_gap_closed"} & {c.name for c in result.checks}
+    # the study of the result is the owner's, and the result says how the bond was written
+    assert "ccx_contact_bonded_method" not in result.study["solver"]["extra"] and "ccx_contact_bonded_method" not in spec.solver.extra
+    assert [a.text for a in result.assumptions if "contacts[0]" in a.text] == [
+        "contacts[0] is written as a constraint (*TIE): the nodes of side b follow the other side exactly."]
+    # the same answer as without the gap, but for the turning of the load about it
+    flat = run_ccx_study(*cubes(0.0), {1: STEEL, 2: STEEL}, workdir=tmp_path / "flat")
+    assert result.summary["max_displacement"] == pytest.approx(flat.summary["max_displacement"], rel=1e-6)
 
 
 @pytest.mark.ccx
-def test_a_tie_that_was_asked_for_by_name_is_not_replaced(tmp_path):
-    mesh, spec = cubes(5.0e-6, {BONDED_METHOD_KEY: "tie"})
+def test_a_tie_that_was_asked_for_by_name_is_the_default_tie(tmp_path, runs):
+    """Before: it was not replaced either, and stopped with frd_mesh_mismatch."""
+    named, plain = (run_ccx_study(*cubes(5.0e-6, extra), {1: STEEL, 2: STEEL}, workdir=tmp_path / str(k))
+                    for k, extra in enumerate(({"ccx_contact_bonded_method": "tie"}, None)))
+    assert len(runs) == 2 and [row["method"] for row in named.provenance.contact_methods] == ["tie"]
+    assert np.array_equal(named.steps[-1].node_fields["displacement"], plain.steps[-1].node_fields["displacement"])
+
+
+@pytest.mark.ccx
+def test_nodes_moved_for_another_reason_are_an_error_and_the_tie_is_not_replaced(tmp_path, runs):
+    """``ccx_contact_adjust`` moves the nodes of a contact pair that stands beside the tie. The bond is neither blamed nor replaced: the
+    owner's study is not changed and there is no second run."""
+    low, spec = cubes(0.0)
+    third = shift_faces(box_mesh((0.01, 0.01, 0.01), (3, 3, 3), origin=(0.0, 0.0, 0.02 + 1.0e-6), body=3), 12)
+    data = spec.model_dump()
+    data["contacts"] += [{"kind": "frictionless", "faces_a": {"by": "id", "ids": [12]}, "faces_b": {"by": "id", "ids": [17]}}]
+    data["supports"] += [{"kind": "frictionless", "faces": {"by": "id", "ids": [13, 15]}}]
+    data["loads"] = [{"kind": "pressure", "faces": {"by": "id", "ids": [18]}, "magnitude": 1.0e6}]
+    data["materials"][0]["bodies"]["ids"] = [1, 2, 3]
+    data["solver"]["extra"] = {"ccx_contact_adjust": 5.0e-6}
     with pytest.raises(SolverError) as caught:
-        run_ccx_study(mesh, spec, {1: STEEL, 2: STEEL}, workdir=tmp_path)
-    assert caught.value.code == MESH_MISMATCH and "set solver.extra['ccx_contact_bonded_method'] to 'tied_contact'" in caught.value.hint
-
-
-def test_only_a_default_tie_and_only_that_error_are_run_again():
-    _, spec = cubes(5.0e-6)
-    moved, tie = SolverError("node 7 of the result file is at ...", code=MESH_MISMATCH), [{"index": 0, "method": "tie"}]
-    again = _bonded_as_contact(moved, spec, tie)
-    assert again.solver.extra == {BONDED_METHOD_KEY: BONDED_AS_CONTACT} and spec.solver.extra == {}
-    assert again.model_dump(exclude={"solver"}) == spec.model_dump(exclude={"solver"})
-    assert _bonded_as_contact(SolverError("cut off", code="frd_truncated"), spec, tie) is None
-    assert _bonded_as_contact(moved, spec, [{"index": 0, "method": "tied_contact"}, {"index": 1, "method": "shared_nodes"}]) is None
-    assert _bonded_as_contact(moved, cubes(5.0e-6, {BONDED_METHOD_KEY: "tie"})[1], tie) is None
-    assert _bonded_as_contact(moved, again, tie) is None  # never a third run
+        run_ccx_study(merge_meshes([low, third]), StudySpec.model_validate(data), {k: STEEL for k in (1, 2, 3)}, workdir=tmp_path)
+    assert caught.value.code == "frd_mesh_mismatch" and len(runs) == 1 and "bonded" not in caught.value.hint
 
 
 # ------------------------------------------------------------------------------------------ progress

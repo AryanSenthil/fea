@@ -38,6 +38,12 @@ follows a node with a prescribed displacement moves with the load factor like th
 support includes the tie forces of the nodes that follow its nodes. Without a tie nothing of this is in the way:
 the unknowns are the free degrees of freedom.
 
+Contact without friction (``contact``, a ``fea.nonlinear.contact.ContactSet``) is one more internal force and one more term of the
+tangent: the pressure at points between two meshes, which open and close with the displacement and have no history. The matrix is put
+together in one sparsity pattern made at the start. While a body that only contact holds is loose, points that are open take part in
+the linear solve, never in the residual; from there to the end of that attempt a large residual is not taken for divergence. After
+every increment the slide of the closed points is checked, before the increment is kept. Not with arc length.
+
 Loads beyond the dead load ``f_ext``: loads whose force depends on the displacement and whose load stiffness
 joins the tangent (``fea.nonlinear.follower``: pressure; ``fea.nonlinear.moment``: a moment that keeps its direction
 while its faces turn), and thermal strain (``thermal_strain``, the linear expansion ``alpha dT`` at load factor 1), an
@@ -71,7 +77,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -87,10 +93,13 @@ from fea.nonlinear.gpu_element import ELEMENT_DEVICES, DeviceBlocks, DeviceEvalu
 from fea.nonlinear.history import HISTORY_INPUT_TWICE, HISTORY_MISMATCH, LoadHistory, is_near
 from fea.nonlinear.kernels import ElementKernel, Evaluation, IntegrationState
 from fea.nonlinear.linsolve import LinearSolve, SessionSolve
-from fea.nonlinear.models import AUTO, PLASTIC_MODELS, has_yield_data, resolve_model
+from fea.nonlinear.models import AUTO, FINITE_MODELS, PLASTIC_MODELS, has_yield_data, resolve_model
 from fea.nonlinear.recovery import to_nodes
 from fea.nonlinear.reduction import Reduction, make_reduction
 from fea.results.yield_limit import limit_to_yield
+
+if TYPE_CHECKING:  # a run without a contact does not load the tie builder
+    from fea.nonlinear.contact import ContactEvaluation, ContactLink, ContactSet
 
 log = logging.getLogger(__name__)
 
@@ -204,6 +213,8 @@ class IncrementReport:
     #: Arc-length continuation: stiffness along the load direction over its value at the start (Bergan's current
     #: stiffness parameter): 1 at the start, 0 at a limit point, negative on a falling branch.
     stiffness_parameter: float | None = None
+    n_closed: int = 0  # with a contact: its closed points at the end of the attempt
+    n_changed: int = 0  # and those that opened or closed in the last iteration
 
     @property
     def cutback(self) -> bool:
@@ -294,7 +305,8 @@ class _Solver:
     """State of one ``solve_nonlinear`` call."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                 constraints=None, follower=None, thermal_strain=None, resume=False, history: LoadHistory | None = None):
+                 constraints=None, follower=None, thermal_strain=None, resume=False, history: LoadHistory | None = None,
+                 contact: ContactSet | None = None):
         self.mesh, self.options, self.controls = mesh, options, controls
         self.history = history
         #: What the number that runs from 0 to 1 is called in messages.
@@ -369,6 +381,13 @@ class _Solver:
             except BaseException:  # a tangent too large for its indices: the kernel made above is not left running
                 self.kernel.close()
                 raise
+        self.contact, self.link = contact, None
+        if contact is not None:
+            try:
+                self.link = self._link_contact(contact)
+            except BaseException:  # the kernel made above is not left running
+                self.kernel.close()
+                raise
         for load in self.followers:
             bind = getattr(load, "bind", None)
             if callable(bind):
@@ -412,12 +431,29 @@ class _Solver:
         self._update: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None  # Z, V and I + V^T Z of the last solve
         self._diagonal: np.ndarray | None = None  # places of the diagonal in the values of the free-free tangent
         self.reference = Evaluation(ok=True)
+        self.last_closed: np.ndarray | None = None  # with a contact: the points closed at the last iterate
         self.path: dict[str, Any] = {}  # what the arc-length continuation adds to the summary
         #: With a history: the largest ``||u||`` of the converged states so far, whether the reference tangent was evaluated at
         #: the state it stands for (``start``, ``refresh``) and not in the iteration that led there, and how often it was at a turn.
         self.peak_u = float(np.linalg.norm(self.u))
         self.fresh = False
         self.refreshes = 0
+
+    # ------------------------------------------------------------ contact
+    def _link_contact(self, contact: ContactSet) -> ContactLink:
+        """Fit the contacts to the unknowns of this run, and refuse a model that they cannot hold."""
+        from fea.nonlinear.contact import KINEMATICS
+
+        if contact.mesh is not self.mesh and contact.mesh.content_hash() != self.mesh.content_hash():
+            raise InputError("the contacts were planned on another mesh", hint="call plan_contacts with the mesh of the run")
+        if contact.finite != (self.model in FINITE_MODELS):
+            raise InputError(f"the contacts were planned for {'large' if contact.finite else 'small'} deformation and the model is '{self.model}'",
+                             code=KINEMATICS, hint=f"call plan_contacts with finite={self.model in FINITE_MODELS}")
+        return contact.link(self.reduction, self.frame, self.reduction._whole if self.reduction.tied else self.k_ff)
+
+    def _add_contact(self, ev: Evaluation, u_global: np.ndarray, tangent: bool) -> None:
+        found = self.link.to_driver(self.contact.evaluate(u_global, tangent=tangent, closing=tangent))
+        ev.f_int, ev.contact = ev.f_int + found.force, found
 
     # ------------------------------------------------------------ the history
     def _check_history(self, history: LoadHistory, constraints: Any, thermal_strain: Any) -> None:
@@ -522,6 +558,8 @@ class _Solver:
         """Stop the kernel's threads, give back what is on the card and close the linear solver if this run created it."""
         self._spare, self.reference, self.state = None, Evaluation(ok=True), None
         self.kernel.close()
+        if self.link is not None:
+            self.link.close()
         if self.owns_linear_solve:
             close = getattr(self.linear_solve, "close", None)
             if callable(close):
@@ -573,6 +611,8 @@ class _Solver:
                 ev.f_follower = frame.to_local(ev.f_follower)
             if tangent:
                 frame.rotate_blocks(ev.blocks)
+        if self.contact is not None:
+            self._add_contact(ev, u_global, tangent)
         clock["assembly"] += time.perf_counter() - t0
         return ev
 
@@ -603,7 +643,9 @@ class _Solver:
         self._spare = None
         self.state = IntegrationState(self.state.plastic_strain, self.state.peeq)
         if isinstance(self.reference, DeviceEvaluation):
+            contact = self.reference.contact
             self.reference = self.reference.to_host(self.pattern)
+            self.reference.contact = contact
         self.kernel.close()
         self.kernel = ElementKernel(self.mesh, self._materials, self.model, rule_points=self.controls.rule_points,
                                     threads=self.controls.threads)
@@ -663,7 +705,15 @@ class _Solver:
         if ev.low_rank is not None:
             u, v = ev.low_rank
             force = force + u[self.free] @ (v[self.fixed].T @ duc)
+        if ev.contact is not None:
+            force = force + self._contact_coupling(ev.contact, self.fixed, duc)
         return force
+
+    def _contact_coupling(self, contact: ContactEvaluation, dofs: np.ndarray, move: np.ndarray) -> np.ndarray:
+        """Force on the free degrees of freedom from a displacement ``move`` of ``dofs`` through the contact."""
+        full = np.zeros(self.mesh.n_dof)
+        full[dofs] = move
+        return contact.times(full)[self.free]
 
     def shift_coupling(self, ev: Evaluation, shift: np.ndarray) -> np.ndarray:
         """Force on the free degrees of freedom from a move ``shift`` (on the free set) of those that follow others,
@@ -672,6 +722,8 @@ class _Solver:
         if ev.low_rank is not None:
             u, v = ev.low_rank
             force = force + u[self.free] @ (v[self.free].T @ shift)
+        if ev.contact is not None:
+            force = force + self._contact_coupling(ev.contact, self.free, shift)
         return force
 
     def solve_info(self) -> dict[str, Any]:
@@ -692,6 +744,10 @@ class _Solver:
         self._update = None
         reduction = self.reduction
         a = self.free_tangent(ev.blocks)
+        if ev.contact is not None:
+            a = self._with_contact(a, ev)
+            if ev.contact.closing_force is not None:
+                rhs = rhs - ev.contact.closing_force[self.free]
         if shift:
             if self._diagonal is None:
                 if reduction.tied:
@@ -715,6 +771,15 @@ class _Solver:
             raise SolverError("the tangent stiffness with the stiffness of the moment load is singular", code="singular_tangent") from exc
         finally:
             clock["solve"] += time.perf_counter() - t0
+
+    def _with_contact(self, a: Any, ev: Evaluation) -> Any:
+        """The tangent on the unknowns with the stiffness of the contacts, where the tangent is."""
+        try:
+            return self.link.join(a, ev.contact)
+        except MemoryError as exc:  # CuPy's out-of-memory error is one
+            log.warning("no room on the card for the tangent with contact (%s); it goes through the host", exc)
+            self.link.close()
+            return self.link.join(self.host_tangent(ev.blocks), ev.contact)
 
     def solve_again(self, ev: Evaluation, rhs: np.ndarray, clock: dict[str, float]) -> np.ndarray:
         """Another right-hand side for the tangent of the last ``solve``; its factor is reused when the solver can.
@@ -820,6 +885,9 @@ class _Solver:
         ev: Evaluation | None = None
         sign = 1
         u = self.u.copy()
+        # with a contact: the points closed at the last evaluation, how many changed in it, and whether open points helped a solve
+        closed = None if ref.contact is None else ref.contact.closed
+        changed, helped = 0, ref.contact is not None and ref.contact.helped
 
         def report(converged: bool) -> IncrementReport:
             yielding = int(ev.yielding.sum()) if converged else 0
@@ -831,6 +899,7 @@ class _Solver:
                 residuals=residuals, corrections=corrections, force_scale=scale, yielding_points=yielding, plastic_points=plastic,
                 line_search_steps=ls_steps, stiffness_sign=sign, negative_pivots=info.get("negative_pivots"),
                 wall_time=time.perf_counter() - t_start, timings=dict(clock), reason=reason,
+                n_closed=0 if closed is None else int(np.count_nonzero(closed)), n_changed=changed,
             )
 
         if not start.ok:
@@ -845,7 +914,7 @@ class _Solver:
                 return report(False), None, u
             info = self.solve_info()
             iterations = 1
-            energy = float(du @ rhs)
+            energy = float(du @ (rhs if ref.contact is None or not ref.contact.helped else rhs - ref.contact.closing_force[free]))
             sign = 1 if energy > 0.0 else (-1 if energy < 0.0 else 0)
             u[free] += du
         if follow is not None:
@@ -864,6 +933,9 @@ class _Solver:
             if not ev.ok:
                 reason = "an element inverted (det F <= 0) or a stress is not finite"
                 return report(False), None, u
+            if ev.contact is not None:
+                changed, closed = int(np.count_nonzero(ev.contact.closed != closed)), ev.contact.closed
+                self.last_closed, helped = closed, helped or ev.contact.helped
             r_free = self.residual(ev, f_ext, share)[free]
             new_scale = self.force_scale(f_ext, ev, lam_new)
             if len(residuals) == 1:  # the starting imbalance is reported against the scale the predictor produced
@@ -880,7 +952,8 @@ class _Solver:
             tolerance = max(c.residual_tolerance, self.force_floor / scale)  # below the floor a force counts as zero
             if rel <= tolerance and (small_correction or rel <= tolerance * c.linear_bypass or not unknowns):
                 return report(True), ev, u
-            if not np.isfinite(rel) or rel > c.divergence_factor * max(1.0, residuals[0]):
+            # closing a gap is a move that does not get smaller with the load: what it leaves is no sign of divergence
+            if not np.isfinite(rel) or (not helped and rel > c.divergence_factor * max(1.0, residuals[0])):
                 reason = f"the residual diverged (relative residual {rel:.3e})"
                 self.release(ev)
                 return report(False), None, u
@@ -970,10 +1043,19 @@ class _Solver:
                 dlam = step * c.cut_factor
                 log.info("increment to %s %.6g failed (%s); cutting to %.3g", self.quantity, lam_new, report.reason, dlam)
                 if dlam < o.min_increment:
+                    lost = () if self.contact is None or self.last_closed is None else self.contact.lost(self.last_closed)
+                    if lost:
+                        raise self._contact_lost(lost, steps, reports)
                     raise self._give_up(
                         f"no convergence at {self.quantity} {lam_new:.6g}: the increment fell below the minimum {o.min_increment:g} "
                         f"({report.reason})", steps, reports)
                 continue
+            if self.contact is not None:
+                try:
+                    self.contact.check(self._global(u))
+                except ConvergenceError as exc:  # the increment is not kept: the state stays the one before it
+                    report.converged, report.reason = False, exc.message
+                    raise self._stopped(exc, steps, reports) from None
             done += 1
             lam = lam_new
             self.accept(report, ev, u, lam, steps, reports, last=lam >= 1.0 - _LOAD_EPS)
@@ -1012,6 +1094,7 @@ class _Solver:
         if self.model in PLASTIC_MODELS:  # the fit to the nodes overshoots where the stress stops at yield
             laws = {body: m for body, m in self._materials.items() if has_yield_data(m)}
             stress, limit = limit_to_yield(mesh, stress, laws, ev.state.peeq, ev.stress_ip)
+        contact = None if self.contact is None else self._global(self.u)
         return ResultStep(
             index=index, kind="increment", value=float(lam), label=f"{self.quantity} {lam:.6g}",
             node_fields={
@@ -1020,6 +1103,7 @@ class _Solver:
                 "strain": to_nodes(mesh, ev.strain_ip),
                 "plastic_strain": peeq,
                 "reaction_force": reaction.reshape(-1, 3),
+                **({} if contact is None else self.contact.fields(contact)),
             },
             elem_fields={"stress_ip": ev.stress_ip, "strain_ip": ev.strain_ip, "plastic_strain_ip": ev.state.peeq.copy()},
             meta={
@@ -1037,6 +1121,7 @@ class _Solver:
                 "negative_pivots": report.negative_pivots,
                 "model": self.model,
                 **({} if limit is None else {"yield_limit": limit.record()}),
+                **({} if contact is None else {"contacts": self.contact.report(contact)}),
                 **({} if report.arc_length is None else {"arc_length": float(report.arc_length),
                                                          "stiffness_parameter": report.stiffness_parameter}),
             },
@@ -1077,6 +1162,7 @@ class _Solver:
             "arc_length": bool(self.controls.arc_length),
             **self.reduction.summary(self.moved_masters),  # with a tie: the key "tie", which says that the tangent was put together on the host
             **self.path,
+            **({} if self.link is None else {"contact": self.link.summary(self._global(self.u))}),
             **({} if self.history is None else {"load_history": True, "tangent_refreshes": int(self.refreshes)}),
         }
 
@@ -1090,14 +1176,47 @@ class _Solver:
             tail.append(r)
         return any(r.stiffness_sign < 0 or (r.negative_pivots or 0) > 0 or "singular" in r.reason for r in tail)
 
-    def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport], *,
-                 next_increment: float | None = None) -> ConvergenceError:
+    def _keep_last(self, steps: list[ResultStep], reports: list[IncrementReport]) -> float:
+        """Make sure that the steps end with the last converged increment, and give its load factor."""
         good = [r for r in reports if r.converged]
         last = good[-1].load_factor if good else self.start_load_factor
         if good and (not steps or steps[-1].meta.get("increment") != good[-1].index):
             # ``output_every`` skipped the last converged increment: it is the state the run stopped in, so it is kept
             at = max(k for k, r in enumerate(reports) if r.converged)
             steps.append(self._result_step(len(steps), last, self.reference, self.f_ext(last), good[-1], _cut_backs_before(reports, at)))
+        return last
+
+    def _stopped(self, err: ConvergenceError, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
+        """An error that ends the run by name, with the converged increments in it as ``partial``."""
+        last = self._keep_last(steps, reports)
+        good = sum(r.converged for r in reports)
+        err.message = f"{err.message} (at {self.quantity} {reports[-1].load_factor:.6g}; the last converged one is {last:.6g})"
+        err.args = (err.message,)
+        err.details = {**err.details, "last_load_factor": last, "load_factor": float(reports[-1].load_factor), "model": self.model,
+                       "reports": [r.to_dict() for r in reports]}
+        return self._with_partial(err, steps, reports, last, len(reports) - good)
+
+    def _with_partial(self, err: ConvergenceError, steps: list[ResultStep], reports: list[IncrementReport], last: float, cuts: int,
+                      next_increment: float | None = None) -> ConvergenceError:
+        err.reports = reports
+        err.partial = NonlinearResult(steps=steps, reports=reports, state=self._state(last, next_increment), model=self.model,
+                                      converged=False, summary=self._summary(reports, cuts, 0.0))
+        return err
+
+    def _contact_lost(self, motions: tuple[str, ...], steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
+        """The end of a run that lost a body which contact alone holds."""
+        from fea.nonlinear.contact import LOST
+
+        return self._stopped(ConvergenceError(
+            f"contact was lost: no equilibrium was found, and at the last iterate nothing held {'; '.join(motions)}, which the supports leave free",
+            code=LOST,
+            hint="reduce the load that opens the contact, or add a support that holds the body named",
+            details={"free_motions": list(motions), "attempt": reports[-1].reason}), steps, reports)
+
+    def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport], *,
+                 next_increment: float | None = None) -> ConvergenceError:
+        good = [r for r in reports if r.converged]
+        last = self._keep_last(steps, reports)
         details = {"last_load_factor": last, "model": self.model, "reports": [r.to_dict() for r in reports]}
         if self.controls.arc_length:
             hint = (f"the last converged load factor was {last:.6g}. The arc-length continuation was on: a smaller first arc "
@@ -1105,12 +1224,16 @@ class _Solver:
                     "with arc_increments or arc_stop_displacement) are the usual causes; see details['reports']")
         else:
             suspected = self.limit_load_suspected(reports)
-            details.update({"limit_load_suspected": suspected, "arc_length_offered": self.history is None})
+            details.update({"limit_load_suspected": suspected, "arc_length_offered": self.history is None and self.contact is None})
             offer = ("The tangent stiffness lost its positive sign in the last attempts, which is what a limit load "
                      "(snap-through, buckling, plastic collapse) looks like under load control. " if suspected else
                      "A limit load, a missing support or an increment that is too large are the usual causes. ")
             hint = f"the last converged {self.quantity} was {last:.6g}. {offer}"
-            if self.history is None:
+            if self.history is None and self.contact is not None:
+                hint += ("Arc-length continuation cannot follow a path with contact. A smaller first increment helps contacts to close; where the "
+                         "load passes a limit, drive the part by a prescribed displacement instead of a force, which has an equilibrium beyond it; "
+                         "see details['reports'] for the residual history")
+            elif self.history is None:
                 hint += ("Arc-length continuation follows the path "
                          "through a limit load: set the study's nonlinear.arc_length to true (older key nl_arc_length, in code NewtonControls.arc_length); "
                          "see details['reports'] for the residual history")
@@ -1127,10 +1250,7 @@ class _Solver:
                          "again: a study names the folder of the stored result of this run in "
                          f"solver.extra['{RESTART_OPTION}'] (in code solve_nonlinear with initial_state and resume)")
         err = ConvergenceError(f"nonlinear solve did not converge: {message}", hint=hint, details=details)
-        err.reports = reports
-        err.partial = NonlinearResult(steps=steps, reports=reports, state=self._state(last, next_increment), model=self.model,
-                                      converged=False, summary=self._summary(reports, len(reports) - len(good), 0.0))
-        return err
+        return self._with_partial(err, steps, reports, last, len(reports) - len(good), next_increment)
 
 
 def _cut_backs_before(reports: list[IncrementReport], at: int) -> int:
@@ -1169,6 +1289,7 @@ def solve_nonlinear(
     thermal_strain=None,
     resume: bool = False,
     history: LoadHistory | None = None,
+    contact: ContactSet | None = None,
 ) -> NonlinearResult:
     """Solve a nonlinear static problem on a TET10 mesh by Newton-Raphson with load incrementation.
 
@@ -1191,6 +1312,13 @@ def solve_nonlinear(
     prescribed displacements without ``history.held``. Not with arc-length control (``NotSupportedError``). Continue a run only with the
     history it was started with: the state does not say which one that was.
 
+    ``contact`` (``fea.nonlinear.contact.ContactSet``) are the contacts without friction between separate meshes, planned for the kind of
+    deformation of the model. ``constraints`` must then be built without them (``ContactSet.free_motions`` says how). A model that is
+    loose even with every point closed is refused before the run (``contact_free_motion``). A run that loses a body which contact alone holds
+    (``contact_lost``), slides too far (``contact_slid_too_far``) or closes a gap from the end of its reach (``contact_reach_too_small``)
+    ends in a ``ConvergenceError`` of that code with its ``partial`` result. The steps have the node fields ``contact_pressure`` and
+    ``contact_opening`` and the rows of ``ContactSet.report`` in ``meta["contacts"]``. No arc length (``contact_arc_length``).
+
     ``initial_state`` is a converged state to start from (``NonlinearResult.state``, also of the ``partial`` result
     that a ``ConvergenceError`` carries). Without ``resume`` the load factor runs from 0 to 1 again, so the loads
     given here are a new load history on top of that state. With ``resume`` the run goes on with the same loads from
@@ -1211,8 +1339,12 @@ def solve_nonlinear(
         raise NotSupportedError(
             "a stopped run cannot be continued under arc-length control: the arc-length method starts its path at load factor 0",
             code=RESUME_ARC_LENGTH, hint="continue under load control (arc_length off), or follow the path again from the start")
+    if contact is not None and controls.arc_length:
+        from fea.nonlinear.contact import arc_length_refusal
+
+        raise arc_length_refusal()
     solver = _Solver(mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                     constraints=constraints, follower=follower, thermal_strain=thermal_strain, resume=resume, history=history)
+                     constraints=constraints, follower=follower, thermal_strain=thermal_strain, resume=resume, history=history, contact=contact)
     try:
         return solver.run(progress, cancel)
     finally:

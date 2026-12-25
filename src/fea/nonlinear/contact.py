@@ -1,0 +1,1145 @@
+"""Frictionless contact between separate meshes for the Newton driver: a finite contact stiffness at the points of a joint.
+
+What it means. The two sides may touch, press on each other and part; they cannot pull, and no shear passes between them.
+Points lie on the side that *follows* and are measured against the other side. The gap ``g`` of a point is its distance from
+the other side along the other side's normal: positive is open, negative is overlap. The pressure is ``p = K max(0, -g)``
+with one stiffness ``K`` (Pa/m) for the whole contact, a number of the method and not a property of the parts. Gaps and
+overlaps are taken as meshed: nothing is moved at the start, and a starting overlap presses in full from the first increment.
+
+The points. Every facet of the following side is cut to the facets of the other side within the ``reach`` (the cutting of
+``fea.fem.ties``, on facets with straight edges), and every piece gets a rule of degree 4. The cutting is what makes a
+uniform pressure pass between meshes that do not match. The place of a point on the other side is the closest point of the
+true curved facet. It is found once, on the undeformed mesh, and stays (*small sliding*): the slip is measured after every
+increment, and the run stops by name when it passes the limit.
+
+Small deformation (``linear_elastic``, ``j2_small``): the normal is fixed. With ``G`` the row of dg/du,
+
+    g = g0 + G u,      f = - sum w p G^T,      Kc = sum_closed w K G^T G.
+
+Large deformation: the normal turns with the other facet. With ``d`` the vector from the other side to the point, ``a1`` and
+``a2`` the slopes of the other facet and ``c = a1 x a2``,
+
+    g = d . c / |c|,      f = - sum w p g'^T,      Kc = sum_closed w (K g'^T g' - p g'').
+
+All of the second derivative is kept, so the matrix is symmetric. The weights ``w`` are areas of the undeformed surface:
+the ``p`` of the law is a force per undeformed area. What is reported is the force per present area.
+
+A point is closed when ``-K g > 0``. There is no other set and no history: the state is a function of the displacement.
+
+**The first touch.** A body that only contact holds has a singular tangent while its points are open. In the linear solve,
+and nowhere else, points close to touching are then treated as closed (``ContactEvaluation.closing_force``). A rank test
+switches this on: the supports and the points closed now leave a rigid motion free. The residual never contains these
+points, so a converged answer does not depend on them.
+
+**One pattern.** ``ContactLink`` puts the contact matrix and the tangent into one sparsity pattern, the union over all pairs of
+facets that could touch. It is made once, so the linear solver keeps its analysis while points open and close.
+
+Friction is refused by name (``contact_friction``). What it will need is here: the points, the slip at each of them, the pairing
+and the way into the tangent. New would be a stored slip per point and a tangent that is not symmetric.
+
+``plan_contacts`` judges the contacts of a study and raises nothing: a plan carries its problem. ``ContactSet`` raises it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import math
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import Any
+
+import numpy as np
+import scipy.sparse as sp
+
+from fea.core.errors import ConvergenceError, FeaError, InputError, NotSupportedError
+from fea.core.materials import Material
+from fea.core.mesh import Mesh
+from fea.core.study import StudySpec, StudyType
+from fea.fem import ties
+from fea.fem.constraints import _describe_motions, _null_space, _rigid_pieces
+from fea.fem.mpc import _NO_CONTACTS, RELATION_MOTION_TOL, _row_space
+from fea.fem.shape import tri6_grad, tri6_shape
+from fea.fem.ties import TieProblem as ContactProblem
+from fea.nonlinear.frame import NodalFrame, supports_from_constraints
+from fea.nonlinear.reduction import Reduction, _checked_entries, _find, _keys, _ones, _sorted, make_reduction
+
+#: The contact stiffness is this many times the softer Young's modulus over the edge length of the contact mesh.
+STIFFNESS_FACTOR = 10.0
+#: Largest slide of a closed point over the shortest edge of the two facets that meet there. Measured at this slide: up to 3.5 % of
+#: the pressure on the stress beside the contact with small deformation, up to 1.7 % with large.
+SLIP_LIMIT = 0.03
+#: A result with more slide than this should carry a warning.
+SLIP_WARN = 0.01
+#: The slip limit cannot be raised above this (measured there: a third of the pressure).
+SLIP_LIMIT_MAX = 0.3
+#: A point that started farther away than this share of the reach must not close: its neighbours beyond the reach have no pair.
+REACH_SHARE = 0.9
+#: First touch: points this close to the smallest gap of their contact, over the edge length, help to close it.
+CLOSING_BAND = 3.0e-3
+#: First touch: a rigid motion is free when the closed points resist it by less than this share of the largest resistance.
+CLOSING_RANK_TOL = 1.0e-8
+#: Before the run: a rigid motion that all points together resist by less than this is free. The number is the root mean square of
+#: the normal motion of the points for a unit motion of the body. Measured on concentric rings: 8e-5 for a turn about the axis,
+#: which nothing resists, against 4e-2 for the weakest motion that is held.
+FREE_MOTION_TOL = 1.0e-3
+#: Degree of the rule on every piece of the overlap.
+RULE_DEGREE = 4
+#: The edge length of the contact mesh is this quantile over the facets that have a pair.
+EDGE_QUANTILE = 0.1
+#: A node reports a pressure when points cover at least this share of the area it stands for.
+COVER_SHARE = 1.0e-2
+#: Rounding of the place of a point before it goes into a mark (as ``restart.TIE_WEIGHT_STEP``).
+PLACE_STEP = 2.0**-20
+#: Points whose element matrices are made at a time.
+CHUNK_POINTS = 4096
+FOLLOWING_CHOICES = ("auto", "a", "b")
+#: Study types whose contacts this module takes.
+CONTACT_TYPES = (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC)
+
+# codes of the refusals
+FRICTION = "contact_friction"
+GENERAL = "contact_general"
+SELF = "contact_self"
+SAME_FACE = "contact_same_face"
+RIGID_WALL = "contact_rigid_wall"
+LINEAR_STUDY = "contact_linear_study"
+ARC_LENGTH = "contact_arc_length"
+SHARED_NODES = "contact_shared_nodes"
+NO_FACING_AREA = "contact_no_facing_area"
+FREE_MOTION = "contact_free_motion"
+LOST = "contact_lost"
+SLID = "contact_slid_too_far"
+REACH = "contact_reach_too_small"
+OPTION = "contact_option"
+KINEMATICS = "contact_kinematics"
+
+__all__ = ["ContactEvaluation", "ContactLink", "ContactOptions", "ContactPlan", "ContactProblem", "ContactSet", "FreeMotions",
+           "arc_length_refusal", "plan_contacts"]
+
+
+# ----------------------------------------------------------------------------------------------- options
+def _bad_option(message: str, hint: str) -> InputError:
+    return InputError(message, code=OPTION, hint=hint)
+
+
+def _positive(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)) or not (math.isfinite(value) and value > 0.0):
+        raise _bad_option(f"contact option '{name}' must be a number above 0, got {value!r}", f"give {name} a positive number, or leave it out")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class ContactOptions:
+    """How the contacts of a run are made. ``None``: the value the text of the field names."""
+
+    following: str = "auto"  # the side that carries the points: "a", "b", or "auto" (``fea.fem.ties.choose_dependent``)
+    stiffness: float | None = None  # K in Pa/m; None: stiffness_factor times the softer Young's modulus over the edge length
+    stiffness_factor: float = STIFFNESS_FACTOR
+    reach: float | None = None  # largest starting gap that is paired, m; None: one mean edge of the following side
+    slip_limit: float | None = None  # largest slide over the shortest edge; None: SLIP_LIMIT
+
+    def __post_init__(self) -> None:
+        if self.following not in FOLLOWING_CHOICES:
+            raise _bad_option(f"contact option 'following' is {self.following!r}", f"choices: {', '.join(FOLLOWING_CHOICES)}")
+        for name in ("stiffness", "stiffness_factor", "reach", "slip_limit"):
+            value = getattr(self, name)
+            if value is None and name != "stiffness_factor":
+                continue
+            object.__setattr__(self, name, _positive(name, value))
+        if self.slip_limit is not None and self.slip_limit > SLIP_LIMIT_MAX:
+            raise _bad_option(f"contact option 'slip_limit' is {self.slip_limit:g}, and the largest that is taken is {SLIP_LIMIT_MAX:g}",
+                              "each point keeps the place it had on the other side at the start, so a long slide gives wrong stresses; "
+                              "run the study on CalculiX, or mesh the parts in their slid position")
+
+    @classmethod
+    def of(cls, options: ContactOptions | Mapping[str, Any] | None) -> ContactOptions:
+        """The options from themselves, from a mapping of field names, or the defaults."""
+        if options is None:
+            return cls()
+        if isinstance(options, cls):
+            return options
+        names = [f.name for f in dataclasses.fields(cls)]
+        unknown = sorted(set(options) - set(names))
+        if unknown:
+            raise _bad_option(f"unknown contact option(s): {', '.join(map(str, unknown))}", f"choices: {', '.join(names)}")
+        return cls(**options)
+
+
+# ----------------------------------------------------------------------------------------------- points
+@dataclass(frozen=True, eq=False)
+class _Points:
+    """The integration points of one contact, sorted by the pair of facets they belong to."""
+
+    weight: np.ndarray  # (n,) m^2 of the undeformed following side
+    facet: np.ndarray  # (n,) row of the following facet in mesh.tris
+    other: np.ndarray  # (n,) row of the facet on the other side
+    at: np.ndarray  # (n, 2) reference coordinates on the following facet
+    at_other: np.ndarray  # (n, 2) and on the other one
+    normal: np.ndarray  # (n, 3) unit normal of the other side, outwards
+    gap: np.ndarray  # (n,) m, at the start
+    edge: float  # m, the edge length of the contact mesh
+    not_found: int  # points whose closest place on a curved facet was not found: they keep the place on the straight facet
+
+
+def _straightened(mesh: Mesh) -> Mesh:
+    """The mesh with the mid-side nodes of its boundary facets in the middle of their edges, for the cutting alone."""
+    nodes, tris = mesh.nodes.copy(), mesh.tris
+    for middle, (a, b) in zip((3, 4, 5), ((0, 1), (1, 2), (2, 0)), strict=True):
+        nodes[tris[:, middle]] = 0.5 * (mesh.nodes[tris[:, a]] + mesh.nodes[tris[:, b]])
+    return dataclasses.replace(mesh, nodes=nodes, meta={})
+
+
+def _second_derivatives() -> np.ndarray:
+    """The second derivatives (6, 2, 2) of the six functions of a triangle, which are constant."""
+    at, step = np.array([[0.25, 0.25]]), 0.25
+    first = tri6_grad(at)[0]
+    return np.stack([(tri6_grad(at + step * np.eye(2)[k])[0] - first) / step for k in range(2)], axis=2)
+
+
+_CURVATURE = _second_derivatives()
+
+
+def _closest(x: np.ndarray, target: np.ndarray, start: np.ndarray, steps: int = 30) -> tuple[np.ndarray, np.ndarray]:
+    """The closest point on curved facets ``x`` (n, 6, 3) to ``target`` (n, 3), by Newton's method from ``start`` (n, 2).
+
+    Returns the reference coordinates and whether each was found. A place a little outside its facet is taken as it is: the
+    pieces are cut on straight facets, and the curved ones do not end on quite the same line."""
+    at, active = start.copy(), np.arange(len(x))
+    found = np.zeros(len(x), dtype=bool)
+    curvature = np.einsum("abc,nai->nbci", _CURVATURE, x)
+    for _ in range(steps):
+        shape, slopes = tri6_shape(at[active]), tri6_grad(at[active])
+        a = np.einsum("nab,nai->nbi", slopes, x[active])
+        d = target[active] - np.einsum("na,nai->ni", shape, x[active])
+        j = np.einsum("nbi,nci->nbc", a, a) - np.einsum("nbci,ni->nbc", curvature[active], d)
+        det = j[:, 0, 0] * j[:, 1, 1] - j[:, 0, 1] * j[:, 1, 0]
+        rhs = np.einsum("nbi,ni->nb", a, d)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            step = np.stack([j[:, 1, 1] * rhs[:, 0] - j[:, 0, 1] * rhs[:, 1], j[:, 0, 0] * rhs[:, 1] - j[:, 1, 0] * rhs[:, 0]], axis=1) / det[:, None]
+        size = np.abs(step).max(axis=1)
+        good = np.isfinite(size) & (size < 1.0)
+        at[active[good]] += step[good]
+        found[active] = good & (size < 1e-8)
+        active = active[good & (size > 1e-13)]
+        if not active.size:
+            break
+    found &= (np.abs(at - start).max(axis=1) < 0.5)
+    at[~found] = start[~found]
+    return at, found
+
+
+def _unit_normals(slopes: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unit normals and stretches of facets ``x`` (n, 6, 3) from the slopes (n, 6, 2) of their functions."""
+    c = np.cross(np.einsum("na,nai->ni", slopes[:, :, 0], x), np.einsum("na,nai->ni", slopes[:, :, 1], x))
+    size = np.linalg.norm(c, axis=1)
+    return c / size[:, None], size
+
+
+def _make_points(mesh: Mesh, following: Any, other: Any, reach: float) -> _Points | None:
+    """Cut the following side to the other one and put points on the pieces; None when nothing lies within the reach."""
+    flat = _straightened(mesh)
+    geo = ties._interface(flat, ties._side(flat, following.faces), ties._side(flat, other.faces), reach)
+    pair, at, at_other, weight = [], [], [], []
+    for fans, on_following, on_other, measure in ties._pieces(flat, geo, RULE_DEGREE):
+        pair.append(np.repeat(fans, measure.shape[1]))
+        at.append(on_following.reshape(-1, 2))
+        at_other.append(on_other.reshape(-1, 2))
+        weight.append(measure.ravel())
+    if not pair or not sum(p.size for p in pair):
+        return None
+    pair, at, at_other, weight = np.concatenate(pair), np.concatenate(at), np.concatenate(at_other), np.concatenate(weight)
+    # A sliver between two edges that all but coincide can have an area of round-off, of either sign. A point on it holds nothing, but
+    # it would count as closed, and a body that touches there alone would pass for held.
+    whole = weight > ties.ROUND_OFF_FACTOR * np.finfo(np.float64).eps * geo.area_dep[geo.pair_dep[pair]]
+    if not whole.any():
+        return None
+    pair, at, at_other, weight = pair[whole], at[whole], at_other[whole], weight[whole]
+    own, facing = geo.pair_dep[pair], geo.pair_ind[pair]
+    order = np.lexsort((facing, own))  # stable: points of one pair of facets stay in the order of their pieces
+    own, facing, at, at_other, weight = own[order], facing[order], at[order], at_other[order], weight[order]
+    facet, partner = geo.dep.tris[own], geo.ind.tris[facing]
+    x, y = mesh.nodes[mesh.tris[facet]], mesh.nodes[mesh.tris[partner]]
+    place = np.einsum("na,nai->ni", tri6_shape(at), x)
+    _, stretch = _unit_normals(tri6_grad(at), x)
+    weight = weight * stretch / (2.0 * geo.area_dep[own])  # from the straight facet to the true one
+    at_other, found = _closest(y, place, at_other)
+    normal, _ = _unit_normals(tri6_grad(at_other), y)
+    gap = np.einsum("ni,ni->n", normal, place - np.einsum("na,nai->ni", tri6_shape(at_other), y))
+    edge = float(np.quantile(np.sqrt(4.0 * geo.area_dep[np.unique(own)] / math.sqrt(3.0)), EDGE_QUANTILE))
+    return _Points(weight, facet, partner, at, at_other, normal, gap, edge, int((~found).sum()))
+
+
+# ----------------------------------------------------------------------------------------------- the plan
+@dataclass(frozen=True, eq=False)
+class ContactPlan:
+    """What becomes of one contact of a study, or the ``problem`` that stops it (``problem.error()`` is the exception).
+
+    ``index`` is the position in ``study.contacts``; -1 stands for a problem of the study as a whole. A plan made without a
+    mesh was judged by its kind and the options alone and has no points."""
+
+    index: int
+    kind: str = ""
+    problem: ContactProblem | None = None
+    notes: tuple[str, ...] = ()
+    following: str = ""  # "a" or "b"
+    reason: str = ""  # why that side
+    faces_a: tuple[int, ...] = ()
+    faces_b: tuple[int, ...] = ()
+    finite: bool = False  # large deformation: the normal turns
+    stiffness: float = 0.0  # Pa/m
+    stiffness_given: bool = False
+    soft_modulus: float = 0.0  # Pa, the smaller Young's modulus of the bodies that meet
+    reach: float = 0.0  # m
+    slip_limit: float = SLIP_LIMIT
+    start_overlap: float = 0.0  # m, the largest overlap as meshed
+    points: _Points | None = field(default=None, repr=False)
+
+    @property
+    def ok(self) -> bool:
+        return self.problem is None
+
+    @property
+    def edge(self) -> float:
+        """Edge length of the contact mesh (m)."""
+        return 0.0 if self.points is None else self.points.edge
+
+    @property
+    def n_points(self) -> int:
+        return 0 if self.points is None else int(self.points.weight.size)
+
+
+def _refuse(code: str, message: str, hint: str, **details: Any) -> NotSupportedError:
+    return NotSupportedError(message, code=code, hint=hint, details=details)
+
+
+def _wrong(code: str, message: str, hint: str, **details: Any) -> InputError:
+    return InputError(message, code=code, hint=hint, details=details)
+
+
+def arc_length_refusal() -> NotSupportedError:
+    """The refusal of a contact under arc-length control."""
+    return _refuse(ARC_LENGTH, "a sliding contact cannot be followed by arc length: the path has a kink wherever a point opens or closes",
+                   "use load control (arc_length off), or drive the part by a prescribed displacement")
+
+
+def _study_problem(study: StudySpec) -> FeaError | None:
+    """What of the study as a whole this module cannot take."""
+    if study.general_contact is not None:
+        return _refuse(GENERAL, "general contact is not built in the in-house nonlinear solver",
+                       "name the pairs of faces that can touch as frictionless contacts")
+    if study.rigid_walls:
+        return _refuse(RIGID_WALL, "a rigid wall is not built in the in-house nonlinear solver",
+                       "model the wall as a stiff body with a fixed back and give the pair of faces a frictionless contact")
+    return None
+
+
+def _named_faces(contact: Any) -> set[int]:
+    return {int(i) for side in (contact.faces_a, contact.faces_b) if getattr(side, "by", None) == "id" for i in side.ids}
+
+
+def _judge_kind(study: StudySpec, index: int, contact: Any) -> None:
+    """Raise what the kind of the contact, the type of the study and the names of the faces already rule out."""
+    label = f"contact {index}"
+    if contact.kind == "frictional":
+        raise _refuse(FRICTION, f"{label} is frictional: the in-house nonlinear solver has contact without friction only",
+                      "run the study on CalculiX (backend: ccx), or make the contact frictionless if friction does not matter", contact=index)
+    if StudyType(study.type) not in CONTACT_TYPES:
+        raise _refuse(LINEAR_STUDY, f"{label} can open and slide, and a {StudyType(study.type).value} study here has no place for that",
+                      "use a nonlinear_static study; or make the contact bonded if the bodies are joined there", contact=index)
+    if bool(study.nonlinear.arc_length) or bool(study.solver.extra.get("nl_arc_length", False)):
+        raise arc_length_refusal()
+    a = _named_faces(contact.model_copy(update={"faces_b": contact.faces_a}))
+    b = _named_faces(contact.model_copy(update={"faces_a": contact.faces_b}))
+    if a & b:
+        raise _wrong(SAME_FACE, f"{label}: face(s) {sorted(a & b)} are on both sides", "name every face on one side only", contact=index,
+                     faces=sorted(a & b))
+    for k, second in enumerate(study.contacts):
+        twice = sorted((a | b) & _named_faces(second)) if k != index else []
+        if twice:
+            raise _wrong(SAME_FACE, f"{label} and {second.kind} contact {k} both have face(s) {twice}: the gap there would count twice",
+                         "give each face to one contact; name all faces it can touch on the other side of that contact",
+                         contact=index, contacts=sorted((index, k)), faces=twice)
+
+
+def _plan_one(mesh: Mesh, study: StudySpec, index: int, contact: Any, materials: Mapping[int, Material], finite: bool,
+              options: ContactOptions, notes: list[str]) -> ContactPlan:
+    label = f"contact {index}"
+    faces_a = ties._resolved_faces(contact.faces_a, f"{label}: faces_a")
+    faces_b = ties._resolved_faces(contact.faces_b, f"{label}: faces_b")
+    sides = {"a": ties._side(mesh, faces_a), "b": ties._side(mesh, faces_b)}
+    same = sorted(set(sides["a"].bodies) & set(sides["b"].bodies))
+    if same:
+        raise _refuse(SELF, f"{label}: both sides belong to body(ies) {same}, and a body that touches itself is not built here",
+                      "run the study on CalculiX if it takes the pair, or split the body where it touches itself", contact=index, bodies=same)
+    shared = np.intersect1d(sides["a"].nodes, sides["b"].nodes, assume_unique=True)
+    if shared.size:
+        raise _wrong(SHARED_NODES, f"{label}: the two sides share {shared.size} node(s), so they cannot part there",
+                     "mesh the bodies with nodes of their own at the contact (mesh.conformal_interfaces: false)", contact=index,
+                     shared_nodes=int(shared.size))
+    if options.following == "auto":
+        following, reason = ties.choose_dependent(sides["a"], sides["b"], np.zeros(0, dtype=np.int64), tie=False)
+    else:
+        following, reason = options.following, "set by the option 'following'"
+    mine, other = sides[following], sides["b" if following == "a" else "a"]
+    reach = options.reach if options.reach is not None else mine.edge
+    points = _make_points(mesh, mine, other, reach)
+    if points is None:
+        raise _wrong(NO_FACING_AREA, f"{label}: no part of side {following} faces the other side within the reach of {reach:.3g} m",
+                     "check the faces of the contact; or raise nl_contact_reach (the largest starting gap that is paired) if they start farther apart",
+                     contact=index, reach=reach)
+    bodies = sorted(set(mine.bodies) | set(other.bodies))
+    missing = [b for b in bodies if b not in materials]
+    if missing:
+        raise InputError(f"{label}: no material for body id(s) {missing}", hint="materials is a dict keyed by body id")
+    soft = min(float(materials[b].youngs_modulus) for b in bodies)
+    stiffness = options.stiffness if options.stiffness is not None else options.stiffness_factor * soft / points.edge
+    overlap = max(0.0, -float(points.gap.min()))
+    if overlap > 1e-6 * points.edge:
+        notes.append(f"{label}: the sides overlap by up to {overlap:.3g} m as meshed; this presses in full from the first increment on")
+    if points.not_found:
+        notes.append(f"{label}: {points.not_found} of {points.weight.size} points have no clear closest place on the curved facets of the other "
+                     "side and are measured where the straight facets lie on each other")
+    return ContactPlan(
+        index, contact.kind, notes=tuple(notes), following=following, reason=reason, faces_a=faces_a, faces_b=faces_b, finite=finite,
+        stiffness=float(stiffness), stiffness_given=options.stiffness is not None, soft_modulus=soft, reach=float(reach),
+        slip_limit=SLIP_LIMIT if options.slip_limit is None else options.slip_limit, start_overlap=overlap, points=points)
+
+
+def plan_contacts(mesh: Mesh | None, study: StudySpec, materials: Mapping[int, Material] | None, *, finite: bool,
+                  options: ContactOptions | Mapping[str, Any] | None = None) -> list[ContactPlan]:
+    """Judge every contact of a study that is not bonded: one ``ContactPlan`` each, in the order of ``study.contacts``.
+
+    It raises nothing: a plan that cannot be built carries its ``problem``, and ``ContactSet`` raises the first of them.
+    ``finite`` says that the material model is one of large deformation. ``options`` is a ``ContactOptions`` or a mapping of its
+    field names. Without a mesh (or with faces that are not resolved to ids) the kinds and the options are judged alone.
+    General contact and rigid walls are problems of the whole study: a plan of its own with the index -1, first in the list.
+    """
+    out = []
+    problem = _study_problem(study)
+    if problem is not None:
+        out.append(ContactPlan(-1, problem=ContactProblem.of(problem)))
+    materials = {} if materials is None else {int(k): m for k, m in materials.items()}
+    for index, contact in enumerate(study.contacts):
+        if contact.kind == "bonded":
+            continue
+        notes: list[str] = []
+        try:
+            _judge_kind(study, index, contact)
+            chosen = ContactOptions.of(options)
+            if contact.friction:
+                notes.append(f"contact {index} is frictionless: its friction value {contact.friction:g} is not used")
+            if chosen.slip_limit is not None and chosen.slip_limit > SLIP_LIMIT:
+                notes.append(f"contact {index}: the slip limit was raised from {SLIP_LIMIT:g} to {chosen.slip_limit:g} of an edge; stresses beside a "
+                             "contact that slides so far can be wrong by tens of percent of the pressure")
+            resolved = all(getattr(side, "by", None) == "id" for side in (contact.faces_a, contact.faces_b))
+            if mesh is None or not resolved:
+                out.append(ContactPlan(index, contact.kind, notes=tuple(notes), finite=finite))
+            else:
+                out.append(_plan_one(mesh, study, index, contact, materials, finite, chosen, notes))
+        except FeaError as error:
+            out.append(ContactPlan(index, contact.kind, problem=ContactProblem.of(error), notes=tuple(notes), finite=finite))
+    return out
+
+
+# ------------------------------------------------------------------------------------------- the evaluation
+@dataclass(eq=False)
+class _NodePattern:
+    """The pairs of nodes that any two facets with a common point couple, as block CSR."""
+
+    indptr: np.ndarray
+    indices: np.ndarray
+    slots: np.ndarray  # (n_pairs, 144) place of every pair of nodes of a pair of facets
+    n_nodes: int
+
+    @property
+    def row(self) -> np.ndarray:
+        return np.repeat(np.arange(self.n_nodes, dtype=np.int64), np.diff(self.indptr))
+
+
+@dataclass(eq=False)
+class ContactEvaluation:
+    """The contact at one displacement. Forces and matrix are in the axes of the displacement given (global from
+    ``ContactSet.evaluate``, those of the driver from ``ContactLink.to_driver``)."""
+
+    force: np.ndarray  # (n_dof,) N, an internal force: it is added to f_int
+    closed: np.ndarray  # (n_points,) bool
+    #: Force that the points which help to close a gap would add to ``force`` if they were closed; None when none helps. The
+    #: linear solve takes it off its right-hand side. It is no part of the residual.
+    closing_force: np.ndarray | None = None
+    blocks: np.ndarray | None = None  # (n_blocks, 3, 3) the stiffness on the pattern of the nodes
+    pattern: _NodePattern | None = field(default=None, repr=False)
+
+    @property
+    def helped(self) -> bool:
+        """Whether points that are open take part in the matrix (the first touch)."""
+        return self.closing_force is not None
+
+    @property
+    def n_closed(self) -> int:
+        return int(np.count_nonzero(self.closed))
+
+    @property
+    def matrix(self) -> sp.csr_array | None:
+        """The stiffness as CSR (n_dof, n_dof). Its pattern is the same whichever points are closed: zeros are stored."""
+        if self.blocks is None:
+            return None
+        n = 3 * self.pattern.n_nodes
+        return sp.csr_array(sp.bsr_array((self.blocks, self.pattern.indices, self.pattern.indptr), shape=(n, n)).tocsr())
+
+    def times(self, v: np.ndarray) -> np.ndarray:
+        """The stiffness times a displacement (n_dof,)."""
+        n = 3 * self.pattern.n_nodes
+        return sp.bsr_array((self.blocks, self.pattern.indices, self.pattern.indptr), shape=(n, n)) @ v
+
+
+@dataclass(frozen=True)
+class FreeMotions:
+    """Rigid motions of the bodies in plain words: what supports and ties leave free, and what is left with every point closed."""
+
+    without_contact: tuple[str, ...] = ()
+    with_contact: tuple[str, ...] = ()
+
+    @property
+    def held_by_contact(self) -> bool:
+        """Contact alone holds a motion: the run can lose the body (``contact_lost``)."""
+        return bool(self.without_contact) and not self.with_contact
+
+    @property
+    def problem(self) -> ContactProblem | None:
+        """``contact_free_motion`` when a motion is free even with contact closed."""
+        if not self.with_contact:
+            return None
+        return ContactProblem.of(_wrong(
+            FREE_MOTION, f"the model is not held: {len(self.with_contact)} rigid motion(s) are free even with every contact closed "
+            f"({'; '.join(self.with_contact)})",
+            "add supports against the motions named: a contact without friction holds a body across its faces and not along them",
+            free_motions=list(self.with_contact), rigid_body_modes=len(self.with_contact)))
+
+    @property
+    def note(self) -> str:
+        """What the result should say, "" when supports and ties hold every motion."""
+        return "" if not self.held_by_contact else ("held by contact alone (the supports do not hold these motions): "
+                                                    + "; ".join(self.without_contact))
+
+
+class _Pieces:
+    """The rigid motions of the pieces of a mesh: six numbers each, a translation and a rotation about the centre of the piece in
+    units of its size, so that a unit rotation moves its far points by about one."""
+
+    def __init__(self, mesh: Mesh):
+        self.mesh = mesh
+        self.piece = _rigid_pieces(mesh, _NO_CONTACTS)
+        self.n = n = int(self.piece.max()) + 1
+        tets = mesh.tets.astype(np.int64)
+        key = np.unique(tets.ravel() * n + np.repeat(self.piece, tets.shape[1]))  # sorted by node, then piece
+        node, piece = key // n, key % n
+        x = mesh.nodes[node]
+        centre = np.column_stack([np.bincount(piece, weights=x[:, k], minlength=n) for k in range(3)]) / np.bincount(piece, minlength=n)[:, None]
+        low, high = np.full((n, 3), np.inf), np.full((n, 3), -np.inf)
+        np.minimum.at(low, piece, x)
+        np.maximum.at(high, piece, x)
+        size = np.maximum(0.5 * np.linalg.norm(high - low, axis=1), np.finfo(float).tiny)
+        arm = (x - centre[piece]) / size[piece, None]
+        moves = np.concatenate([np.broadcast_to(np.eye(3), (len(arm), 3, 3)), np.cross(arm[:, None, :], np.eye(3)[None])], axis=2)
+        first = np.r_[True, node[1:] != node[:-1]]
+        own = np.flatnonzero(first)
+        #: (n_dof, 6 n) the motion of every node with the first piece it belongs to
+        self.motions = self._rows(moves, piece, own, 3 * node[own], mesh.n_dof)
+        link = np.flatnonzero(~first)  # pieces that touch at a node must move it alike
+        start = 3 * np.arange(link.size, dtype=np.int64)
+        self.shared = self._rows(moves, piece, own[np.cumsum(first) - 1][link], start, 3 * link.size) - self._rows(moves, piece, link, start, 3 * link.size)
+
+    def _rows(self, moves: np.ndarray, piece: np.ndarray, which: np.ndarray, start: np.ndarray, n_rows: int) -> sp.csr_array:
+        rows = start[:, None, None] + np.arange(3)[None, :, None] + np.zeros((1, 1, 6), dtype=np.int64)
+        cols = 6 * piece[which][:, None, None] + np.arange(6)[None, None, :] + np.zeros((1, 3, 1), dtype=np.int64)
+        return sp.csr_array((moves[which].ravel(), (rows.ravel(), cols.ravel())), shape=(n_rows, 6 * self.n))
+
+    def left_free(self, fixed: np.ndarray, frame: NodalFrame | None, reduction: Reduction) -> np.ndarray:
+        """Orthonormal rows (m, 6 n) that span the motions which supports and ties do not resist."""
+        local = self.motions if frame is None else sp.csr_array(_turn(frame).T @ self.motions)
+        held = sp.csr_array(sp.vstack([local[fixed], self.shared], format="csr"))
+        null = _null_space(_row_space(held), 6 * self.n)
+        if reduction.tied and len(null):
+            rows = sp.csr_array(local[reduction.dependent_dofs] - reduction.weights @ local[reduction.kept_dofs])
+            _, s, vh = np.linalg.svd(_row_space(rows) @ null.T, full_matrices=True)
+            null = vh[int((s > RELATION_MOTION_TOL * math.sqrt(max(rows.shape[0], 1))).sum()):] @ null
+        return null
+
+    def describe(self, null: np.ndarray) -> tuple[str, ...]:
+        """The motions of each piece in turn, with the pieces before it held still."""
+        out = []
+        for i in range(self.n):
+            if not len(null):
+                break
+            u, s, vh = np.linalg.svd(null[:, 6 * i : 6 * i + 6], full_matrices=True)
+            share = int((s > 1e-6).sum())
+            if share:
+                bodies = np.unique(self.mesh.tet_body[self.piece == i]).tolist()
+                where = f"bodies {bodies}" if len(bodies) > 1 else f"body {bodies[0]}"
+                out += [f"{where}: {text}" for text in _describe_motions(vh[:share])]
+            null = (u.T @ null)[share:]
+        return tuple(out)
+
+
+def _turn(frame: NodalFrame) -> sp.csr_array:
+    """The rotation of the driver's nodal axes as a matrix: ``u = Q u_local``."""
+    q = np.tile(np.eye(3), (frame.n_nodes, 1, 1))
+    q[frame.nodes] = frame.q
+    n = np.arange(frame.n_nodes + 1)
+    return sp.csr_array(sp.bsr_array((q, n[:-1], n), shape=(3 * frame.n_nodes, 3 * frame.n_nodes)).tocsr())
+
+
+#: The permutation symbol, for the derivatives of cross products.
+_EPS = np.zeros((3, 3, 3))
+_EPS[0, 1, 2] = _EPS[1, 2, 0] = _EPS[2, 0, 1] = 1.0
+_EPS[0, 2, 1] = _EPS[2, 1, 0] = _EPS[1, 0, 2] = -1.0
+
+
+@dataclass(eq=False)
+class _Shape:
+    """The points on the deformed bodies."""
+
+    d: np.ndarray  # (n, 3) from the place on the other side to the point
+    normal: np.ndarray  # (n, 3)
+    gap: np.ndarray  # (n,)
+
+
+class ContactSet:
+    """All sliding contacts of a run: the points of every plan in one table, and what they do at a displacement.
+
+    Displacements are (n_dof,) or (n_nodes, 3) in global axes. A plan with a problem raises it here. The set holds nothing of a run
+    but which rigid motions the supports leave free (``link``), so one set serves one run at a time and any number after each other.
+    """
+
+    def __init__(self, mesh: Mesh, plans: Sequence[ContactPlan]):
+        for plan in plans:
+            if plan.problem is not None:
+                raise plan.problem.error()
+            if plan.points is None:
+                raise InputError(f"the plan of contact {plan.index} was made without a mesh", code=OPTION,
+                                 hint="call plan_contacts with the mesh and the resolved study")
+        if not plans:
+            raise InputError("a contact set needs at least one contact", code=OPTION, hint="leave contact out for a run without one")
+        if len({plan.finite for plan in plans}) > 1:
+            raise InputError("the contacts of a run must all be planned for the same kind of deformation", code=KINEMATICS,
+                             hint="make all plans in one call of plan_contacts")
+        self.mesh, self.plans, self.finite = mesh, tuple(plans), bool(plans[0].finite)
+
+        def joined(name: str) -> np.ndarray:
+            return np.concatenate([getattr(plan.points, name) for plan in self.plans])
+
+        counts = [plan.n_points for plan in self.plans]
+        self.n_points = int(sum(counts))
+        self.owner = np.repeat(np.arange(len(self.plans)), counts)  # the position in ``plans`` of every point
+        self._ranges = np.cumsum([0, *counts])
+        self.stiffness = np.repeat([plan.stiffness for plan in self.plans], counts)
+        self.weight, self.normal, self.start_gap = joined("weight"), joined("normal"), joined("gap")
+        self._facet, self._other, self._at, self._at_other = joined("facet"), joined("other"), joined("at"), joined("at_other")
+        self.nodes, self.other_nodes = mesh.tris[self._facet].astype(np.int64), mesh.tris[self._other].astype(np.int64)
+        self.shape, self.other_shape = tri6_shape(self._at), tri6_shape(self._at_other)
+        self._slopes, self._other_slopes = tri6_grad(self._at), tri6_grad(self._at_other)
+        self._first_stretch = _unit_normals(self._slopes, mesh.nodes[self.nodes])[1]
+        both = np.concatenate([self.nodes, self.other_nodes], axis=1)  # (n, 12)
+        self._dofs = (3 * both[:, :, None] + np.arange(3)).reshape(self.n_points, 36)
+        self._functions = np.concatenate([self.shape, -self.other_shape], axis=1)  # (n, 12)
+        rows = np.repeat(np.arange(self.n_points), 36)
+        #: (n_points, n_dof) dg/du at the start; with small deformation at any time.
+        self.gap_rows = sp.csr_array(((self._functions[:, :, None] * self.normal[:, None, :]).ravel(), (rows, self._dofs.ravel())),
+                                     shape=(self.n_points, mesh.n_dof))
+        if self.finite:  # (n, 3, 12): d and the two slopes of the other facet from the places of the twelve nodes
+            self._maps = np.zeros((self.n_points, 3, 12))
+            self._maps[:, 0] = self._functions
+            self._maps[:, 1:, 6:] = self._other_slopes.transpose(0, 2, 1)
+        self._edge = np.minimum(_shortest_edges(mesh, self._facet), _shortest_edges(mesh, self._other))
+        self._reach = np.repeat([plan.reach for plan in self.plans], counts)
+        self._slip_limit = np.repeat([plan.slip_limit for plan in self.plans], counts)
+        self._band = np.array([CLOSING_BAND * plan.edge for plan in self.plans])
+        self._pattern: _NodePattern | None = None
+        self._pieces: _Pieces | None = None
+        #: The rows of the gaps on the motions that supports and ties leave free, set by ``link``; None: no help for the first touch.
+        self._loose: np.ndarray | None = None
+        self._null = np.zeros((0, 0))  # those motions, orthonormal rows
+        self._loose_scale = 0.0
+        self.closing_evaluations = 0  # how often the help was on since the last ``link``
+        self.seconds = 0.0
+
+    # ------------------------------------------------------------------ kinematics
+    def _places(self, u: np.ndarray) -> np.ndarray:
+        u = np.asarray(u, dtype=np.float64)
+        if u.size != self.mesh.n_dof:
+            raise InputError(f"the displacement has {u.size} values, the mesh {self.mesh.n_dof} degrees of freedom")
+        return self.mesh.nodes + u.reshape(-1, 3)
+
+    def _deformed(self, u: np.ndarray) -> _Shape:
+        x = self._places(u)
+        xm = x[self.other_nodes]
+        d = np.einsum("na,nai->ni", self.shape, x[self.nodes]) - np.einsum("na,nai->ni", self.other_shape, xm)
+        if not self.finite:
+            return _Shape(d, self.normal, self.start_gap + self.gap_rows @ np.asarray(u, dtype=np.float64).reshape(-1))
+        normal, _ = _unit_normals(self._other_slopes, xm)
+        return _Shape(d, normal, np.einsum("ni,ni->n", d, normal))
+
+    def gap(self, u: np.ndarray) -> np.ndarray:
+        """The gap of every point (m): positive open, negative overlap."""
+        return self._deformed(u).gap
+
+    def pressure(self, gap: np.ndarray) -> np.ndarray:
+        """The pressure of the law, a force per undeformed area (Pa)."""
+        return np.maximum(-self.stiffness * gap, 0.0)
+
+    def _derivatives(self, u: np.ndarray, points: np.ndarray, d: np.ndarray, second: bool) -> tuple[np.ndarray, np.ndarray | None]:
+        """First (n, 3, 3) and second (n, 3, 3, 3, 3) derivatives of the gap by ``d``, ``a1`` and ``a2`` at some points."""
+        x = self._places(u)[self.other_nodes[points]]
+        a = np.einsum("nab,nai->nbi", self._other_slopes[points], x)
+        a1, a2 = a[:, 0], a[:, 1]
+        c = np.cross(a1, a2)
+        size = np.linalg.norm(c, axis=1)
+        n, t = c / size[:, None], np.einsum("ni,ni->n", d, c)
+        zero = np.zeros_like(d)
+        t1 = np.stack([c, np.cross(a2, d), np.cross(d, a1)], axis=1)  # of t = d . c
+        s1 = np.stack([zero, np.cross(a2, n), np.cross(n, a1)], axis=1)  # of |c|
+        first = t1 / size[:, None, None] - (t / size**2)[:, None, None] * s1
+        if not second:
+            return first, None
+        m = len(d)
+        t2 = np.zeros((m, 3, 3, 3, 3))
+        t2[:, 0, :, 1, :] = np.einsum("ijk,nk->nij", _EPS, a2)
+        t2[:, 0, :, 2, :] = np.einsum("ijk,nj->nik", _EPS, a1)
+        t2[:, 1, :, 2, :] = np.einsum("ijk,ni->njk", _EPS, d)
+        t2 = t2 + t2.transpose(0, 3, 4, 1, 2)
+        c1 = np.zeros((m, 3, 3, 3))  # dc_i / d(a1, a2)
+        c1[:, :, 1, :] = t2[:, 0, :, 1, :]
+        c1[:, :, 2, :] = t2[:, 0, :, 2, :]
+        cc = np.zeros((m, 3, 3, 3, 3))
+        cc[:, 1, :, 2, :] = np.einsum("ijk,ni->njk", _EPS, n)
+        cc = cc + cc.transpose(0, 3, 4, 1, 2)
+
+        def outer(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+            return np.einsum("naj,nbk->najbk", p, q)
+
+        def by(v: np.ndarray) -> np.ndarray:
+            return v[:, None, None, None, None]
+
+        s2 = (np.einsum("niaj,nibk->najbk", c1, c1) - outer(s1, s1)) / by(size) + cc
+        mixed = outer(t1, s1)
+        out = t2 / by(size) - (mixed + mixed.transpose(0, 3, 4, 1, 2)) / by(size**2) - by(t / size**2) * s2 + by(2.0 * t / size**3) * outer(s1, s1)
+        return first, out
+
+    def _force(self, u: np.ndarray, shape: _Shape, share: np.ndarray) -> np.ndarray:
+        """``- sum share dg/du`` (n_dof,) for a force ``share`` (N) at every point."""
+        if not self.finite:
+            return -(self.gap_rows.T @ share)
+        on = np.flatnonzero(share)
+        first, _ = self._derivatives(u, on, shape.d[on], False)
+        nodal = np.einsum("n,naj,nab->nbj", -share[on], first, self._maps[on], optimize=True)
+        return np.bincount(self._dofs[on].ravel(), weights=nodal.ravel(), minlength=self.mesh.n_dof)
+
+    # ------------------------------------------------------------------ stiffness
+    @property
+    def pattern(self) -> _NodePattern:
+        """The pairs of nodes that can be coupled, made once."""
+        if self._pattern is None:
+            n = self.mesh.n_nodes
+            new = np.r_[True, (self._facet[1:] != self._facet[:-1]) | (self._other[1:] != self._other[:-1]) | (self.owner[1:] != self.owner[:-1])]
+            self._pair = np.cumsum(new) - 1
+            nodes = np.concatenate([self.nodes[new], self.other_nodes[new]], axis=1)
+            keys, slots = np.unique((nodes[:, :, None] * n + nodes[:, None, :]).ravel(), return_inverse=True)
+            indptr = np.concatenate([[0], np.cumsum(np.bincount(keys // n, minlength=n))])
+            self._pattern = _NodePattern(indptr.astype(np.int32), (keys % n).astype(np.int32), slots.reshape(-1, 144), n)
+        return self._pattern
+
+    def _stiffness(self, u: np.ndarray, shape: _Shape, pressure: np.ndarray, on: np.ndarray) -> np.ndarray:
+        """The blocks (n_blocks, 3, 3) of the points ``on``. ``pressure`` is that of the law: it is zero at a point that only helps."""
+        pattern = self.pattern
+        out = np.zeros((pattern.indices.size, 9))
+        for start in range(0, on.size, CHUNK_POINTS):
+            i = on[start : start + CHUNK_POINTS]
+            stiff = self.weight[i] * self.stiffness[i]
+            if self.finite:
+                first, second = self._derivatives(u, i, shape.d[i], True)
+                core = stiff[:, None, None, None, None] * np.einsum("naj,nbk->najbk", first, first)
+                core -= (self.weight[i] * pressure[i])[:, None, None, None, None] * second
+                m = self._maps[i]
+                left = np.einsum("nac,najbk->ncjbk", m, core)
+                ke = np.einsum("ncjbk,nbd->ncjdk", left, m)
+            else:
+                row = self._functions[i][:, :, None] * self.normal[i][:, None, :]
+                ke = np.einsum("n,ncj,ndk->ncjdk", stiff, row, row, optimize=True)
+            pair = self._pair[i]
+            first_of = np.flatnonzero(np.r_[True, pair[1:] != pair[:-1]])  # points are sorted by pair
+            ke = np.add.reduceat(ke, first_of, axis=0).transpose(0, 1, 3, 2, 4).reshape(-1, 9)
+            slots = pattern.slots[pair[first_of]].ravel()
+            for k in range(9):
+                out[:, k] += np.bincount(slots, weights=ke[:, k], minlength=len(out))
+        return out.reshape(-1, 3, 3)
+
+    # ------------------------------------------------------------------ the first touch
+    def _free_with(self, on: np.ndarray) -> bool:
+        """Whether supports, ties and the points ``on`` together leave a rigid motion free."""
+        if self._loose is None:
+            return False
+        rows = self._loose[on]
+        return bool(np.linalg.eigvalsh(rows.T @ rows)[0] < CLOSING_RANK_TOL * self._loose_scale)
+
+    def _helpers(self, gap: np.ndarray, closed: np.ndarray) -> np.ndarray:
+        """The open points that are treated as closed in the linear solve (bool per point)."""
+        helps = np.zeros(self.n_points, dtype=bool)
+        if not self._free_with(closed):
+            return helps
+
+        def band(k: int) -> None:
+            mine = slice(self._ranges[k], self._ranges[k + 1])
+            is_open = ~closed[mine]
+            if is_open.any():
+                helps[mine] = is_open & (gap[mine] <= gap[mine][is_open].min() + self._band[k])
+
+        touching = [bool(closed[self._ranges[k] : self._ranges[k + 1]].any()) for k in range(len(self.plans))]
+        for k, touches in enumerate(touching):
+            if not touches:
+                band(k)
+        if self._free_with(closed | helps):  # the closed points of a contact are too few to hold what it must hold
+            for k, touches in enumerate(touching):
+                if touches:
+                    band(k)
+        return helps
+
+    def lost(self, closed: np.ndarray) -> tuple[str, ...]:
+        """The motions of bodies that contact alone holds and has let go: free with the points ``closed``, while a contact has none.
+        Empty when nothing is lost."""
+        apart = [not closed[self._ranges[k] : self._ranges[k + 1]].any() for k in range(len(self.plans))]
+        if not any(apart) or not self._free_with(closed):
+            return ()
+        rows = self._loose[closed]
+        size, along = np.linalg.eigh(rows.T @ rows)
+        return self._pieces.describe(along[:, size < CLOSING_RANK_TOL * self._loose_scale].T @ self._null)
+
+    # ------------------------------------------------------------------ the evaluation
+    def evaluate(self, u: np.ndarray, *, tangent: bool, closing: bool = False) -> ContactEvaluation:
+        """Force, and with ``tangent`` the stiffness, at a displacement in global axes.
+
+        ``closing`` allows the help for the first touch; it is used only while supports, ties and closed points leave a rigid
+        motion free. That needs ``link``, which says what the supports hold."""
+        t0 = time.perf_counter()
+        shape = self._deformed(u)
+        pressure = self.pressure(shape.gap)
+        closed = pressure > 0.0
+        out = ContactEvaluation(self._force(u, shape, self.weight * pressure), closed)
+        if tangent:
+            on = closed
+            if closing:
+                helps = self._helpers(shape.gap, closed)
+                if helps.any():
+                    on = closed | helps
+                    out.closing_force = self._force(u, shape, np.where(helps, -self.weight * self.stiffness * shape.gap, 0.0))
+                    self.closing_evaluations += 1
+            out.blocks, out.pattern = self._stiffness(u, shape, pressure, np.flatnonzero(on)), self.pattern
+        self.seconds += time.perf_counter() - t0
+        return out
+
+    # ------------------------------------------------------------------ what is reported
+    def _slip(self, shape: _Shape) -> np.ndarray:
+        """How far every point has moved along the other side since the start (m)."""
+        return np.linalg.norm(shape.d - np.einsum("ni,ni->n", shape.d, shape.normal)[:, None] * shape.normal, axis=1)
+
+    def _area_ratio(self, u: np.ndarray) -> np.ndarray:
+        """Present over first area of the following side at every point (1 with small deformation)."""
+        if not self.finite:
+            return np.ones(self.n_points)
+        return _unit_normals(self._slopes, self._places(u)[self.nodes])[1] / self._first_stretch
+
+    def _averages(self, values: np.ndarray, area: np.ndarray, points: slice) -> np.ndarray:
+        """Weighted means at the nodes (n_nodes,): ``sum w Nm v / sum w Nm area``, NaN where no points lie."""
+        nodes, w = self.nodes[points].ravel(), self.weight[points]
+        functions = self.shape[points] @ ties.TRI6_MODIFY.T
+        n = self.mesh.n_nodes
+        cover = np.bincount(nodes, weights=(functions * w[:, None]).ravel(), minlength=n)
+        below = np.bincount(nodes, weights=(functions * (w * area[points])[:, None]).ravel(), minlength=n)
+        above = np.bincount(nodes, weights=(functions * (w * values[points])[:, None]).ravel(), minlength=n)
+        facets = np.unique(self._facet[points])
+        whole = np.zeros(n)
+        np.add.at(whole, self.mesh.tris[facets], self.mesh.tri_areas_normals(facets)[0][:, None] * np.array([2, 2, 2, 3, 3, 3]) / 15.0)
+        has = cover > COVER_SHARE * np.maximum(whole, np.finfo(float).tiny)
+        out = np.full(n, np.nan)
+        out[has] = above[has] / below[has]
+        return out
+
+    @cached_property
+    def _own_places(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The nodes of the following sides, once per contact: the node, a point next to it, and the values (n, 6) and slopes (n, 6, 2) of
+        the functions of that point's other facet at the place closest to the node. A node without a clear closest place is left out."""
+        x, nodes = self.mesh.nodes, self.nodes.ravel()
+        away = np.linalg.norm(x[self.nodes] - np.einsum("na,nai->ni", self.shape, x[self.nodes])[:, None], axis=2).ravel()
+        owner = np.repeat(self.owner, self.nodes.shape[1])
+        order = np.lexsort((away, owner, nodes))
+        first = order[np.r_[True, (np.diff(nodes[order]) != 0) | (np.diff(owner[order]) != 0)]]
+        node, point = nodes[first], first // self.nodes.shape[1]
+        at, found = _closest(x[self.other_nodes[point]], x[node], self._at_other[point])
+        return node[found], point[found], tri6_shape(at[found]), tri6_grad(at[found])
+
+    def _apart(self, u: np.ndarray, gap: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The nodes of the following sides, the position of their contact, and whether each is itself farther open than the largest
+        overlap of that contact. ``gap`` is that of the points."""
+        node, point, shape, slopes = self._own_places
+        x = self._places(u)
+        other = x[self.other_nodes[point]]
+        normal = _unit_normals(slopes, other if self.finite else self.mesh.nodes[self.other_nodes[point]])[0]
+        own = np.einsum("ni,ni->n", x[node] - np.einsum("na,nai->ni", shape, other), normal)
+        deepest = np.array([max(0.0, -float(gap[a:b].min())) for a, b in zip(self._ranges, self._ranges[1:], strict=False)])
+        return node, self.owner[point], own > deepest[self.owner[point]]
+
+    def fields(self, u: np.ndarray) -> dict[str, np.ndarray]:
+        """``contact_pressure`` (Pa, force per present area) and ``contact_opening`` (m, negative where the sides overlap) at the nodes
+        of the following sides, (n_nodes,). NaN ("no value") at all other nodes, as in results read from CalculiX.
+
+        Both are weighted means over the facets around a node, not values at the node. Where the pressure varies they are right to first
+        order in the size of a facet: a pressure that grows by 60 % over 3 or 4 facets is off by up to 5 % at the rim, while the points
+        have it exactly (``max_point_pressure`` of ``report``). A mean that extends the slope to the node was measured: exact there, nearer
+        on a ball on a block (centre -0.5 % instead of -1.7 %), but 1.6 times farther off on curved faces that fit each other, where the
+        points scatter. The functions of the mean are negative on a part of a facet, so beside the edge of a closed part the mean of a
+        pressure can come out below zero; contact never pulls, so it is reported as zero there. It is zero, too, at a node that is itself
+        farther open than the largest overlap of its contact (the mean alone gave such nodes up to a quarter of the largest pressure, on
+        domes that touch on a few facets)."""
+        gap, everything = self._deformed(u).gap, slice(None)
+        pressure = np.maximum(self._averages(self.pressure(gap), self._area_ratio(u), everything), 0.0)
+        nodes, _, apart = self._apart(u, gap)
+        pressure[np.setdiff1d(nodes[apart], nodes[~apart])] = 0.0  # a node of two contacts keeps what one of them presses on it
+        return {"contact_pressure": pressure,
+                "contact_opening": self._averages(gap, np.ones(self.n_points), everything)}
+
+    def report(self, u: np.ndarray) -> list[dict[str, Any]]:
+        """One JSON-safe row per contact: what the two sides do to each other at this displacement.
+
+        ``force`` is the force on side a (N, a vector), ``force_b`` the one on side b from the nodes of that side; they add up to zero.
+        ``max_pressure`` is the largest nodal value of ``fields``, a mean over the facets around a node; ``max_point_pressure`` is the largest
+        pressure at the points themselves, which misses no peak and also shows the scatter that ``roughness`` measures. ``roughness`` is the root mean square of the pressure at the
+        points against the nodal values, over the mean pressure: above 0.25 the mesh is too coarse for the shape of the faces.
+        """
+        shape = self._deformed(u)
+        pressure, ratio, slip = self.pressure(shape.gap), self._area_ratio(u), self._slip(shape)
+        out, far = [], self._apart(u, shape.gap)
+        for k, plan in enumerate(self.plans):
+            mine = slice(self._ranges[k], self._ranges[k + 1])
+            closed = pressure[mine] > 0.0
+            share = np.zeros(self.n_points)
+            share[mine] = self.weight[mine] * pressure[mine]
+            nodal = self._force(u, shape, share).reshape(-1, 3)
+            mean = np.where(closed, 1.0, 0.0) * self.weight[mine]
+            following = -nodal[np.unique(self.nodes[mine])].sum(axis=0)  # an internal force: the bodies feel its opposite
+            other = -nodal[np.unique(self.other_nodes[mine])].sum(axis=0)
+            nodes = self._averages(pressure, ratio, mine)
+            apart = far[1] == k
+            nodal_max = np.nan_to_num(nodes)
+            nodal_max[far[0][apart & far[2]]] = 0.0
+            true = pressure[mine] / ratio[mine]
+            rough, relative = 0.0, slip[mine] / self._edge[mine]
+            if closed.any():
+                functions = self.shape[mine] @ ties.TRI6_MODIFY.T
+                smooth = np.einsum("na,na->n", functions, np.nan_to_num(nodes[self.nodes[mine]]))
+                average = float((mean * true).sum() / mean.sum())
+                rough = math.sqrt(float((mean * (true - smooth) ** 2).sum() / mean.sum())) / average
+            n_closed = int(closed.sum())
+            a, b = (following, other) if plan.following == "a" else (other, following)
+            out.append({
+                "contact": int(plan.index), "force": a.tolist(), "force_b": b.tolist(),
+                "max_pressure": float(nodal_max.max(initial=0.0)),
+                "max_point_pressure": float(true.max(initial=0.0)),
+                "max_overlap": float(max(0.0, -shape.gap[mine].min())), "min_gap": float(shape.gap[mine].min()),
+                "closed_area": float((mean * ratio[mine]).sum()), "max_slip": float(slip[mine][closed].max(initial=0.0)),
+                "slip_over_edge": float(relative[closed].max(initial=0.0)), "slip_limit": float(plan.slip_limit),
+                "status": "open" if n_closed == 0 else "closed" if n_closed == closed.size else "partly closed",
+                "stiffness": float(plan.stiffness), "following": plan.following, "n_points": int(closed.size), "n_closed": n_closed,
+                "edge": float(plan.edge), "reach": float(plan.reach), "roughness": rough,
+            })
+        return out
+
+    def check(self, u: np.ndarray) -> None:
+        """Refuse a displacement at which the points no longer say what touches what: ``contact_slid_too_far``, ``contact_reach_too_small``."""
+        shape = self._deformed(u)
+        closed = self.pressure(shape.gap) > 0.0
+        if not closed.any():
+            return
+        far = np.where(closed, self.start_gap - REACH_SHARE * self._reach, -np.inf)
+        at = int(far.argmax())
+        if far[at] > 0.0:
+            plan = self.plans[self.owner[at]]
+            raise ConvergenceError(
+                f"contact {plan.index}: a point that started {self.start_gap[at]:.3g} m away has closed, and only parts within the reach of "
+                f"{plan.reach:.3g} m have a partner: its neighbours beyond would pass through the other side unseen", code=REACH,
+                hint=f"raise nl_contact_reach above {plan.reach:.3g} m, by as much as the gap that closes",
+                details={"contact": plan.index, "start_gap": float(self.start_gap[at]), "reach": plan.reach})
+        slip = self._slip(shape)
+        over = np.where(closed, slip / self._edge / self._slip_limit, 0.0)
+        at = int(over.argmax())
+        if over[at] > 1.0:
+            plan = self.plans[self.owner[at]]
+            ratio = float(slip[at] / self._edge[at])
+            raise ConvergenceError(
+                f"contact {plan.index}: the sides have slid {slip[at]:.3g} m along each other, {ratio:.4g} of an element edge there, and the limit is "
+                f"{plan.slip_limit:g}: each point keeps the place it had on the other side at the start", code=SLID,
+                hint="run the study on CalculiX, which finds the places again; or mesh the parts in their slid position; or, if the stress beside the "
+                     f"contact does not matter, raise nl_contact_slip_limit (up to {SLIP_LIMIT_MAX:g})",
+                details={"contact": plan.index, "slip": float(slip[at]), "slip_over_edge": ratio, "slip_limit": plan.slip_limit})
+
+    def marks(self) -> list[dict[str, Any]]:
+        """What a stored state must agree in to be continued with this set: JSON-safe, one entry per contact. Places are rounded, so
+        that the last digits of another machine do not make another contact of the same one."""
+        out = []
+        for plan in self.plans:
+            p, mark = plan.points, hashlib.sha256()
+            for part in (p.facet, p.other, np.rint(p.at / PLACE_STEP), np.rint(p.at_other / PLACE_STEP)):
+                mark.update(np.ascontiguousarray(part).astype("<i8").tobytes())
+            out.append({"contact": int(plan.index), "following": plan.following, "stiffness": float(f"{plan.stiffness:.9g}"),
+                        "reach": float(f"{plan.reach:.9g}"), "slip_limit": float(plan.slip_limit), "large_deformation": plan.finite,
+                        "n_points": plan.n_points, "points": mark.hexdigest()})
+        return out
+
+    # ------------------------------------------------------------------ what holds the bodies
+    def _motions(self, fixed: np.ndarray, frame: NodalFrame | None, reduction: Reduction) -> tuple[FreeMotions, np.ndarray, np.ndarray]:
+        """The free motions, those that supports and ties leave (m, 6 per piece), and the rows of the gaps on them (n_points, m)."""
+        if self._pieces is None:
+            self._pieces = _Pieces(self.mesh)
+        pieces = self._pieces
+        null = pieces.left_free(fixed, frame, reduction)
+        if not len(null):
+            return FreeMotions(), null, np.zeros((self.n_points, 0))
+        rows = np.asarray((self.gap_rows @ pieces.motions) @ null.T)
+        total = np.bincount(self.owner, weights=self.weight)
+        _, s, vh = np.linalg.svd(np.linalg.qr(rows * np.sqrt(self.weight / total[self.owner])[:, None], mode="r"), full_matrices=True)
+        left = vh[int((s > FREE_MOTION_TOL).sum()):] @ null
+        return FreeMotions(pieces.describe(null), pieces.describe(left)), null, rows
+
+    def free_motions(self, constraints: Any) -> FreeMotions:
+        """Which rigid motions the constraints leave free, and which of them are left with every point closed.
+
+        ``constraints`` is the map of the supports, with the ties if there are any, made *without* the sliding contacts:
+        ``build_constraints`` of the study without them, or ``build_tied_constraints(..., sliding_elsewhere=True)``. The answer says what
+        is certainly free. A motion that only points which never close resist passes as held; the run then ends in ``contact_lost``.
+        """
+        supports = supports_from_constraints(constraints, self.mesh.n_dof)
+        free = np.setdiff1d(np.arange(self.mesh.n_dof), supports.fixed)
+        return self._motions(supports.fixed, supports.frame, make_reduction(free, supports.fixed, supports))[0]
+
+    def link(self, reduction: Reduction, frame: NodalFrame | None, base: Any) -> ContactLink:
+        """Tie the set to the unknowns of a run. ``base`` is the ``SubPattern`` of the tangent on them. Raises ``contact_free_motion``."""
+        motions, self._null, rows = self._motions(reduction.fixed, frame, reduction)
+        if motions.problem is not None:
+            raise motions.problem.error()
+        self.closing_evaluations, self.seconds = 0, 0.0
+        self._loose = rows if rows.shape[1] else None
+        self._loose_scale = float(np.linalg.eigvalsh(rows.T @ rows)[-1]) if rows.shape[1] else 0.0
+        return ContactLink(self, motions, reduction, frame, base)
+
+
+def _shortest_edges(mesh: Mesh, facets: np.ndarray) -> np.ndarray:
+    x = mesh.nodes[mesh.tris[facets, :3]]
+    return np.linalg.norm(x - x[:, [1, 2, 0]], axis=2).min(axis=1)
+
+
+# --------------------------------------------------------------------------------------------- the driver's side
+class ContactLink:
+    """The contact on the unknowns of one run: the driver's axes and one sparsity pattern for tangent and contact together.
+
+    The pattern is the union of the tangent on the unknowns (with a tie the reduced one, ``Tc^T K Tc``) and of everything that any
+    pair of facets could add. ``join`` writes both into it, on the host or, for a CuPy matrix, on its card."""
+
+    def __init__(self, contacts: ContactSet, motions: FreeMotions, reduction: Reduction, frame: NodalFrame | None, base: Any):
+        self.contacts, self.motions, self.reduction, self.frame = contacts, motions, reduction, frame
+        pattern = contacts.pattern
+        n_dof = contacts.mesh.n_dof
+        if frame is not None:
+            where = np.full(frame.n_nodes, -1, dtype=np.int64)
+            where[frame.nodes] = np.arange(frame.nodes.size)
+            row, col = where[pattern.row], where[pattern.indices]
+            left, right = np.flatnonzero(row >= 0), np.flatnonzero(col >= 0)
+            self._turns = (left, frame.q[row[left]], right, frame.q[col[right]])
+        # the entries of the blocks between free degrees of freedom, in the order of a CSR matrix on them
+        number = np.full(n_dof, -1, dtype=np.int64)
+        number[reduction.free] = np.arange(reduction.n_free)
+        k = np.arange(3)
+        rows = number[(3 * pattern.row[:, None, None] + k[None, :, None] + 0 * k[None, None, :]).ravel()]
+        cols = number[(3 * pattern.indices.astype(np.int64)[:, None, None] + 0 * k[None, :, None] + k[None, None, :]).ravel()]
+        taken = np.flatnonzero((rows >= 0) & (cols >= 0))
+        self._take = taken[np.lexsort((cols[taken], rows[taken]))]
+        n = reduction.n_free
+        indptr = np.concatenate([[0], np.cumsum(np.bincount(rows[self._take], minlength=n))])
+        self._own = sp.csr_array((np.ones(self._take.size), cols[self._take], indptr), shape=(n, n))
+        added = self._own
+        if reduction.tied:
+            tc = _ones(reduction.matrix)
+            added = _ones(_sorted(tc.T @ (self._own @ tc)))
+            self._expand, self._restrict = reduction.matrix, sp.csr_array(reduction.matrix.T)
+            self._added_keys = _keys(added, added.shape[1])
+        _checked_entries(max(int(base.indices.size), int(added.nnz)))
+        # one sum tells where both parts lie in the union: 1 marks a place of the tangent, 2 one of the contact
+        whole = _sorted(sp.csr_array((np.ones(base.indices.size), base.indices, base.indptr), shape=base.shape) + 2.0 * added)
+        marks = whole.data.astype(np.int64)
+        self.n_entries = _checked_entries(int(whole.nnz))
+        self._at_base, self._at_added = np.flatnonzero(marks & 1), np.flatnonzero(marks & 2)
+        if self._at_base.size != base.indices.size or self._at_added.size != added.nnz:
+            raise InputError("the parts of the tangent with contact do not fit its sparsity pattern", code="bad_contact_pattern")
+        self.shape = base.shape
+        self.indptr, self.indices = np.asarray(whole.indptr, dtype=np.int32), np.asarray(whole.indices, dtype=np.int32)
+        self._card: tuple[int, Any] | None = None  # the pattern on a card
+
+    def to_driver(self, ev: ContactEvaluation) -> ContactEvaluation:
+        """The same evaluation in the driver's nodal axes."""
+        if self.frame is None:
+            return ev
+        blocks = ev.blocks
+        if blocks is not None:
+            left, turn_left, right, turn_right = self._turns
+            blocks = blocks.copy()
+            blocks[left] = np.einsum("nki,nkj->nij", turn_left, blocks[left])
+            blocks[right] = np.einsum("nik,nkj->nij", blocks[right], turn_right)
+        return dataclasses.replace(ev, force=self.frame.to_local(ev.force), blocks=blocks,
+                                   closing_force=None if ev.closing_force is None else self.frame.to_local(ev.closing_force))
+
+    def _values(self, ev: ContactEvaluation) -> tuple[np.ndarray, np.ndarray]:
+        """The entries of the contact on the unknowns and their places in the joined pattern."""
+        own = ev.blocks.reshape(-1)[self._take]
+        if not self.reduction.tied:
+            return own, self._at_added
+        k = sp.csr_array((own, self._own.indices, self._own.indptr), shape=self._own.shape)
+        product = _sorted(self._restrict @ (k @ self._expand))
+        return product.data, self._at_added[_find(self._added_keys, _keys(product, product.shape[1]))]
+
+    def join(self, tangent: Any, ev: ContactEvaluation) -> Any:
+        """Tangent plus contact as CSR with the one pattern of the run, where the tangent is: SciPy on the host, CuPy on a card."""
+        values, places = self._values(ev)
+        if not sp.issparse(tangent):
+            return self._join_on_card(tangent, values, places)
+        data = np.zeros(self.n_entries)
+        data[self._at_base] = tangent.data
+        data[places] += values
+        out = sp.csr_matrix((data, self.indices, self.indptr), shape=self.shape)
+        out.has_canonical_format = True  # sorted and without duplicates, by construction
+        return out
+
+    def _join_on_card(self, tangent: Any, values: np.ndarray, places: np.ndarray) -> Any:
+        import cupy as cp
+        import cupyx.scipy.sparse as csp
+
+        device = int(tangent.data.device.id)
+        with cp.cuda.Device(device):
+            if self._card is None or self._card[0] != device:
+                self._card = (device, tuple(cp.asarray(a) for a in (self._at_base, self.indices, self.indptr)))
+            at_base, indices, indptr = self._card[1]
+            data = cp.zeros(self.n_entries)
+            data[at_base] = tangent.data
+            data[cp.asarray(places)] += cp.asarray(values)
+            out = csp.csr_matrix((data, indices, indptr), shape=self.shape)
+            out.has_canonical_format = True
+            return out
+
+    def close(self) -> None:
+        """Give back what is on the card."""
+        self._card = None
+
+    def summary(self, u: np.ndarray) -> dict[str, Any]:
+        """What the summary of a run says about its contacts."""
+        return {"contacts": self.contacts.report(u), "held_by_contact": list(self.motions.without_contact), "n_points": self.contacts.n_points,
+                "closing_evaluations": int(self.contacts.closing_evaluations), "tangent_entries": int(self.n_entries),
+                "large_deformation": self.contacts.finite, "seconds": float(self.contacts.seconds)}

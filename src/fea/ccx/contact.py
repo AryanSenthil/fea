@@ -8,7 +8,12 @@ face k = ``S(k+1)``).
 
 Choices, each from the CalculiX 2.24 manual and checked by ``tests/ccx/test_contact*.py``:
 
-* ``bonded`` is a ``*TIE`` (multi-point constraints from the dependent nodes to the independent faces).
+* ``bonded`` is a ``*TIE`` (multi-point constraints from the dependent nodes to the independent faces). ``ADJUST=NO``
+  keeps CalculiX from moving nodes onto the other side, so a gap stays as it is, and ``POSITION TOLERANCE`` is the
+  distance the in-house tie (``fea.fem.ties``) uses for the same study (``tie_tolerance``), so both tie the same nodes.
+  A joint of which no node is that near is refused (``contact_gap``). Where a dependent node lies just
+  beside the other side, the card names the nodes to tie and not the faces: given faces, CalculiX also ties nodes up to about
+  0.4 % of a facet edge outside the outline of the other side, which ``POSITION TOLERANCE`` does not govern.
   It keeps a linear model linear. Measured on two blocks with meshes that do not match: displacements and
   the transmitted force are right to 0.4 %, but a uniform stress comes out between -17 % and +9 % at the
   interface. ``bonded_method="tied_contact"`` writes face-to-face penalty contact with
@@ -35,7 +40,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
 import numpy as np
@@ -52,8 +57,13 @@ from fea.core.study import Contact, StudySpec, StudyType
 from fea.fem.ties import (  # noqa: F401 - the two tolerances are part of this module's surface
     AREA_TIE_TOL,
     MESH_TIE_TOL,
+    NONLINEAR_PREFIX,
+    ROUND_OFF_FACTOR,
+    TOLERANCE_SLACK,
+    TieOptions,
     _Side,
     _side,
+    _tolerance,
     choose_dependent,
     supported_nodes,
 )
@@ -75,6 +85,8 @@ TOUCH_FACTOR = 1.0
 CONTROLS_CONTACT_DEFAULTS = (0.001, 0.1, 100, 60)
 #: Prefix of option keys in ``study.solver.extra``.
 EXTRA_PREFIX = "ccx_contact_"
+#: The key of the in-house tie for the same distance: it counts here too when ``ccx_contact_tie_position_tolerance`` is not given.
+INHOUSE_TOLERANCE_KEY = f"{NONLINEAR_PREFIX}position_tolerance"
 #: What an unresolved face selector is answered with.
 _RESOLVE_HINT = "run fea.core.study.resolve_study before writing CalculiX cards"
 
@@ -109,7 +121,8 @@ class ContactOptions:
     #: Stick slope of friction in Pa/m; ``None`` = ``stick_slope_ratio * K``.
     stick_slope: float | None = None
     stick_slope_ratio: float = STICK_SLOPE_RATIO
-    #: ``*TIE, POSITION TOLERANCE`` in m; ``None`` = the CalculiX default (2.5 % of the typical element size).
+    #: ``*TIE, POSITION TOLERANCE`` in m; ``None`` = that of the in-house tie: ``solver.extra["nl_tie_position_tolerance"]``,
+    #: else 2.5 % of the element edge length of the dependent side.
     tie_position_tolerance: float | None = None
     #: ``*CONTACT PAIR, ADJUST`` in m: dependent nodes closer than this are moved onto the other side. ``None`` = off.
     adjust: float | None = None
@@ -172,6 +185,12 @@ class ContactPlan:
     stick_slope: float | None = None  # Pa/m
     friction: float = 0.0
     notes: tuple[str, ...] = ()
+    tie_tolerance: float | None = None  # m: the POSITION TOLERANCE of a ``*TIE``
+    #: Of a ``*TIE``: the nodes of the dependent side, and how far (m) each is from the other side straight across; infinite
+    #: for a node that does not lie on it or is more than one element edge away. Those within ``tie_tolerance`` are tied.
+    tie_nodes: np.ndarray | None = field(default=None, compare=False, repr=False)
+    tie_distance: np.ndarray | None = field(default=None, compare=False, repr=False)
+    tie_by_nodes: bool = False  # the card names the nodes within ``tie_tolerance``, not the faces of the dependent side
 
 
 def _fmt(value: float) -> str:
@@ -232,6 +251,49 @@ def _touching(mesh: Mesh, dep: _Side, ind: _Side) -> int:
     return int(np.count_nonzero(dist <= TOUCH_FACTOR * ind.edge))
 
 
+def tie_tolerance(study: StudySpec, mesh: Mesh, dep: _Side, ind: _Side, opts: ContactOptions) -> float:
+    """The ``POSITION TOLERANCE`` of a ``*TIE`` in m: the distance within which the in-house tie of the same study ties a node.
+
+    Its round-off is in it, as in ``fea.fem.ties``: without it a gap of exactly the tolerance would be tied there and not
+    by CalculiX, which compares with coordinates it reads from text.
+    """
+    if opts.tie_position_tolerance is not None:
+        tolerance = opts.tie_position_tolerance
+    else:
+        tolerance = _tolerance(dep, TieOptions(position_tolerance=study.solver.extra.get(INHOUSE_TOLERANCE_KEY), prefix=NONLINEAR_PREFIX))
+    largest = max(float(np.abs(mesh.nodes[side.nodes]).max(initial=0.0)) for side in (dep, ind))
+    return float(tolerance * (1.0 + TOLERANCE_SLACK) + ROUND_OFF_FACTOR * np.finfo(np.float64).eps * largest)
+
+
+def _reached(mesh: Mesh, label: str, dependent: str, other: str, dep: _Side, ind: _Side, tolerance: float) -> tuple[np.ndarray, np.ndarray]:
+    """The dependent nodes of a tie and their distances from the other side. A joint without a node to tie is refused here:
+    CalculiX would only warn and solve two loose bodies."""
+    from fea.ccx._reactions import side_distance
+
+    nodes, distance = side_distance(mesh, dep.faces, ind.faces, max(TOUCH_FACTOR * ind.edge, tolerance))
+    if (distance <= tolerance).any():
+        return nodes, distance
+    nearest = float(distance.min())
+    if math.isfinite(nearest):
+        found = f"the nearest is {nearest:.3g} m away"
+        hint = (f"bonded faces must lie on each other: check the face selection, or set solver.extra['{EXTRA_PREFIX}tie_position_tolerance'] (in m) "
+                "above the gap if the gap is meant")
+    else:
+        found = "none lies straight across from it within one element edge"
+        hint = ("bonded faces must lie on each other: check the face selection; or let the other side follow, with "
+                f"solver.extra['{EXTRA_PREFIX}dependent'] = '{other}'")
+    raise InputError(
+        f"{label}: no node of side {dependent} lies within {tolerance:.3g} m of side {other}, so nothing would be tied: {found}", code="contact_gap",
+        hint=hint, details={"tolerance": tolerance, "nearest": nearest if math.isfinite(nearest) else None})
+
+
+def _some_beside(mesh: Mesh, dep: _Side, ind: _Side, left: np.ndarray, tolerance: float) -> bool:
+    """Whether a node of ``left``, which is not to be tied, lies so near the other side that CalculiX could tie it."""
+    from fea.ccx._reactions import tie_points
+
+    return bool(left.size and np.isin(left, tie_points(mesh, [(dep.faces, ind.faces)], tolerance).node).any())
+
+
 def _softer_modulus(materials: Mapping[int, Material], a: _Side, b: _Side) -> float:
     moduli = []
     for body in (*a.bodies, *b.bodies):
@@ -253,11 +315,11 @@ def plan_contacts(
     mats = dict(materials) if materials is not None else body_materials(study, mesh)
     constrained = supported_nodes(study, mesh, hint=_RESOLVE_HINT)
     for index, contact in enumerate(study.contacts):
-        plans.append(_plan_one(index, contact, mesh, mats, constrained, opts))
+        plans.append(_plan_one(index, contact, study, mesh, mats, constrained, opts))
     return plans
 
 
-def _plan_one(index: int, contact: Contact, mesh: Mesh, mats: Mapping[int, Material], constrained: np.ndarray,
+def _plan_one(index: int, contact: Contact, study: StudySpec, mesh: Mesh, mats: Mapping[int, Material], constrained: np.ndarray,
               opts: ContactOptions) -> ContactPlan:
     label = f"contact {index + 1} ({contact.kind})"
     faces_a = _face_ids(contact.faces_a, f"{label}: faces_a")
@@ -315,7 +377,10 @@ def _plan_one(index: int, contact: Contact, mesh: Mesh, mats: Mapping[int, Mater
         "independent_surface": _surface_name(index, other, ind.faces),
     }
     if tie:
-        return ContactPlan(method="tie", notes=tuple(notes), **plan)
+        tolerance = tie_tolerance(study, mesh, dep, ind, opts)
+        nodes, distance = _reached(mesh, label, dependent, other, dep, ind, tolerance)
+        return ContactPlan(method="tie", notes=tuple(notes), tie_tolerance=tolerance, tie_nodes=nodes, tie_distance=distance,
+                           tie_by_nodes=_some_beside(mesh, dep, ind, nodes[distance > tolerance], tolerance), **plan)
 
     stiffness = opts.normal_stiffness
     if stiffness is None:
@@ -446,8 +511,13 @@ def contact_cards(
                 model.append(_surface_cards(mesh, name, _side(mesh, faces)))
                 written.add(name)
         if plan.method == "tie":
-            tol = f", POSITION TOLERANCE={_fmt(opts.tie_position_tolerance)}" if opts.tie_position_tolerance is not None else ""
-            model.append(f"*TIE, NAME=TIE{plan.index + 1}{tol}\n{plan.dependent_surface}, {plan.independent_surface}\n")
+            tied = plan.dependent_surface
+            if plan.tie_by_nodes:
+                tied = f"TN{plan.index + 1}"
+                rows = "".join(f"{node + 1}\n" for node in plan.tie_nodes[plan.tie_distance <= plan.tie_tolerance].tolist())
+                model.append(f"*SURFACE, NAME={tied}, TYPE=NODE\n{rows}")
+            model.append(f"*TIE, NAME=TIE{plan.index + 1}, POSITION TOLERANCE={_fmt(plan.tie_tolerance)}, ADJUST=NO\n"
+                         f"{tied}, {plan.independent_surface}\n")
             continue
         model.append(f"*SURFACE INTERACTION, NAME={plan.interaction}\n")
         if plan.method == "tied_contact":

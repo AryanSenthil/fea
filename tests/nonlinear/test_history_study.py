@@ -544,3 +544,72 @@ def test_an_event_with_nothing_but_its_supports_runs():
     ends = {step.value: float(step.node_fields["displacement"][mesh.face_nodes(2), 0].mean()) for step in result.steps}
     assert ends == pytest.approx({2.0: 0.0, 3.0: 0.25e-4, 6.0: 1e-4, 9.0: 1e-4, 12.0: 0.0}, abs=1e-16)
     assert ec.status(result)["equilibrium"] == "pass"
+
+
+#: The loads of a bar of ``HARDENING`` that is at 1.2 Y at time zero and falls from there, although no single factor falls.
+FALLING_TOGETHER = {
+    "a constant pull and a push that ramps": ([_pull(1.2 * SY, "there"), _pull(-1.0 * SY)], [(0.0, 1.0)], ["loads[0]", "loads[1]"]),
+    "a push from 0 to -1": ([_pull(1.2 * SY, "there"), _pull(1.0 * SY, "against")], [(0.0, 1.0)], ["loads[0]", "loads[1]"]),
+    "a pull that grows more slowly than the push": ([_pull(SY, "there"), _pull(-1.2 * SY)], [(0.0, 1.2), (T, 1.3)], ["loads[0]", "loads[1]"]),
+    "a pressure and a force": ([PressureLoad(faces=faces(2), magnitude=-1.2 * SY, amplitude="there"), _pull(-1.0 * SY)], [(0.0, 1.0)], ["loads[0]", "loads[1]"]),
+}
+
+
+@pytest.mark.parametrize("step", [0.1, 0.01])
+@pytest.mark.parametrize("case", sorted(FALLING_TOGETHER))
+def test_loads_that_fall_together_from_time_zero_are_warned_of(case, step):
+    """By hand: the bar should be left with (1.2 Y - Y) / H. It sees the load at the end of the first increment and is left with less, which
+    differs from one first increment to another."""
+    H = (HARDENING.plastic_curve[1][0] - SY) / HARDENING.plastic_curve[1][1]
+    loads, points, named = FALLING_TOGETHER[case]
+    amplitudes = [ec.amplitude("there", *points), ec.amplitude("against", (0.0, 0.0), (T, -1.0))]
+    result = ec.run(_bar(), ec.event_study(HARDENING, _sliding(), loads, amplitudes=amplitudes, step=step, output=0.25), controls=hc.TIGHT)
+    seen = 1.2 + step * (0.1 - 1.2 if "slowly" in case else -1.0)
+    peeq = result.steps[-1].elem_fields["plastic_strain_ip"]
+    print(f"\n{case}, first increment {step}: {peeq.max():.4g} of {0.2 * SY / H:.4g}")
+    assert np.abs(peeq - (seen - 1.0) * SY / H).max() <= 1e-10 and seen < 1.2
+    check = next(c for c in result.checks if c.name == "load_at_time_zero")
+    assert check.status == "warn" and sorted(check.details["factors"]) == named and check.details["first_increment_ends"] == pytest.approx(step * T)
+    assert "can depend" in check.message and all(name in check.message for name in named)
+
+
+def test_a_moved_face_and_a_temperature_that_fall_together_are_warned_of():
+    """The end is moved by 1.5 yield strains from the start on, and heating takes strain away: neither factor falls."""
+    warm = HARDENING.model_copy(update={"thermal_expansion": 12e-6})
+    supports = [*_sliding(), Displacement(faces=faces(2), ux=1.5 * SY / E * SIZE[0], amplitude="there")]
+    study = ec.event_study(warm, supports, [TemperatureChange(bodies=BODY, delta=0.5 * SY / E / 12e-6)], amplitudes=[ec.amplitude("there", (0.0, 1.0))],
+                           step=0.1, output=0.25)
+    check = next(c for c in ec.run(_bar(), study, controls=hc.TIGHT).checks if c.name == "load_at_time_zero")
+    assert check.status == "warn" and sorted(check.details["factors"]) == ["loads[0]", "supports[3]"]
+
+
+@pytest.mark.parametrize("case", ["below yield", "beside a ramp below yield", "constant alone", "grows in proportion", "a support that holds at zero"])
+def test_what_leaves_nothing_behind_is_not_warned_of(case):
+    supports, there = _sliding(), [(0.0, 1.0)]
+    loads, noted = [_pull(1.2 * SY, "there")], False
+    if case == "below yield":  # 0.6 Y falling to zero: no plastic strain whatever the increments
+        loads, there, noted = [_pull(SY, "there")], [(0.0, 0.6), (T, 0.0)], True
+    elif case == "beside a ramp below yield":
+        loads, noted = [_pull(0.5 * SY, "there"), _pull(-0.4 * SY)], True
+    elif case == "grows in proportion":
+        loads, there = [_pull(SY, "there"), _pull(0.2 * SY, "there")], [(0.0, 0.5), (T, 1.0)]
+    elif case == "a support that holds at zero":
+        supports, loads, there = [*supports[1:], Displacement(faces=faces(1), ux=0.0, amplitude="there")], [_pull(1.2 * SY)], [(0.0, 1.0), (T, 0.0)]
+    result = ec.run(_bar(), ec.event_study(HARDENING, supports, loads, amplitudes=[ec.amplitude("there", *there)], step=0.1, output=0.25),
+                    controls=hc.TIGHT)
+    assert "load_at_time_zero" not in ec.status(result)
+    assert any("the first state solved is the end of the first increment" in note for note in result.provenance.notes) == noted
+    if case in ("below yield", "beside a ramp below yield"):
+        assert result.steps[-1].elem_fields["plastic_strain_ip"].max() == 0.0
+
+
+def test_a_load_that_is_gone_after_the_first_increment_is_warned_of():
+    """1.2 Y at time zero and nothing when the first increment ends: the run sees no plastic strain, so the state at time zero is solved for."""
+    study = ec.event_study(HARDENING, _sliding(), [_pull(SY, "gone")], amplitudes=[ec.amplitude("gone", (0.0, 1.2), (0.1 * T, 0.0))], step=0.1, output=0.25)
+    result = ec.run(_bar(), study, controls=hc.TIGHT)
+    assert result.steps[-1].elem_fields["plastic_strain_ip"].max() == 0.0 and ec.status(result)["load_at_time_zero"] == "warn"
+    # a load the part cannot carry at all: no equilibrium at time zero, and that is said
+    soft = Material(name="soft", youngs_modulus=E, poisson_ratio=0.3, density=7800.0, yield_strength=SY)
+    study = ec.event_study(soft, _sliding(), [_pull(SY, "gone")], amplitudes=[ec.amplitude("gone", (0.0, 1.2), (0.1 * T, 0.0))], step=0.1, output=0.25)
+    check = next(c for c in ec.run(_bar(), study, controls=hc.TIGHT).checks if c.name == "load_at_time_zero")
+    assert check.status == "warn" and "no equilibrium was found under the loads of time 0" in check.message
