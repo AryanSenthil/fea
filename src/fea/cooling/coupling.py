@@ -45,7 +45,8 @@ class FilmIteration:
 def film_reevaluator(model: GeometryModel, face_ids: Iterable[int], environment: Environment, **options: Any) -> Reevaluate:
     """A function from face temperatures to conditions, for ``iterate_film``. Options go to ``conditions_for_faces``."""
     ids = list(face_ids)
-    options.setdefault("gaps", find_gaps(model))  # once, not at every update
+    if "gaps" not in options:
+        options["gaps"] = find_gaps(model)  # once, not at every update
     return lambda temperatures: conditions_for_faces(model, ids, environment, surface_temperature_guess=temperatures, **options)
 
 

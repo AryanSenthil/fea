@@ -357,6 +357,60 @@ def test_loose_part_is_reported():
     assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the second block has no heat
 
 
+def _plate_beside_a_wall(*thermal, **environment):
+    """A 4 mm plate with 3 W in it stands 3 mm from a second plate that shares no node with it. (mesh, study, materials, model)"""
+    mesh, model = block_part([0, 0.004, 0.007, 0.011], np.linspace(0, 0.06, 4), np.linspace(0, 0.08, 5), np.array([1, 0, 2]).reshape(3, 1, 1).repeat(3, 1).repeat(4, 2))
+    both = [MaterialAssignment(bodies=BodiesById(ids=[1, 2]), material="aluminum_6061_t6")]
+    study = study_of(heat(3.0), *thermal, environment=CoolingEnvironment(**environment), materials=both, solver=SolverOptions(device="cpu"))
+    return mesh, study, {1: ALUMINIUM, 2: ALUMINIUM}, model
+
+
+def test_a_plate_beside_a_wall_that_gets_no_heat_is_cooled_as_a_channel_with_one_heated_wall():
+    mesh, study, materials, model = _plate_beside_a_wall()
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]  # the heated plate's side of the gap
+    across = faces_with(model, (-1, 0, 0), at=0.007)[0]
+    r = run_cooling_study(mesh, study, materials, model)
+    row = by_face(r)[inner]
+    assert row["gap"]["across"] == across and row["gap"]["heated_walls"] == 1
+    (used,) = row["correlations"]
+    assert used["name"].startswith("vertical parallel-plate channel") and used["inputs"]["heated walls"] == 1
+    a = air((row["evaluated_at"] + TA) / 2)
+    Ra = 9.80665 * (row["evaluated_at"] - TA) / ((row["evaluated_at"] + TA) / 2) * 0.003**3 * a.density**2 * a.specific_heat / (a.viscosity * a.conductivity)
+    El = Ra * 0.003 / 0.08
+    assert row["film_coefficient"] == pytest.approx((144 / El**2 + 2.87 / El**0.5) ** -0.5 * a.conductivity / 0.003, rel=1e-9)
+    # both faces of the gap are cooled faces, the plate's and the wall's
+    assert any("2 of them lie in gaps with a wall that gets no heat" in a.text for a in r.assumptions)
+    assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the wall stays at the air's temperature
+
+    # with heat in the wall too, both walls are heated and the plate is cooled less
+    warm = run_cooling_study(*_plate_beside_a_wall(heat(1e-6, body=2)))
+    assert by_face(warm)[inner]["gap"]["heated_walls"] == 2 and "heated walls" not in by_face(warm)[inner]["correlations"][0]["inputs"]
+    assert by_face(warm)[inner]["film_coefficient"] < row["film_coefficient"]
+    assert warm.summary["max_temperature"] > r.summary["max_temperature"] + 0.5
+    assert not any("gets no heat" in a.text for a in warm.assumptions)
+
+
+@pytest.mark.parametrize("more, heated_walls", [
+    ({}, 1),
+    ({"emissivity": 0.9}, 1),  # it radiates to surroundings at the air's temperature: still not heated
+    ({"emissivity": 0.9, "surroundings_temperature": TA - 10.0}, 1),
+    ({"emissivity": 0.9, "surroundings_temperature": TA + 10.0}, 2),  # warm surroundings heat it
+])
+def test_a_wall_counts_as_heated_when_the_surroundings_warm_it(more, heated_walls):
+    mesh, study, materials, model = _plate_beside_a_wall(**more)
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]
+    assert by_face(run_cooling_study(mesh, study, materials, model))[inner]["gap"]["heated_walls"] == heated_walls
+
+
+def test_a_condition_on_the_wall_makes_it_count_as_heated():
+    """Any thermal condition of the study on a part can heat it, so its walls count as heated: the cooler estimate is not taken on a guess."""
+    mesh, study, materials, model = _plate_beside_a_wall()
+    outer = faces_with(model, (1, 0, 0), at=0.011)[0]  # the far side of the second plate
+    inner = faces_with(model, (1, 0, 0), at=0.004)[0]
+    study = study.model_copy(update={"thermal": [*study.thermal, Convection(faces=faces(outer), coefficient=5.0, ambient_temperature=TA)]})
+    assert by_face(run_cooling_study(mesh, study, materials, model))[inner]["gap"]["heated_walls"] == 2
+
+
 def test_solution_does_not_depend_on_the_solver_path():
     size = (0.05, 0.05, 0.01)
     mesh, model = box_mesh(size, (4, 4, 2)), box_model(*size)

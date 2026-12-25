@@ -13,6 +13,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -28,6 +29,7 @@ from fea.cooling.coupling import (
 from fea.cooling.exposure import Exposure, classify_surface
 from fea.cooling.extras import EXTRA_OPTIONS
 from fea.cooling.fluids import fluid_state
+from fea.cooling.gaps import Gap, find_gaps
 from fea.cooling.model import CoolingConditions, Environment
 from fea.core.errors import InputError, NotSupportedError, SelectionError
 from fea.core.geometry import GeometryModel
@@ -215,6 +217,32 @@ def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[lis
     return cooled, exposed, notes
 
 
+def _bodies_without_heat(study: StudySpec, geometry: GeometryModel, exposure: Exposure) -> set[int]:
+    """Bodies that stay at the temperature of the fluid, because nothing heats them.
+
+    A part of the mesh that shares no node with the rest gets no heat when none of its faces carries a thermal condition
+    of the study and no heat is generated inside it. Surroundings warmer than the fluid would warm it by radiation, so
+    then no body counts.
+    """
+    env = study.environment
+    if env.emissivity is not None and env.surroundings_temperature is not None and env.surroundings_temperature > env.air_temperature:
+        return set()
+    body_of = {f.id: f.body for f in geometry.faces}
+    touched = {body_of[i] for c in study.thermal if hasattr(c, "faces") for i in c.faces.ids}
+    touched |= {int(b) for c in study.thermal if hasattr(c, "bodies") for b in c.bodies.ids}
+    return {b for group in exposure.separate_groups if not touched & set(group) for b in group}
+
+
+def _gaps_by_heated_walls(geometry: GeometryModel, cold: set[int]) -> dict[int, Gap]:
+    """The gaps of the geometry; one whose walls belong to a heated body and to one of ``cold`` has one heated wall."""
+    gaps = find_gaps(geometry)
+    if not cold:
+        return gaps
+    body_of = {f.id: f.body for f in geometry.faces}
+    return {i: replace(gap, heated_walls=1) if (body_of[gap.wall] in cold) != (body_of[gap.across] in cold) else gap
+            for i, gap in gaps.items()}
+
+
 def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
     """Bonded contacts need shared nodes: there is no tie between separate meshes here."""
     for k, c in enumerate(study.contacts):
@@ -253,7 +281,8 @@ def _face_records(geometry: GeometryModel, cooling: CoolingConditions, solved: d
             "correlations": [_correlation_record(c, film.forced_length if c is film.forced else film.natural_length) for c in film.correlations],
             "flags": list(film.flags), "applied_emissivity": emissivity.get(i),
             "convection": leaving[i][0], "radiation": leaving[i][1],  # W, positive out of the part
-            "gap": None if gap is None else {"width": gap.width, "across": gap.across, "wall": gap.wall, "view_factor": gap.view_factor},
+            "gap": None if gap is None else {"width": gap.width, "across": gap.across, "wall": gap.wall, "view_factor": gap.view_factor,
+                                             "heated_walls": gap.heated_walls},
         })
     return rows
 
@@ -381,7 +410,8 @@ def run_cooling_study(
         environment = Environment.from_contract(study.environment, **extra)
         exposure = classify_surface(mesh)
         faces, exposed, notes = _cooled_faces(mesh, study, exposure)
-        films = film_reevaluator(geometry, faces, environment, holes=options["film_holes"])
+        gaps = _gaps_by_heated_walls(geometry, _bodies_without_heat(study, geometry, exposure))
+        films = film_reevaluator(geometry, faces, environment, holes=options["film_holes"], gaps=gaps)
         first = films(dict.fromkeys(faces, environment.air_temperature + STARTING_RISE_K))
         if not first.films:
             raise SelectionError("none of the faces can be cooled: they are all insides of holes",
