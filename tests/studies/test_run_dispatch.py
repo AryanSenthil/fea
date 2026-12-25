@@ -505,8 +505,8 @@ def test_an_explicit_engine_passed_over_for_a_following_pressure_alone_names_the
     assert supported(dead, mesh, MATERIALS)["dynamic"]["inhouse"].status == "yes"
     assert run_study(mesh, dead, MATERIALS).provenance.backend == "stand-in-explicit"
     # with something else in the way as well, the setting alone is not offered as the way
-    heated = small.model_copy(update={"loads": [*small.loads, TemperatureChange(bodies=BodiesById(ids=[1]), delta=10.0)]})
-    cell = supported(heated, mesh, MATERIALS)["dynamic"]["inhouse"]
+    full = small.model_copy(update={"solver": small.solver.model_copy(update={"integration": "full"})})
+    cell = supported(full, mesh, MATERIALS)["dynamic"]["inhouse"]
     assert cell.status == "no" and "large deformation is off" in cell.reason and "that is all this engine refuses" not in cell.reason
     assert "set nonlinear.pressure to 'dead'" in cell.hint  # the hint lists the way for each input, as before
 
@@ -862,10 +862,13 @@ def test_the_real_explicit_adapter_says_why_not(mesh):
     assert "no tie between separate meshes" in cell.reason
     error = refused(mesh, study, backend="inhouse")
     assert error.code == "explicit_study_not_supported" and "no tie between separate meshes" in error.message
-    # a study-only refusal: the explicit engine has no thermal strain
+    # a study-only refusal: the explicit engine has one integration rule. (It used to be a temperature change, which the
+    # engine takes now: it strains the bodies by their expansion.)
     heated = explicit("dynamic", loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=10.0)])
-    cell = supported(heated)["dynamic"]["inhouse"]
-    assert (cell.status, cell.code) == ("no", "explicit_study_not_supported") and "no thermal strain" in cell.reason
+    assert supported(heated)["dynamic"]["inhouse"].status == "yes"
+    full = explicit("dynamic", solver=SolverOptions(integration="full"))
+    cell = supported(full)["dynamic"]["inhouse"]
+    assert (cell.status, cell.code) == ("no", "explicit_study_not_supported") and "the explicit engine has one rule" in cell.reason
     implicit = supported(minimal("dynamic"), mesh, MATERIALS)["dynamic"]["inhouse"]
     assert (implicit.status, implicit.code) == ("no", "implicit_scheme_not_supported")
 
