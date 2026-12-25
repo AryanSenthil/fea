@@ -548,6 +548,7 @@ def run_cooling_study(
         run.stage(0.1, "assembling the conduction system")
         with run.timed("assemble"):
             conductivity = assemble(run, "conductivity")
+            capacity = assemble(run, "capacity") if study.thermal_options.transient else None
             run.release_gpu()  # the solve may need the card
             solve = StudyThermalSolve(mesh, study, materials, first.films, exposed=exposed, solve=solver.solve,
                                       rule_points=run.rule["conductivity"], tolerance=RADIATION_SHARE * options["film_tolerance"],
@@ -556,7 +557,7 @@ def run_cooling_study(
             if study.thermal_options.transient:
                 from fea.cooling.transient import solve_in_time
 
-                solved = solve_in_time(run, solve, films, options, environment, geometry)
+                solved = solve_in_time(run, solve, films, options, environment, geometry, capacity)
             else:
                 solved = _solve_steady(run, solve, first, films, options, environment, geometry)
     finally:

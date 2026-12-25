@@ -121,11 +121,12 @@ def _band_check(times: list[float], low: list[float], high: list[float], compute
 
 
 def solve_in_time(run: Any, solve: StudyThermalSolve, films: Callable[..., CoolingConditions], options: dict[str, Any],
-                  environment: Environment, geometry: GeometryModel) -> Solved:
+                  environment: Environment, geometry: GeometryModel, capacity: Any) -> Solved:
     """The history of a cooling study from its start temperature over its time options, for ``run_cooling_study``.
 
     ``solve`` is the conduction model with the cooled faces, ``films`` gives the conditions at given face temperatures
-    and ``options`` are the film options of the run. With ``film_band`` two more histories are followed beside the
+    and ``options`` are the film options of the run; ``capacity`` is the heat capacity matrix of the mesh [J/K],
+    assembled with the conduction system on the run's device. With ``film_band`` two more histories are followed beside the
     run, with every film at the low and at the high end of its uncertainty all the way. It is called inside the solve
     stage of the run.
     """
@@ -142,9 +143,7 @@ def solve_in_time(run: Any, solve: StudyThermalSolve, films: Callable[..., Cooli
            "max_iterations": options["film_max_iterations"], "relaxation": options["film_relaxation"]}
     if time_options.rayleigh_alpha or time_options.rayleigh_beta:
         run.note("transient.rayleigh_alpha and rayleigh_beta were not used: heat conduction has no motion to damp")
-    with Apart(run, "assemble"):
-        capacity = thermal.assemble_capacity(mesh, materials, rule_points=run.rule["capacity"])
-        size = abs(capacity)
+    size = abs(capacity)
 
     def stored(k: int) -> bool:
         return k % every == 0 or k == n_steps
