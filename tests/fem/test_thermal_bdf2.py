@@ -161,6 +161,9 @@ def test_backward_euler_with_equal_steps_keeps_the_rate_of_its_last_step(block):
     with pytest.raises(InputError) as start:
         few.rate(0)
     assert start.value.code == "rate_not_stored"
+    adapts = th.solve_transient_adaptive(system, C, initial=T_HOT, duration=TAU, first_step=TAU / 12)  # and with steps that adapt
+    for i in range(1, len(adapts.times)):
+        assert np.array_equal(adapts.rate(i), (adapts.temperatures[i] - adapts.temperatures[i - 1]) / adapts.steps[i])
 
 
 # ----------------------------------------------------------------- a block that cools through a film: one mode
@@ -247,7 +250,7 @@ def test_a_jump_of_a_power_is_passed_by_about_two_hundredths_at_worst():
     """A block at rest in air gets a power from one instant on: it should rise to Ta + P / (h A) and stay below.
 
     The jump comes after the start steps, so it is BDF2 that meets it. Backward Euler stays below the end value. BDF2
-    passes it by up to 2.2 % of the rise (z = 3.6 time constants per step, three steps after the jump).
+    passes it by up to 2.2 % of the rise (z = 3.6 time constants per step, in the third step that has the power).
     """
     mesh = box_mesh((A, A, A), (2, 2, 2))
     mats = {1: _mat(K_UNIFORM, RHO_CU, C_CU)}
@@ -470,7 +473,10 @@ def test_a_short_pulse_of_power_is_not_stepped_over():
     """An insulated block gets 2 s of power in a 2000 s run: afterwards T = T0 + E / (rho c V).
 
     Equal steps of 20 s fall on either side of the pulse and put in nothing, with either scheme, and say so. The step
-    control finds the pulse, with fewer steps than backward Euler takes at the same tolerance.
+    control finds the pulse. At the default tolerance and at a tighter one it takes fewer steps than backward Euler
+    does, and leaves a larger error at the end (backward Euler's errors on the way up and on the way down of this pulse
+    cancel). At a tolerance of 1e-2 it takes more steps, 60 against 52: the pulse is all bends, where a BDF2 step is
+    judged as a backward-Euler step is.
     """
     size, power, T0 = (0.02, 0.02, 0.02), 50.0, 300.0
     k, rho, c = 200.0, 2700.0, 900.0
@@ -486,7 +492,7 @@ def test_a_short_pulse_of_power_is_not_stepped_over():
 
     found = {}
     for scheme in (BE, BDF2):
-        for tolerance in (1e-3, 1e-4):
+        for tolerance in (1e-2, 1e-3, 1e-4):
             run = th.solve_transient_adaptive(system, C, initial=T0, duration=2000.0, first_step=20.0, tolerance=tolerance, scheme=scheme)
             put_in = run.stats["heat_input"][0]
             after = (run.temperatures[run.times >= 603.0] - T0) / rise
@@ -497,13 +503,17 @@ def test_a_short_pulse_of_power_is_not_stepped_over():
                   f"{after.min():.5f} and {after.max():.5f} of the rise")
             if scheme == BDF2:
                 assert put_in["specified"] == pytest.approx(50.0, rel=1e-12) and not run.notes
-                assert put_in["applied"] == pytest.approx(50.0, rel=3e-3)  # measured 50.0128 J and 50.0041 J
-                assert run.stats["shortest_step"] <= 0.1 and run.stats["longest_step"] >= 100.0
                 assert np.abs(run.temperatures[run.times <= 601.0] - T0).max() < 1e-6 * rise
+                assert run.stats["shortest_step"] <= 0.25 and run.stats["longest_step"] >= 100.0
+            if scheme == BDF2 and tolerance < 1e-2:
+                assert put_in["applied"] == pytest.approx(50.0, rel=3e-3)  # measured 50.0128 J and 50.0041 J
+                assert run.stats["shortest_step"] <= 0.1
                 assert 0.995 < after.min() and after.max() < 1.005  # measured 0.99976 to 1.00046 (1e-3), 1.00009 to 1.00013 (1e-4)
-    # measured: backward Euler 105 steps with 3.5e-4 and 174 steps with 1.9e-5; BDF2 72 steps with 4.6e-4 and 87 steps with 1.3e-4
+    # measured, tolerances 1e-2, 1e-3, 1e-4: backward Euler 52 steps with 2.7e-2, 105 with 3.5e-4, 174 with 1.9e-5;
+    # BDF2 60 steps with 2.8e-2, 72 with 4.6e-4, 87 with 1.3e-4
     assert found[BDF2, 1e-3][0] < 0.8 * found[BE, 1e-3][0] and found[BDF2, 1e-4][0] < 0.6 * found[BE, 1e-4][0]
-    assert found[BDF2, 1e-3][1] < 4.6e-3 and found[BDF2, 1e-4][1] < 1.3e-3
+    assert found[BDF2, 1e-2][0] <= 1.25 * found[BE, 1e-2][0]  # not fewer there: 60 against 52
+    assert found[BDF2, 1e-2][1] < 0.1 and found[BDF2, 1e-3][1] < 4.6e-3 and found[BDF2, 1e-4][1] < 1.3e-3
 
 
 def test_what_a_power_in_time_puts_in_is_counted_as_the_scheme_takes_it():
