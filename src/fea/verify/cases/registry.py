@@ -32,9 +32,13 @@ CASE_MODULES: tuple[str, ...] = (
     "slab_1d_convection",
     "slab_1d_generation",
     "pin_fin",
+    "lumped_block_cooling",
     "free_expansion",
     "restrained_bar",
     "nafems_le11",
+    # electronics cooling: the film coefficients come from formulas (in-house only)
+    "plate_in_still_air",
+    "wall_in_air_stream",
     # step 4: nonlinear static (CalculiX only for now)
     "epp_thick_cylinder",
     "end_moment_cantilever",

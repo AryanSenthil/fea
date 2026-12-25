@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import pytest
+from scipy.optimize import brentq
 
 pytest.importorskip("build123d")
 
@@ -77,6 +78,31 @@ def _closed_forms() -> dict[str, float]:
     out |= {"pin_fin.t_tip": 293.15 + 80 / math.cosh(0.1 * m),
             "pin_fin.t_mid": 293.15 + 80 * math.cosh(0.05 * m) / math.cosh(0.1 * m),
             "pin_fin.heat_in_base": 200 * pi * 0.005**2 * m * 80 * math.tanh(0.1 * m)}
+    # aluminium cube of 20 mm cooling from 100 to 20 degC air, film 20 W/(m^2 K): tau = rho c V / (h A) = 405 s
+    tau = 2700 * 900 * 0.02**3 / (20 * 6 * 0.02**2)
+    cooled = {"t_centre_half_tau": 0.5 * tau, "t_centre_tau": tau, "t_corner_tau": tau, "t_centre_end": 2 * tau}
+    out |= {f"lumped_block_cooling.{k}": 293.15 + 80 * math.exp(-t / tau) for k, t in cooled.items()}
+    # cooled plates: air at one atmosphere between the 300 K and 350 K rows of Incropera's Table A.4, typed again here
+    def air(T):  # nu, alpha, k, Pr
+        share = (T - 300) / 50
+        return [a + share * (b - a) for a, b in ((15.89e-6, 20.92e-6), (22.5e-6, 29.9e-6), (26.3e-3, 30.0e-3), (0.707, 0.700))]
+
+    def still(T):  # W leaving both faces of a 100 x 120 mm plate at T: Churchill and Chu, and radiation at 0.85
+        nu, diffusivity, k, pr = air((T + 293.15) / 2)
+        ra = 9.80665 * (T - 293.15) * 0.12**3 / ((T + 293.15) / 2 * nu * diffusivity)
+        film = k / 0.12 * (0.825 + 0.387 * ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+        return 2 * 0.1 * 0.12 * (film * (T - 293.15) + 0.85 * 5.670374419e-8 * (T**4 - 293.15**4))
+
+    def blown(T):  # W/m^2 leaving a face 100 mm long at T into air at 303.15 K and 3 m/s, laminar
+        nu, _, k, pr = air((T + 303.15) / 2)
+        return 0.664 * math.sqrt(3 * 0.1 / nu) * pr ** (1 / 3) * k / 0.1 * (T - 303.15)
+
+    t_face = brentq(lambda T: blown(T) - 8 / 0.1**2, 310, 390, xtol=1e-12)
+    inside = 12 / (0.1 * 0.004 * 0.12) * 0.004**2 / (8 * 200)  # the mid-plane above the faces, with 200 W/(m K)
+    out |= {"plate_in_still_air.t_plate": brentq(lambda T: still(T) - 12, 300, 400, xtol=1e-12) + inside,
+            "plate_in_still_air.q_front": -6, "plate_in_still_air.q_back": -6,
+            "wall_in_air_stream.t_cooled_face": t_face, "wall_in_air_stream.t_heated_face": t_face + 800 * 0.02 / 2,
+            "wall_in_air_stream.q_cooled": -8}
     # thermal strain
     e_free = alpha * 100
     out |= {"free_expansion.von_mises_max": 0.0, "free_expansion.ux_corner": e_free * 0.1,
