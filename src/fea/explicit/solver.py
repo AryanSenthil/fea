@@ -585,6 +585,16 @@ class _Run:
         self.e_damp = wp.zeros(n_damp, dtype=wp.float64, device=dev)
         if self.beta > 0.0:
             self.state += [self.sd_ip, self.e_damp]
+        # the highest von Mises stress every element has seen, kept by the element kernel at every step; ``vm_now`` and
+        # ``vm_out`` are for the same stress at a stored time and for the largest entry of either. With
+        # ``options.peak_stress`` off the kernel is the one compiled without those lines, and the arrays stay zero.
+        self.follow_peak = bool(options.peak_stress)
+        self.vm_peak = wp.zeros(ne, dtype=S, device=dev)
+        self.vm_now = wp.zeros(ne, dtype=S, device=dev)
+        self.vm_out = wp.zeros(1, dtype=S, device=dev)
+        self.points_now = 0.0
+        if self.follow_peak:
+            self.state.append(self.vm_peak)
         # contact: an object that writes nodal forces between the element kernel and the nodal update, lowers the
         # step bound of the step, and keeps its own changing arrays in ``state`` (rolled back with the rest)
         self.contact = None
@@ -611,12 +621,12 @@ class _Run:
     def _launch_forces(self) -> None:
         wp, k, dev = self.wp, self.k, self.dev
         wp.launch(
-            k.element_kernels[self.n_therm > 0, self.beta > 0.0], dim=self.ne, device=dev,
+            k.element_kernels[self.n_therm > 0, self.beta > 0.0, self.follow_peak], dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.hard_off, self.hard_eps, self.hard_sig,
                     self.dnref, self.jit, self.wdet, self.gm, self.u, self.v, self.scal, self.b1, self.b2,
                     self.ebar, self.alpha, self.dt_elem, self.floc, self.e_plast, self.e_visc, self.qv_ip,
                     self.cnt, self.amp_therm, self.therm, self.n_therm, self.x_ip, self.g_ip, self.e_heat,
-                    self.beta, self.sd_ip, self.e_damp],
+                    self.beta, self.sd_ip, self.e_damp, self.vm_peak],
         )
         if self.contact is not None:
             # here u is u(n+1) and v the half-step velocity; the element kernel has left its step bound in scal[2]
@@ -731,6 +741,16 @@ class _Run:
         return float(s[K.SCAL_DT_CHUNK]), float(s[K.SCAL_DT_LAST])
 
     # ---------------------------------------------------------------- reporting
+    def _largest(self, values) -> float:
+        """The largest entry of a device array of stresses (none is negative)."""
+        self.vm_out.fill_(-1.0)
+        self.wp.launch(self.k.largest_of, dim=values.shape[0], device=self.dev, inputs=[values, self.vm_out])
+        return float(self.vm_out.numpy()[0])
+
+    def stress_peak(self) -> float:
+        """The highest von Mises stress any integration point has had at any time step so far, in Pa."""
+        return self._largest(self.vm_peak)
+
     def usable_step(self, dt0: float) -> float:
         """The stable step of an element whose bound without damping, ``2 / omega``, is ``dt0``: shortened by the linear
         bulk viscosity and by the stiffness damping."""
@@ -803,6 +823,10 @@ class _Run:
             k.node_average, dim=self.nn, device=dev,
             inputs=[self.adj_off, self.adj_slot, self.sig_loc, self.eps_loc, self.sig_node, self.eps_node],
         )
+        # the highest von Mises stress at the integration points now: what the stored times alone would give for the peak
+        if self.follow_peak:
+            wp.launch(k.von_mises_of_points, dim=self.ne, device=dev, inputs=[self.sig_ip, self.vm_now])
+            self.points_now = self._largest(self.vm_now)
         velocity = self.vel.numpy().astype(np.float64)
         # free dofs: the device holds (f_ext - f_int) / m, and mass damping takes alpha v off it;
         # held dofs: zero when fixed, the second difference of the prescribed path otherwise
@@ -1090,6 +1114,7 @@ def run_explicit(
     passed_through = 0  # largest number of nodes found deeper than the cut-off depth at a record
     steps: list[ResultStep] = []
     start: dict[str, float] = {}
+    peak: dict = {"time": [], "von_mises": [], "stored": 0.0}  # the highest stress at the integration points so far
     largest_energy = 1e-300  # of any one kind, over the run so far: what the balance errors are measured against
     output_time = 0.0
     schedule = _schedule(duration, output_interval, opts.energy_interval)
@@ -1122,6 +1147,9 @@ def run_explicit(
         by_body = run.body_energies()
         if by_body is not None:
             body_history.append(by_body)
+        if run.follow_peak:
+            peak["time"].append(float(t))
+            peak["von_mises"].append(run.stress_peak())
         if seen is not None:
             nonlocal passed_through
             for key, name in zip(CONTACT_ENERGY_KEYS, ("nodal_work", "penalty", "friction", "wall_work", "energy_error"), strict=True):
@@ -1170,6 +1198,7 @@ def run_explicit(
         if write_fields:
             t0 = time.perf_counter()
             node, elem = run.fields(opts.store_ip_fields, t, dt_step)
+            peak["stored"] = max(peak["stored"], run.points_now)
             meta = {key: history[key][-1] for key in energy_keys} | {"n_steps": n_steps}
             if run.yield_limit is not None:
                 meta["yield_limit"] = run.yield_limit
@@ -1219,8 +1248,14 @@ def run_explicit(
             body_energy = {run.bodies[0]: {key: np.asarray(history[key]) for key in ("kinetic", "internal")}}
         else:
             notes.append(f"the energies are recorded for the whole model only: it has {len(run.bodies)} bodies, more than {MAX_BODY_SERIES}")
+        stress_peak: dict = {}
+        if run.follow_peak:
+            by_element = run.vm_peak.numpy().astype(np.float64)
+            stress_peak = {"time": np.asarray(peak["time"]), "von_mises": np.asarray(peak["von_mises"]), "stored": float(peak["stored"]),
+                           "element": int(by_element.argmax()) if by_element.size else -1, "by_element": by_element}
         return ExplicitResult(
             steps=steps,
+            stress_peak=stress_peak,
             energy={key: np.asarray(values) for key, values in history.items()},
             body_energy=body_energy,
             n_steps=n_steps,

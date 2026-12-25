@@ -61,11 +61,16 @@ def test_contact_without_friction_is_stated_as_a_default():
 # ------------------------------------------------------------------------------------------ the reported maximum
 @pytest.mark.gpu
 def test_the_highest_stress_is_said_to_come_from_the_stored_times():
+    """And the highest of all time steps stands next to it, with how much of it the stored times missed."""
     result = run(cube(1e-5), event(rigid_walls=[FLOOR], **DROP))
     s = result.summary
     assert s["max_von_mises_stored_times"] == s["n_steps"] == len(result.steps) == 21 < s["time_steps"]
     (text,) = [a.text for a in result.assumptions if "max_von_mises_over_time" in a.text]
     assert f"the largest of the 21 stored times, the start included, and not of all {s['time_steps']} time steps" in text
+    every, stored = s["max_von_mises_all_steps"], s["max_von_mises_points_stored"]
+    assert every > stored > 0.0 and 0.0 < s["max_von_mises_all_steps_time"] <= DROP["duration"]
+    assert f"(max_von_mises_all_steps): its highest von Mises value was {every:.4g} Pa, reached by t = {s['max_von_mises_all_steps_time']:.4g} s" in text
+    assert f"That is {100.0 * (every / stored - 1.0):.1f} % above the highest of the same points at the stored times ({stored:.4g} Pa)" in text
     assert "a peak between two stored times is missed" in text and "transient.output_interval" in text
 
 

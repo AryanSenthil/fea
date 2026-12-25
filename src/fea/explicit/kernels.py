@@ -296,11 +296,13 @@ def kernels(dtype: str) -> SimpleNamespace:
         v[i] = V(S(vh[0]), S(vh[1]), S(vh[2]))
         u[i] = ui
 
-    def element_kernel(heat: bool, damp: bool):
-        """The element kernel, without or with thermal strain, and without or with stiffness damping. They are kernels
-        from one text: where ``heat`` is false the lines for thermal strain are left out when the kernel is compiled,
-        so a run without heat pays nothing for them (as one kernel with a test at run time it lost a fifth of its
-        speed on the finite-strain models); the same holds for ``damp`` and the lines for stiffness damping."""
+    def element_kernel(heat: bool, damp: bool, peak: bool):
+        """The element kernel, without or with thermal strain, without or with stiffness damping, and without or with
+        the highest stress of every element. They are kernels from one text: where ``heat`` is false the lines for
+        thermal strain are left out when the kernel is compiled, so a run without heat pays nothing for them (as one
+        kernel with a test at run time it lost a fifth of its speed on the finite-strain models); the same holds for
+        ``damp`` and the lines for stiffness damping, and for ``peak`` and the lines that keep the highest von Mises
+        stress an element has seen (2 to 8 % of the speed, see ``extras``: ``explicit_peak_stress``)."""
 
         @wp.kernel(enable_backward=False, module=mod)
         def element_forces(
@@ -338,6 +340,7 @@ def kernels(dtype: str) -> SimpleNamespace:
             beta: S,
             sd_ip: wp.array2d(dtype=V6),
             e_damp: wp.array(dtype=f64),
+            vm_peak: wp.array(dtype=S),
         ):
             """Stress update at the four integration points, element nodal forces and the element's stable step.
 
@@ -388,6 +391,8 @@ def kernels(dtype: str) -> SimpleNamespace:
             d_visc = f64(0.0)
             d_heat = f64(0.0)
             d_damp = f64(0.0)
+            vm_num = S(0.0)  # the highest von Mises stress of the four points, squared, as a fraction: no division at a point
+            vm_den = S(1.0)
             for q in range(4):
                 jt = jit[e, q]
                 w = w4[q]
@@ -468,6 +473,18 @@ def kernels(dtype: str) -> SimpleNamespace:
                         tau, jm1, wave = hyperelastic(md, la, mm, hm)
                         if wp.static(heat):
                             psi = stored_energy(md, la, mm, hm)
+                if wp.static(peak):
+                    # the von Mises stress of the material (the Cauchy stress the results give: Kirchhoff over the volume
+                    # ratio), squared, from the components ``sym6`` keeps; the highest of the four points goes to the
+                    # element's peak
+                    sa = tau[0, 0] - tau[1, 1]
+                    sb = tau[1, 1] - tau[2, 2]
+                    sc = tau[2, 2] - tau[0, 0]
+                    vm2 = S(0.5) * (sa * sa + sb * sb + sc * sc) + S(3.0) * (tau[0, 1] * tau[0, 1] + tau[1, 2] * tau[1, 2] + tau[0, 2] * tau[0, 2])
+                    vol2 = (S(1.0) + jm1) * (S(1.0) + jm1)
+                    if vm2 * vm_den > vm_num * vol2:
+                        vm_num = vm2
+                        vm_den = vol2
                 evm = evr  # the volume rate the material sees
                 if wp.static(heat):
                     # d psi / d x at a fixed shape, per reference volume: -tr(sigma) for the linear model, and
@@ -531,6 +548,8 @@ def kernels(dtype: str) -> SimpleNamespace:
                     fe[a] = fe[a] + w * (tau * g)
             for a in range(10):
                 floc[e, a] = fe[a]
+            if wp.static(peak):
+                vm_peak[e] = wp.max(vm_peak[e], wp.sqrt(vm_num / vm_den))
             dt0 = dte  # the linear model keeps its reference gradients, and with them its step
             if md != 0:
                 # the step follows the steepest direction of the current gradients: a flattened element is limited by its thickness
@@ -556,10 +575,11 @@ def kernels(dtype: str) -> SimpleNamespace:
 
         return element_forces
 
-    #: the element kernel by (thermal strain, stiffness damping)
-    element_kernels = {(heat, damp): element_kernel(heat, damp) for heat in (False, True) for damp in (False, True)}
-    element_forces = element_kernels[False, False]
-    element_forces_heat = element_kernels[True, False]
+    #: the element kernel by (thermal strain, stiffness damping, highest stress of every element)
+    element_kernels = {(heat, damp, peak): element_kernel(heat, damp, peak)
+                       for heat in (False, True) for damp in (False, True) for peak in (False, True)}
+    element_forces = element_kernels[False, False, True]
+    element_forces_heat = element_kernels[True, False, True]
 
     @wp.kernel(enable_backward=False, module=mod)
     def pressure_faces(
@@ -816,6 +836,22 @@ def kernels(dtype: str) -> SimpleNamespace:
         v[i] = V(S(vn[0]), S(vn[1]), S(vn[2]))
         acc[i] = V(S(an[0]), S(an[1]), S(an[2]))
 
+    @wp.kernel(enable_backward=False, module=mod)
+    def largest_of(values: wp.array(dtype=S), out: wp.array(dtype=S)):
+        """The largest entry of ``values`` in ``out[0]`` (set it to the smallest number first)."""
+        wp.atomic_max(out, 0, values[wp.tid()])
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def von_mises_of_points(sig_ip: wp.array2d(dtype=V6), out: wp.array(dtype=S)):
+        """The largest von Mises stress of the four integration points of every element, from the recovered stresses."""
+        e = wp.tid()
+        top = S(0.0)
+        for q in range(4):
+            s = mat6(sig_ip[e, q])
+            dev = s - (wp.trace(s) / S(3.0)) * wp.identity(3, S)
+            top = wp.max(top, wp.sqrt(S(1.5) * wp.ddot(dev, dev)))
+        out[e] = top
+
     # ------------------------------------------------------------------ reporting kernels
     @wp.kernel(enable_backward=False, module=mod)
     def node_energy(
@@ -1017,4 +1053,5 @@ def kernels(dtype: str) -> SimpleNamespace:
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,
         node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
+        largest_of=largest_of, von_mises_of_points=von_mises_of_points,
     )

@@ -42,7 +42,11 @@ result is quasi-static at all.
 The result has one step of kind "time" per output time (the start included) with ``displacement``,
 ``velocity``, ``acceleration``, ``stress``, ``plastic_strain`` and ``reaction_force``; the energy record is in
 ``summary["energy_history"]``, thinned to ``MAX_ENERGY_HISTORY`` entries when the run kept more
-(``summary["energy_records"]`` and ``["energy_records_kept"]`` say how many). A run that stops early raises the engine's ``SolverError`` with ``error.partial``,
+(``summary["energy_records"]`` and ``["energy_records_kept"]`` say how many). The stored steps hold the stress of
+their own times; ``summary["max_von_mises_all_steps"]`` is the highest von Mises stress the integration points had at any
+time step, with the first recorded time that holds it (``_time``), its element (``_element``) and, to compare,
+``summary["max_von_mises_points_stored"]``, the highest of the same points at the stored times alone (all None with
+``solver.extra["explicit_peak_stress"]`` off). A run that stops early raises the engine's ``SolverError`` with ``error.partial``,
 the ``ResultSet`` of what was computed (``summary["completed"]`` is false).
 """
 
@@ -123,6 +127,9 @@ MASS_ADDED_WARN = 0.02
 TIME_STEP_DROP_WARN = 0.1
 #: Check names.
 CHECK_ENERGY = "energy_balance"
+#: The stored times are said to have missed a stress peak when the highest stress of all time steps, at the integration
+#: points, is above the highest of the stored times by more than this share.
+PEAK_MISSED = 0.01
 CHECK_TIME_STEP = "explicit_time_step"
 CHECK_MASS = "mass_scaling"
 CHECK_KINETIC = "kinetic_energy_share"
@@ -463,9 +470,20 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
             "default")
     stored = len(outcome.steps)
     if stored and outcome.n_steps > stored - 1:
-        add("solver", f"The highest stress over the event (max_von_mises_over_time) is the largest of the {stored} stored times, the start included, and "
-                      f"not of all {outcome.n_steps} time steps: a peak between two stored times is missed. A smaller transient.output_interval "
-                      "stores more of them.")
+        said = (f"The highest stress over the event (max_von_mises_over_time) is the largest of the {stored} stored times, the start included, and "
+                f"not of all {outcome.n_steps} time steps")
+        followed = _peak_between(outcome)
+        if followed is None:
+            add("solver", said + ": a peak between two stored times is missed. A smaller transient.output_interval stores more of them. The stress "
+                                 "was not followed at every time step, because solver.extra explicit_peak_stress is off.")
+        else:
+            top, when, at_stored, missed = followed
+            add("solver", said + ". At the integration points the stress is followed at every time step "
+                          f"(max_von_mises_all_steps): its highest von Mises value was {top:.4g} Pa, reached by t = {when:.4g} s. "
+                          + (f"That is {100.0 * missed:.1f} % above the highest of the same points at the stored times ({at_stored:.4g} Pa): a peak "
+                             "between two stored times is missed. A smaller transient.output_interval stores more of them."
+                             if missed > PEAK_MISSED else
+                             f"The stored times hold it to within {100.0 * PEAK_MISSED:g} %: no peak between two stored times is missed."))
     if topics:
         rows += given_options(study, "explicit", rows)
     order = {name: i for i, name in enumerate(topics)}
@@ -499,8 +517,21 @@ def thin_energy_history(energy: Mapping[str, np.ndarray], limit: int = MAX_ENERG
     return {key: np.asarray(energy[key])[keep].tolist() for key in energy}
 
 
+def _peak_between(outcome: ExplicitResult) -> tuple[float, float, float, float] | None:
+    """The highest von Mises stress at the integration points over all time steps, the time of the first energy record
+    that holds it, the highest at the stored times alone, and by what share the first is above the second. None for a
+    run that did not follow it (``explicit_peak_stress`` off)."""
+    peak = outcome.stress_peak
+    history = np.asarray(peak.get("von_mises", ()), dtype=float)
+    if not history.size:
+        return None
+    top, at_stored = float(history[-1]), float(peak["stored"])
+    when = float(np.asarray(peak["time"])[int(np.argmax(history >= top))])  # the history never falls
+    return top, when, at_stored, (top / at_stored - 1.0 if at_stored > 0.0 else 0.0)
+
+
 def _headline(outcome: ExplicitResult) -> dict[str, Any]:
-    """Peaks of the last output step, and the largest values any output step holds."""
+    """Peaks of the last output step, the largest values any output step holds, and the highest stress of all time steps."""
     if not outcome.steps:
         return {}
     last = outcome.steps[-1].node_fields
@@ -508,7 +539,13 @@ def _headline(outcome: ExplicitResult) -> dict[str, Any]:
     speed = np.linalg.norm(last["velocity"], axis=1)
     peaks = [(float(von_mises(s.node_fields["stress"]).max()), float(s.value)) for s in outcome.steps]
     top, top_time = max(peaks)
+    followed = _peak_between(outcome)
+    every, every_time, at_stored = followed[:3] if followed is not None else (None, None, None)
     return {
+        # at the integration points, at every time step: what the stored times can miss (None: not followed)
+        "max_von_mises_all_steps": every, "max_von_mises_all_steps_time": every_time,
+        "max_von_mises_all_steps_element": int(outcome.stress_peak["element"]) if followed is not None else None,
+        "max_von_mises_points_stored": at_stored,
         "max_displacement": float(size.max()), "max_displacement_node": int(size.argmax()),
         "max_velocity": float(speed.max()), "max_velocity_node": int(speed.argmax()),
         "max_von_mises": float(stress.max()), "max_von_mises_node": int(stress.argmax()),
