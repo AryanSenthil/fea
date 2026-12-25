@@ -38,11 +38,15 @@ LINEAR_OPTIONS: dict[str, tuple[Any, str]] = {
                                   "and long where they drift, from transient.initial_increment as the first step; false keeps equal steps."),
     "time_step_tolerance": (1e-3, "With adaptive_time_step: the error one time step may add, as a fraction of the largest temperature change so far; "
                                   "between 0 and 1. A tighter one costs more steps."),
+    "heat_time_scheme": ("backward_euler", "Transient thermal and thermal stress: how the temperatures are integrated in time, 'backward_euler' (first order) "
+                                           "or 'bdf2' (second order; after a sudden change a temperature can pass the value it heads for by a percent or two "
+                                           "of the change)."),
 }
 
 _SIZES = ("small_system_dofs", "gpu_solve_min_dofs", "gpu_assembly_min_elements")
 _LINEAR_ONLY = {"error_estimate": ("static", "thermal_stress"), "buckling_negative_modes": ("buckling",),
-                "adaptive_time_step": ("thermal", "thermal_stress"), "time_step_tolerance": ("thermal", "thermal_stress")}
+                "adaptive_time_step": ("thermal", "thermal_stress"), "time_step_tolerance": ("thermal", "thermal_stress"),
+                "heat_time_scheme": ("thermal", "thermal_stress")}
 
 
 def option_tables() -> dict[str, Options]:

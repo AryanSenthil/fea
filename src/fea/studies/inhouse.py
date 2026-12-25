@@ -72,6 +72,10 @@ ADAPTIVE_TIME_STEP = False
 #: Transient heat with adaptive steps: error one step may add, as a fraction of the largest temperature change so far
 #: (the same number as ``fea.fem.thermal.ADAPTIVE_TOLERANCE``; a test holds the two together).
 TIME_STEP_TOLERANCE = 1e-3
+#: Transient heat: the scheme the temperatures are integrated with in time, unless ``solver.extra["heat_time_scheme"]``
+#: names another of ``fea.fem.thermal.TIME_SCHEMES`` (the same word as ``fea.fem.thermal.BACKWARD_EULER``; a test holds
+#: the two together).
+HEAT_TIME_SCHEME = "backward_euler"
 
 #: Options read from ``SolverOptions.extra``, with their defaults. Unknown keys belong to other engines.
 EXTRA_DEFAULTS: dict[str, Any] = {
@@ -82,6 +86,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "buckling_negative_modes": BUCKLING_NEGATIVE_MODES,
     "adaptive_time_step": ADAPTIVE_TIME_STEP,
     "time_step_tolerance": TIME_STEP_TOLERANCE,
+    "heat_time_scheme": HEAT_TIME_SCHEME,
 }
 
 #: The options that are sizes: whole numbers, zero or more.
@@ -92,6 +97,8 @@ def option_problem(name: str, value: Any) -> str:
     """Why ``value`` cannot be used for the option ``name`` of ``EXTRA_DEFAULTS``; empty when it can."""
     if isinstance(EXTRA_DEFAULTS[name], bool):
         return "" if isinstance(value, bool) else f"solver.extra['{name}'] must be true or false, got {value!r}"
+    if isinstance(EXTRA_DEFAULTS[name], str):  # a name; the part of the program that reads it knows which names are built
+        return "" if isinstance(value, str) else f"solver.extra['{name}'] must be a name (text), got {value!r}"
     if isinstance(EXTRA_DEFAULTS[name], float):  # a fraction
         ok = not isinstance(value, bool) and isinstance(value, (int, float)) and 0.0 < value < 1.0
         return "" if ok else f"solver.extra['{name}'] must be a number between 0 and 1, got {value!r}"
