@@ -21,7 +21,7 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
   Gravity is an acceleration of the lumped nodal masses, not the consistent load vector: with a lumped mass
   only that lets a free body fall without straining;
 * supports: fixed faces, prescribed displacements of faces and edges with their history, frictionless supports
-  on flat faces square to an axis;
+  on flat faces of any direction (their nodes slide in the plane of the face);
 * contact: ``frictionless`` and ``frictional`` pairs of ``study.contacts`` become penalty contact pairs
   (``fea.explicit.contact``); ``bonded`` pairs must share their nodes. Rigid walls (a floor to drop on) are
   ``study.rigid_walls`` and contact of every outer face with every other is ``study.general_contact``; the
@@ -148,7 +148,7 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
     """Whether the explicit engine can run this study, and the plain-words reason when it cannot.
 
     With the study alone the answer covers what the study itself says. ``mesh`` and ``materials`` add what only
-    they can tell (a frictionless support on an inclined face, a bonded contact between faces that share no
+    they can tell (a frictionless support on a curved face, a bonded contact between faces that share no
     nodes, a body without a material or with a plastic material and small deformation); ``run_explicit_study``
     asks again with both.
     """
@@ -620,7 +620,7 @@ def run_explicit_study(
             initial_velocity=plan.initial_velocity, output_interval=plan.output_interval, device=plan.device, dtype=plan.dtype,
             options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options),
             pressure=face_pressures(study, plan) or None, moment=face_moments(study, plan) or None,
-            thermal=thermal_strains(mesh, study, materials, plan, temperatures) or None)
+            thermal=thermal_strains(mesh, study, materials, plan, temperatures) or None, sliding=plan.sliding or None)
     except InputError as exc:
         if exc.code == "initial_penetration":
             raise explain_start_penetration(exc, mesh, study, plan.options) from exc

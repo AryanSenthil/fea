@@ -102,6 +102,21 @@ class FaceMoment:
 
 
 @dataclass(frozen=True, eq=False)
+class SlidingPlane:
+    """Nodes that slide without friction in a plane fixed in space: their motion along ``normal`` is held at zero.
+
+    The plane of a node is the one with this normal through its start position, so the nodes of a flat face stay on
+    that face's plane while they are free to move in it. A node in two planes slides along their line, one in three
+    planes with different normals is fixed; held dofs of the node (``fixed_dofs``) count as planes square to their
+    axes. A prescribed motion at such a node must be square to the normal. The support does no work, and its force is
+    in the reaction forces of the result.
+    """
+
+    nodes: Sequence[int] | np.ndarray
+    normal: Sequence[float] | np.ndarray  # any length but zero
+
+
+@dataclass(frozen=True, eq=False)
 class PrescribedMotion:
     """Displacement ``amplitude(t) * scale`` in metres on ``dofs`` (dof = 3 * node + component)."""
 

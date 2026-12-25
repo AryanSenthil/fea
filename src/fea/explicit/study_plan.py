@@ -80,6 +80,7 @@ from fea.explicit.options import (
     FacePressure,
     NodalLoad,
     PrescribedMotion,
+    SlidingPlane,
     ThermalStrain,
 )
 from fea.explicit.study_contact import (
@@ -189,6 +190,8 @@ class Plan:
     temperature_loads: tuple[int, ...] = ()
     fixed_dofs: np.ndarray | None = None  # known once the mesh is
     prescribed: list[PrescribedMotion] | None = None
+    #: frictionless supports on faces that are inclined to the axes: their nodes slide in the plane of the face
+    sliding: list[SlidingPlane] | None = None
     initial_velocity: np.ndarray | None = None  # (n_nodes, 3) m/s, or None for a start at rest
     parts: list[list[int]] | None = None  # body ids of each group of elements that shares no node with the others
     contact: bool = False  # the run has contact pairs, general contact or rigid walls
@@ -460,8 +463,11 @@ def _models(study: StudySpec, options: dict[str, Any], bodies: list[int], materi
 
 
 # ------------------------------------------------------------------------------------------ the mesh
-def _supports(mesh: Mesh, study: StudySpec, ramp: float | None) -> tuple[np.ndarray, list[PrescribedMotion], list[Problem]]:
-    """Fixed dofs and prescribed motions of the study's supports, and the supports the engine cannot hold."""
+def _supports(mesh: Mesh, study: StudySpec, ramp: float | None) -> tuple[np.ndarray, list[PrescribedMotion], list[SlidingPlane], list[Problem]]:
+    """Fixed dofs, prescribed motions and sliding planes of the study's supports, and the supports the engine cannot hold.
+
+    A frictionless support on a face square to an axis holds one component of its nodes, as a fixed dof; on any other
+    flat face it is a sliding plane, which holds the motion along the face's normal."""
     from fea.fem.constraints import plane_normal, support_edge_nodes
 
     problems: list[Problem] = []
@@ -470,6 +476,7 @@ def _supports(mesh: Mesh, study: StudySpec, ramp: float | None) -> tuple[np.ndar
     value = np.zeros(mesh.n_dof)
     names: list[str | None] = []
     clash: set[int] = set()
+    planes: list[tuple[int, np.ndarray, np.ndarray]] = []  # support, nodes and normal of every inclined sliding face
     for index, support in enumerate(study.supports):
         if not isinstance(support, SUPPORTS):
             continue  # refused with the study
@@ -506,14 +513,13 @@ def _supports(mesh: Mesh, study: StudySpec, ramp: float | None) -> tuple[np.ndar
                     continue
                 axis = int(np.argmax(np.abs(normal)))
                 if np.abs(np.delete(normal, axis)).max() > AXIS_ALIGNED_TOL:
-                    text = ", ".join(f"{x:.4g}" for x in normal)
-                    problems.append(Problem(
-                        "frictionless_inclined",
-                        f"support {index} (frictionless) is on face {face}, whose normal ({text}) is inclined to the axes: the "
-                        "explicit engine holds single x, y or z components only",
-                        "turn the part so that the sliding face is square to an axis, or use backend 'ccx'"))
+                    planes.append((index, mesh.face_nodes(face), normal))
                     continue
                 fixed[3 * mesh.face_nodes(face) + axis] = True
+    for index, nodes, normal in planes:  # a node that slides in a plane can be moved by a support only within that plane
+        across = [axis for axis in range(3) if abs(normal[axis]) > AXIS_ALIGNED_TOL]
+        if any(((group[3 * nodes + axis] >= 0) & ~fixed[3 * nodes + axis]).any() for axis in across):
+            clash.add(index)
     both = fixed & (group >= 0)
     if both.any() or clash:
         nodes = np.unique(np.flatnonzero(both) // 3)
@@ -528,7 +534,8 @@ def _supports(mesh: Mesh, study: StudySpec, ramp: float | None) -> tuple[np.ndar
         if dofs.size:
             history = _history(study, name, ramp) or (lambda t: 1.0)
             prescribed.append(PrescribedMotion(dofs=dofs, amplitude=history, scale=value[dofs]))
-    return np.flatnonzero(fixed), prescribed, problems
+    sliding = [] if clash else [SlidingPlane(nodes=nodes, normal=normal) for _, nodes, normal in planes]
+    return np.flatnonzero(fixed), prescribed, sliding, problems
 
 
 def _initial_velocity(mesh: Mesh, asked: dict | None) -> tuple[np.ndarray | None, list[Problem]]:
@@ -618,7 +625,7 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
         count, node_part = part_labels(mesh)
         try:
             problems += [Problem(*found) for found in mesh_problems(study, mesh, options, node_part)]
-            plan.fixed_dofs, plan.prescribed, found = _supports(mesh, study, ramp)
+            plan.fixed_dofs, plan.prescribed, plan.sliding, found = _supports(mesh, study, ramp)
             problems += found
             problems += _pressure_problems(mesh, study, plan)
             plan.deformed_moments = _deformed_moments(mesh, study, plan)
@@ -630,8 +637,15 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
                 plan.initial_velocity = initial_velocity_field(mesh, study, materials or {})  # a centre of mass needs the densities
             if plan.initial_velocity is not None and plan.fixed_dofs is not None:
                 held = np.concatenate([plan.fixed_dofs, *(motion.dofs for motion in plan.prescribed)])
-                if np.any(plan.initial_velocity.reshape(-1)[held] != 0.0):
-                    plan.initial_velocity.reshape(-1)[held] = 0.0  # a support decides the motion of what it holds
+                left_out = bool(np.any(plan.initial_velocity.reshape(-1)[held] != 0.0))
+                plan.initial_velocity.reshape(-1)[held] = 0.0  # a support decides the motion of what it holds
+                for plane in plan.sliding or ():
+                    normal = np.asarray(plane.normal)
+                    along = plan.initial_velocity[plane.nodes] @ normal
+                    if np.any(np.abs(along) > AXIS_ALIGNED_TOL * np.linalg.norm(plan.initial_velocity[plane.nodes], axis=1)):
+                        left_out = True
+                        plan.initial_velocity[plane.nodes] -= np.outer(along, normal)
+                if left_out:
                     plan.notes.append("the initial velocity was left out in the directions that supports hold")
         except FeaError as exc:  # a face id the mesh does not have, for example: wrong on any engine
             problems.append(Problem(exc.code, exc.message, exc.hint or "", not isinstance(exc, NotSupportedError)))

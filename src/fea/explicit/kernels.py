@@ -797,6 +797,25 @@ def kernels(dtype: str) -> SimpleNamespace:
         vel[i] = vn
         v[i] = V(S(vn[0]), S(vn[1]), S(vn[2]))
 
+    @wp.kernel(enable_backward=False, module=mod)
+    def slide_project(
+        node: wp.array(dtype=wp.int32), keep: wp.array(dtype=wp.mat33d), vel: wp.array(dtype=wp.vec3d), v: wp.array(dtype=V),
+        acc: wp.array(dtype=V),
+    ):
+        """Nodes that slide in a plane (or along a line) fixed in space: take the directions they are held in off the
+        acceleration and the velocity that ``gather_update`` has just set. ``keep`` is the matrix that leaves what a node
+        is free to have. The velocity of the half step before had none of the held directions in it, so this is the
+        update with the force of the support in it, and that force does no work."""
+        s = wp.tid()
+        i = node[s]
+        p = keep[s]
+        vn = p * vel[i]
+        a = acc[i]
+        an = p * wp.vec3d(f64(a[0]), f64(a[1]), f64(a[2]))
+        vel[i] = vn
+        v[i] = V(S(vn[0]), S(vn[1]), S(vn[2]))
+        acc[i] = V(S(an[0]), S(an[1]), S(an[2]))
+
     # ------------------------------------------------------------------ reporting kernels
     @wp.kernel(enable_backward=False, module=mod)
     def node_energy(
@@ -994,7 +1013,7 @@ def kernels(dtype: str) -> SimpleNamespace:
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, element_forces_heat=element_forces_heat,
         element_kernels=element_kernels,
-        gather_update=gather_update,
+        gather_update=gather_update, slide_project=slide_project,
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,
         node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
