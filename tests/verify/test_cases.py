@@ -24,7 +24,7 @@ EXPECTED = {
                        "nafems_le1", "nafems_le1_plane_stress_3d", "nafems_le10", "free_expansion"},
     StudyType.BUCKLING: {"euler_column", "plate_buckling_ss"},
     StudyType.MODAL: {"free_free_block", "cantilever_modal", "nafems_fv32", "nafems_fv52"},
-    StudyType.THERMAL: {"slab_1d_convection", "slab_1d_generation", "pin_fin"},
+    StudyType.THERMAL: {"slab_1d_convection", "slab_1d_generation", "pin_fin", "lumped_block_cooling"},
     StudyType.THERMAL_STRESS: {"restrained_bar", "nafems_le11"},
     StudyType.NONLINEAR_STATIC: {"epp_thick_cylinder", "end_moment_cantilever", "hertz_sphere_flat"},
     StudyType.DYNAMIC: {"impact_bar_wall", "impact_two_bars_equal", "impact_two_bars_unequal", "impact_hertz_sphere",
@@ -40,7 +40,7 @@ def test_registry_holds_every_assigned_case():
     for kind, ids in EXPECTED.items():
         assert {c.id for c in api.cases_for(kind)} == ids
         assert {c.id for c in api.cases_for(kind.value)} == ids
-    assert sum(len(ids) for ids in EXPECTED.values()) == len(CASES) == 32
+    assert sum(len(ids) for ids in EXPECTED.values()) == len(CASES) == 33
 
 
 def test_tiers_are_cumulative():

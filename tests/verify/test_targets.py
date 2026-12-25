@@ -77,6 +77,10 @@ def _closed_forms() -> dict[str, float]:
     out |= {"pin_fin.t_tip": 293.15 + 80 / math.cosh(0.1 * m),
             "pin_fin.t_mid": 293.15 + 80 * math.cosh(0.05 * m) / math.cosh(0.1 * m),
             "pin_fin.heat_in_base": 200 * pi * 0.005**2 * m * 80 * math.tanh(0.1 * m)}
+    # aluminium cube of 20 mm cooling from 100 to 20 degC air, film 20 W/(m^2 K): tau = rho c V / (h A) = 405 s
+    tau = 2700 * 900 * 0.02**3 / (20 * 6 * 0.02**2)
+    cooled = {"t_centre_half_tau": 0.5 * tau, "t_centre_tau": tau, "t_corner_tau": tau, "t_centre_end": 2 * tau}
+    out |= {f"lumped_block_cooling.{k}": 293.15 + 80 * math.exp(-t / tau) for k, t in cooled.items()}
     # thermal strain
     e_free = alpha * 100
     out |= {"free_expansion.von_mises_max": 0.0, "free_expansion.ux_corner": e_free * 0.1,
