@@ -109,12 +109,37 @@ def _exact_fin_conductance(h: float, sink: PlateFinHeatSink) -> float:
     return math.sqrt(2.0 * h * k * t) * sink.length * (math.tanh(m * H) + r) / (1.0 + r * math.tanh(m * H))
 
 
+def fin_channel_friction(reynolds: float, diameter_over_length: float, aspect: float) -> float:
+    """Fanning friction factor of the flow between two fins, entry length included, with no step in the Reynolds number.
+
+    Up to Re 2300 it is the laminar apparent friction of ``correlations.channel_apparent_friction``; from Re 4000 it is
+    Petukhov's smooth-duct value. Between the two, f Re^2 goes in a straight line in Re from its laminar value at 2300
+    to its turbulent value at 4000. f Re^2 is the pressure lost to friction for given air and fins, so the pressure drop
+    is continuous and, where the two ends are in order, rises all the way. The range is the one over which
+    ``correlations.duct`` blends the Nusselt number.
+
+    The two formulas are not in order for very short fins: below about 6 hydraulic diameters of length (5.9 for
+    flat channels, 5.5 for square ones) the turbulent value at Re 4000 is less than the laminar one at 2300, and
+    the friction then falls across the range.
+    """
+    low, high = corr.LAMINAR_DUCT_LIMIT, corr.TURBULENT_DUCT_LIMIT
+    if reynolds <= low:
+        return corr.channel_apparent_friction(reynolds, diameter_over_length, aspect)
+    if reynolds >= high:
+        return corr.petukhov_friction(reynolds) / 4.0
+    share = (reynolds - low) / (high - low)
+    laminar = corr.channel_apparent_friction(low, diameter_over_length, aspect) * low**2
+    turbulent = corr.petukhov_friction(high) / 4.0 * high**2
+    return ((1.0 - share) * laminar + share * turbulent) / reynolds**2
+
+
 def heat_sink_pressure_drop(sink: PlateFinHeatSink, flow_rate: float, fluid: FluidState, *,
                             hydraulic_diameter: Literal["exact", "2b"] = "exact") -> float:
     """Pressure drop [Pa] of a flow [m^3/s] through the fins: entrance loss, friction with entry length, exit loss.
 
     dp = (K_c + 4 f_app L / D_h + K_e) rho V^2 / 2 (Culham & Muzychka 2001; Simons, Electronics Cooling, May 2003).
-    ``exact`` uses D_h = 2 b H / (b + H); ``2b`` is Simons's approximation for tall fins.
+    ``exact`` uses D_h = 2 b H / (b + H); ``2b`` is Simons's approximation for tall fins. The friction factor is
+    ``fin_channel_friction``: laminar, turbulent, and a blend between Re 2300 and 4000.
     """
     if flow_rate == 0.0:
         return 0.0
@@ -124,10 +149,7 @@ def heat_sink_pressure_drop(sink: PlateFinHeatSink, flow_rate: float, fluid: Flu
     V = flow_rate / sink.flow_area
     Dh = 2.0 * b if hydraulic_diameter == "2b" else 2.0 * b * H / (b + H)
     Re = corr.reynolds(V, Dh, fluid)
-    if Re <= corr.LAMINAR_DUCT_LIMIT:
-        f = corr.channel_apparent_friction(Re, Dh / L, min(b, H) / max(b, H))
-    else:
-        f = corr.petukhov_friction(max(Re, 3000.0)) / 4.0
+    f = fin_channel_friction(Re, Dh / L, min(b, H) / max(b, H))
     sigma2 = (1.0 - sink.fin_count * sink.fin_thickness / sink.base_width) ** 2
     losses = CONTRACTION_COEFFICIENT * (1.0 - sigma2) + (1.0 - sigma2) ** 2
     return (losses + 4.0 * f * L / Dh) * 0.5 * fluid.density * V**2
