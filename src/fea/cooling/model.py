@@ -2,9 +2,11 @@
 
 This is the standard first pass in thermal design: every face is treated as if it stood alone in open air, and a
 published correlation gives its average film coefficient. No air flow is solved, so air that is heated by one
-part and then passes another, recirculation, shielding and closed boxes are not seen. Expect 10-30 % where a
-correlation fits and 50 % where the flow strikes a face. Flat faces that face each other across a gap (fins,
-slots) use channel correlations instead of open-air ones; see ``fea.cooling.gaps``. SI units.
+part and then passes another, recirculation, shielding and closed boxes are not seen. Expect 10 to 30 % where a
+correlation fits (``UNCERTAINTY`` in ``fea.cooling.correlations``), 40 % on a curved face that is treated as a
+plate, and 50 % where the flow strikes a face or a gap is closed at an end, lies flat or is met across (the
+constants below). Flat faces that face each other across a gap (fins, slots) use channel correlations instead of
+open-air ones; see ``fea.cooling.gaps``. SI units.
 """
 
 from __future__ import annotations
