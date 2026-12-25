@@ -414,10 +414,14 @@ def test_contact_rule(monkeypatch, mesh):
 
 @pytest.mark.parametrize("kind", INHOUSE_LINEAR)
 def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_one(monkeypatch, mesh, kind):
-    """CalculiX has contact in its nonlinear steps only: the table, the hints and the run say so, as its deck writer does."""
+    """CalculiX has contact in its nonlinear steps only: the table, the hints and the run say so, as its deck writer does.
+
+    In-house the thermal study is the one exception: its solver passes heat across a contact between separate meshes
+    (tests/studies/test_run_thermal_contact.py), so only what CalculiX says is looked at for it here."""
     from fea.ccx.steps_linear import build_steps, transient_thermal_steps
 
     stand = Stand(monkeypatch)
+    heat_crosses = kind == "thermal"
     sliding = minimal(kind, contacts=[contact("frictionless", "x0", "x1")])
     tied = minimal(kind, contacts=[contact("bonded", "x0", "x1")])
     for study, word in ((sliding, "frictionless"), (tied, "bonded")):
@@ -430,9 +434,19 @@ def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_on
         assert supported(study)[kind]["ccx"].status == "no"  # known without the mesh
         error = refused(mesh, study, backend="ccx")
         assert error.code == "ccx_input_not_supported" and not stand.calls  # refused before CalculiX is started
+        if heat_crosses:
+            continue
         for cell in row.values():  # no hint names a backend as the way out, because none is
             assert cell.status == "no" and "backend 'ccx'" not in cell.hint and "use backend" not in cell.hint
         assert refused(mesh, study).details["tried"] == [f"backend 'auto' passed over 'inhouse': {row['inhouse'].reason}"]
+    if kind in ("thermal", "thermal_stress"):  # the transient step of CalculiX refuses a contact too
+        heat = minimal(kind, contacts=[contact("bonded", "x0", "x1")], thermal_options=ThermalOptions(transient=True),
+                       transient=TransientOptions(duration=10.0))
+        with pytest.raises(NotSupportedError, match="contacts are not supported in the transient thermal CalculiX step"):
+            transient_thermal_steps(heat, mesh, MATERIALS)
+        assert supported(heat)[kind]["ccx"].status == "no"
+    if heat_crosses:
+        return
     static = kind == "static"
     hint = supported(sliding, mesh)[kind]["inhouse"].hint
     assert hint == supported(sliding, mesh)[kind]["ccx"].hint
@@ -445,12 +459,6 @@ def test_no_backend_takes_a_contact_in_a_linear_study_and_no_hint_sends_it_to_on
     shared = supported(minimal(kind, contacts=[contact("frictional", "x1", "x1")]), mesh)[kind]["inhouse"]
     assert shared.code == "contact_on_shared_nodes" and "then use backend" not in shared.hint
     assert ("conformal_interfaces=False" in shared.hint) == static and "remove the contact: bodies that share their nodes are one piece already" in shared.hint
-    if kind in ("thermal", "thermal_stress"):  # the transient step of CalculiX refuses a contact too
-        heat = minimal(kind, contacts=[contact("bonded", "x0", "x1")], thermal_options=ThermalOptions(transient=True),
-                       transient=TransientOptions(duration=10.0))
-        with pytest.raises(NotSupportedError, match="contacts are not supported in the transient thermal CalculiX step"):
-            transient_thermal_steps(heat, mesh, MATERIALS)
-        assert supported(heat)[kind]["ccx"].status == "no"
 
 
 def test_a_contact_in_a_nonlinear_study_is_still_calculix_s(monkeypatch, mesh):

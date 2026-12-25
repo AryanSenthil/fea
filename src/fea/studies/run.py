@@ -13,6 +13,10 @@ In-house contact rule: bodies that share nodes are already joined, so a bonded c
 share their nodes needs nothing. Any other contact is refused and points at the CalculiX backend. Bodies that
 touch without sharing nodes, with no contact between them, are not connected at all: each moves and conducts
 on its own, and a body left without supports is reported as not held.
+
+A thermal study is the exception: its contacts pass heat between meshes that share no nodes
+(``fea.fem.thermal_contact``, which also says what it refuses), with the conductance of the contact or as perfect
+contact when it is bonded and gives none.
 """
 
 from __future__ import annotations
@@ -217,10 +221,10 @@ def _inhouse_cell(study_type: StudyType, study: StudySpec | None, mesh: Mesh | N
                            "use backend 'ccx', or run the transient as a thermal study and pass the temperatures of "
                            "the time you want as temperature=")
         if study is not None and study.contacts:
-            problem = _contact_problem(study, mesh)
+            problem = _heat_contact_problem(study, mesh) if study_type is StudyType.THERMAL else _contact_problem(study, mesh)
             if problem is not None:
                 return problem
-        if study is not None and (unread := [text for name, text in added_inputs(study).items() if name not in LINEAR_INPUTS]):
+        if study is not None and (unread := [text for name, text in added_inputs(study).items() if name not in _linear_inputs(study_type)]):
             return Support("no", f"the in-house linear solver cannot use {', '.join(unread)}", "input_not_supported",
                            "remove it from the study, or choose an engine that supports it")
         if study is not None and (bad := _bad_size_options(study)) is not None:
@@ -407,6 +411,21 @@ def _contact_problem(study: StudySpec, mesh: Mesh | None) -> Support | None:
     return None
 
 
+def _heat_contact_problem(study: StudySpec, mesh: Mesh | None) -> Support | None:
+    """Why the in-house thermal solver cannot work out the heat across a contact of the study, or None.
+
+    It passes heat between meshes that share no nodes, so it refuses far less than ``_contact_problem``; what it
+    does refuse, ``fea.fem.thermal_contact.refusal`` says.
+    """
+    from fea.fem.thermal_contact import refusal
+
+    problem = refusal(study, mesh)
+    if problem is None:
+        return None
+    code, reason, hint = problem
+    return Support("no", reason, code, hint, setup_error=True)
+
+
 # ---------------------------------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------------------------------
@@ -526,6 +545,13 @@ def _check_materials(mesh: Mesh, materials: Mapping[int, Material]) -> None:
 #: Names of ``fea.core.study.added_inputs`` the in-house linear runners use; any other one is refused, never left out.
 LINEAR_INPUTS = frozenset({"loads.moment", "loads.temperature_linear", "loads.temperature_result",
                            "supports.edge_displacement", "thermal.view_factor"})
+#: The thermal runner uses these as well: it passes heat across a contact between separate meshes.
+THERMAL_INPUTS = LINEAR_INPUTS | {"contacts.conductance"}
+
+
+def _linear_inputs(study_type: StudyType) -> frozenset[str]:
+    """The added inputs the in-house linear runner of a study type uses."""
+    return THERMAL_INPUTS if study_type is StudyType.THERMAL else LINEAR_INPUTS
 
 
 def _run_inhouse(mesh: Mesh, study: StudySpec, materials: dict[int, Material], *, progress: ProgressFn | None,
@@ -533,14 +559,15 @@ def _run_inhouse(mesh: Mesh, study: StudySpec, materials: dict[int, Material], *
                  carry: dict[str, Any]) -> ResultSet:
     """Run one of the in-house linear runners; ``carry`` takes what the confidence card can reuse (the stress
     error estimate), so that the card does not compute it again."""
-    from fea.studies.assumptions import collect_assumptions
+    from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
     from fea.studies.inhouse import Run
 
     started, t0 = _now(), time.perf_counter()
     study_type = StudyType(study.type)
-    refuse_unhandled(study, "the in-house linear solver", handled=LINEAR_INPUTS)
+    refuse_unhandled(study, "the in-house linear solver", handled=_linear_inputs(study_type))
     effective = study
-    if study.contacts:  # every one of them is a bonded contact between faces that share nodes: nothing to add
+    if study.contacts and study_type is not StudyType.THERMAL:  # the thermal runner works out the heat across its contacts itself
+        # every one of them is a bonded contact between faces that share nodes: nothing to add
         effective = study.model_copy(update={"contacts": []})
         notes = [*notes, f"{len(study.contacts)} bonded contact(s) join faces that share their nodes: the bodies "
                          "are already one mesh there, so nothing was added"]
@@ -591,11 +618,12 @@ def _run_inhouse(mesh: Mesh, study: StudySpec, materials: dict[int, Material], *
     )
     summary = {"study_type": study_type.value, "backend": provenance.backend, "n_nodes": mesh.n_nodes,
                "n_elements": mesh.n_tets, "n_dof": int(output.n_dof), **output.summary}
+    listed = collect_assumptions(study, mesh=mesh, materials=materials, provenance=provenance,
+                                 modes_found=output.summary.get("n_modes") if study_type is StudyType.MODAL else None)
+    untrue = {e.text for e in ENGINE_ASSUMPTIONS if e.key in output.withdrawn}  # the runner says what holds instead
     return ResultSet(
         study=study.model_dump(mode="json"), steps=output.steps, provenance=provenance, summary=_json_safe(summary),
-        checks=output.checks,
-        assumptions=collect_assumptions(study, mesh=mesh, materials=materials, provenance=provenance,
-                                        modes_found=output.summary.get("n_modes") if study_type is StudyType.MODAL else None),
+        checks=output.checks, assumptions=[*(a for a in listed if a.text not in untrue), *output.assumptions],
     )
 
 
