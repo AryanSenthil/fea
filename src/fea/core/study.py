@@ -539,7 +539,7 @@ class TransientOptions(_Model):
     scheme: Literal["implicit", "explicit"] = Field(default="implicit", description=(
         "How time is stepped: implicit (CalculiX, for slow or long events) or explicit (in-house on the GPU, for impacts and contact, many tiny steps). Default: implicit."))
     rayleigh_alpha: float = Field(default=0.0, description="Damping by mass, in 1/s, which calms slow vibrations most. Default: 0, no damping.")
-    rayleigh_beta: float = Field(default=0.0, description="Damping by stiffness, in s, which calms fast vibrations most; implicit runs only. Default: 0, no damping.")
+    rayleigh_beta: float = Field(default=0.0, description="Damping by stiffness, in s, which calms fast vibrations most. An explicit run pays for it with a shorter time step, and only the in-house engine takes it there. Default: 0, no damping.")
 
 
 class ThermalOptions(_Model):

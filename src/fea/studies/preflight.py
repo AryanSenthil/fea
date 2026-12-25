@@ -1582,11 +1582,13 @@ def _transient_options(run: _Run, tr) -> None:
                     f"transient.{name} = {value:g} has no effect: a {'transient thermal' if thermal else t.value} study has "
                     "no inertia, so there is no motion to damp.", f"Remove {name}, or use a dynamic study.",
                     subject=f"transient.{name}")
-    if event and explicit and tr.rayleigh_beta > 0.0:
+    if event and explicit and tr.rayleigh_beta > 0.0 and run.study.solver.backend == "ccx":
+        # the in-house explicit engine takes it (and shortens its time step for it); CalculiX's explicit scheme does not
         run.add("transient_options", "fail",
                 f"Stiffness-proportional damping (transient.rayleigh_beta = {tr.rayleigh_beta:g}) cannot be used with the "
-                "explicit scheme; the solver rejects it.",
-                "Set rayleigh_beta to 0 (rayleigh_alpha is allowed), or use the implicit scheme.", subject="transient.rayleigh_beta", final=True)
+                "explicit scheme of CalculiX; it rejects it.",
+                "Set rayleigh_beta to 0 (rayleigh_alpha is allowed), use the implicit scheme, or set solver.backend to 'auto' or "
+                "'inhouse': the in-house explicit engine takes it, with a shorter time step.", subject="transient.rayleigh_beta", final=True)
     if t == _S.DYNAMIC:
         _event_scale(run, tr)
     if t == _S.QUASI_STATIC and tr.scheme == "explicit":

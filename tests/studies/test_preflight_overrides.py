@@ -136,8 +136,8 @@ CASES = [
     ("transient_options", event(transient={"output_interval": 0.0}), (OWN,), ()),
     ("transient_options", event(transient={"initial_increment": -1.0}), (), (OWN,)),
     ("transient_options", event(transient={"rayleigh_alpha": -1.0}), (OWN,), ()),
-    ("transient_options", event(transient={"rayleigh_beta": 1e-9}), (OWN,), ()),
-    ("transient_options", event(type_="quasi_static", transient={"rayleigh_beta": 1e-9}), (OWN,), ()),
+    ("transient_options", event(transient={"rayleigh_beta": 1e-9}), (CCX,), ()),  # the in-house explicit engine takes it
+    ("transient_options", event(type_="quasi_static", transient={"rayleigh_beta": 1e-9}), (CCX,), ()),
     ("transient_options", warm(**{**IN_TIME, "transient": TransientOptions(duration=0.0)}), (OWN, CCX), ()),
     ("transient_options", warm(**{**IN_TIME, "transient": TransientOptions(duration=10.0, initial_increment=50.0)}), (), (OWN, CCX)),
     ("transient_options", warm(**{**IN_TIME, "transient": TransientOptions(duration=10.0, output_interval=0.0)}), (), (OWN, CCX)),
@@ -170,7 +170,8 @@ def _cases() -> list:
 
 #: The studies above without their fault: they run, so what stops a run above is the fault.
 SOUND = [*((spec, b) for spec in (study(), study("nonlinear_static"), study("modal", loads=[]), study("buckling"), warm(), warm(**IN_TIME)) for b in (OWN, CCX)),
-         *((study("thermal_stress", loads=[], thermal=[SINK, AIR]), b) for b in (OWN, CCX)), (event(), OWN), (event(type_="quasi_static"), OWN), (slow(), CCX)]
+         *((study("thermal_stress", loads=[], thermal=[SINK, AIR]), b) for b in (OWN, CCX)), (event(), OWN), (event(type_="quasi_static"), OWN), (slow(), CCX),
+         (event(transient={"rayleigh_beta": 1e-9}), OWN), (event(type_="quasi_static", transient={"rayleigh_beta": 1e-9}), OWN)]
 
 
 @pytest.mark.parametrize(("spec", "backend"), [
