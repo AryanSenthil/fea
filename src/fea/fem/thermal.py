@@ -2,7 +2,8 @@
 
 Model: ``rho c_p dT/dt - div(k grad T) = Q`` in the body. On the boundary the heat flux *into* the body,
 ``q_in = k grad T . n``, is a given flux, ``h (T_amb - T)`` (convection), ``eps sigma (T_amb^4 - T^4)``
-(radiation to an ambient at ``T_amb``, no view factors), or the temperature is fixed.
+(radiation to an ambient at ``T_amb``, no view factors), or the temperature is fixed. Where two bodies touch
+without sharing nodes, a contact of the study passes ``h_c (T_a - T_b)`` from one to the other (``fea.fem.thermal_contact``).
 
 Heat flow, heat flux and internal heat may follow a load history (``amplitude``), a factor on their power.
 With no time given they act in full, like the structural loads.
@@ -424,6 +425,9 @@ class ThermalSystem:
     #: Bodies in a connected part of the mesh with no fixed, film or radiating face (steady solve impossible).
     floating_bodies: list[int] = field(default_factory=list)
     time: float | None = None  # when the load histories were evaluated, s; None = full loads
+    #: The contacts that pass heat between meshes that share no nodes (``fea.fem.thermal_contact.ThermalContact``).
+    #: Their matrices are in ``K`` and ``K_linear``; they move heat inside the model and take no part in ``terms``.
+    contacts: list[Any] = field(default_factory=list)
 
     @property
     def time_dependent(self) -> bool:
@@ -458,6 +462,10 @@ class ThermalSystem:
 
     def radiation_surfaces(self) -> list[RadiationSurface]:
         return [t.radiation for t in self.terms if t.radiation is not None]
+
+    def contact_links(self) -> np.ndarray | None:
+        """Pairs of nodes (m, 2) that a contact joins across two meshes, for ``floating_bodies``; None without any."""
+        return np.vstack([c.interface.links for c in self.contacts]) if self.contacts else None
 
     def linearized(self, temperature: np.ndarray) -> tuple[sp.csr_matrix, np.ndarray]:
         """``(K, f)`` with radiation linearised at ``temperature``."""
@@ -503,13 +511,19 @@ def _body_ids(mesh: Mesh, sel: Any, index: int) -> tuple[int, ...]:
     )
 
 
-def floating_bodies(mesh: Mesh, anchors: np.ndarray) -> list[int]:
-    """Body ids of connected mesh parts that contain none of the ``anchors`` nodes."""
+def floating_bodies(mesh: Mesh, anchors: np.ndarray, links: np.ndarray | None = None) -> list[int]:
+    """Body ids of connected mesh parts that contain none of the ``anchors`` nodes.
+
+    ``links`` (m, 2) are pairs of nodes that count as connected although no element joins them: the two sides of a
+    contact that passes heat between separate meshes.
+    """
     if mesh.n_tets == 0:
         return []
     n = mesh.n_nodes
-    rows = np.repeat(mesh.tets[:, 0], 9)
-    graph = sp.coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, mesh.tets[:, 1:].ravel())), shape=(n, n))
+    rows, cols = np.repeat(mesh.tets[:, 0], 9), mesh.tets[:, 1:].ravel()
+    if links is not None and len(links):
+        rows, cols = np.concatenate([rows, links[:, 0]]), np.concatenate([cols, links[:, 1]])
+    graph = sp.coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(n, n))
     n_parts, label = csgraph.connected_components(graph, directed=False)
     anchored = np.zeros(n_parts, dtype=bool)
     anchored[label[anchors]] = True
@@ -543,6 +557,9 @@ def assemble_thermal(
     time; without it the full power is applied. ``solve_transient`` evaluates the amplitudes itself.
 
     Fixed temperatures on shared nodes: the later condition in ``study.thermal`` wins (noted on the system).
+    Contacts of the study between faces that share no nodes pass heat across (``fea.fem.thermal_contact``): with
+    their conductance, or as perfect contact when they are bonded and give none. A contact that cannot be honoured
+    is refused by name.
     With radiation, ``K`` and ``f`` are linearised at ``temperature`` (default: a uniform field at the
     highest fixed, ambient or initial temperature in the study). ``surface_degree`` sets the face rule
     (``CCX_SURFACE_RULE_DEGREE`` reproduces CalculiX's film and radiation integration).
@@ -596,11 +613,20 @@ def assemble_thermal(
     for i, term in enumerate(terms):
         if term.kind == "fixed_temperature":
             term.nodes = np.flatnonzero(owner == i)
+    contacts: list[Any] = []
+    if study.contacts:
+        from fea.fem import thermal_contact
+
+        contacts, said = thermal_contact.assemble_contacts(mesh, study, materials)
+        notes += said
+        for contact in contacts:
+            K = K + contact.K
     anchors = [np.flatnonzero(owner >= 0)] + [
         np.unique(t.radiation.tris) if t.radiation is not None else np.unique(t.H.indices[t.H.data != 0.0])
         for t in terms if t.kind in ("convection", "radiation")
     ]
-    floating = floating_bodies(mesh, np.concatenate(anchors).astype(np.int64))
+    links = np.vstack([c.interface.links for c in contacts]) if contacts else None
+    floating = floating_bodies(mesh, np.concatenate(anchors).astype(np.int64), links)
     orphans = np.flatnonzero((np.bincount(mesh.tets.ravel(), minlength=n) == 0) & (owner < 0))
     if orphans.size:  # nodes no element uses would leave empty rows in K: pin them so the system stays regular
         owner[orphans] = len(terms)
@@ -611,7 +637,7 @@ def assemble_thermal(
     K = _canonical(K)
     system = ThermalSystem(
         n=n, K=K, f=f, fixed=fixed, fixed_values=value[fixed], nonlinear=False, K_linear=K, f_linear=f,
-        terms=terms, notes=notes, floating_bodies=floating,
+        terms=terms, notes=notes, floating_bodies=floating, contacts=contacts,
     )
     if system.radiation_surfaces():
         T0 = (np.full(n, _start_temperature(study, system)) if temperature is None
@@ -960,6 +986,9 @@ class HeatBalance:
     imbalance: float  # power_in - power_out - stored
     relative: float  # |imbalance| / max(power_in, power_out, |stored|)
     by_condition: list[dict[str, Any]]
+    #: Heat (W) that crosses each contact between separate meshes, from faces_a to faces_b. It stays inside the
+    #: model, so it is in none of the sums above.
+    by_contact: list[dict[str, Any]] = field(default_factory=list)
 
 
 def reaction_heat(
@@ -1012,7 +1041,9 @@ def heat_balance(
     p_out = -sum(e["power"] for e in entries if e["power"] < 0.0)
     imbalance = p_in - p_out - stored
     scale = max(p_in, p_out, abs(stored), _TINY)
-    return HeatBalance(p_in, p_out, stored, imbalance, abs(imbalance) / scale, entries)
+    crossing = [{"index": c.index, "faces_a": list(c.interface.faces_a), "faces_b": list(c.interface.faces_b), "power": c.heat(T)}
+                for c in system.contacts]
+    return HeatBalance(p_in, p_out, stored, imbalance, abs(imbalance) / scale, entries, crossing)
 
 
 #: The names these had while only this module used them.
