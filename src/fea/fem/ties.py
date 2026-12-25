@@ -47,7 +47,7 @@ flat triangles miss of the true shapes is the error of such a joint. Measured ag
 round faces whose rims are divided differently: the weights are off by 5e-5 at rims of 8 and 12 edges and by 1e-5 or
 less from 16 edges on, and the covered share of a facet by 5e-5 and 1.3e-5. Where the outlines cross facets, on round
 faces moved against each other by up to 3 % of their radius, the weights are off by up to 1.8e-4 at rims of 8 and 12 edges
-and 5e-5 at 16 and 24, and the shares by up to 9e-5. ``TieReport.transfer_defect`` gives an estimate for each joint of what
+and 5e-5 at 16 and 24, and the shares by up to 1e-4. ``TieReport.transfer_defect`` gives an estimate for each joint of what
 this costs, which is no bound. An edge that is curved so strongly that its facet is nearly folded over is refused
 (``FOLD_MIN``). The refusals carry the codes ``tie_*``.
 
@@ -420,7 +420,7 @@ def _candidate_pairs(centre_dep: np.ndarray, radius_dep: np.ndarray, centre_ind:
     """Pairs (dependent facet, other facet) whose bounding spheres are closer than ``reach``.
 
     The facets of the other side are searched in classes of like size (a factor of two each), so that one large
-    facet does not make every small one a candidate.
+    facet does not make every small one a candidate. ``fea.ccx._reactions.tie_points`` finds the places of tied nodes with it.
     """
     from scipy.spatial import cKDTree
 
@@ -811,6 +811,7 @@ class _Interface:
         return float(self.cover.min()) if self.cover.size else 0.0
 
 
+@np.errstate(divide="ignore", invalid="ignore")  # a tile of a folded facet can have no area; the joint is refused after this
 def _interface(mesh: Mesh, dep: _Side, ind: _Side, tolerance: float, divisions: int | None = None) -> _Interface:
     """Find the facets of ``ind`` under every facet of ``dep`` and cut them to it. ``divisions`` takes the place of
     ``CURVED_DIVISIONS``."""
@@ -1478,7 +1479,7 @@ def tie_pairing(mesh: Mesh, plan: TiePlan, degree: int = 4) -> TiePairing:
     the reference triangle, by up to 4e-3 at a rim of 8 edges and 6e-4 at one of 12, and the functions of that facet
     are meant as they continue there. Giving each such point to the facet it lies on was measured to change the mortar
     weights by 1e-5 at rims of 8 and 12 edges and by 5e-7 at 16 and 24, less than what the outline of the tiles costs. The
-    covered shares are not touched by this and are right to 1e-4.
+    covered shares are not touched by this and are right to 2e-4.
     """
     geo = _geometry(plan)
     if not isinstance(degree, (int, np.integer)) or isinstance(degree, bool) or not 1 <= degree <= 8:
@@ -1525,7 +1526,8 @@ class TieReport:
     #: largest error of a nodal force on the other side, as a share of the largest nodal force there. For mortar it is
     #: round-off where all edges are straight. Where an edge is curved the integrals of the weights are not exact, and
     #: this is an estimate of what that costs, from a second, coarser integration of the joint (see ``tie_report``): 1e-7
-    #: to 5e-4 on round rims of 8 edges and more. It is no bound, though it was above the true error wherever measured.
+    #: to 5e-4 on round rims of 8 edges and more. It is no bound: it was as low as 0.47 of the true error on joints whose
+    #: outlines cross curved facets and whose true error is 1e-5 or less.
     transfer_defect: float
     weights_per_row: tuple[int, int]  # fewest and most nodes one tied node follows
     largest_weight: float  # by magnitude
@@ -1558,7 +1560,8 @@ def tie_report(mesh: Mesh, plan: TiePlan, relation: NodeRelation) -> TieReport:
     least doubles the error. Where the error falls with the square of the divisions it is about three times too large, with
     the fourth power fifteen times. Measured against independent calculations: 2.4 to 17 times the true error on round
     faces, bosses and holes with 8 to 40 edges around; 1.07 to 10 times with one mid-side node inside the joint a tenth of
-    its edge off the middle; 1.17 to 27 times on 236 joints whose outlines cross facets or whose inner edges are bent.
+    its edge off the middle; 0.47 to 31 times on joints whose outlines cross facets or whose inner edges are bent. Where it
+    was below the true error, that error was 1e-5 or less.
     """
     geo = _geometry(plan)
     weights = relation.weights

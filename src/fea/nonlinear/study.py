@@ -1,4 +1,4 @@
-"""Run a ``nonlinear_static`` study on the in-house Newton driver, from the study contract to a ``ResultSet``.
+"""Run a ``nonlinear_static`` or ``quasi_static`` study on the in-house Newton driver, from the study contract to a ``ResultSet``.
 
 ``supported(study)`` says whether this path can run a study and, when it cannot, why in plain words; it
 refuses rather than approximates. ``run_nonlinear_study`` maps the contract onto ``solve_nonlinear``:
@@ -8,7 +8,10 @@ refuses rather than approximates. ``run_nonlinear_study`` maps the contract onto
   (``fea.nonlinear.follower``) and a moment keeps its size and direction in space while its faces turn
   (``fea.nonlinear.moment``), and the load stiffness of both joins the tangent; ``TemperatureChange``,
   ``LinearTemperature`` and ``TemperatureFromResult`` are thermal strains inside the element kernels. Every load and every prescribed displacement
-  grows together with the load factor, from 0 to 1;
+  grows together with the load factor, from 0 to 1, unless the study is an event;
+* events: in a ``quasi_static`` study, and in a ``nonlinear_static`` study in which a load or support names an amplitude, every load and
+  support follows its own history over ``transient.duration`` seconds (``fea.nonlinear.timeline``, which has the rules and the
+  refusals). The run is static, without inertia. The driver's load factor is then the fraction of the event;
 * supports: ``fea.fem.constraints.build_constraints`` (fixed, prescribed, frictionless on any plane, edges);
 * contacts: a bonded contact between faces that share their nodes needs nothing. One between separate meshes is refused,
   unless the study gives ``solver.extra["nl_tie_method"]`` ("mortar" or "collocation"): then the faces are tied
@@ -36,6 +39,12 @@ numbers, and the graded gates (``nonlinear_converged``, ``nonlinear_cutbacks``, 
 ``equilibrium``, ``rigid_body_restraint``) are in ``checks``, where ``fea.studies.evidence.card_for_result``
 takes them from.
 
+The steps of an event are states at a time, as CalculiX's are: kind ``time``, the value in seconds, and ``meta`` with ``time``,
+``event_fraction`` and ``load_factors`` (the factor of every load and support by its path). The summary has ``times``, ``duration`` and
+``load_histories``, and ``reached`` and ``target`` in seconds; ``load_factor`` and the increment history stay fractions of the event. The
+headline values are those of the last step, and ``peak_displacement`` and ``peak_von_mises_ip`` the largest of all kept steps, each with
+its time (``..._time``): a part is seldom at its worst at the end of an unloading.
+
 Arc-length continuation (``nonlinear.arc_length: true``, see ``fea.nonlinear.arclength``) follows the equilibrium path
 through a limit load: snap-through, buckling, plastic collapse. The load factor is then an unknown; the summary
 holds ``load_factor_history`` (every increment, limit and bifurcation points marked), ``critical_points``,
@@ -49,14 +58,16 @@ A run that stops before the full load (a limit load, most often) raises the driv
 its hint offers the arc-length option when the run was load controlled.
 Nothing converged is lost: ``error.partial`` is the ``ResultSet`` of the converged increments
 (``summary["completed"]`` is false), ``error.details["last_load_factor"]`` the last converged load factor, and
-``error.nonlinear_result`` the driver's own ``NonlinearResult`` with the state to restart from.
+``error.nonlinear_result`` the driver's own ``NonlinearResult`` with the state to restart from. The error of an event has
+``details["time_reached"]`` in seconds and ``details["event_fraction"]`` instead of ``last_load_factor``, and its message names the time.
 
 A stopped run can be continued (``fea.nonlinear.restart``). The last step of ``error.partial`` is the state the run
 stopped in, with the plastic strain tensor at the integration points for a plastic model, and
 ``summary["restart"]`` says where on the load path it is and which inputs it belongs to. Once that result is stored,
 a run of the same study on the same mesh goes on from it with ``solver.extra["nl_restart_from"]``, the folder of the
 stored result: another mesh, other loads, supports, contacts, materials, model or integration rule are refused by
-name, increments, tolerances and solver settings may change. Its first increment is ``nonlinear.initial_increment``, or
+name (for an event also another study type, duration or load history), increments, tolerances and solver settings may
+change. Its first increment is ``nonlinear.initial_increment`` (for an event ``transient.initial_increment`` when it is given), or
 the size the stopped run would have tried next when that is smaller (a note then says so). The result of the continuation holds the increments
 after that state; a note and ``summary["continued_from"]`` give the load factor it went on from. A run under
 arc-length control cannot be continued. No other solver can go on from such a state, so a study with this option that
@@ -120,6 +131,8 @@ from fea.nonlinear.linsolve import GPU_PRECISIONS, REFUSED_BACKENDS, SESSION_BAC
 from fea.nonlinear.models import AUTO, FINITE_MODELS, MODELS, PLASTIC_MODELS, has_yield_data, resolve_model
 from fea.nonlinear.moment import FaceMoment
 from fea.nonlinear.restart import BAD_FOLDER, WITH_ARC_LENGTH, input_marks, keep_state, read_state, tie_marks
+from fea.nonlinear.timeline import EventLoads, Timeline, is_event, with_ramps
+from fea.nonlinear.timeline import problems as event_problems
 from fea.results.yield_limit import limit_text, perfectly_plastic_text, small_strain_check, summary_entries
 
 log = logging.getLogger(__name__)
@@ -144,6 +157,8 @@ _WHOLE_NUMBER_FIELDS = frozenset({"arc_increments"})
 GATE_CONVERGED = "nonlinear_converged"
 #: Code with which the tie builder refuses a gap that varies over a joint of bodies that turn (``fea.fem.ties``).
 TIE_LARGE_ROTATION = "tie_shift_large_rotation"
+#: The study types this path runs.
+STUDY_TYPES = (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC)
 _SUPPORT_KINDS = (Fixed, Displacement, Frictionless, EdgeDisplacement)
 _LOAD_KINDS = (ForceLoad, PressureLoad, MomentLoad, Gravity, TemperatureChange, *TEMPERATURE_FIELD_LOADS)
 #: Inputs of ``fea.core.study.added_inputs`` that this path uses. Any other one is refused by name, never left out.
@@ -168,6 +183,7 @@ class Plan:
     restart_error: FeaError | None = None  # what is wrong with that request itself; its message is in ``problems`` too
     ties: bool = False  # the study gives ``nl_tie_method``: bonded contacts between separate meshes are tied here
     tie_error: FeaError | None = None  # why they cannot be tied, or not under arc-length control (``_contact_problems``)
+    event_error: FeaError | None = None  # the first thing wrong with the time axis of an event (``fea.nonlinear.timeline``)
     notes: list[str] = dataclasses.field(default_factory=list)
     problems: list[str] = dataclasses.field(default_factory=list)  # why the study cannot run; empty when it can
     typed: set[str] = dataclasses.field(default_factory=set)  # controls that came as fields of ``NonlinearOptions``
@@ -362,7 +378,7 @@ def _contact_problems(study: StudySpec, mesh: Mesh | None, plan: Plan | None = N
     that is not resolved to ids, the tie builder judges the options alone, and the contacts when the study runs.
     Ties that can be built are then judged for arc-length control (``_moved_master``), which takes the mesh too.
     """
-    tying = plan is not None and plan.ties and StudyType(study.type) is StudyType.NONLINEAR_STATIC
+    tying = plan is not None and plan.ties and StudyType(study.type) in STUDY_TYPES
     out = []
     for index, contact in enumerate(study.contacts):
         if contact.kind != "bonded":
@@ -428,7 +444,12 @@ def _tie_study(study: StudySpec, plan: Plan) -> tuple[StudySpec, bool]:
     ``nl_model`` follows them with that field off as well, and only this adapter knows the model of the run. The
     builder then reads the field as on, so its one rule about a gap that varies over a joint judges such a run too.
     A tie key that is not an option is left out: ``plan_study`` has named it as an unknown option already.
+    An event is handed over as a ``nonlinear_static`` study, the one nonlinear type the tie builder knows, with a history for every support.
     """
+    if is_event(study):
+        if study.transient is not None and float(study.transient.duration) > 0.0:
+            study, _ = with_ramps(study)
+        study = study.model_copy(update={"type": StudyType.NONLINEAR_STATIC})
     extra = {key: value for key, value in study.solver.extra.items() if not str(key).startswith(TIE_PREFIX) or key in EXTRA_OPTIONS}
     if len(extra) != len(study.solver.extra):
         study = study.model_copy(update={"solver": study.solver.model_copy(update={"extra": extra})})
@@ -442,8 +463,8 @@ def _problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Mater
               controls: NewtonControls | None) -> tuple[list[str], Plan]:
     plan = plan_study(study, controls)
     out: list[str] = []
-    if StudyType(study.type) is not StudyType.NONLINEAR_STATIC:
-        out.append(f"it runs nonlinear_static studies and this is a {StudyType(study.type).value} study")
+    if StudyType(study.type) not in STUDY_TYPES:
+        out.append(f"it runs nonlinear_static studies and quasi_static events, and this is a {StudyType(study.type).value} study")
     out += [f"it cannot use {text}" for name, text in added_inputs(study).items() if name not in HANDLED]
     out += _contact_problems(study, mesh, plan)
     for index, support in enumerate(study.supports):
@@ -452,10 +473,10 @@ def _problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[int, Mater
     for index, load in enumerate(study.loads):
         if not isinstance(load, _LOAD_KINDS):
             out.append(f"load {index} of kind '{getattr(load, 'kind', type(load).__name__)}' is not available")
-    named = sorted({item.amplitude for item in (*study.supports, *study.loads) if getattr(item, "amplitude", None)})
-    if named:
-        out.append(f"the load history {', '.join(repr(n) for n in named)} is named by a load or support: this solver "
-                   "grows every load and prescribed displacement together with one load factor from 0 to 1")
+    wrong = event_problems(study, arc_length=plan.controls.arc_length, output_every=plan.controls.output_every)
+    if wrong:
+        plan.event_error = wrong[0]
+        out += [error.message for error in wrong]
     if study.thermal:
         out.append("the study has heat conditions (study.thermal), which a nonlinear static study does not use: give "
                    "the temperature as a load (temperature_change, temperature_linear or temperature_result)")
@@ -504,13 +525,16 @@ def _heated_bodies(study: StudySpec, bodies: list[int]) -> list[int]:
 
 def _refusal(problems: list[str], plan: Plan) -> FeaError:
     """The error of a study this path cannot run; a wrong request to continue a stopped run keeps its own type and code,
-    and so does a tie that cannot be built when it is all that stands in the way."""
+    and so does a tie that cannot be built, or a time axis that cannot be followed, when it is all that stands in the way."""
     if plan.restart_error is not None:
         plan.restart_error.details["reasons"] = problems
         return plan.restart_error
     if plan.tie_error is not None and len(problems) == 1:  # the one problem is the tie's
         plan.tie_error.details["reasons"] = problems
         return plan.tie_error
+    if plan.event_error is not None and len(problems) == 1:  # the one problem is that of the time axis
+        plan.event_error.details["reasons"] = problems
+        return plan.event_error
     way_out = (f"no other solver can go on from a stopped run of this one, so take {RESTART_OPTION} out of solver.extra to run "
                "the study from the start on another" if plan.continues else "use backend 'ccx'")
     return NotSupportedError(
@@ -684,11 +708,30 @@ def _loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan
     return _Loads(f_dead, turning, thermal)
 
 
+def _event_loads(mesh: Mesh, timeline: Timeline, materials: Mapping[int, Material], plan: Plan,
+                 temperatures: Mapping[str, Any] | None = None) -> EventLoads:
+    """The loads of an event: those that share a history are built together, once, at their full size."""
+    from fea.fem.loads import temperature_change_field
+
+    study = timeline.study
+    # all temperature fields at once first: only then can two times of one stored result be seen and refused
+    temperature_change_field(mesh, study, stored=temperatures)
+    groups = {}
+    for name in timeline.factors:
+        loads = [load for load in study.loads if load.amplitude == name]
+        if loads:
+            groups[name] = _loads(mesh, study.model_copy(update={"loads": loads}), materials, plan, temperatures)
+    return EventLoads(mesh.n_dof, timeline.factors, groups)
+
+
 # --------------------------------------------------------------------------------------- checks and summary
-def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deformed: bool) -> Check | None:
+def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deformed: bool, *,
+                       event: tuple[float, list[np.ndarray]] | None = None) -> Check | None:
     """Applied loads against support reactions at one step: force, and moment about the part's centre.
 
-    With large deformation the moments are taken on the deformed shape, where the balance holds.
+    With large deformation the moments are taken on the deformed shape, where the balance holds. ``event`` is the fraction of the event
+    at this step, and the nodal forces of the event to measure by: the loads at every corner of the histories and the reactions of every kept
+    step. An unloaded part has round-off loads and round-off reactions, and their ratio says nothing.
     """
     try:
         from fea.studies.gates import equilibrium_gate, nodal_resultant
@@ -700,12 +743,17 @@ def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deform
     about = 0.5 * (lo + hi)
     load, load_size = nodal_resultant(points, applied, about)
     reacted, reacted_size = nodal_resultant(points, reaction, about)
-    check = equilibrium_gate(load, reacted, reference_magnitude=load_size if load_size > 0.0 else reacted_size,
+    reference = load_size if load_size > 0.0 else reacted_size
+    if event is not None:
+        reference = max(load_size, reacted_size, *(nodal_resultant(points, force, about)[1] for force in event[1]))
+    check = equilibrium_gate(load, reacted, reference_magnitude=reference,
                              length_scale=float(np.linalg.norm(hi - lo)))
     details = {"applied_force": load[:3].tolist(), "applied_moment": load[3:].tolist(),
                "reaction_force": reacted[:3].tolist(), "reaction_moment": reacted[3:].tolist(),
-               "moment_about": about.tolist(), "load_factor": float(step.value),
+               "moment_about": about.tolist(), "load_factor": float(step.value) if event is None else event[0],
                "taken_on": "the deformed shape" if deformed else "the undeformed shape"}
+    if event is not None:
+        details.update({"time": float(step.value), "reference": reference})
     return check.model_copy(update={"details": _plain(details)})
 
 
@@ -762,6 +810,18 @@ def _headline(mesh: Mesh, step: ResultStep) -> dict[str, Any]:
         "max_von_mises_ip_element": int(np.unravel_index(int(at_ip.argmax()), at_ip.shape)[0]),
         "max_plastic_strain": float(peeq.max()) if peeq.size else 0.0,
     }
+
+
+def _peaks(steps: list[ResultStep]) -> dict[str, float]:
+    """The largest displacement and von Mises stress over the kept steps of an event, each with its time in s."""
+    out: dict[str, float] = {}
+    for step in steps:
+        size = float(np.linalg.norm(step.node_fields["displacement"], axis=1).max())
+        stress = float(von_mises(step.elem_fields["stress_ip"]).max())
+        for name, value in (("peak_displacement", size), ("peak_von_mises_ip", stress)):
+            if name not in out or value > out[name]:
+                out.update({name: value, f"{name}_time": float(step.value)})
+    return out
 
 
 def _yield_statements(materials: Mapping[int, Material]) -> list[str]:
@@ -836,11 +896,19 @@ class _Run:
         self.mesh, self.study, self.materials, self.plan = mesh, study, materials, plan
         self.started, self.t0 = _now(), time.perf_counter()
         self.notes: list[str] = list(plan.notes)
+        #: The time axis of an event; None for a run in which every load grows with one load factor.
+        self.timeline = Timeline(study) if is_event(study) else None
+        self.options = study.nonlinear if self.timeline is None else self.timeline.options
+        if self.timeline is not None:
+            self.notes += self.timeline.notes
+            if plan.controls.load_points:
+                self.notes.append(f"{OPTION_PREFIX}load_points are fractions of the event, not times: increments end on "
+                                  f"{', '.join(f'{point:g}' for point in plan.controls.load_points)} of its duration as well")
         self.timings: dict[str, float] = {}
         self.model = resolve_model(plan.model, study.nonlinear, materials)
         if self.model in PLASTIC_MODELS:
             self.notes += _yield_statements(materials)
-        self.loads: _Loads | None = None
+        self.loads: _Loads | EventLoads | None = None
         self.constraints: Any = None
         self.solver: Any = None
         #: Load factor the run starts at, and what it went on from: 0 and nothing, unless a stopped run is continued.
@@ -850,7 +918,9 @@ class _Run:
     def hold(self) -> Any:
         """The map of the supports, built once; with the ties of the study when it asks for them (``nl_tie_method``)."""
         if self.constraints is None:
-            if self.plan.ties:
+            if self.timeline is not None:
+                self.constraints = self.timeline.hold(self.mesh, self._tied_at if self.plan.ties else None)
+            elif self.plan.ties:
                 from fea.fem.ties import build_tied_constraints
 
                 # the builder hands back the plain map when no contact needs a tie
@@ -860,6 +930,12 @@ class _Run:
 
                 self.constraints = build_constraints(self.mesh, self.study, require_restraint=True)
         return self.constraints
+
+    def _tied_at(self, seconds: float) -> Any:
+        """The map with the ties of an event, its supports at a time."""
+        from fea.fem.ties import build_tied_constraints
+
+        return build_tied_constraints(self.mesh, _tie_study(self.study, self.plan)[0], time=seconds, require_restraint=True)
 
     def tie_reports(self) -> list[Any]:
         """The reports of the tie builder, one per tie that was built; empty without a tie."""
@@ -892,27 +968,68 @@ class _Run:
         """
         bodies = {int(b) for b in self.mesh.body_ids()}
         return input_marks(self.study, {b: m for b, m in self.materials.items() if int(b) in bodies},
-                           _load_rules(self.study, self.plan), tie_marks(self.hold()) if self.plan.ties else None)
+                           _load_rules(self.study, self.plan), tie_marks(self.hold()) if self.plan.ties else None,
+                           self.timeline.marks() if self.timeline is not None else None)
+
+    def at(self, factor: float) -> str:
+        """Where on the way the run is, in words: the load factor, or the time of an event."""
+        return f"load factor {factor:.6g}" if self.timeline is None else f"time {self.timeline.time(factor):.6g} s"
+
+    def stopped(self, exc: ConvergenceError) -> None:
+        """Say in the error of an event at which time it stopped; the driver knows only the fraction."""
+        if self.timeline is None:
+            return
+        fraction = float(exc.details.pop("last_load_factor", self.start))
+        seconds = self.timeline.time(fraction)
+        exc.details.update({"time_reached": seconds, "event_fraction": fraction, "duration": self.timeline.duration})
+        exc.message = f"{exc.message} (the last converged state is at {seconds:.6g} s of the {self.timeline.duration:.6g} s of the event)"
+        exc.args = (exc.message,)
 
     def continue_from(self, where: str) -> NonlinearState:
         """Read the state of the stopped run stored in the folder ``where`` and note that this run goes on from it."""
-        state, about = read_state(where, self.mesh, model=self.model, rule_points=self.plan.rule_points, marks=self.marks())
+        state, about = read_state(where, self.mesh, model=self.model, rule_points=self.plan.rule_points, marks=self.marks(),
+                                  study_type=StudyType(self.study.type).value)
         self.start, self.continued = float(state.load_factor), about
         self.notes.append(
-            f"the run continued from load factor {self.start:.6g}: it started in the last converged state of the stopped run "
+            f"the run continued from {self.at(self.start)}: it started in the last converged state of the stopped run "
             f"stored in '{about['folder']}' ({RESTART_OPTION}), and its steps and its increment history are those after that state")
-        asked = float(self.study.nonlinear.initial_increment)
-        first = asked if state.next_increment is None else resumed_increment(state.next_increment, self.study.nonlinear)
+        asked = float(self.options.initial_increment)
+        first = asked if state.next_increment is None else resumed_increment(state.next_increment, self.options)
         if first < asked:
             self.notes.append(
                 f"the first increment of the continued run was at most {first:.6g}, the size the stopped run had come down to, and "
-                f"not nonlinear.initial_increment ({asked:.6g}), which is larger")
+                f"not nonlinear.initial_increment ({asked:.6g}), which is larger" if self.timeline is None else
+                f"the first increment of the continued run was at most {first:.6g} of the event, the size the stopped run had come down "
+                f"to, and not the first increment of the study ({asked:.6g} of the event), which is larger")
         if about["stored_as"] != "float64":
             close = "to about seven digits" if about["stored_as"] == "float32" else "only as closely as that type holds it"
             self.notes.append(
                 f"the state the run continued from was stored as {about['stored_as']}, so it is the state the other run stopped "
                 f"in {close}; the increments of this run are converged to the tolerances of the study all the same")
         return state
+
+    def _from_zero(self, good: list[Any]) -> Check | None:
+        """Say which factors are smaller at the end of the first increment than at time zero: that value is never applied. A
+        warning where the material yields, because what a load leaves behind then depends on its largest value."""
+        timeline = self.timeline
+        if self.continued is None and not good:
+            return None
+        # a continued run does not know where the first increment of the stopped one ended: this is the latest it can be
+        first = min(self.start, timeline.first_end()) if self.continued is not None else float(good[0].load_factor)
+        missed = timeline.passed_over(first)
+        if not missed:
+            return None
+        seconds, at = timeline.time(first), "at the latest" if self.continued is not None else "in this run"
+        text = (f"The part is unloaded at time 0 and the first state solved is the end of the first increment ({seconds:.6g} s {at}). A factor that "
+                "falls from time 0 is therefore never applied at its value there: "
+                + ", ".join(f"{path} has {start:.6g} at time 0 and {end:.6g} at {seconds:.6g} s" for path, (start, end) in missed.items()))
+        self.notes.append(text)
+        if self.model not in PLASTIC_MODELS:
+            return None
+        return Check(
+            name="load_at_time_zero", status="warn", details={"first_increment_ends": seconds, "factors": {k: list(v) for k, v in missed.items()}},
+            message=f"{text}. With plasticity the end state depends on that, and so on the size of the first increment. Let the factor rise "
+                    "from zero over a short time, with a point at its largest value")
 
     def _path(self, nl: NonlinearResult, summary: dict[str, Any], checks: list[Check], completed: bool) -> None:
         """Add what an arc-length run found to the summary and the notes; grade a trace that ends away from the full load."""
@@ -943,6 +1060,7 @@ class _Run:
         history = [r.to_dict() for r in nl.reports]
         good = [r for r in nl.reports if r.converged]
         reached = float(good[-1].load_factor) if good else self.start
+        timeline, factors = self.timeline, [float(s.value) for s in nl.steps]
         stats = getattr(self.solver, "stats", None) or {}
         used = stats.get("by_backend", {})
         main = max(used, key=used.get) if used else str(nl.summary.get("linear_solver", "")) or None
@@ -962,12 +1080,12 @@ class _Run:
         self.notes.append(_precision_text(study.solver.precision, stats))
 
         summary: dict[str, Any] = {
-            "study_type": StudyType.NONLINEAR_STATIC.value,
+            "study_type": StudyType(study.type).value,
             "backend": "inhouse-gpu" if on_gpu else "inhouse-cpu",
             "n_nodes": mesh.n_nodes, "n_elements": mesh.n_tets, "n_dof": mesh.n_dof,
             "n_free": int(self.constraints.n_free) if self.constraints is not None else None,
             "completed": bool(completed), "load_factor": reached, "target": 1.0,
-            "n_steps": len(nl.steps), "load_factors_reached": [float(s.value) for s in nl.steps],
+            "n_steps": len(nl.steps), "load_factors_reached": factors,
             "model": self.model, "large_deformation": self.model in FINITE_MODELS,
             "plasticity": self.model in PLASTIC_MODELS,
             "pressure": plan.pressure if any(isinstance(x, PressureLoad) for x in study.loads) else None,
@@ -980,6 +1098,10 @@ class _Run:
             "linear_solver": main, "linear_solves": stats or None, "element_device": element_device,
             "increment_history": history,
         }
+        if timeline is not None:
+            del summary["load_factors_reached"]
+            summary.update({"target": timeline.duration, "duration": timeline.duration, "times": [timeline.time(f) for f in factors],
+                            "load_histories": list(timeline.used), "tangent_refreshes": nl.summary.get("tangent_refreshes")})
         if self.continued is not None:
             summary["continued_from"] = dict(self.continued)
         if plan.ties:  # one entry per tie, as the tie builder measured it; empty when no contact needed one
@@ -989,24 +1111,33 @@ class _Run:
                 summary["tie"] = dict(reduced)
                 self.notes.append(f"tie: {reduced['note']}")
         if not completed:
-            summary.update({"stop_reason": stop_reason, "reached": reached, "reached_quantity": "load factor"})
+            summary.update({"stop_reason": stop_reason, "reached": reached, "reached_quantity": "load factor"} if timeline is None else
+                           {"stop_reason": stop_reason, "reached": timeline.time(reached), "reached_quantity": "time"})
             # the state to go on from: on the last step, and where on the load path it is in the summary
-            summary["restart"], why_not = keep_state(nl, model=self.model, rule_points=plan.rule_points, marks=self.marks())
+            summary["restart"], why_not = keep_state(nl, model=self.model, rule_points=plan.rule_points, marks=self.marks(),
+                                                     event=None if timeline is None else (StudyType(study.type).value, timeline.time(reached)))
             self.notes.append(
-                f"the last step is the state the run stopped in, at load factor {reached:.6g}: once this result is stored, a run of "
+                f"the last step is the state the run stopped in, at {self.at(reached)}: once this result is stored, a run of "
                 f"this study on this mesh goes on from it with solver.extra['{RESTART_OPTION}'], the folder of the stored result"
                 if summary["restart"] is not None else
                 f"this stopped run cannot be continued with solver.extra['{RESTART_OPTION}']: {why_not}")
 
+        if timeline is not None:  # only now: the state of a stopped run is known by its fraction of the event
+            timeline.label(nl.steps)
         checks = _gate_checks(history, plan.controls.max_iterations)
         if nl.summary.get("arc_length"):
             self._path(nl, summary, checks, completed)
+        passed_over = self._from_zero(good) if timeline is not None else None
+        if passed_over is not None:
+            checks.append(passed_over)
         restraint = _restraint_check(self.constraints) if self.constraints is not None else None
         if restraint is not None:
             checks.append(restraint)
         if nl.steps:
             last = nl.steps[-1]
             summary.update(_headline(mesh, last))
+            if timeline is not None:
+                summary.update(_peaks(nl.steps))
             # yielded material: the nodal stresses were limited to what the integration points hold (the driver did it)
             summary.update(summary_entries([s.meta.get("yield_limit") for s in nl.steps]))
             said = limit_text(summary.get("yield_limit") or {})
@@ -1014,7 +1145,12 @@ class _Run:
                 self.notes.append(said)
             if self.model in PLASTIC_MODELS and self.model not in FINITE_MODELS:
                 checks.append(small_strain_check(float(summary["max_plastic_strain"])))
-            applied = self.loads.applied(last.node_fields["displacement"], float(last.value))
+            event = None
+            if timeline is None:
+                applied = self.loads.applied(last.node_fields["displacement"], factors[-1])
+            else:
+                applied, *at_corners = self.loads.applied(last.node_fields["displacement"], [factors[-1], *timeline.corners])
+                event = (factors[-1], [*at_corners, *(step.node_fields["reaction_force"] for step in nl.steps)])
             reaction = last.node_fields["reaction_force"]
             lo, hi = mesh.bbox()
             # moments are taken where the forces act: on the deformed shape when equilibrium is
@@ -1026,7 +1162,7 @@ class _Run:
                 "reaction_force": reaction.sum(axis=0).tolist(), "reaction_total": reaction.sum(axis=0).tolist(),
                 "support_reactions": [row.tolist() for row in self.constraints.support_reactions(reaction)],
             })
-            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS)
+            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS, event=event)
             if balance is not None:
                 checks.append(balance)
 
@@ -1049,7 +1185,7 @@ class _Run:
             n_nodes=mesh.n_nodes, n_elements=mesh.n_tets, n_dof=mesh.n_dof,
             timings=timings, versions=_versions(), started=self.started, finished=_now(), notes=list(self.notes),
             # further fields (the model allows them)
-            study_type=StudyType.NONLINEAR_STATIC.value,
+            study_type=StudyType(study.type).value,
             residual_meaning="out-of-balance force of the last converged increment over the force scale",
             linear_residual_worst=_plain(stats.get("worst_residual")),
             precision_requested=study.solver.precision, factor_arithmetic=ran,
@@ -1102,7 +1238,7 @@ def run_nonlinear_study(
     controls: NewtonControls | None = None,
     temperatures: Mapping[str, Any] | None = None,
 ) -> ResultSet:
-    """Run a resolved ``nonlinear_static`` study on the in-house Newton driver and return its ``ResultSet``.
+    """Run a resolved ``nonlinear_static`` or ``quasi_static`` study on the in-house Newton driver and return its ``ResultSet``.
 
     ``materials`` maps body id to ``Material``. ``linear_solve(A, b)`` replaces the default solver (it is not
     closed here). ``progress(fraction, message)`` is called after each increment; ``cancel`` is a callable that
@@ -1110,7 +1246,11 @@ def run_nonlinear_study(
     controls; the study's ``nl_`` options override them. ``temperatures`` holds, by result id, the nodal
     temperatures in K that the study's ``temperature_result`` loads name (``run_study`` reads them). Raises ``NotSupportedError`` for a study this path cannot
     run (see ``supported``) and ``ConvergenceError`` with ``partial`` (a ``ResultSet`` of the converged
-    increments) and ``details["last_load_factor"]`` when the run stops before the full load.
+    increments) and ``details["last_load_factor"]`` (``details["time_reached"]`` for an event) when the run stops before the full load.
+
+    A study in which loads or supports name amplitudes, and every ``quasi_static`` study, runs as an event of ``transient.duration``
+    seconds (``fea.nonlinear.timeline``). Its amplitudes, increments and output times are checked by one list that ``supported`` gives
+    too: one problem keeps its own code (``amplitude_order``, ``bad_increments``, ``no_transient`` and the others).
 
     With ``solver.extra["nl_restart_from"]`` the run goes on from the state of a stopped run of this study on this
     mesh, read from the folder of its stored result; a result that is not there or does not fit is refused with one of
@@ -1142,8 +1282,12 @@ def run_nonlinear_study(
     if progress is not None:
         progress(0.0, "assembling loads and supports")
     t0 = time.perf_counter()
-    run.loads = _loads(mesh, study, materials, plan, temperatures)
+    if run.timeline is None:
+        run.loads = _loads(mesh, study, materials, plan, temperatures)
+    else:
+        run.loads = _event_loads(mesh, run.timeline, materials, plan, temperatures)
     run.hold()
+    history = None if run.timeline is None else run.timeline.history(run.loads)
     run.timings["setup"] = time.perf_counter() - t0 + t_ties
 
     own_solver = linear_solve is None
@@ -1161,10 +1305,12 @@ def run_nonlinear_study(
         try:
             outcome = solve_nonlinear(
                 mesh, materials, f_ext=run.loads.dead, constraints=run.constraints, model=run.model,
-                options=study.nonlinear, linear_solve=solver, progress=report, cancel=_cancel_fn(cancel),
-                controls=plan.controls, follower=run.loads.turning, thermal_strain=run.loads.thermal_strain,
-                initial_state=state, resume=state is not None)
+                options=run.options, linear_solve=solver, progress=report, cancel=_cancel_fn(cancel),
+                controls=plan.controls, follower=run.loads.turning,
+                thermal_strain=run.loads.thermal_strain if history is None else None,
+                initial_state=state, resume=state is not None, history=history)
         except ConvergenceError as exc:
+            run.stopped(exc)
             partial = getattr(exc, "partial", None)
             if isinstance(partial, NonlinearResult):
                 exc.nonlinear_result = partial

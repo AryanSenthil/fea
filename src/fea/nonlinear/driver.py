@@ -3,6 +3,12 @@
 The load factor runs from 0 to 1. External forces and prescribed displacements are arrays (scaled by
 the load factor) or functions of the load factor (any history, for example load, unload, reload).
 
+With a ``LoadHistory`` (``fea.nonlinear.history``) that number is the fraction of an event, and follower loads, thermal
+strain and the prescribed displacements of ``constraints`` have histories of their own too. Increments then end on every
+corner; the first one after a turn starts from a tangent that is evaluated again (``_Solver.refresh``: what follows is
+elastic unloading, and the last tangent is that of plastic loading); and a correction below ``CORRECTION_FLOOR`` of the
+largest displacement of the event passes, since in a hold the displacement of the increment is round-off itself.
+
 Each increment starts with a predictor that uses the tangent of the last converged state and moves
 the prescribed displacements to their new values, then iterates ``K du = -r`` with the consistent
 tangent. Convergence needs both (norms are Euclidean, over the free degrees of freedom):
@@ -78,6 +84,7 @@ from fea.nonlinear.assembly import TangentPattern
 from fea.nonlinear.extras import RESTART_OPTION, default_of
 from fea.nonlinear.frame import NodalFrame, supports_from_constraints
 from fea.nonlinear.gpu_element import ELEMENT_DEVICES, DeviceBlocks, DeviceEvaluation, choose_kernel
+from fea.nonlinear.history import HISTORY_INPUT_TWICE, HISTORY_MISMATCH, LoadHistory, is_near
 from fea.nonlinear.kernels import ElementKernel, Evaluation, IntegrationState
 from fea.nonlinear.linsolve import LinearSolve, SessionSolve
 from fea.nonlinear.models import AUTO, PLASTIC_MODELS, has_yield_data, resolve_model
@@ -112,6 +119,11 @@ SHRINK_ITERATIONS = default_of("nl_shrink_iterations")
 DIVERGENCE_FACTOR = default_of("nl_divergence_factor")
 #: Force floor: this strain times the largest diagonal stiffness times the model size. Forces below it count as zero.
 FORCE_FLOOR_STRAIN = 1.0e-12
+#: With a load history: a correction below this share of the largest ``||u||`` of the converged states so far passes. In a
+#: hold the movement of the increment, which corrections are measured against, is round-off (measured: ``||du||`` up to 3e-14).
+CORRECTION_FLOOR = 1.0e-12
+#: With a load history: prescribed displacements along directions that no support holds must be zero to this share of the largest.
+HELD_TOL = 1.0e-9
 #: Arc-length continuation, what to do at a bifurcation point: report it and stay on the path being followed,
 #: or leave it along the buckling mode.
 ARC_BRANCH_REPORT = "report"
@@ -282,8 +294,14 @@ class _Solver:
     """State of one ``solve_nonlinear`` call."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                 constraints=None, follower=None, thermal_strain=None, resume=False):
+                 constraints=None, follower=None, thermal_strain=None, resume=False, history: LoadHistory | None = None):
         self.mesh, self.options, self.controls = mesh, options, controls
+        self.history = history
+        #: What the number that runs from 0 to 1 is called in messages.
+        self.quantity = "load factor" if history is None else "fraction of the event"
+        self.followers = [] if follower is None else (list(follower) if isinstance(follower, (list, tuple)) else [follower])
+        if history is not None:
+            self._check_history(history, constraints, thermal_strain)
         #: Where the load factor starts and the size of the first increment: 0 and that of the options, unless a
         #: stopped run is continued (``resume``).
         self.start_load_factor, self.first_increment = 0.0, None
@@ -291,8 +309,9 @@ class _Solver:
         if resume:
             start = float(initial_state.load_factor)
             if not (np.isfinite(start) and 0.0 <= start < 1.0 - _LOAD_EPS):
-                raise InputError(f"the state to continue from is at load factor {start:.6g}: nothing is left to do from there",
-                                 hint="a run is continued from a state below the full load (load factor 1)")
+                raise InputError(f"the state to continue from is at {self.quantity} {start:.6g}: nothing is left to do from there",
+                                 hint="a run is continued from a state below the full load (load factor 1)" if history is None
+                                 else "a run is continued from a state before the end of the event (fraction 1)")
             self.start_load_factor, self.peak_force = start, float(initial_state.force_scale)
             if initial_state.next_increment is not None:
                 self.first_increment = float(initial_state.next_increment)
@@ -309,7 +328,7 @@ class _Solver:
             supports = supports_from_constraints(constraints, n)
             self.fixed, self.frame = supports.fixed, supports.frame
             prescribed = supports.values
-            self.fixed_values = lambda t: t * prescribed
+            self.fixed_values = (lambda t: t * prescribed) if history is None or history.held is None else self._held
         else:
             fixed = np.asarray(fixed_dofs if fixed_dofs is not None else [], dtype=np.int64).reshape(-1)
             if fixed.size and (fixed.min() < 0 or fixed.max() >= n):
@@ -327,6 +346,10 @@ class _Solver:
         self.free = np.flatnonzero(mask)
         #: The unknowns of the linear solve: the free degrees of freedom, or fewer of them where meshes are tied.
         self.reduction: Reduction = make_reduction(self.free, self.fixed, supports)
+        self.moved_masters: bool | None = None  # with a history of the supports: whether they move a tied node at any corner
+        if history is not None and history.held is not None and self.reduction.tied:
+            self.reduction.check_no_offset(supports.values)
+            self.moved_masters = any(bool((self.reduction.held_weights @ self._held(t)).any()) for t in {0.0, 1.0, *history.corners})
 
         self._materials = materials
         solver_device = getattr(linear_solve, "device", None)  # "cpu" or a card's index when the caller's solver names one
@@ -346,7 +369,6 @@ class _Solver:
             except BaseException:  # a tangent too large for its indices: the kernel made above is not left running
                 self.kernel.close()
                 raise
-        self.followers = [] if follower is None else (list(follower) if isinstance(follower, (list, tuple)) else [follower])
         for load in self.followers:
             bind = getattr(load, "bind", None)
             if callable(bind):
@@ -391,6 +413,100 @@ class _Solver:
         self._diagonal: np.ndarray | None = None  # places of the diagonal in the values of the free-free tangent
         self.reference = Evaluation(ok=True)
         self.path: dict[str, Any] = {}  # what the arc-length continuation adds to the summary
+        #: With a history: the largest ``||u||`` of the converged states so far, whether the reference tangent was evaluated at
+        #: the state it stands for (``start``, ``refresh``) and not in the iteration that led there, and how often it was at a turn.
+        self.peak_u = float(np.linalg.norm(self.u))
+        self.fresh = False
+        self.refreshes = 0
+
+    # ------------------------------------------------------------ the history
+    def _check_history(self, history: LoadHistory, constraints: Any, thermal_strain: Any) -> None:
+        """Refuse a history that does not fit what else the run was given."""
+        if not isinstance(history, LoadHistory):
+            raise InputError(f"history must be a LoadHistory, got {type(history).__name__}", code=HISTORY_MISMATCH,
+                             hint="fea.nonlinear.history.LoadHistory")
+        if thermal_strain is not None:
+            raise InputError("the thermal strain of a run with a load history is given in the history, not beside it", code=HISTORY_INPUT_TWICE,
+                             hint="give it once, as LoadHistory(thermal=...), a function of the fraction of the event")
+        if len(history.follower) != len(self.followers):
+            raise InputError(f"the load history has {len(history.follower)} factor(s) for {len(self.followers)} follower load(s)",
+                             code=HISTORY_MISMATCH, hint="give one factor per follower load, in the same order")
+        if history.results is not None and self.controls.output_every != 1:
+            raise InputError("a load history with its own results takes no output_every: the results say which increments are kept",
+                             code=HISTORY_MISMATCH, hint="leave output_every at 1, or give no results")
+        if history.held is not None and constraints is None:
+            raise InputError("a load history with prescribed displacements needs constraints", code=HISTORY_MISMATCH,
+                             hint="give the supports as constraints, or fixed_values as a function of the fraction of the event")
+
+    def _held(self, lam: float) -> np.ndarray:
+        """The displacements of the held degrees of freedom at ``lam`` from the history, in the driver's axes."""
+        n = self.mesh.n_dof
+        u0 = np.asarray(self.history.held(lam), dtype=np.float64).reshape(-1)
+        if u0.shape != (n,) or not np.isfinite(u0).all():
+            raise InputError(f"the prescribed displacements of the load history at {lam:.6g} must be {n} finite values, got shape {u0.shape}",
+                             code=HISTORY_MISMATCH)
+        local = u0 if self.frame is None else self.frame.to_local(u0)
+        off = float(np.abs(local[self.free]).max(initial=0.0))
+        if off > HELD_TOL * float(np.abs(u0).max(initial=0.0)):
+            raise InputError(f"the prescribed displacements of the load history at {lam:.6g} move a direction by {off:.3g} m that no support holds",
+                             code=HISTORY_MISMATCH, hint="held gives u0 of the supports alone, on the directions the constraints hold")
+        return local[self.fixed]
+
+    def factors(self, lam: float) -> list[float]:
+        """The factor of every follower load at ``lam``: the load factor itself, or those of the history."""
+        if self.history is None:
+            return [lam] * len(self.followers)
+        return [factor(lam) for factor in self.history.follower]
+
+    def share(self, lam: float) -> float:
+        """What the follower force of an evaluation at ``lam`` is multiplied by: with a history it holds the factors already."""
+        return lam if self.history is None else 1.0
+
+    @property
+    def heated(self) -> bool:
+        """Whether the run has thermal strain."""
+        return self.thermal is not None or (self.history is not None and self.history.thermal is not None)
+
+    def thermal_at(self, lam: float) -> np.ndarray | None:
+        """The thermal strain at ``lam``, None without one."""
+        if self.history is not None:
+            return None if self.history.thermal is None else self.history.thermal(lam)
+        return None if self.thermal is None else lam * self.thermal
+
+    def follower_force(self, u: np.ndarray, lam: float) -> np.ndarray:
+        """The force of the follower loads on the shape ``u`` with the factors of the history at ``lam``, in the driver's axes."""
+        u_global = u if self.frame is None else self.frame.to_global(u)
+        force = np.zeros(u.size)
+        for load, factor in zip(self.followers, self.factors(lam), strict=True):
+            if factor != 0.0:
+                force += factor * load.evaluate(u_global)
+        return force if self.frame is None else self.frame.to_local(force)
+
+    def refresh(self, lam: float) -> None:
+        """At a turn: evaluate the reference tangent again at the converged state, from which the next increment starts.
+
+        The committed plastic strain is the start of the return mapping there, so points on the yield surface count as
+        elastic, by the rule of ``start``. Once per turn; attempts that are cut there use it too. The old tangent gives
+        its memory to the new one first: a card has room for three tangents, and a fourth is never needed.
+        """
+        if self.fresh or not is_near(lam, self.history.turns):
+            return
+        old = self.reference
+        self._spare, old.blocks = old.blocks, None
+        ev = self.evaluate(self.u, lam, tangent=True, clock=self.timings)
+        if not ev.ok:  # the same displacement was admissible a moment ago
+            raise SolverError(f"the converged state at {self.quantity} {lam:.6g} could not be evaluated again", code="state_not_admissible")
+        ev.state = self.state  # nothing is committed here
+        self.reference, self.fresh = ev, True
+        self.refreshes += 1
+
+    def loads_at_start(self) -> list[str]:
+        """What the history already applies at fraction 0, where the part is unloaded: put on within the first increment."""
+        named = [("the dead load", self.f_ext(0.0)), ("the prescribed displacements", self.fixed_values(0.0))]
+        named += [(f"follower load {k + 1}", factor) for k, factor in enumerate(self.factors(0.0))]
+        thermal = self.thermal_at(0.0)
+        named += [] if thermal is None else [("the thermal strain", thermal)]
+        return [name for name, value in named if np.any(value)]
 
     def _asymmetry(self, load) -> float:
         """Largest unsymmetric part of a follower load's stiffness on the unknowns at the start, over its largest entry."""
@@ -412,8 +528,12 @@ class _Solver:
                 close()
 
     # ------------------------------------------------------------ primitives
-    def evaluate(self, u: np.ndarray, lam: float, *, tangent: bool, clock: dict[str, float]) -> Evaluation:
-        """Internal force, follower force and (optionally) tangent at ``u`` and load factor ``lam``, in the driver's axes."""
+    def evaluate(self, u: np.ndarray, lam: float, *, tangent: bool, clock: dict[str, float], loaded: bool = True) -> Evaluation:
+        """Internal force, follower force and (optionally) tangent at ``u`` and load factor ``lam``, in the driver's axes.
+
+        The follower force is that at load factor 1, or with a history the sum of the loads with their factors at ``lam``.
+        Without ``loaded`` neither follower loads nor thermal strain act.
+        """
         blocks = None
         if tangent:
             blocks, self._spare = self._spare, None
@@ -421,7 +541,7 @@ class _Solver:
                 blocks = None
         frame = self.frame
         u_global = u if frame is None else frame.to_global(u)
-        thermal = None if self.thermal is None else lam * self.thermal
+        thermal = self.thermal_at(lam) if loaded else None
         try:
             ev = self.kernel.evaluate(u_global, self.state, tangent=tangent, pattern=self.pattern, blocks=blocks, thermal=thermal)
         except SolverError as exc:
@@ -439,10 +559,14 @@ class _Solver:
         t0 = time.perf_counter()
         if self.followers:
             ev.f_follower = np.zeros(u.size)
-            for load in self.followers:
-                ev.f_follower += load.evaluate(u_global, blocks=ev.blocks, scale=lam)
-            if tangent and lam != 0.0:
-                ev.low_rank = self._low_rank(u_global, lam)
+            factors = self.factors(lam) if loaded else [0.0] * len(self.followers)
+            for load, factor in zip(self.followers, factors, strict=True):
+                if self.history is None:
+                    ev.f_follower += load.evaluate(u_global, blocks=ev.blocks, scale=factor)
+                elif factor != 0.0:
+                    ev.f_follower += factor * load.evaluate(u_global, blocks=ev.blocks, scale=factor)
+            if tangent:
+                ev.low_rank = self._low_rank(u_global, factors)
         if frame is not None:
             ev.f_int = frame.to_local(ev.f_int)
             if ev.f_follower is not None:
@@ -452,9 +576,11 @@ class _Solver:
         clock["assembly"] += time.perf_counter() - t0
         return ev
 
-    def _low_rank(self, u_global: np.ndarray, lam: float) -> tuple[np.ndarray, np.ndarray] | None:
-        """The load stiffness of the loads that give it as ``U V^T``, side by side, in the driver's axes."""
-        parts = [(load.dofs, load.low_rank(u_global, scale=lam)) for load in self.followers if hasattr(load, "low_rank")]
+    def _low_rank(self, u_global: np.ndarray, factors: list[float]) -> tuple[np.ndarray, np.ndarray] | None:
+        """The load stiffness of the loads that give it as ``U V^T``, side by side, in the driver's axes. A load with the
+        factor 0 is left out."""
+        parts = [(load.dofs, load.low_rank(u_global, scale=factor)) for load, factor in zip(self.followers, factors, strict=True)
+                 if factor != 0.0 and hasattr(load, "low_rank")]
         if not parts:
             return None
         out = []
@@ -483,11 +609,12 @@ class _Solver:
                                     threads=self.controls.threads)
 
     @staticmethod
-    def residual(ev: Evaluation, f_ext: np.ndarray, lam: float) -> np.ndarray:
-        """Out-of-balance force: internal minus dead load minus follower load at load factor ``lam``."""
+    def residual(ev: Evaluation, f_ext: np.ndarray, share: float) -> np.ndarray:
+        """Out-of-balance force: internal minus dead load minus ``share`` times the follower force of the evaluation
+        (``_Solver.share``: the load factor, or 1 with a history)."""
         r = ev.f_int - f_ext
         if ev.f_follower is not None:
-            r -= lam * ev.f_follower
+            r -= share * ev.f_follower
         return r
 
     def release(self, ev: Evaluation) -> None:
@@ -608,7 +735,7 @@ class _Solver:
         return float(np.linalg.norm(self.reduction.restrict(r_free)))
 
     def force_scale(self, f_ext: np.ndarray, ev: Evaluation, lam: float) -> float:
-        load = f_ext if ev.f_follower is None else f_ext + lam * ev.f_follower
+        load = f_ext if ev.f_follower is None else f_ext + self.share(lam) * ev.f_follower
         applied = self.unbalanced(load[self.free])
         reaction = float(np.linalg.norm(self.reduction.support_force(ev.f_int))) if self.fixed.size else 0.0
         return max(applied, reaction, self.peak_force, self.force_floor)
@@ -616,10 +743,10 @@ class _Solver:
     # ----------------------------------------------------------- line search
     def line_search(self, u_prev, du, s0, ev, f_ext, lam, clock):
         """Shorten a Newton step that overshoots or inverts an element. Returns (eta, evaluation, u, trials)."""
-        c, free = self.controls, self.free
+        c, free, share = self.controls, self.free, self.share(lam)
 
         def slope(e: Evaluation) -> float:
-            return float(du @ self.residual(e, f_ext, lam)[free]) if e.ok else np.inf
+            return float(du @ self.residual(e, f_ext, share)[free]) if e.ok else np.inf
 
         def accept(e: Evaluation, s: float, eta: float) -> bool:
             return e.ok and (s0 >= 0.0 or abs(s) <= c.line_search_tolerance * abs(s0) or (s < 0.0 and eta == 1.0))
@@ -668,16 +795,19 @@ class _Solver:
         clock = {"kernel": 0.0, "assembly": 0.0, "solve": 0.0}
         f_ext = self.f_ext(lam_new)
         uc = self.fixed_values(lam_new)
+        share = self.share(lam_new)
         ref = self.reference
         start = ref
-        if self.thermal is not None:  # the internal force of the last state changes with the temperature
+        if self.heated:  # the internal force of the last state changes with the temperature
             start = self.evaluate(self.u, lam_new, tangent=False, clock=clock)
-        rhs = -self.residual(start, f_ext, lam_new)[free] if start.ok else np.zeros(free.size)
+        elif self.history is not None and self.followers:  # the reference holds the follower force with the factors of its own time
+            start = Evaluation(ok=True, f_int=ref.f_int, f_follower=self.follower_force(self.u, lam_new))
+        rhs = -self.residual(start, f_ext, share)[free] if start.ok else np.zeros(free.size)
         duc = uc - self.u[fixed]
         if fixed.size and np.any(duc != 0.0) and free.size:
             rhs = rhs - self.fixed_coupling(ref, duc)
         # across a tie: what the nodes that follow are short of their place at the new load factor (None without a tie)
-        follow = self.reduction.held_shift(self.u, lam_new)
+        follow = self.reduction.held_shift(self.u, lam_new, uc if self.history is not None and self.history.held is not None else None)
         if follow is not None and follow.any():
             rhs = rhs - self.shift_coupling(ref, follow)
         scale = self.force_scale(f_ext, start if start.ok else ref, lam_new)
@@ -726,7 +856,7 @@ class _Solver:
         while True:
             ev = self.evaluate(u, lam_new, tangent=True, clock=clock)
             if iterations >= 2 and c.line_search and free.size:
-                s1 = float(du @ self.residual(ev, f_ext, lam_new)[free]) if ev.ok else np.inf
+                s1 = float(du @ self.residual(ev, f_ext, share)[free]) if ev.ok else np.inf
                 if not ev.ok or (s0 < 0.0 and s1 > c.line_search_tolerance * abs(s0)):
                     eta, ev, u, trials = self.line_search(u_prev, du, s0, ev, f_ext, lam_new, clock)
                     ls_steps += trials
@@ -734,7 +864,7 @@ class _Solver:
             if not ev.ok:
                 reason = "an element inverted (det F <= 0) or a stress is not finite"
                 return report(False), None, u
-            r_free = self.residual(ev, f_ext, lam_new)[free]
+            r_free = self.residual(ev, f_ext, share)[free]
             new_scale = self.force_scale(f_ext, ev, lam_new)
             if len(residuals) == 1:  # the starting imbalance is reported against the scale the predictor produced
                 residuals[0] *= scale / new_scale
@@ -745,6 +875,8 @@ class _Solver:
                 moved = float(np.linalg.norm(u - self.u))
                 corrections.append(float(np.linalg.norm(du)) / moved if moved > 0.0 else 0.0)
             small_correction = iterations >= 2 and corrections[-1] <= c.correction_tolerance
+            if iterations >= 2 and self.history is not None and not small_correction:
+                small_correction = float(np.linalg.norm(du)) <= CORRECTION_FLOOR * self.peak_u
             tolerance = max(c.residual_tolerance, self.force_floor / scale)  # below the floor a force counts as zero
             if rel <= tolerance and (small_correction or rel <= tolerance * c.linear_bypass or not unknowns):
                 return report(True), ev, u
@@ -775,12 +907,13 @@ class _Solver:
         """Evaluate the starting state (the reference of the first predictor) and set the force floor.
 
         A continued run starts at the load factor of its state, so that the follower loads and the thermal strain of
-        the reference are those the state was converged with.
+        the reference are those the state was converged with. An event starts unloaded, whatever its history says at 0.
         """
-        ref = self.evaluate(self.u, self.start_load_factor, tangent=True, clock=self.timings)
+        loaded = self.history is None or self.start_load_factor > 0.0
+        ref = self.evaluate(self.u, self.start_load_factor, tangent=True, clock=self.timings, loaded=loaded)
         if not ref.ok:
             raise InputError("the initial state is not admissible (an element is inverted)")
-        self.reference = ref
+        self.reference, self.fresh = ref, True
         diag = self.pattern.diagonal(ref.blocks)
         lo, hi = self.mesh.bbox()
         self.force_floor = FORCE_FLOOR_STRAIN * float(np.abs(diag).max()) * float(np.linalg.norm(hi - lo))
@@ -789,9 +922,15 @@ class _Solver:
                reports: list[IncrementReport], *, last: bool) -> None:
         """Make a converged increment the new state and keep its ``ResultStep`` when it is due."""
         self.u, self.state = u, ev.state
-        self._spare, self.reference = self.reference.blocks, ev
+        self._spare, self.reference, self.fresh = self.reference.blocks, ev, False
         self.peak_force = max(self.peak_force, report.force_scale)
-        if report.index % max(1, self.controls.output_every) == 0 or last:
+        if self.history is not None:
+            self.peak_u = max(self.peak_u, float(np.linalg.norm(u)))
+        if self.history is not None and self.history.results is not None:
+            due = is_near(lam, self.history.results)
+        else:
+            due = report.index % max(1, self.controls.output_every) == 0
+        if due or last:
             steps.append(self._result_step(len(steps), lam, ev, self.f_ext(lam), report, _cut_backs_before(reports, len(reports) - 1)))
             self.last_reaction = steps[-1].node_fields["reaction_force"]
 
@@ -804,7 +943,8 @@ class _Solver:
         t_run = time.perf_counter()
         self.start()
 
-        targets = sorted({float(p) for p in c.load_points if _LOAD_EPS < p < 1.0 - _LOAD_EPS} | {1.0})
+        load_points = {float(p) for p in c.load_points if _LOAD_EPS < p < 1.0 - _LOAD_EPS}
+        targets = sorted(load_points | {1.0}) if self.history is None else self.history.targets(sorted(load_points))
         steps: list[ResultStep] = []
         reports: list[IncrementReport] = []
         lam, dlam, done, cuts = self.start_load_factor, float(o.initial_increment), 0, 0
@@ -814,22 +954,24 @@ class _Solver:
             if _cancelled(cancel):
                 raise JobCancelled("the nonlinear solve was cancelled")
             if done >= o.max_increments:
-                raise self._give_up(f"the load factor reached only {lam:.6g} after {done} increments (max_increments)", steps, reports,
+                raise self._give_up(f"the {self.quantity} reached only {lam:.6g} after {done} increments (max_increments)", steps, reports,
                                     next_increment=dlam)
             target = next(t for t in targets if t > lam + _LOAD_EPS)
             step = min(dlam, float(o.max_increment), target - lam)
             if target - (lam + step) < max(0.01 * step, _LOAD_EPS):
                 step = target - lam
             lam_new = target if step == target - lam else lam + step
+            if self.history is not None:
+                self.refresh(lam)
             report, ev, u = self.attempt(lam_new, step, done + 1)
             reports.append(report)
             if not report.converged:
                 cuts += 1
                 dlam = step * c.cut_factor
-                log.info("increment to load factor %.6g failed (%s); cutting to %.3g", lam_new, report.reason, dlam)
+                log.info("increment to %s %.6g failed (%s); cutting to %.3g", self.quantity, lam_new, report.reason, dlam)
                 if dlam < o.min_increment:
                     raise self._give_up(
-                        f"no convergence at load factor {lam_new:.6g}: the increment fell below the minimum {o.min_increment:g} "
+                        f"no convergence at {self.quantity} {lam_new:.6g}: the increment fell below the minimum {o.min_increment:g} "
                         f"({report.reason})", steps, reports)
                 continue
             done += 1
@@ -842,7 +984,7 @@ class _Solver:
             else:
                 dlam = max(dlam, step)
             if progress is not None:
-                progress(lam, f"increment {done}: load factor {lam:.4g}, {report.iterations} iterations")
+                progress(lam, f"increment {done}: {self.quantity} {lam:.4g}, {report.iterations} iterations")
         summary = self._summary(reports, cuts, time.perf_counter() - t_run)
         return NonlinearResult(steps=steps, reports=reports, state=self._state(lam), model=self.model, converged=True, summary=summary)
 
@@ -861,7 +1003,7 @@ class _Solver:
         mesh = self.mesh
         reaction = np.zeros(mesh.n_dof)
         # zero along every free direction; across a tie the supports also carry the tie forces of the nodes that follow theirs
-        reaction[self.fixed] = self.reduction.support_force(self.residual(ev, f_ext, lam))
+        reaction[self.fixed] = self.reduction.support_force(self.residual(ev, f_ext, self.share(lam)))
         reaction = self._global(reaction)
         peeq = to_nodes(mesh, ev.state.peeq)
         if CLIP_NEGATIVE_NODAL_PEEQ:
@@ -871,7 +1013,7 @@ class _Solver:
             laws = {body: m for body, m in self._materials.items() if has_yield_data(m)}
             stress, limit = limit_to_yield(mesh, stress, laws, ev.state.peeq, ev.stress_ip)
         return ResultStep(
-            index=index, kind="increment", value=float(lam), label=f"load factor {lam:.6g}",
+            index=index, kind="increment", value=float(lam), label=f"{self.quantity} {lam:.6g}",
             node_fields={
                 "displacement": self._global(self.u).reshape(-1, 3),
                 "stress": stress,
@@ -927,14 +1069,15 @@ class _Solver:
             "follower_loads": len(self.followers),
             "load_stiffness": [str(mode) for mode in (getattr(f, "stiffness", "custom") for f in self.followers) if mode is not None],
             "load_stiffness_asymmetry": [getattr(f, "asymmetry", None) for f in self.followers],
-            "thermal_strain": self.thermal is not None,
+            "thermal_strain": self.heated,
             "symmetric_tangent": bool(self.symmetric),
             "load_stiffness_outside_the_matrix": sum(hasattr(f, "low_rank") for f in self.followers),
             "wall_time": float(wall),
             "timings": {k: float(v) for k, v in self.timings.items()},
             "arc_length": bool(self.controls.arc_length),
-            **self.reduction.summary(),  # with a tie: the key "tie", which says that the tangent was put together on the host
+            **self.reduction.summary(self.moved_masters),  # with a tie: the key "tie", which says that the tangent was put together on the host
             **self.path,
+            **({} if self.history is None else {"load_history": True, "tangent_refreshes": int(self.refreshes)}),
         }
 
     def limit_load_suspected(self, reports: list[IncrementReport]) -> bool:
@@ -962,13 +1105,23 @@ class _Solver:
                     "with arc_increments or arc_stop_displacement) are the usual causes; see details['reports']")
         else:
             suspected = self.limit_load_suspected(reports)
-            details.update({"limit_load_suspected": suspected, "arc_length_offered": True})
+            details.update({"limit_load_suspected": suspected, "arc_length_offered": self.history is None})
             offer = ("The tangent stiffness lost its positive sign in the last attempts, which is what a limit load "
                      "(snap-through, buckling, plastic collapse) looks like under load control. " if suspected else
                      "A limit load, a missing support or an increment that is too large are the usual causes. ")
-            hint = (f"the last converged load factor was {last:.6g}. {offer}Arc-length continuation follows the path "
-                    "through a limit load: set the study's nonlinear.arc_length to true (older key nl_arc_length, in code NewtonControls.arc_length); "
-                    "see details['reports'] for the residual history")
+            hint = f"the last converged {self.quantity} was {last:.6g}. {offer}"
+            if self.history is None:
+                hint += ("Arc-length continuation follows the path "
+                         "through a limit load: set the study's nonlinear.arc_length to true (older key nl_arc_length, in code NewtonControls.arc_length); "
+                         "see details['reports'] for the residual history")
+            else:
+                early = [] if good or self.start_load_factor > 0.0 else self.loads_at_start()
+                details["loads_at_start"] = early
+                if early:
+                    hint += (f"{', '.join(early)}: the loads named do not start at zero at time 0, and a smaller first increment does not "
+                             "make that share smaller; let them rise over a short time. ")
+                hint += ("A load history cannot be followed past a limit load: lower the loads, or trace the limit load in another run with "
+                         "one proportional load; see details['reports'] for the residual history")
             if good:  # without a converged increment there is no new state to go on from
                 hint += (". A run that only ran out of increments can go on from its last converged state instead of starting "
                          "again: a study names the folder of the stored result of this run in "
@@ -1015,6 +1168,7 @@ def solve_nonlinear(
     follower: Any = None,
     thermal_strain=None,
     resume: bool = False,
+    history: LoadHistory | None = None,
 ) -> NonlinearResult:
     """Solve a nonlinear static problem on a TET10 mesh by Newton-Raphson with load incrementation.
 
@@ -1030,6 +1184,12 @@ def solve_nonlinear(
     a list of them (``fea.nonlinear.follower.FollowerPressure``, ``fea.nonlinear.moment.FaceMoment``).
     ``thermal_strain`` is the linear thermal expansion ``alpha dT`` at load factor 1 of every element (n_tets,) or
     of every integration point (n_tets, n_ip).
+
+    ``history`` (``fea.nonlinear.history.LoadHistory``) makes the load factor the fraction of an event: it has one factor for every
+    follower load, the thermal strain (``thermal_strain`` is then left out) and the prescribed displacements of ``constraints``
+    as functions of that fraction. ``f_ext`` is a function of the same fraction, and an array still grows with it, as do the
+    prescribed displacements without ``history.held``. Not with arc-length control (``NotSupportedError``). Continue a run only with the
+    history it was started with: the state does not say which one that was.
 
     ``initial_state`` is a converged state to start from (``NonlinearResult.state``, also of the ``partial`` result
     that a ``ConvergenceError`` carries). Without ``resume`` the load factor runs from 0 to 1 again, so the loads
@@ -1052,7 +1212,7 @@ def solve_nonlinear(
             "a stopped run cannot be continued under arc-length control: the arc-length method starts its path at load factor 0",
             code=RESUME_ARC_LENGTH, hint="continue under load control (arc_length off), or follow the path again from the start")
     solver = _Solver(mesh, materials, f_ext, fixed_dofs, fixed_values, model, options, linear_solve, controls, initial_state,
-                     constraints=constraints, follower=follower, thermal_strain=thermal_strain, resume=resume)
+                     constraints=constraints, follower=follower, thermal_strain=thermal_strain, resume=resume, history=history)
     try:
         return solver.run(progress, cancel)
     finally:

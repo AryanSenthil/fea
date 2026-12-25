@@ -612,6 +612,18 @@ def test_an_outline_that_crosses_curved_facets(name, dependent):
         assert np.abs(cover - reference.covered / areas).max() <= gate
 
 
+def test_the_reported_error_of_the_hand_over_is_an_estimate_and_no_bound():
+    """Two rims of 20 edges moved by 0.0008: the report gives 8.6e-6 where the true error is 1.00e-5, a ratio of 0.86, as the text of
+    ``TieReport`` says can happen. The weights themselves are off by 1.8e-5."""
+    mesh = tc.shifted_pads(20, 20, 0.0008, 5.93)
+    _, relation, report = tc.build_tie(mesh, CONES, tie_dependent="a")
+    reference = oracle.curved_mortar_reference(mesh.nodes, tc.side_tris(mesh, [tc.CONE_A]), tc.side_tris(mesh, [tc.CONE_B]))
+    true = tc.true_hand_over_error(relation, reference)
+    print(f"\n[measured] reported {report.transfer_defect:.2e}, true {true:.2e}")
+    assert np.abs(relation.weights.toarray() - reference.weights).max() <= 5e-5
+    assert true <= 2.5e-5 and 0.4 * true <= report.transfer_defect < true
+
+
 @pytest.mark.parametrize("name, dependent", [("12/16 moved by 0.004", "a"), ("12/16 moved by 0.004", "b"), ("inner edges bent", "a")])
 def test_the_error_at_a_crossed_facet_falls_with_the_square_of_the_divisions(name, dependent, monkeypatch):
     """From 4 to 16 divisions the error of the weights falls 15.7, 15.9 and 23 times. To first order it would be 4 times."""

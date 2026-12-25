@@ -11,6 +11,7 @@ import json
 import math
 import subprocess
 import sys
+import warnings
 import weakref
 
 import numpy as np
@@ -488,6 +489,21 @@ def test_tie_curved_interface_for_an_edge_curved_until_its_facet_nearly_folds(fa
                     true = tc.true_hand_over_error(relation, reference)
                     assert 0.0 < true <= 8e-5 and true <= report.transfer_defect <= 30.0 * true
     assert ties.FOLD_MIN == 0.2
+
+
+@pytest.mark.parametrize("share", [0.25, 0.8])
+def test_a_folded_facet_is_refused_by_name_and_without_numpy_warnings(share):
+    """Tiles of a facet folded over have no area; an outline crosses them before the joint is refused."""
+    mesh = tc.two_blocks()
+    nodes, tris = mesh.nodes.copy(), tc.side_tris(mesh, [tc.LOWER_TOP])
+    mids, count = np.unique(tris[:, 3:], return_counts=True)
+    for mid in mids[count == 2]:
+        row, col = np.argwhere(tris[:, 3:] == mid)[0]
+        nodes[mid] += share * np.cross([0.0, 0.0, 1.0], nodes[tris[row, (col + 1) % 3]] - nodes[tris[row, col]])
+    folded = dataclasses.replace(mesh, nodes=nodes, meta=dict(mesh.meta))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert "folded over" in refused("tie_curved_interface", folded, tie_dependent="a").message
 
 
 @pytest.mark.parametrize("radius, lower, upper", [(0.2, 40, 60), (0.2, 20, 30), (0.1, 80, 120), (5.0, 40, 60)])

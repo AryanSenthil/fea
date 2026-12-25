@@ -2,7 +2,7 @@
 
 A second, independent implementation next to CalculiX. It exists as a cross-check on the same mesh, as
 the place where integration-point state, tangent and convergence reporting are under the platform's
-control, and as the in-house path of ``nonlinear_static`` studies (``run_nonlinear_study``,
+control, and as the in-house path of ``nonlinear_static`` studies and of ``quasi_static`` events (``run_nonlinear_study``,
 ``supported``). Names load on first use, so importing the package loads neither NumPy nor SciPy.
 
 Can do:
@@ -21,6 +21,10 @@ Can do:
   loads, snap-through and buckling, with the limit and bifurcation points marked (a bifurcation only where
   the linear solver counts the negative pivots; the run lists the increments it could not check); a run under load control
   that stopped is continued from its stored result (``solver.extra["nl_restart_from"]``, ``fea.nonlinear.restart``);
+* load histories: every load, temperature and prescribed displacement of a study can follow its own amplitude over an event of
+  ``transient.duration`` seconds, up and down again (autofrettage, residual stress, springback), in a ``quasi_static`` study or a
+  ``nonlinear_static`` one; without inertia, under load control (``fea.nonlinear.timeline``; in code ``LoadHistory``);
+* contact: bonded only, between faces that share their nodes, or tied between separate meshes (``solver.extra["nl_tie_method"]``);
 * where it runs: on the GPU for larger models when one is present and allowed (the element kernel, and the
   linear solves by cuDSS with a float64 factor and one symbolic analysis per run), else on the CPU (the
   threaded element kernel; SuperLU in the process for small systems, MUMPS for larger ones).
@@ -28,9 +32,8 @@ Can do:
 Load control (the default) stops at a limit load and reports the last converged load factor; the
 arc-length continuation is asked for (``NewtonControls.arc_length``, the study's ``nonlinear.arc_length``).
 
-Cannot do: contact (a bonded contact is taken only between faces that already share their nodes),
-constraints that couple several nodes, a load history named by a load or a support of a study (every load
-and prescribed displacement of a study grows with one load factor), heat conditions in the study,
+Cannot do: contact that opens or slides, constraints that couple several nodes other than ties, arc length with a load history,
+a jump in a load history, inertia and rate effects, heat conditions in the study,
 kinematic hardening, creep, elements other than TET10. ``supported(study)`` says what a given study asks
 for that is not there.
 """
@@ -43,6 +46,8 @@ __getattr__, __dir__, __all__ = lazy(__name__, {
     # the Newton driver
     "IncrementReport": "driver", "NewtonControls": "driver", "NonlinearResult": "driver", "NonlinearState": "driver",
     "solve_nonlinear": "driver", "tangent_and_force": "driver",
+    # load histories
+    "LoadHistory": "history", "PiecewiseLinear": "history", "turning_points": "history",
     # elements, assembly, loads, linear solve
     "ElementKernel": "kernels", "element_response": "kernels", "TangentPattern": "assembly",
     "FollowerPressure": "follower", "SessionSolve": "linsolve",

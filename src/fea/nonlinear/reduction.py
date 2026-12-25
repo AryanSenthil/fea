@@ -7,7 +7,8 @@ degrees of freedom follow others. With ``k`` the kept free degrees of freedom, `
 
     u_d = C u_k + C_c u_c + offset = C u_k + lam c0,
 
-because the held values and the offsets grow with the load factor ``lam``: ``c0 = C_c u_c(1) + offset``. The
+because the held values and the offsets grow with the load factor ``lam``: ``c0 = C_c u_c(1) + offset``. When the held
+values have a history of their own (``fea.nonlinear.history``), ``C_c u_c(lam)`` takes the place of ``lam c0``. The
 unknowns are ``q = u_k``, and on the free set
 
     u_free = Tc q + e,      Tc = [I; C],      e = [0; lam c0].
@@ -53,6 +54,8 @@ from fea.nonlinear.assembly import SubPattern, TangentPattern
 MAX_PATTERN_ENTRIES = 2**31 - 1
 #: The rows of the composed map at the kept unknowns must be those of the identity to this (largest entry off).
 KEPT_ROWS_TOL = 1.0e-10
+#: The shift of a tie must be that of its prescribed displacements to this share of them when a load history moves these.
+OFFSET_TOL = 1.0e-12
 #: Why the tangent of a tied run is put together on the host.
 HOST_TANGENT_NOTE = ("with a tie the tangent is reduced to its unknowns on the host (four gathers and three small sparse "
                      "products per tangent), also when the elements are evaluated on the GPU")
@@ -89,17 +92,19 @@ class Reduction:
         """``Tc q``: the move of the free degrees of freedom, (n_free,) or (n_free, m), for a move of the unknowns."""
         return q
 
-    def held_shift(self, u: np.ndarray, lam: float) -> np.ndarray | None:
+    def held_shift(self, u: np.ndarray, lam: float, held: np.ndarray | None = None) -> np.ndarray | None:
         """What the dependent degrees of freedom of the state ``u`` (n_dof,) are short of their place at load factor
-        ``lam``, on the free set; ``None`` when nothing follows."""
+        ``lam``, on the free set; ``None`` when nothing follows. ``held`` (n_fixed,) are the displacements of the held
+        degrees of freedom there when they have a history of their own; without it they are ``lam`` times those of load factor 1."""
         return None
 
     def support_force(self, v: np.ndarray) -> np.ndarray:
         """The share of a force ``v`` (n_dof,) that the held degrees of freedom carry, (n_fixed,)."""
         return v[self.fixed]
 
-    def summary(self) -> dict[str, Any]:
-        """What the run's summary says about the reduction (nothing without a tie)."""
+    def summary(self, moved_masters: bool | None = None) -> dict[str, Any]:
+        """What the run's summary says about the reduction (nothing without a tie). ``moved_masters`` is what a run with a
+        load history found over its corners; without it the property of that name counts."""
         return {}
 
 
@@ -225,17 +230,33 @@ class TieReduction(Reduction):
         out[self.dependent] = self.weights @ q
         return out
 
-    def held_shift(self, u: np.ndarray, lam: float) -> np.ndarray:
+    def held_shift(self, u: np.ndarray, lam: float, held: np.ndarray | None = None) -> np.ndarray:
+        shift = lam * self.shift if held is None else self.held_weights @ held
         out = np.zeros(self.n_free)
-        out[self.dependent] = self.weights @ u[self.kept_dofs] + lam * self.shift - u[self.dependent_dofs]
+        out[self.dependent] = self.weights @ u[self.kept_dofs] + shift - u[self.dependent_dofs]
         return out
+
+    def check_no_offset(self, prescribed: np.ndarray) -> None:
+        """Refuse a tie whose shift is more than ``C_c u_c`` of the ``prescribed`` displacements (n_fixed,) it was built with.
+
+        With a history the shift is made from the held displacements of each moment alone, so an offset would be lost.
+        ``fea.fem.ties`` builds ties without one.
+        """
+        prescribed = np.asarray(prescribed, dtype=np.float64)
+        rest = float(np.abs(self.shift - self.held_weights @ prescribed).max(initial=0.0))
+        size = max(float(np.abs(self.shift).max(initial=0.0)), float(np.abs(prescribed).max(initial=0.0)))
+        if rest > OFFSET_TOL * size:
+            raise InputError(f"the tie moves its dependent nodes by {rest:.3g} m more than the supports do, and a load history has no "
+                             "place for that offset", code="bad_reduction",
+                             hint="build the map with fea.fem.ties.build_tied_constraints, whose ties have no offset")
 
     def support_force(self, v: np.ndarray) -> np.ndarray:
         return v[self.fixed] + self._held_t @ v[self.dependent_dofs]
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, moved_masters: bool | None = None) -> dict[str, Any]:
         return {"tie": {
-            "n_unknowns": self.n_unknowns, "n_dependent_dofs": self.n_dependent, "moved_masters": self.moved_masters,
+            "n_unknowns": self.n_unknowns, "n_dependent_dofs": self.n_dependent,
+            "moved_masters": self.moved_masters if moved_masters is None else bool(moved_masters),
             "tangent": "host", "tangent_entries": int(self._indices.size) if self._bound else None,
             "tangent_builds": int(self.tangent_builds), "tangent_seconds": float(self.tangent_seconds),
             "note": HOST_TANGENT_NOTE,

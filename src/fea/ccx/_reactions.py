@@ -11,6 +11,11 @@ temperatures put in, zero away from them. So the applied nodal loads are subtrac
 directions and everything else is dropped. The constrained directions are found the way ``fea.ccx.bc``
 writes them into the deck: single components for fixed, prescribed and axis-aligned frictionless faces, the
 averaged nodal normal for any other frictionless face.
+
+A bonded contact written as ``*TIE`` puts forces of its own into ``RF``: a dependent node pulls on the nodes of the
+other side it follows. Where a support holds one of those nodes, part of what it carries comes in through the tie
+and is not in the node's own ``RF``. ``tie_reaction`` hands the tie forces over with the weights of CalculiX's own
+equations, which it recovers from the displacements of the run (``TiePoints``).
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from fea.ccx.bc import AXIS_ALIGNED_TOL, body_ids, face_ids, face_node_normals
+from fea.ccx.bc import AXIS_ALIGNED_TOL, _reduce, body_ids, face_ids, face_node_normals
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.study import (
@@ -41,6 +46,8 @@ from fea.core.study import (
     StudySpec,
 )
 from fea.fem.constraints import support_edge_nodes
+from fea.fem.shape import tri6_grad, tri6_shape
+from fea.fem.ties import _candidate_pairs
 
 #: Constraint directions at a node are independent when their eigenvalue exceeds this fraction of the largest.
 RANK_TOL = 1e-6
@@ -56,6 +63,21 @@ CCX_CAPACITY_RULE_POINTS = 4
 #: bore pressure was 3.1e-6 of the load off, that of a fixed curved face under gravity 1.2e-6.
 CCX_FACE_RULE_DEGREE = 2
 CCX_BODY_RULE_DEGREE = 2
+#: How far beside a facet, and how far from an edge inside it, a tied node may lie for CalculiX to put it on the edge, as a
+#: share of the radius of the facet. CalculiX's own in-face tolerance was 0.36 % to 0.45 % of an edge on the meshes it was
+#: read from (tests/ccx/test_tie_parity_ccx.py) and follows no rule known here, so the edge is only offered in this wider
+#: band; the displacements of the run decide.
+TIE_EDGE_BAND = 0.02
+#: How far from the other side a node may be and still be looked at, as a share of the radius of a facet, when the study
+#: gives no position tolerance (CalculiX: 2.5 % of the typical element size).
+TIE_REACH = 0.1
+#: A point of a facet explains where a tied node went when the two displacements agree to this many units of the last
+#: printed digit of the largest displacement.
+TIE_FIT_DIGITS = 100.0
+#: Newton steps to the point of a facet nearest to a node; a flat facet with straight edges needs one.
+TIE_PROJECTION_STEPS = 12
+#: Share of the tie forces below which a node pulls on nothing: such a node was left out of the tie or carries round-off.
+TIE_FORCE_NOISE = 1e-9
 
 
 @dataclass(eq=False)
@@ -66,6 +88,7 @@ class SupportMap:
     projector: np.ndarray  # (k, 3, 3) orthogonal projector onto each node's constrained directions
     mask: np.ndarray  # (n_nodes, 3) bool: components that can hold a reaction (for ``to_result_steps``)
     oblique_nodes: np.ndarray  # (m,) nodes held along a direction that is not a global axis
+    taken: np.ndarray  # (n_nodes, 3) bool: components the support cards use up, which CalculiX leaves out of a ``*TIE``
 
     @property
     def empty(self) -> bool:
@@ -99,6 +122,7 @@ def support_map(mesh: Mesh, supports: Sequence) -> SupportMap:
                     oblique_nodes.append(nodes)
                     oblique_normals.append(normals)
     mask = axis.copy()
+    taken = axis.copy()
     nodes = np.flatnonzero(axis.any(axis=1))
     projector = np.zeros((nodes.size, 3, 3))
     idx = np.arange(3)
@@ -114,11 +138,15 @@ def support_map(mesh: Mesh, supports: Sequence) -> SupportMap:
         keep = w > RANK_TOL * w[:, -1:]
         P = np.einsum("kij,kj,klj->kil", v, keep.astype(np.float64), v)
         mask[general] = np.abs(P).max(axis=2) > MASK_TOL
+        order = np.argsort(inverse, kind="stable")  # the normals of one node together, in the order of the supports
+        for node, rows in zip(general.tolist(), np.split(onrm[order], np.cumsum(np.bincount(inverse))[:-1]), strict=True):
+            # the dependent term of each equation, as ``fea.ccx.bc`` picks it
+            taken[node, [pivot for pivot, _ in _reduce(np.where(axis[node], 0.0, rows))]] = True
         nodes = np.union1d(nodes, general)
         projector = np.zeros((nodes.size, 3, 3))
         projector[:, idx, idx] = axis[nodes]
         projector[np.searchsorted(nodes, general)] = P
-    return SupportMap(nodes=nodes, projector=projector, mask=mask, oblique_nodes=general)
+    return SupportMap(nodes=nodes, projector=projector, mask=mask, oblique_nodes=general, taken=taken)
 
 
 def applied_force_parts(
@@ -185,6 +213,166 @@ def reaction_force(internal: np.ndarray, applied: np.ndarray, supports: SupportM
         diff = internal[supports.nodes] - applied[supports.nodes]
         out[supports.nodes] = np.einsum("kij,kj->ki", supports.projector, diff)
     return out
+
+
+# ----------------------------------------------------------------------------------- forces of a tie
+@dataclass(eq=False)
+class TiePoints:
+    """Where each dependent node of the ties may sit on the other side: one row for each candidate.
+
+    CalculiX drops a node at right angles onto a facet, except that a node close to an edge of a facet is put on that
+    edge (and one a little outside is tied all the same). Its files do not say where it did so. Both places are candidates
+    here, and ``tie_reaction`` takes the one that moves with the node.
+    """
+
+    node: np.ndarray  # (c,) the dependent node
+    columns: np.ndarray  # (c, 6) nodes of the facet
+    weights: np.ndarray  # (c, 6) shape functions at the point
+    moved: np.ndarray  # (c,) bool: put on an edge or a corner
+    distance: np.ndarray  # (c,) m from the node to the point
+    nodes: np.ndarray  # sorted nodes of both sides of every tie
+    n_ties: int
+
+
+@dataclass(frozen=True)
+class TieBalance:
+    """How well the recovered equations explain a result."""
+
+    left: float  # N: what is left at nodes of the joint that no support holds and that follow nothing (0 when exact)
+    unexplained: float  # N: sum of the tie forces of nodes whose displacement no candidate point explains
+    n_unexplained: int
+    n_moved: int  # tied nodes with a force that CalculiX put on an edge
+    scale: float  # N: largest tie force or reaction at a node
+
+
+def _nearest_on_facet(x: np.ndarray, corners: np.ndarray, start: np.ndarray, along: np.ndarray) -> np.ndarray:
+    """Reference coordinates (n, 2) of the points of 6-node facets (n, 6, 3) nearest to ``x`` (n, 3).
+
+    The search starts at ``start`` (n, 2) and moves only in the directions ``along`` (n, 2, k) of the reference triangle.
+    """
+    at = start.copy()
+    for _ in range(TIE_PROJECTION_STEPS):
+        off = x - np.einsum("na,nai->ni", tri6_shape(at), corners)
+        slope = np.einsum("nab,nai,nbk->nik", tri6_grad(at), corners, along)
+        normal = np.einsum("nik,nil->nkl", slope, slope)
+        # a facet that is folded far outside itself has no slope there; this changes the way, not the point reached
+        normal += 1e-14 * np.einsum("nkk->n", normal)[:, None, None] * np.eye(along.shape[2])
+        step = np.einsum("nbk,nk->nb", along, np.linalg.solve(normal, np.einsum("nik,ni->nk", slope, off)[:, :, None])[:, :, 0])
+        at = np.clip(at + step, -2.0, 3.0)  # a strongly curved facet far away must not run off
+        if np.abs(step).max(initial=0.0) < 1e-12:
+            break
+    return at
+
+
+def tie_points(mesh: Mesh, ties: Sequence[tuple[Sequence[int], Sequence[int]]], tolerance: float | None = None) -> TiePoints:
+    """Candidate points for ``ties``, each a pair (faces of the dependent side, faces of the other side).
+
+    ``tolerance`` is the ``POSITION TOLERANCE`` of the cards in m, when one was given.
+    """
+    parts: list[tuple[np.ndarray, ...]] = []
+    both: list[np.ndarray] = [np.zeros(0, dtype=np.int64)]
+    for dependent, other in ties:
+        slave, tris = mesh.face_nodes(list(dependent)), mesh.tris[mesh.face_tris(list(other))].astype(np.int64)
+        both += [slave, tris.ravel()]
+        corners = mesh.nodes[tris]
+        centre = corners.mean(axis=1)
+        radius = np.linalg.norm(corners - centre[:, None], axis=2).max(axis=1)
+        reach = max(TIE_REACH * float(radius.max()), 1.01 * (tolerance or 0.0))
+        s, f = _candidate_pairs(mesh.nodes[slave], np.zeros(slave.size), centre, radius, reach)
+        # where the node lies on the plane of the corners: most pairs are far outside the facet and need no search
+        flat = np.stack([corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]], axis=2)
+        inside = np.einsum("nki,ni->nk", np.linalg.pinv(flat)[f], mesh.nodes[slave[s]] - corners[f, 0])
+        beside = np.minimum(inside.min(axis=1), 1.0 - inside.sum(axis=1)) > -1.0
+        s, f, inside = s[beside], f[beside], inside[beside]
+        x, facet, size = mesh.nodes[slave[s]], corners[f], radius[f]
+        inside = _nearest_on_facet(x, facet, inside, np.broadcast_to(np.eye(2), (s.size, 2, 2)))
+        least = np.minimum(inside.min(axis=1), 1.0 - inside.sum(axis=1))
+        found = [(inside, least >= -1e-9, False)]
+        corner = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        for k in range(3):
+            start, way = corner[k], corner[(k + 1) % 3] - corner[k]
+            line = np.broadcast_to(way[:, None], (s.size, 2, 1))
+            at = _nearest_on_facet(x, facet, np.broadcast_to(start + 0.5 * way, (s.size, 2)).copy(), line)
+            share = np.clip((at - start) @ way / (way @ way), 0.0, 1.0)
+            found += [(start + share[:, None] * way, np.ones(s.size, dtype=bool), True),
+                      (np.broadcast_to(start, (s.size, 2)), np.ones(s.size, dtype=bool), True)]
+        foot = np.einsum("na,nai->ni", tri6_shape(inside), facet)
+        above = np.linalg.norm(x - foot, axis=1) <= reach
+        for at, use, moved in found:
+            shape = tri6_shape(at)
+            point = np.einsum("na,nai->ni", shape, facet)
+            keep = use & above
+            if moved:
+                keep &= np.linalg.norm(point - foot, axis=1) <= TIE_EDGE_BAND * size
+            parts.append((slave[s[keep]], tris[f[keep]], shape[keep], np.full(int(keep.sum()), moved),
+                          np.linalg.norm(x - point, axis=1)[keep]))
+    empty = (np.zeros(0, dtype=np.int64), np.zeros((0, 6), dtype=np.int64), np.zeros((0, 6)), np.zeros(0, dtype=bool), np.zeros(0))
+    joined = [np.concatenate(column) for column in zip(empty, *parts, strict=True)]
+    return TiePoints(*joined, nodes=np.unique(np.concatenate(both)), n_ties=len(ties))
+
+
+def _followed(points: TiePoints, tied: np.ndarray, displacement: np.ndarray, unit: float) -> tuple[np.ndarray, np.ndarray]:
+    """One candidate for each dependent node, and how far (m) its displacement is from that of the node.
+
+    ``tied`` marks the components a tie can use; the others are the supports'. ``unit`` is the last printed digit.
+    """
+    moves = np.einsum("ca,cai->ci", points.weights, displacement[points.columns])
+    miss = np.where(tied[points.node], np.abs(displacement[points.node] - moves), 0.0).max(axis=1, initial=0.0)
+    order = np.lexsort((points.distance, points.moved, np.maximum(miss, TIE_FIT_DIGITS * unit), points.node))
+    first = order[np.r_[True, points.node[order][1:] != points.node[order][:-1]]] if order.size else order
+    return first, miss[first]
+
+
+def tie_reaction(internal: np.ndarray, applied: np.ndarray, displacement: np.ndarray, supports: SupportMap, points: TiePoints,
+                 *, digits: int) -> tuple[np.ndarray, TieBalance]:
+    """Contract ``reaction_force`` (n_nodes, 3) of a run with ``*TIE``, and what the recovered equations leave over.
+
+    ``internal`` minus ``applied`` is what supports and ties put on a node together. At a dependent node it is the tie
+    force, in the components no support holds; the nodes it follows take it by their weights, and what then acts at a held
+    node is the reaction. ``internal`` must be known on ``points.nodes`` as well as on the supported nodes, elsewhere it is
+    not read. ``digits`` is the number of digits ``displacement`` was printed with.
+    """
+    rest = np.zeros_like(np.asarray(internal, dtype=np.float64))
+    known = np.union1d(points.nodes, supports.nodes)
+    rest[known] = internal[known] - applied[known]
+    unit = 10.0 ** (1 - digits) * float(np.abs(displacement).max(initial=0.0))
+    chosen, miss = _followed(points, ~supports.taken, displacement, unit)
+    node, columns, weights = points.node[chosen], points.columns[chosen], points.weights[chosen]
+    fits = miss <= TIE_FIT_DIGITS * unit
+
+    # a dependent node held along an oblique direction: its equation takes one component of each direction held, the tie the
+    # others, so the force of the support is known from the components the tie cannot use
+    slope = np.isin(supports.nodes, np.intersect1d(supports.oblique_nodes, node))
+    held, back = supports.nodes[slope], np.zeros((int(slope.sum()), 3, 3))
+    for k, (n, projector) in enumerate(zip(held.tolist(), supports.projector[slope], strict=True)):
+        w, v = np.linalg.eigh(projector)
+        basis, free = v[:, w > 0.5], supports.taken[n]
+        back[k][:, free] = basis @ np.linalg.pinv(basis[free])
+
+    out = np.zeros_like(rest)
+    uses = ~supports.taken[node]
+    scale = float(np.abs(rest).max(initial=0.0))
+    # a node of the dependent side that follows no candidate and carries no force was left out of the tie by CalculiX
+    follows = fits | (np.abs(np.where(uses, rest[node], 0.0)).max(axis=1, initial=0.0) > TIE_FORCE_NOISE * scale)
+    node, columns, weights, uses, fits = node[follows], columns[follows], weights[follows], uses[follows], fits[follows]
+    carried = np.zeros(node.size)
+    for _ in range(points.n_ties + 1):  # the nodes of one tie may follow through the next
+        force = np.einsum("kij,kj->ki", back, rest[held])
+        out[held] += force
+        rest[held] -= force
+        moving = np.where(uses, rest[node], 0.0)
+        if not moving.any():
+            break
+        carried = np.maximum(carried, np.linalg.norm(moving, axis=1))
+        rest[node] = np.where(uses, 0.0, rest[node])
+        np.add.at(rest, columns, weights[:, :, None] * moving[:, None, :])
+    out[supports.nodes] += np.einsum("kij,kj->ki", supports.projector, rest[supports.nodes])
+    left = rest.copy()
+    left[supports.nodes] -= np.einsum("kij,kj->ki", supports.projector, rest[supports.nodes])
+    pulls = carried > TIE_FORCE_NOISE * scale
+    return out, TieBalance(left=float(np.linalg.norm(left[points.nodes], axis=1).sum()), unexplained=float(carried[~fits].sum()),
+                           n_unexplained=int((pulls & ~fits).sum()), n_moved=int((points.moved[chosen][follows] & pulls).sum()),
+                           scale=max(scale, float(np.abs(out).max(initial=0.0))))
 
 
 def fixed_temperature_nodes(mesh: Mesh, study: StudySpec) -> np.ndarray:

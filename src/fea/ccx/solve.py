@@ -19,6 +19,9 @@ Where each number comes from, best source first:
   pressure and a body force between the nodes with CalculiX's own rules (3 points per face, 4 per element):
   on curved elements a better rule gives the same total and other nodal values, which leaves 3e-6 of the
   load in the reactions (measured on a Gmsh cylinder).
+  Where a support holds nodes of a bonded contact written as ``*TIE``, the nodal force is printed on both sides of
+  the joint too, and the forces of the tie are handed over to the nodes that take them (``_reactions.tie_reaction``);
+  the check ``tie_reactions`` says how well that came out.
   In a transient heat step CalculiX's nodal heat also leaves out the stored heat ``C dT/dt``; it is put back
   from the temperatures of two consecutive increments, so such a step has a ``reaction_heat`` only when the
   result one increment earlier (or the uniform initial temperature) is known. The transient step writer
@@ -127,8 +130,11 @@ HEAT_BALANCE_LIMIT = 1e-5
 #: which loses digits (temperatures printed with 7 digits and 1 K apart leave 4).
 TRANSIENT_HEAT_BALANCE_LIMIT = 1e-3
 #: The force limit for nonlinear and quasi-static studies: CalculiX accepts an increment once the residual
-#: force is below 0.5 % of the average force (its default), so equilibrium holds only that well.
+#: force is below 0.5 % of the average force (its default), so equilibrium holds only that well. A study of
+#: these types with nothing nonlinear in it is solved without iterations and has the limit of a linear one.
 NONLINEAR_FORCE_BALANCE_LIMIT = 5e-3
+#: Node set this module adds to a deck when a support holds nodes of a ``*TIE``: every node of both sides of the ties.
+TIE_NODES = "NTIED"
 #: Forces below this fraction of E L u (stiffness times size times largest displacement), and heat flows
 #: below this fraction of k L T, are rounding noise: there is nothing to balance then.
 BALANCE_NOISE = 1e-9
@@ -203,6 +209,7 @@ class _Plan:
     node_print: bool = False
     ip_print: bool = False
     supports: rx.SupportMap | None = None
+    tie_points: rx.TiePoints | None = None  # set when a support holds nodes of a bonded contact written as *TIE
     fixed_t_nodes: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     pairs: list[ContactPlan] = field(default_factory=list)  # the contacts written as contact pairs
     contact_nodes: np.ndarray | None = None  # mask of the nodes on their dependent sides
@@ -542,6 +549,26 @@ def _option(study: StudySpec, key: str, default: bool) -> bool:
     return default if value is None else bool(value)
 
 
+def _tie_sides(study: StudySpec, contacts: list[ContactPlan]) -> list[tuple[Any, Any]]:
+    """The faces of the dependent and of the other side of every joint written as ``*TIE``."""
+    ties = []
+    for contact in contacts:
+        if contact.method == "tie":
+            sides = {"a": study.contacts[contact.index].faces_a.ids, "b": study.contacts[contact.index].faces_b.ids}
+            ties.append((sides[contact.dependent], sides["b" if contact.dependent == "a" else "a"]))
+    return ties
+
+
+def _tie_points(study: StudySpec, mesh: Mesh, contacts: list[ContactPlan], supports: rx.SupportMap | None) -> rx.TiePoints | None:
+    """The joints written as ``*TIE``, when a support holds a node of one: only then do reactions pass through a tie."""
+    if supports is None or supports.empty:
+        return None
+    ties = _tie_sides(study, contacts)
+    if not ties or not np.isin(supports.nodes, mesh.face_nodes([f for tie in ties for side in tie for f in side])).any():
+        return None
+    return rx.tie_points(mesh, ties, contact_options(study).tie_position_tolerance)
+
+
 def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
           temperatures: Mapping[str, np.ndarray] | None = None) -> _Plan:
     """The deck text with the output requests the result contract needs, and what was asked for."""
@@ -563,7 +590,9 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
     if thermal:
         plan.fixed_t_nodes = rx.fixed_temperature_nodes(mesh, study)
     if study.type in EVENT_TYPES and study.contacts:
-        plan.pairs = contact_pairs(plan_contacts(study, mesh, table))
+        contacts = plan_contacts(study, mesh, table)
+        plan.tie_points = _tie_points(study, mesh, contacts, plan.supports)
+        plan.pairs = contact_pairs(contacts)
         plan.contact_nodes = dependent_nodes(study, mesh, plan.pairs) if plan.pairs else None
     if _transient_thermal(study):
         from fea.ccx.steps_linear import transient_increments
@@ -596,6 +625,8 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
     model = ""
     if plan.supports is not None and not plan.supports.empty:
         model += f"*NSET, NSET={names.SUPPORT_NODES}\n" + _id_lines(plan.supports.nodes)
+    if plan.tie_points is not None:
+        model += f"*NSET, NSET={TIE_NODES}\n" + _id_lines(plan.tie_points.nodes)
     if plan.fixed_t_nodes.size:
         model += f"*NSET, NSET={names.FIXED_TEMPERATURE_NODES}\n" + _id_lines(plan.fixed_t_nodes)
 
@@ -606,6 +637,8 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
         if step.procedure in _STRUCTURAL_PROCEDURES:
             if plan.supports is not None and not plan.supports.empty:
                 cards += f"*NODE PRINT, NSET={names.SUPPORT_NODES}, TOTALS=YES{p}\nRF\n"
+            if plan.tie_points is not None:
+                cards += f"*NODE PRINT, NSET={TIE_NODES}{p}\nRF\n"
             if plan.node_print:
                 cards += f"*NODE PRINT, NSET={names.ALL_NODES}{p}\nU\n"
             if plan.ip_print and not step.prints_ip:
@@ -850,6 +883,7 @@ class _Totals:
     reaction_scale: float = 0.0
     force_floor: float = 0.0  # N: below this a force total is rounding noise
     force_source: str = ""
+    tie: rx.TieBalance | None = None  # when the reactions pass through a tie
     heat_reaction: float | None = None  # W
     heat_scale: float = 0.0  # W: sum of the absolute reaction heat
     heat_floor: float = 0.0  # W: below this a heat flow is rounding noise
@@ -933,9 +967,12 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
     # was applied (and, in a transient, stored) there is subtracted below, from the most precise copy of each
     # result and with the pressure on the displaced faces, so nothing is subtracted in the reader: this
     # module owns the applied-load subtraction and passes no ``applied_force``.
+    known = supports.mask.copy() if supports is not None else np.zeros((n, 3), dtype=bool)
+    if plan.tie_points is not None:  # their nodal force goes into the reactions
+        known[plan.tie_points.nodes] = True
     steps = to_result_steps(
         frd, mesh,
-        supported=supports.mask if supports is not None else np.zeros((n, 3), dtype=bool),
+        supported=known,
         fixed_temperature=plan.fixed_t_nodes if heated else None,
         applied_heat=lambda step: np.zeros(n),
         contact_nodes=plan.contact_nodes,
@@ -1022,6 +1059,12 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
         if "reaction_force" in fields and supports is not None:
             internal = fields["reaction_force"]  # the .frd copy, on the supported directions
             best = _best_nodal(printed, "forces", names.SUPPORT_NODES, key, n, 3, fill=0.0, complete=False)
+            if best is not None and plan.tie_points is not None:
+                tied = _best_nodal(printed, "forces", TIE_NODES, key, n, 3, fill=np.nan, complete=False)
+                if tied is None or tied[1] != best[1]:
+                    best = None  # both from one file: the .frd copy has every node
+                else:
+                    best[0][plan.tie_points.nodes] = tied[0][plan.tie_points.nodes]
             if best is not None:
                 internal, where["reaction_force"] = best
             if step.kind in ("mode", "buckling_mode"):
@@ -1035,7 +1078,11 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
                     if follower and isinstance(load, PressureLoad) and "displacement" in fields:
                         vector = rx.deformed_pressure(mesh, load, fields["displacement"])
                     applied += (1.0 if factor is None else factor(load)) * vector
-            reaction = rx.reaction_force(internal, applied, supports)
+            if plan.tie_points is not None and "displacement" in fields:
+                reaction, totals.tie = rx.tie_reaction(internal, applied, fields["displacement"], supports, plan.tie_points,
+                                                       digits=SOURCE_DIGITS[where["displacement"]])
+            else:
+                reaction = rx.reaction_force(internal, applied, supports)
             fields["reaction_force"] = reaction
             if step.kind not in ("mode", "buckling_mode"):
                 totals.reaction, totals.applied = reaction.sum(axis=0), applied.sum(axis=0)
@@ -1333,6 +1380,20 @@ def _energy_check(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], s
                  details={"largest_energy": largest, "energy_bound": bound})
 
 
+def _tie_check(tie: rx.TieBalance, scale: float, floor: float, limit: float) -> Check:
+    """The reactions that pass through a ``*TIE``: what is left at nodes no support holds is the error of the hand-over."""
+    details = {"left_over": tie.left, "unexplained": tie.unexplained, "nodes_unexplained": tie.n_unexplained, "nodes_on_an_edge": tie.n_moved}
+    said = "a support holds nodes of a bonded contact written as *TIE, so the reactions include the forces of the tie"
+    if scale <= floor:
+        return _note("tie_reactions", f"{said}; no force is above rounding noise", **details)
+    value = (tie.left + tie.unexplained) / scale
+    ok = value <= limit
+    more = "" if ok else (". CalculiX does not print the equations of a tie, and those recovered here do not explain its result: how the reaction is "
+                          "shared between the held nodes at the joint can be wrong")
+    return Check(name="tie_reactions", status="pass" if ok else "warn", value=value, limit=limit, details=details,
+                 message=f"{said}; {value:.2e} of the load is left at nodes that no support holds{more}")
+
+
 def _balance_checks(totals: _Totals, *, dynamic: bool = False,
                     force_limit: float = FORCE_BALANCE_LIMIT) -> list[Check]:
     """Applied load against support reaction, and applied heat against the heat of the fixed temperatures."""
@@ -1364,6 +1425,8 @@ def _balance_checks(totals: _Totals, *, dynamic: bool = False,
         else:
             out.append(_note("force_balance", "no load and no reaction above rounding noise: nothing to balance",
                              **details))
+        if totals.tie is not None:
+            out.append(_tie_check(totals.tie, scale, totals.force_floor, force_limit))
     if totals.no_heat_rate:
         out.append(_note(
             "reaction_heat_not_produced",
@@ -1682,6 +1745,31 @@ def _bonded_as_contact(exc: SolverError, study: StudySpec, contact_methods: list
     return study.model_copy(update={"solver": study.solver.model_copy(update={"extra": extra})})
 
 
+#: A gap of a bonded joint below this share of the size of the part is round-off of its coordinates.
+BONDED_GAP_FLOOR = 1e-9
+
+
+def _bonded_gap_check(result: ResultSet, study: StudySpec, mesh: Mesh, table: Mapping[int, Material]) -> Check | None:
+    """Warns that a stiff contact in the place of a tie pulled a gap (or pushed an overlap) of the joint shut.
+
+    A tie leaves a gap as it is; the contact closes it, which strains the part without any load. The balance of the
+    forces does not show it. None when the two sides lie on each other."""
+    points = rx.tie_points(mesh, _tie_sides(study, plan_contacts(study, mesh, table)), contact_options(study).tie_position_tolerance)
+    onto = ~points.moved  # dropped at right angles onto a facet: the distance is the gap, not a way along the face
+    nearest = np.full(mesh.n_nodes, np.inf)
+    np.minimum.at(nearest, points.node[onto], points.distance[onto])
+    gap = float(nearest[np.isfinite(nearest)].max(initial=0.0))
+    if gap <= BONDED_GAP_FLOOR * float(np.linalg.norm(np.ptp(mesh.nodes, axis=0))):
+        return None
+    largest = result.summary.get("max_displacement")
+    beside = "" if largest is None else f" The largest displacement of the result is {float(largest):.3g} m."
+    return Check(
+        name="bonded_gap_closed", status="warn", value=gap, unit="m", details={"gap": gap, "max_displacement": largest},
+        message=f"the two sides of a bonded joint are up to {gap:.3g} m apart (a gap or an overlap), and the stiff contact that took the place of "
+                "the tie pulled them together: displacements of up to that size and the stresses that go with them are in the result and come from no load. "
+                f"The force balance does not show them.{beside} Mesh the bodies so that the bonded faces lie on each other, or as one mesh")
+
+
 def _say_bonded_as_contact(result: ResultSet, study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
                            contact_methods: list[dict[str, Any]]) -> ResultSet:
     """The result of the second run, with the owner's study and the statement of what was done by itself."""
@@ -1696,7 +1784,8 @@ def _say_bonded_as_contact(result: ResultSet, study: StudySpec, mesh: Mesh, tabl
     provenance = result.provenance.model_copy(update={
         "notes": [*result.provenance.notes, text], "bonded_run_again": {"from": "tie", "to": BONDED_AS_CONTACT, "contacts": ties}})
     rows = collect_assumptions(study, mesh=mesh, materials=table, provenance=provenance, modes_found=result.summary.get("modes_found"))
-    return replace(result, study=study.model_dump(mode="json"), provenance=provenance,
+    closed = _bonded_gap_check(result, study, mesh, table)
+    return replace(result, study=study.model_dump(mode="json"), provenance=provenance, checks=[*result.checks, *([] if closed is None else [closed])],
                    assumptions=[*rows, Assumption(text=text, source="engine", topic="contact")])
 
 
@@ -1872,7 +1961,8 @@ def run_ccx_study(
     stop = None if stopped is None else _stop_facts(study, run, plan, finished, len(steps), dropped)
     # a transient temperature-displacement step is dynamics too: its balance holds to CalculiX's convergence
     # limit and the (small) inertia force of the body, which the quasi_static_response check watches
-    loose = study.type in EVENT_TYPES or (plan.transient is not None and study.type == StudyType.THERMAL_STRESS)
+    # a nonlinear or event study with nothing nonlinear in it is solved without iterations and balances like a linear one
+    loose = (study.type in EVENT_TYPES and not linear_model) or (plan.transient is not None and study.type == StudyType.THERMAL_STRESS)
     force_limit = NONLINEAR_FORCE_BALANCE_LIMIT if loose else FORCE_BALANCE_LIMIT
     balance = _balance_checks(totals, dynamic=study.type == StudyType.DYNAMIC, force_limit=force_limit)
     extra: list[Check] = []
@@ -1904,6 +1994,10 @@ def run_ccx_study(
         notes.append("reactions of this study type are CalculiX's nodal force minus the applied load at that "
                      "time (pressure on the displaced faces when large deformation is on); in a dynamic study "
                      "the inertia of the supported nodes themselves is not separated out")
+    if plan.tie_points is not None:
+        notes.append("a support holds nodes of a bonded contact written as *TIE: the reactions include the forces the tie hands to the held "
+                     "nodes, with the weights of CalculiX's own equations, recovered from the displacements" + (
+                         "; the inertia of the nodes that follow is not separated out" if study.type == StudyType.DYNAMIC else ""))
     if plan.transient is not None:
         dt, increments, every = plan.transient
         notes.append(f"transient: {increments} increments of {dt:.6g} s with backward Euler (fixed increments); "

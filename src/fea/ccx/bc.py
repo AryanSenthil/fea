@@ -238,7 +238,8 @@ def _axis_of(normals: np.ndarray) -> int | None:
 def _reduce(rows: np.ndarray) -> list[tuple[int, np.ndarray]]:
     """Reduced row echelon form of a few constraint rows: ``(pivot, row)`` with ``row[pivot] == 1``.
 
-    Each pivot column is zero in every other row, so each pivot can be an equation's dependent term.
+    Each pivot column is zero in every other row, so each pivot can be an equation's dependent term. The choice of the
+    pivots is used by ``fea.ccx._reactions.support_map`` too: CalculiX leaves those components out of a ``*TIE``.
     """
     out: list[tuple[int, np.ndarray]] = []
     for r in rows:

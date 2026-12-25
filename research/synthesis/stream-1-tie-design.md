@@ -1383,3 +1383,127 @@ A second agent that could not edit read the uncommitted work of both builders. I
   the module text was corrected and only ruff and tests/fem/test_ties_weights.py were run again by it. The whole suite
   named at the top ran after that.
 - The owner's four edits named at the top of this section.
+
+Both were checked in the next batch; see 'The second look at the repair of package 7' in the last section, which corrects one statement of this section: after the repair the hand-over error is not above the true error on every joint; it was as low as 0.47 of it.
+
+## As built: reactions through a `*TIE` of CalculiX, and the second look at the repair of package 7
+
+Built on 2026-12-25 together with the load histories (research/synthesis/stream-1-load-history-design.md): one builder
+for the two defects of the CalculiX path named in the section on package 7, one agent that could not edit for the
+second look, the reviewer of that batch, and its repair. The whole suite then gave 10336 passed, 4 failed, 5 skipped and 1 expected failure (before the batch: 10157 passed and the same 4 failures, which are in another stream's folders and are fixed on its branch).
+
+### Defect 1, fixed: reactions where a support holds nodes of a `*TIE`
+
+- When a support holds a node on either side of a `*TIE`, the deck now also prints RF on both sides of the joint (node
+  set `NTIED`), and `fea.ccx._reactions.tie_reaction` hands the tie forces of the dependent nodes to the nodes they
+  follow. If no support holds a node of a joint, deck and reactions are as before (the reviewer compared the deck text
+  by hash and the fields bit for bit on four such runs).
+- The weights are CalculiX's own, recovered from the run: for every dependent node the candidates are the point
+  straight below it and the nearby points on edges and corners of the facet (CalculiX's in-face band), and the one
+  whose displacement matches the node's printed displacement is taken. Plain collocation weights are not enough there:
+  they leave 8.6e-5 to 1.1e-3 of the load unexplained on irregular meshes.
+- Measured, 2:3 and 3:5 blocks, both sides, three supports (12 cases): force left over at most 5.0e-10 of the load,
+  moment at most 1.8e-10 (gates 1e-8); nodal reactions against the in-house tie at most 2.7e-9 (gate 1e-6). Before the
+  fix the clamp case lost 2.7e-2 of the load.
+- Also measured: oblique sliding planes, a node that follows a node that follows, large deformation, plasticity, a
+  quasi-static history with 20 results, eight irregular meshes, and reactions read from the .frd file only
+  (3.8e-7, test limit 1e-4).
+- The reviewer's own case (clamp across the joint, load 300/-120/500 N): force and moment left over 2.27e-2 and
+  7.4e-3 before, 6.8e-13 and 6.4e-13 after; with a clamp on the lower block only 0.571 before and 1.0e-9 after.
+  Displacements are bit for bit the same before and after.
+- A new check `tie_reactions` appears only when reactions pass through a tie: the force left at joint nodes that no
+  support holds, plus the tie forces that no recovered equation explains.
+- The limit of `force_balance` for a `nonlinear_static` or `quasi_static` study with nothing nonlinear in it went
+  from 5e-3 to 1e-6, because CalculiX solves it without iterations. Truly nonlinear studies keep 5e-3, so
+  `force_balance` alone would still pass an imbalance of 1e-3 there.
+- In dynamic studies the inertia of the following nodes is not separated out; a note says so.
+
+Corrections to the section on package 7:
+
+- That section says no check flagged the imbalance of the clamped example. `force_balance` did fail it (2.7e-2 against
+  5e-3). What went unflagged was the sliding-plane case (9.0e-4 and 1.5e-3).
+- Nodal agreement of 1e-6 with the in-house tie cannot hold at joint nodes held along an oblique plane (7.9e-3
+  measured): both sides are held in the same plane, so how they share that force is not determined. Displacements,
+  the sum and all nodes away from the joint agree within 1e-6 and are asserted; the joint nodes have a loose bound.
+- The moment gate of 1e-8 holds on structured meshes. Where CalculiX ties a node to a point beside it, its own answer
+  carries a couple of up to 8.0e-6; that one test uses 1e-5 and says why.
+- The in-face band was only inferred as the cause of the missed parity on mesher meshes. The recovered equations now
+  explain every node of the four Gmsh cases measured, with 1 or 2 nodes on an edge in three of them.
+
+### Defect 2, not fixed: a bonded joint with a small gap
+
+The card `*TIE` is still written without ADJUST=NO. Measured through the product:
+
+- Gap 1e-8 m: stays a tie. Gap 1e-6 m and 1e-5 m: CalculiX moves the nodes, the tie is refused as a mesh mismatch and
+  the study is run again as tied contact. That second run pulls the gap shut, so its answer is dominated by closing
+  the gap: with a clamp across the joint the largest stress is 14 and 138 times that of the in-house tie (the
+  reviewer's own blocks: 9.2 and 89 times), and `force_balance` passes.
+- With ADJUST=NO patched into the deck: displacement at most 1.1e-9, nodal reaction 3.5e-9, stress 2.6e-7 from the
+  in-house tie, in one run in place of two.
+- Without any gap, ordinary mesher meshes often trigger the same second run (3 of 4 Gmsh joints, 6 of 16 irregular
+  joints), because CalculiX moves one or two nodes onto an edge.
+
+What was done: when the default tie is run again as a stiff contact and the gap between the sides is above round-off
+(1e-9 of the size of the part), the result carries the new check `bonded_gap_closed` with status warn, with the gap
+and the largest displacement. It stays silent when the second run was caused only by nodes moved along the face.
+Two tests run a deck patched with ADJUST=NO and say so in their names; they show what the product would give.
+
+Why the card was not changed: six existing tests pin the old card text or the second run
+(`test_bonded_is_a_tie_by_default_and_tied_contact_on_request`, `test_several_contacts_are_numbered_in_study_order`,
+`test_bonded_blocks_transmit_tension`, `test_a_default_tie_that_moved_nodes_is_run_again_as_a_stiff_contact_and_the_result_says_so`,
+`test_a_tie_that_was_asked_for_by_name_is_not_replaced`, `test_a_tie_that_moved_nodes_names_tied_contact_which_works_there`),
+and the agents were told to change no existing test. The change is one line in `contact_cards` of
+`src/fea/ccx/contact.py` plus those six tests and the fixture `nothing_moves`. It is the first item of the next batch
+of this stream.
+
+Seen and not changed: at a gap of 1e-4 m CalculiX's default position tolerance (none is written on the card) ties
+few or no nodes while the in-house default still ties them. With a fixed base the displacement is then 1e15 times
+the in-house one and `force_balance` is only a note. Writing the in-house tolerance on the card, or checking that the
+joint carries force, would close that.
+
+### The second look at the repair of package 7
+
+An agent that could not edit compared commit 468798f with the one before it, with a reference of its own for curved
+joints (the reference triangle halved along the true edges of the other side, checked against a polar integral).
+
+- Straight edges: 688 cases, 0 differ between the commits in weights, areas, shifts, cover, pairing, hand-over error
+  and notes (638 built, 50 refused alike).
+- Curved joints, 260 built out of 320 made. Largest weight error after and before the repair: moved round faces
+  1.4e-4 and 9.4e-4; round on square 1.7e-5 and 2.4e-4; bent squares 4.7e-5 and 1.2e-3; one side bent under a
+  straight outline 4.8e-5 and 1.8e-3; concentric 1.0e-4 and 6.1e-4; tangent 1.0e-4 and 8.1e-4. On no joint was the
+  new error more than 1.5 times the old one. The stated accuracy by rim size holds, and so does the second order
+  (median 1.96 to 2.59, lowest single joint 1.13).
+- Row sums within 8.9e-16 of 1 and a linear field within 7.2e-13 on all 260 joints.
+- The two tests tightened by the repair fail when the weights are changed by one percent.
+- The owner's four edits of that section: 93 passed, 0 failed, 0 skipped. The removed skips hid nothing.
+
+Findings (one should-fix, three nits) and what the repair did:
+
+1. The reported hand-over error (`transfer_defect`) is not always above the true error. In the scan that was not
+   aimed at low cases the lowest ratio was 1.03, but a search around three low cases found 17 of 180 joints below 1,
+   down to 0.47 (absolute sizes 3e-6 to 6e-6). The repository's own oracle gives the same ratios. The texts in
+   `ties.py` now say the number is no bound and ranges from 0.47 to 31 times the true error. A safer number (also
+   comparing with a quarter of the divisions) was tried and not taken: it reached 166 times the true error.
+   The assertion `true <= reported` in `tests/fem/tie_cases.py` holds for the joints chosen there, not in general.
+2. (nit, done) The covered shares are right to 2e-4, not 1e-4. The weights do not use them.
+3. (nit, done) NumPy warnings before a folded facet is refused are gone; the refusal is unchanged.
+4. (nit, not done) `_outline_error` works out frames and misses for every tile before it knows which tiles an outline
+   comes near: on 7200 facets that are all curved the peak memory went from 1094 MB to 1901 MB and the plan from
+   11.9 s to about 17.8 s. The change: `every, back = np.unique(tile, return_inverse=True)`, work on `g1[every]` and
+   `g2[every]`, index the result with `[back]`.
+
+### Left open after this batch
+
+- ADJUST=NO on the card with its six tests (above), and the position tolerance at larger gaps.
+- The moment gate of the patched-deck test: compute the couple as the sum of each tie force crossed with the offset
+  of its node from its point, and assert the moment against it at 1e-8.
+- The memory of `_outline_error` (above).
+- For the owner of `src/fea/studies/gates.py`: add `"tie_reactions": "Reactions through a tie"` to `CHECK_TITLES`;
+  without it the card shows "Tie reactions".
+- `force_balance` judges forces only; the moment is checked in the new tests, not by the product.
+
+### Not yet checked by a second agent
+
+The repair of this batch on the CalculiX path: the check `bonded_gap_closed` and `fea.ccx.solve.BONDED_GAP_FLOOR`.
+After its full run of tests/fem, tests/nonlinear and tests/ccx (2354 passed) its author changed two words in the
+message of that check and ran three test files again (71 passed). The whole suite named at the top ran after that.

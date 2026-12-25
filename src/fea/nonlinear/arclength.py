@@ -22,7 +22,7 @@ The method is Crisfield's cylindrical arc-length method, chosen over the Riks-We
 
 ``q = -dr/dlam`` holds the dead load, the follower load on the current shape, the prescribed displacements
 (``-K_fc u_c``) and the thermal strain (a forward difference of the internal force). Loads must be
-proportional to the load factor. Of the two roots of the constraint the one closer to the increment so far
+proportional to the load factor; a load history (``fea.nonlinear.history``) is refused. Of the two roots of the constraint the one closer to the increment so far
 is taken; no real root, an inverted element or no convergence cut the arc (``cut_factor``). A tangent that is
 exactly singular (a mechanism, as on the plateau of a perfectly plastic bar) is solved with a tiny diagonal
 shift (``SINGULAR_SHIFT``); the summary counts those solves in ``shifted_solves``.
@@ -93,6 +93,8 @@ log = logging.getLogger(__name__)
 METHOD = "crisfield_cylindrical"
 #: Loads count as proportional to the load factor when ``f(0)`` and ``f(0.5) - f(1)/2`` are this small against ``f(1)``.
 PROPORTIONAL_TOL = 1.0e-10
+#: Code of the refusal of loads that do not grow with one load factor, a load history among them.
+NEEDS_PROPORTIONAL_LOAD = "arc_length_needs_proportional_load"
 #: Step of the load factor for the forward difference that gives the thermal part of the load tangent.
 THERMAL_DIFFERENCE_STEP = 1.0e-6
 #: A change of the load factor between increments below this (against the largest load factor so far) is no turn.
@@ -127,6 +129,14 @@ def moved_master_refusal() -> NotSupportedError:
         "not built: the face they follow has a prescribed displacement", code=TIE_MOVED_MASTER,
         hint="run under load control (nonlinear.arc_length false), or hold the face that the tied nodes follow at "
              "zero displacement and load the model with forces")
+
+
+def history_refusal() -> NotSupportedError:
+    """The refusal of a load history: time does not turn back, and the load factor of an arc-length path does."""
+    return NotSupportedError(
+        "arc-length continuation cannot follow a load history: it finds the load factor itself, which may fall and rise again, "
+        "and a history is given as a function of time", code=NEEDS_PROPORTIONAL_LOAD,
+        hint="follow the history under load control, or trace the limit load with one proportional load")
 
 
 @dataclass
@@ -177,6 +187,8 @@ class ArcLength:
     def __init__(self, solver: Any):
         s = self.s = solver
         c = s.controls
+        if s.history is not None:  # before anything is asked of it
+            raise history_refusal()
         if not s.free.size:
             raise InputError("arc-length continuation needs at least one free degree of freedom")
         if s.reduction.moved_masters:
@@ -225,7 +237,7 @@ class ArcLength:
         off = max(float(np.linalg.norm(history(0.0))), float(np.linalg.norm(history(0.5) - 0.5 * full)))
         if off > PROPORTIONAL_TOL * size:
             raise InputError(f"arc-length continuation needs loads proportional to the load factor, and {what} is not",
-                             code="arc_length_needs_proportional_load",
+                             code=NEEDS_PROPORTIONAL_LOAD,
                              hint="give arrays (scaled by the load factor) in place of functions of the load factor")
         return full
 

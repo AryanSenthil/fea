@@ -16,6 +16,10 @@ state to go on from is in that result.
   contacts also holds the tie plan (``tie_marks``: which nodes follow, and a hash of their weights), so a continuation
   with another tie method or another dependent side, or with a position tolerance that ties other nodes, is refused as
   one with other contacts.
+* A run with load histories (``fea.nonlinear.timeline``) adds the histories it used and the length of the event to the marks of its loads and
+  supports, and its record has the study type and ``step_value``, the time of the state in s: the steps of such a run are
+  known by their time, and the load factor of the record is the fraction of the event. A run without a history has the marks and
+  the record it always had.
 * ``read_state`` opens such a folder for a study that names it in ``solver.extra["nl_restart_from"]`` and returns the
   ``NonlinearState`` for ``solve_nonlinear(..., resume=True)``. It refuses by name what does not fit: a folder without
   a result, a result of another kind of run, a run that reached its end, a run under arc-length control, another
@@ -103,15 +107,16 @@ def tie_marks(constraints: Any) -> list[dict[str, Any]] | None:
 
 
 def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules: Mapping[str, Any],
-                ties: list[dict[str, Any]] | None = None) -> dict[str, str]:
+                ties: list[dict[str, Any]] | None = None, history: Mapping[str, Any] | None = None) -> dict[str, str]:
     """One short hash for each group of ``INPUT_GROUPS``, of the inputs as the solver takes them.
 
     ``load_rules`` is what the adapter decides about the loads beyond their definition (what a pressure and a moment
     do when the part deforms, the stress-free temperature of a temperature field, the rules of the load integrals); it
     counts with the loads. ``materials`` are the materials given to the run, by body. ``ties`` is the tie plan of a run
     that ties bonded contacts between separate meshes (``tie_marks``); it counts with the contacts, and a run
-    without a tie has the mark it had before ties existed. Increments, tolerances, output and solver settings are in
-    no group: a continuation may change them.
+    without a tie has the mark it had before ties existed. ``history`` is what the load histories of an event add to the
+    marks of the "loads" and of the "supports" (``Timeline.marks``); a run without one has the marks it had. Increments,
+    tolerances, output and solver settings are in no group: a continuation may change them.
     """
     data = study.model_dump(mode="json")
     parts = {
@@ -120,14 +125,18 @@ def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules:
         "contacts": [data["contacts"], list(ties)] if ties else data["contacts"],
         "materials": {str(int(body)): material.model_dump(mode="json") for body, material in sorted(materials.items())},
     }
+    for name, added in (history or {}).items():
+        parts[name] = [parts[name], added]
     return {name: content_id(name, parts[name]) for name in INPUT_GROUPS}
 
 
-def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapping[str, str]) -> tuple[dict[str, Any] | None, str]:
+def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapping[str, str],
+               event: tuple[str, float] | None = None) -> tuple[dict[str, Any] | None, str]:
     """Put what a continuation needs on the result of a stopped run.
 
     Returns the record for ``summary["restart"]``, or ``None`` and the reason when this run cannot be continued.
-    The last step of ``nl`` gets ``RESTART_FIELD`` when the model is plastic.
+    The last step of ``nl`` gets ``RESTART_FIELD`` when the model is plastic. ``event`` is, for a run with load histories, the study
+    type and the time of the state in s, which the last step gets as its value afterwards.
     """
     if nl.summary.get("arc_length"):
         return None, "it followed its path by arc length, and only a run under load control can be continued"
@@ -148,6 +157,8 @@ def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapp
         "inputs": dict(marks),
         "option": RESTART_OPTION,
     }
+    if event is not None:
+        record["study_type"], record["step_value"] = event[0], float(event[1])
     return record, ""
 
 
@@ -162,11 +173,11 @@ def _other_mesh(there: Mapping[str, Any], mesh: Mesh) -> str:
 
 
 def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
-               marks: Mapping[str, str]) -> tuple[NonlinearState, dict[str, Any]]:
+               marks: Mapping[str, str], study_type: str = StudyType.NONLINEAR_STATIC.value) -> tuple[NonlinearState, dict[str, Any]]:
     """The state a stopped run left in the stored result ``where``, for a run of ``model`` on ``mesh`` to go on from.
 
     ``where`` is the folder of the result (``<workspace>/results/<result id>``). ``marks`` are the ``input_marks`` of
-    the run that asks. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id`` and
+    the run that asks and ``study_type`` its type. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id`` and
     ``stored_as`` (the float type of the stored fields). Raises ``NotFoundError``, ``InputError`` or
     ``NotSupportedError`` with one of the codes above when the result is not there or does not fit.
     """
@@ -192,9 +203,9 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
                          code="bad_result_file", hint="this result was written by a newer fea")
 
     kind, backend = summary.get("study_type"), str(summary.get("backend") or "")
-    if kind != StudyType.NONLINEAR_STATIC.value or not backend.startswith("inhouse"):
+    if kind not in (StudyType.NONLINEAR_STATIC.value, StudyType.QUASI_STATIC.value) or not backend.startswith("inhouse"):
         raise InputError(
-            f"{RESTART_OPTION}: {name} is not of a nonlinear_static run of the in-house solver: it is of a "
+            f"{RESTART_OPTION}: {name} is not of a nonlinear_static or quasi_static run of the in-house nonlinear solver: it is of a "
             f"{kind or 'unknown'} study on {backend or 'an unknown backend'}", code=NOT_A_STOPPED_RUN,
             hint="name the stored result of a run of this study that stopped before the full load")
     if summary.get("completed"):
@@ -218,6 +229,8 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
             details={"n_nodes": [there.get("n_nodes"), mesh.n_nodes], "n_elements": [there.get("n_tets"), mesh.n_tets]})
 
     differs = []
+    if kind != study_type:
+        differs.append(f"the study type ('{kind}' there, '{study_type}' here)")
     if record.get("model") != model:
         differs.append(f"the material model ('{record.get('model')}' there, '{model}' here)")
     if record.get("integration_points") != int(rule_points):
@@ -229,15 +242,16 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
         raise InputError(
             f"{RESTART_OPTION}: {name} is of a run with other inputs than this study. What differs: {', '.join(differs)}",
             code=STUDY_MISMATCH,
-            hint="a run goes on with the loads, supports, contacts, materials, model and integration rule it stopped with; "
+            hint="a run goes on with the study type, loads and their histories, supports, contacts, materials, model and integration rule it stopped with; "
                  f"increments, tolerances and solver settings may change. Give this study those inputs, or {_FROM_THE_START}",
-            details={"differs": [*(["model"] if record.get("model") != model else []),
+            details={"differs": [*(["study_type"] if kind != study_type else []), *(["model"] if record.get("model") != model else []),
                                  *(["integration_points"] if record.get("integration_points") != int(rule_points) else []), *groups]})
 
     tensor = record.get("plastic_strain_field")
     shape = (mesh.n_tets, int(rule_points))
     try:
         factor, force = float(record["load_factor"]), float(record.get("force_scale") or 0.0)
+        value = float(record.get("step_value", factor))  # the time of an event; a record without it names the step by its load factor
         following = record.get("next_increment")
         following = None if following is None else float(following)
         step = vtkhdf.read_step(fields, -1, ["displacement", "plastic_strain_ip", *([str(tensor)] if tensor else [])])
@@ -248,7 +262,7 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
         raise InputError(f"{RESTART_OPTION}: the state in {name} cannot be read ({getattr(exc, 'message', None) or exc!r})",
                          code=STATE_DAMAGED, hint=f"the stored result is damaged or was changed by hand; {_FROM_THE_START}") from exc
     whole = (u.shape == (mesh.n_nodes, 3) and peeq.shape == shape and plastic.shape == (*shape, 6)
-             and all(np.isfinite(a).all() for a in (u, peeq, plastic)) and float(step.value) == factor and 0.0 <= factor
+             and all(np.isfinite(a).all() for a in (u, peeq, plastic)) and float(step.value) == value and 0.0 <= factor
              and (bool(tensor) or model not in PLASTIC_MODELS)
              and (following is None or following > 0.0) and force >= 0.0)
     if not whole:
