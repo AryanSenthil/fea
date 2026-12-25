@@ -32,12 +32,14 @@ J2 = ExplicitOptions(material_model="j2")
 DTYPES = ["float64", "float32"]
 X0, X1 = BOX_FACES["x0"], BOX_FACES["x1"]
 
-#: A step in uniaxial stress against the closed form of the step: stress over the first yield stress, nodal forces over
-#: those of the first yield stress on an end face, and the stress deviator the state holds over the first yield stress
-#: (measured, the worst of all steps of the three tests below: 9.0e-13, 3.6e-12 and 1.0e-13 in double precision; 1.3e-5,
-#: 2.6e-5 and 4.3e-6 in single); and the plastic strain (measured: 1.4e-15 and 3.9e-8).
-STEP_TOL = {"float64": 1e-11, "float32": 2e-4}
-STEP_STRAIN_TOL = {"float64": 1e-14, "float32": 4e-7}
+#: A step in uniaxial stress against the closed form of the step, each limit ten times the worst of all steps of the three
+#: tests below. Stress over the first yield stress (measured: 9.0e-13 in double precision, 1.3e-5 in single); nodal
+#: forces over those of the first yield stress on an end face (3.6e-12 and 2.6e-5); the stress deviator the state holds
+#: over the first yield stress (1.1e-13 and 4.3e-6); the plastic strain (1.4e-15 and 3.6e-8).
+STEP_STRESS_TOL = {"float64": 9e-12, "float32": 1.3e-4}
+STEP_FORCE_TOL = {"float64": 3.6e-11, "float32": 2.6e-4}
+STEP_HELD_TOL = {"float64": 1.1e-12, "float32": 4.3e-5}
+STEP_STRAIN_TOL = {"float64": 1.4e-14, "float32": 3.6e-7}
 
 
 def check(measured: float, limit: float, what: str) -> None:
@@ -147,11 +149,11 @@ class Uniaxial:
     def compare(self, forces, stress, state, dtype, what: str) -> None:
         """The answer of ``internal_forces`` for this step against the closed form."""
         scale = np.abs(face_traction(self.mesh, X1, [YIELD, 0.0, 0.0])).max()
-        check(np.abs(stress - self.stress).max() / YIELD, STEP_TOL[dtype], f"{what}, stress")
+        check(np.abs(stress - self.stress).max() / YIELD, STEP_STRESS_TOL[dtype], f"{what}, stress")
         check(np.abs(state.plastic_strain - self.plastic).max(), STEP_STRAIN_TOL[dtype], f"{what}, plastic strain")
-        check(np.abs(forces - self.forces).max() / scale, STEP_TOL[dtype], f"{what}, forces")
+        check(np.abs(forces - self.forces).max() / scale, STEP_FORCE_TOL[dtype], f"{what}, forces")
         held = MU * deviator(state.elastic_shape) - self.q * np.array([2.0, -1.0, -1.0, 0.0, 0.0, 0.0]) / 3.0
-        check(np.abs(held).max() / YIELD, STEP_TOL[dtype], f"{what}, the deviator the state holds")
+        check(np.abs(held).max() / YIELD, STEP_HELD_TOL[dtype], f"{what}, the deviator the state holds")
 
 
 def bar():
@@ -178,6 +180,14 @@ def test_one_step_past_yield_in_uniaxial_stress_is_the_closed_form_of_the_law(pl
     check(np.abs(volume).max(), {"float64": 4e-13, "float32": 3.4e-9}[dtype], "volume of the elastic shape change")
 
 
+#: The slope of unloading, true stress against logarithmic strain, over Young's modulus less one (measured: 6.7e-5 at
+#: most, in either precision; the closed form of the law has the same 6.6e-5, so it is the law at these strains).
+UNLOADING_TOL = 7e-4
+#: A step of no length: stress over the first yield stress and forces over their largest (measured: 3.6e-15 and 3.4e-15
+#: in double precision, 7.2e-7 and 3.9e-7 in single). The plastic strain stays what it was to the last bit.
+NO_STEP_TOL = {"float64": 3.6e-14, "float32": 7.2e-6}
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_a_load_history_is_walked_call_by_call_with_the_state_of_the_call_before(dtype):
     """Load past yield, unload, load again past the old yield point and on past the end of the hardening curve, each call
@@ -195,8 +205,8 @@ def test_a_load_history_is_walked_call_by_call_with_the_state_of_the_call_before
         forces, stress, state = internal_forces(mesh, {1: STEEL}, back.displacement, dtype=dtype, options=J2, state=loaded)
         back.compare(forces, stress, state, dtype, f"unloading to {share} of the stress")
         assert np.array_equal(state.plastic_strain, loaded.plastic_strain)
-        slope = (law.stress[0] - stress[:, 0].mean()) / np.log(law.axial / back.axial)
-        assert slope / E == pytest.approx(1.0, abs=1e-3)  # true stress against logarithmic strain; measured 7e-5 at most
+        slope = (law.stress[0] - stress[:, 0].mean()) / np.log(law.axial / back.axial)  # true stress against logarithmic strain
+        check(abs(slope / E - 1.0), UNLOADING_TOL, f"unloading to {share} of the stress, slope over Young's modulus")
         if share == 0.4:
             unloaded, state_unloaded = back, state
     # the state that went in is as it was
@@ -215,17 +225,18 @@ def test_a_load_history_is_walked_call_by_call_with_the_state_of_the_call_before
         forces, stress, state = internal_forces(mesh, {1: STEEL}, law.displacement, dtype=dtype, options=J2, state=state)
         law.compare(forces, stress, state, dtype, f"loading again to {plastic}")
 
-    # a step of no length changes nothing (measured: 4e-15 of the stress in double precision, 7e-7 in single)
+    # a step of no length changes nothing
     forces_again, stress_again, again = internal_forces(mesh, {1: STEEL}, law.displacement, dtype=dtype, options=J2, state=state)
-    check(np.abs(stress_again - stress).max() / YIELD, {"float64": 4e-14, "float32": 7e-6}[dtype], "a step of no length, stress")
-    check(np.abs(forces_again - forces).max() / np.abs(forces).max(), {"float64": 4e-14, "float32": 7e-6}[dtype], "a step of no length, forces")
-    check(np.abs(again.plastic_strain - state.plastic_strain).max(), STEP_STRAIN_TOL[dtype], "a step of no length, plastic strain")
+    check(np.abs(stress_again - stress).max() / YIELD, NO_STEP_TOL[dtype], "a step of no length, stress")
+    check(np.abs(forces_again - forces).max() / np.abs(forces).max(), NO_STEP_TOL[dtype], "a step of no length, forces")
+    assert np.array_equal(again.plastic_strain, state.plastic_strain)
 
 
 #: A bar taken to a plastic strain of 5 % in fifty steps: the plastic strain against the logarithmic strain less the
-#: stress over Young's modulus, which is what a true stress-strain curve gives (measured: 0.20 %, of which 0.15 % stay
-#: with any number of steps: the law has its elastic strain, 0.15 % here, in that relation). In one step: 2.4 %. So the
-#: limit is twice the measured value, not ten times: at ten times one step would pass as well.
+#: stress over Young's modulus, which is what a true stress-strain curve gives (measured: 0.20 %; 0.15 % stay however
+#: small the steps, measured with 500: the law is not that curve to the last digit, the two differ by the order of the
+#: elastic strain, which is 0.18 % here). In five steps: 0.64 %; in one: 2.5 %. So the limit is twice the measured value,
+#: not ten times: at ten times five steps would pass as well.
 WALK_TOL = 4e-3
 ONE_STEP_OFF = 0.02
 
@@ -234,7 +245,7 @@ ONE_STEP_OFF = 0.02
 def test_small_steps_follow_the_stress_strain_curve_and_one_large_step_does_not(dtype):
     """What one call means for material that yields: the answer depends on the steps taken. Fifty steps to a plastic
     strain of 5 % give the plastic strain of the stress-strain curve; one step to the same plastic strain ends at another
-    stretch, 2.4 % from the curve. Every step of either is the closed form of the step."""
+    stretch, 2.5 % from the curve. Every step of either is the closed form of the step."""
     mesh = bar()
 
     def walked(steps: int):
@@ -251,10 +262,11 @@ def test_small_steps_follow_the_stress_strain_curve_and_one_large_step_does_not(
 
 
 # ------------------------------------------------------------------------------------------- below yield
-#: A pure volume change: stress over the pressure and forces over the largest (measured: 1.0e-15 and 1.1e-15 in double
-#: precision, 3.3e-7 and 4.6e-7 in single); what the state holds as elastic shape change (measured: 5.1e-16 and 6.7e-8).
-VOLUME_TOL = {"float64": 1e-14, "float32": 5e-6}
-VOLUME_SHAPE_TOL = {"float64": 5e-15, "float32": 7e-7}
+#: A pure volume change: normal and shear stress over the pressure and forces over the largest (measured: 1.0e-15,
+#: 1.5e-15 and 2.8e-15 in double precision; 2.2e-7, 2.0e-7 and 1.4e-7 in single); what the state holds as elastic shape
+#: change (measured: 5.1e-16 and 6.7e-8).
+VOLUME_TOL = {"float64": 2.8e-14, "float32": 2.2e-6}
+VOLUME_SHAPE_TOL = {"float64": 5.1e-15, "float32": 6.7e-7}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -279,12 +291,12 @@ def test_a_pure_volume_change_stays_elastic(stretch, dtype):
     check(np.abs(state.elastic_shape).max(), VOLUME_SHAPE_TOL[dtype], "elastic shape change")
 
 
-#: The elastic law at a large stretch with a turn: Cauchy stress over Young's modulus (measured: 6.4e-15 in double
-#: precision, 1.2e-6 in single).
-ELASTIC_TOL = {"float64": 6e-14, "float32": 1.2e-5}
-#: Nodal forces at strains of 1e-9 against K u with the stiffness matrix of scikit-fem (measured: 1.3e-8 in double
-#: precision, 4.7e-7 in single).
-SMALL_STRAIN_TOL = {"float64": 1.5e-7, "float32": 5e-6}
+#: The elastic law at a large stretch with a turn: Cauchy stress over Young's modulus (measured: 2.4e-15 in double
+#: precision, 6.7e-7 in single).
+ELASTIC_TOL = {"float64": 2.4e-14, "float32": 6.7e-6}
+#: Nodal forces at strains of 1e-8 against K u with the stiffness matrix of scikit-fem (measured: 1.3e-8 in double
+#: precision, which is the size of the strain: the law is not linear; 4.3e-7 in single).
+SMALL_STRAIN_TOL = {"float64": 1.3e-7, "float32": 4.3e-6}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -313,11 +325,11 @@ def test_below_yield_at_small_strain_the_forces_are_stiffness_times_displacement
 
 
 #: The same displacement below yield in one step and in two, by way of another shape turned by 40 degrees: stress and
-#: forces over their largest. Steel at strains of 0.1 % (measured: 1.1e-12 and 1.1e-12 in double precision), and material
+#: forces over their largest. Steel at strains of 0.1 % (measured: 1.3e-12 and 1.1e-12 in double precision), and material
 #: that cannot yield at strains of 10 % (measured: 1.1e-6 and 1.1e-6: the elastic shape change is kept at unit volume to
 #: third order in its size). In single precision the step that turns the material by 40 degrees at once loses digits that
-#: the small steps of a run keep (measured: 1.0e-3 and 1.5e-3 for steel, 1.6e-5 and 1.3e-5 at the large strains).
-TWO_STEP_TOL = {("steel", "float64"): 1.1e-11, ("steel", "float32"): 1.5e-2, ("strong", "float64"): 1.1e-5, ("strong", "float32"): 1.6e-4}
+#: the small steps of a run keep (measured: 1.6e-3 and 7.0e-4 for steel, 8.2e-6 and 7.4e-6 at the large strains).
+TWO_STEP_TOL = {("steel", "float64"): 1.3e-11, ("steel", "float32"): 1.6e-2, ("strong", "float64"): 1.1e-5, ("strong", "float32"): 8.2e-5}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -336,16 +348,23 @@ def test_steps_in_which_nothing_yields_do_not_depend_on_the_way(name, size, dtyp
 
 
 # ---------------------------------------------------------------------------------- a turn of yielded material
-#: Yielded material turned by 137 degrees in a second step: stress and forces against the turned ones of the first step,
-#: over their largest, what the state holds against its turned values, and the plastic strain the turn added. Measured:
-#: 4.0e-12, 1.3e-11, 2.9e-12 and 2.5e-15 in double precision; 1.0e-3, 4.8e-3, 1.2e-3 and 9.1e-7 in single, where a turn
-#: this far in one step loses digits that the small steps of a run keep.
-TURN_TOL = {"float64": 1.3e-10, "float32": 5e-2}
-TURN_STRAIN_TOL = {"float64": 2.5e-14, "float32": 9e-6}
+#: Yielded material turned by 137 degrees and moved in a second step, by about the size of the body (near) and by 112 m
+#: (far): stress and forces against the turned ones of the first step, over their largest, what the state holds against
+#: its turned values, and the plastic strain the turn added.
+#: In single precision a turn this far in one step loses digits that the small steps of a run keep, the same near and
+#: far: the change of displacement is rounded at the nodes, less its mean over the mesh. (With the mean left in, the
+#: forces of the far case were wrong by six times their size.) In double precision the far case loses the digits that
+#: 112 m take from a displacement. Measured, in that order: 4.1e-12, 1.3e-11, 3.0e-12 and 2.6e-15 near and 7.9e-9,
+#: 5.0e-8, 7.9e-9 and 6.8e-12 far in double precision; 1.4e-3, 3.7e-3, 1.4e-3 and 7.5e-7 in single, near and far.
+TURN_STRESS_TOL = {("near", "float64"): 4.1e-11, ("far", "float64"): 7.9e-8, ("near", "float32"): 1.4e-2, ("far", "float32"): 1.4e-2}
+TURN_FORCE_TOL = {("near", "float64"): 1.3e-10, ("far", "float64"): 5.0e-7, ("near", "float32"): 3.7e-2, ("far", "float32"): 3.7e-2}
+TURN_HELD_TOL = {("near", "float64"): 3.0e-11, ("far", "float64"): 7.9e-8, ("near", "float32"): 1.4e-2, ("far", "float32"): 1.4e-2}
+TURN_STRAIN_TOL = {("near", "float64"): 2.6e-14, ("far", "float64"): 6.8e-11, ("near", "float32"): 7.5e-6, ("far", "float32"): 7.5e-6}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_a_rigid_turn_of_yielded_material_turns_its_stress_and_adds_no_plastic_strain(dtype):
+@pytest.mark.parametrize("where", ["near", "far"])
+def test_a_rigid_turn_of_yielded_material_turns_its_stress_and_adds_no_plastic_strain(where, dtype):
     """The second step is a turn and a shift of the body as the first step left it. The stress, the forces and the elastic
     shape change the state holds turn with it, and nothing yields further."""
     mesh = bar()
@@ -353,18 +372,18 @@ def test_a_rigid_turn_of_yielded_material_turns_its_stress_and_adds_no_plastic_s
     forces, stress, state = internal_forces(mesh, {1: STEEL}, first, dtype=dtype, options=J2)
     assert state.plastic_strain.min() > 0.015  # all of it has yielded (measured: 0.020)
     turn = rotation((1.0, 2.0, -0.5), np.deg2rad(137.0))
-    turned = (mesh.nodes + first) @ turn.T - mesh.nodes + np.array([0.02, -0.01, 0.03])
+    turned = (mesh.nodes + first) @ turn.T - mesh.nodes + np.array([0.02, -0.01, 0.03]) * (3000.0 if where == "far" else 1.0)
     forces_turned, stress_turned, state_turned = internal_forces(mesh, {1: STEEL}, turned, dtype=dtype, options=J2, state=state)
 
     def with_the_body(values):
         full = turn @ matrix(values) @ turn.T
         return np.stack([full[..., 0, 0], full[..., 1, 1], full[..., 2, 2], full[..., 0, 1], full[..., 1, 2], full[..., 0, 2]], -1)
 
-    check(np.abs(stress_turned - with_the_body(stress)).max() / np.abs(stress).max(), TURN_TOL[dtype], "stress")
-    check(np.abs(forces_turned - forces @ turn.T).max() / np.abs(forces).max(), TURN_TOL[dtype], "forces")
+    check(np.abs(stress_turned - with_the_body(stress)).max() / np.abs(stress).max(), TURN_STRESS_TOL[where, dtype], "stress")
+    check(np.abs(forces_turned - forces @ turn.T).max() / np.abs(forces).max(), TURN_FORCE_TOL[where, dtype], "forces")
     check(np.abs(state_turned.elastic_shape - with_the_body(state.elastic_shape)).max() / np.abs(state.elastic_shape).max(),
-          TURN_TOL[dtype], "elastic shape change")
-    check(np.abs(state_turned.plastic_strain - state.plastic_strain).max(), TURN_STRAIN_TOL[dtype], "plastic strain")
+          TURN_HELD_TOL[where, dtype], "elastic shape change")
+    check(np.abs(state_turned.plastic_strain - state.plastic_strain).max(), TURN_STRAIN_TOL[where, dtype], "plastic strain")
 
 
 # ------------------------------------------------------------------------- against the implicit solver's plasticity
@@ -413,14 +432,12 @@ def test_steps_at_small_strain_match_the_return_mapping_of_the_implicit_solver(s
             ours, their_deviator = MU * deviator(state.elastic_shape), deviator(answer.stress_ip)
             check(np.abs(ours - their_deviator).max() / np.abs(their_deviator).max(), SMALL_STRESS_TOL * scale, f"step {k}, stress deviator")
             # the nodal stress is the one a run stores: no more than the points hold (the straight fit to the nodes alone
-            # is 11 % above them while the body is elastic)
+            # is 14 % above them for the first of these fields in material that cannot yield)
             check(von_mises(stress).max() / von_mises(answer.stress_ip).max() - 1.0, SMALL_NODAL_TOL * scale, f"step {k}, nodal stress over that of the points")
     finally:
         reference.close()
     # measured: 59 % of the points yield in the first step; 77 % have yielded after the second, in which 49 % yield; then all
     assert 0.5 < shares[0][0] < 0.7 and shares[1][1] < 0.6 < shares[1][0] and shares[2][1] == 1.0
-
-
 
 
 def twisted(mesh, rate: float, turn: float) -> np.ndarray:
@@ -441,8 +458,8 @@ def twisted(mesh, rate: float, turn: float) -> np.ndarray:
 #: and not ten times: the same twist in one step is 2.8 % from the implicit answer, and would pass at ten times.
 TWIST_FORCE_TOL, TWIST_STRAIN_TOL = 1e-2, 1e-3
 #: No net force and no net moment of the internal forces of the twisted bar, over the largest force and over that times
-#: the length of the bar (measured: 2.4e-15 and 1.7e-15 in double precision, 6.6e-7 and 3.9e-7 in single).
-BALANCE_TOL = {"float64": 2.4e-14, "float32": 6.6e-6}
+#: the length of the bar (measured: 2.3e-15 and 4.3e-16 in double precision, 6.6e-7 and 3.9e-7 in single).
+BALANCE_TOL = {"float64": 2.3e-14, "float32": 6.6e-6}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -463,7 +480,7 @@ def test_a_bar_twisted_in_steps_matches_the_finite_strain_plasticity_of_the_impl
     finally:
         reference.close()
     expected = answer.f_int.reshape(-1, 3)
-    assert theirs.peeq.max() > 0.02 and theirs.peeq.min() > 0.0  # all of the bar has yielded (measured: 0.023 at most)
+    assert theirs.peeq.max() > 0.02 and theirs.peeq.min() > 0.0  # all of the bar has yielded (measured: 0.0026 to 0.0235)
     check(np.abs(forces - expected).max() / np.abs(expected).max(), TWIST_FORCE_TOL, "forces")
     check(np.abs(state.plastic_strain - theirs.peeq).max() / theirs.peeq.max(), TWIST_STRAIN_TOL, "plastic strain")
     # the internal forces of any stress field are in balance: no net force, and no net moment on the deformed shape
@@ -474,9 +491,9 @@ def test_a_bar_twisted_in_steps_matches_the_finite_strain_plasticity_of_the_impl
 
 # ------------------------------------------------------------------------------------- heat, two bodies, refusals
 #: Heat with the plastic model: a body grown by its expansion, forces and stress over those of the same shape without
-#: heat (measured: 8.6e-16 and 8.0e-16 in double precision, 2.3e-7 and 2.7e-7 in single), and a held body, stress against
+#: heat (measured: 8.6e-16 and 8.0e-16 in double precision, 2.1e-7 and 2.5e-7 in single), and a held body, stress against
 #: the closed form (measured: 1.2e-14 and 2.4e-7).
-HEAT_FREE_TOL = {"float64": 9e-15, "float32": 2.7e-6}
+HEAT_FREE_TOL = {"float64": 8.6e-15, "float32": 2.5e-6}
 HEAT_HELD_TOL = {"float64": 1.2e-13, "float32": 2.4e-6}
 
 
@@ -512,7 +529,8 @@ def test_two_bodies_of_which_one_is_plastic(dtype):
     two = dataclasses.replace(mesh, tet_body=np.where(second, 2, 1).astype(np.int32))
     u = 4e-4 * smooth_field(mesh, 0)
     mats = {1: STEEL, 2: STEEL}
-    forces, _, state = internal_forces(two, mats, u, dtype=dtype, options=ExplicitOptions(material_model={1: "neo_hookean", 2: "j2"}))
+    mixed = ExplicitOptions(material_model={1: "neo_hookean", 2: "j2"})
+    forces, _, state = internal_forces(two, mats, u, dtype=dtype, options=mixed)
     elastic, _ = internal_forces(mesh, {1: STEEL}, u, dtype=dtype, options=ExplicitOptions(material_model="neo_hookean"))
     plastic, _, all_plastic = internal_forces(mesh, {1: STEEL}, u, dtype=dtype, options=J2)
     in_first, in_second = np.zeros(mesh.n_nodes, bool), np.zeros(mesh.n_nodes, bool)
@@ -523,6 +541,12 @@ def test_two_bodies_of_which_one_is_plastic(dtype):
     assert np.array_equal(forces[in_second & ~in_first], plastic[in_second & ~in_first])
     assert np.array_equal(state.plastic_strain[second], all_plastic.plastic_strain[second]) and state.plastic_strain[second].max() > 0.0
     assert not state.plastic_strain[~second].any() and not state.elastic_shape[~second].any()
+    # that state goes into the next call as it is; one with values where the kernel reads none is refused, not dropped
+    _, _, onward = internal_forces(two, mats, 1.5 * u, dtype=dtype, options=mixed, state=state)
+    assert (onward.plastic_strain[second] >= state.plastic_strain[second]).all() and onward.plastic_strain.max() > state.plastic_strain.max()
+    assert not onward.plastic_strain[~second].any() and not onward.elastic_shape[~second].any()
+    with pytest.raises(InputError, match="does not use the j2 model"):
+        internal_forces(two, mats, 1.5 * u, dtype=dtype, options=mixed, state=all_plastic)
 
 
 def test_what_a_step_of_the_plastic_model_refuses():

@@ -708,19 +708,28 @@ class _Run:
         gets the shape before from the velocity and the length of the step. So the change of displacement goes in as
         the velocity of a step of length one, which is the same thing to the kernel as any step of the time loop with
         that change. That velocity is no speed of the material: the bulk viscosity and the stiffness damping are off
-        for this evaluation, and the forces are those of the material alone."""
+        for this evaluation, and the forces are those of the material alone.
+
+        The kernel reads the velocity at the nodes in the working precision and takes its differences inside an
+        element. A shift of the whole mesh changes none of them, so the mean of the change is taken off first: in
+        single precision it would cost the digits of the rest (measured on a yielded bar turned by 137 degrees and
+        moved 100 m in one step: the forces were wrong by six times their size with the shift in, and by 0.4 % without
+        it, which is what the turn alone costs)."""
         change = displacement - start.displacement
+        change -= change.mean(axis=0)
         self.u.assign(displacement)
         self.vel.assign(change)
         if self.vel is not self.v:
             self.v.assign(change.astype(self.npf))
         self.ebar.assign(start.elastic_shape.astype(self.npf))
         self.alpha.assign(start.plastic_strain.astype(self.npf))
-        self.b1 = self.b2 = self.beta = 0.0
         self._tables(np.array([0.0]))
         self.scal.assign(np.array([0.0, 1.0, K.DT_UNSET, K.DT_UNSET]))
         self.cnt.assign(np.array([0], np.int32))
+        viscous = self.b1, self.b2, self.beta
+        self.b1 = self.b2 = self.beta = 0.0  # with no stiffness damping the kernel is the one compiled without it
         self._launch_forces()
+        self.b1, self.b2, self.beta = viscous
 
     def capture(self) -> None:
         """Record one time step as a CUDA graph so that a step costs one launch."""
@@ -889,9 +898,9 @@ class _Run:
         return node, elem
 
 
-def _plastic_start(state: PlasticState | None, mesh: Mesh) -> PlasticState:
+def _plastic_start(state: PlasticState | None, mesh: Mesh, plastic_bodies) -> PlasticState:
     """The state a step of the plastic model starts from, checked and as float64 arrays. None: material that has not
-    yielded, at no displacement."""
+    yielded, at no displacement. ``plastic_bodies``: the ids of the bodies with the plastic model."""
     nn, ne = mesh.n_nodes, mesh.n_tets
     if state is None:
         return PlasticState(np.zeros((nn, 3)), np.zeros((ne, 4, 6)), np.zeros((ne, 4)))
@@ -908,6 +917,10 @@ def _plastic_start(state: PlasticState | None, mesh: Mesh) -> PlasticState:
         raise InputError("the plastic state must hold finite values")
     if strain.min(initial=0.0) < 0.0:
         raise InputError("the equivalent plastic strain of a plastic state cannot be negative")
+    elastic = ~np.isin(mesh.tet_body, list(plastic_bodies))  # the kernel reads no state there: say so, do not drop it
+    if shape[elastic].any() or strain[elastic].any():
+        raise InputError("the plastic state holds values in elements of a body that does not use the j2 model",
+                         hint="a state belongs to the material models it was made with; those elements hold zeros")
     return PlasticState(_node_vectors(state.displacement, nn, "the displacement of the plastic state"), shape, strain)
 
 
@@ -933,21 +946,29 @@ def internal_forces(
 
     The elastic models have one answer for a displacement field: the call returns ``(forces, stress)``.
 
-    The plastic model (``j2``) has none, because its stress depends on the way the material came. With a body of that
-    model one call is one step of the material law, the step the time loop takes at every time step: from the state
-    the material arrives in straight to ``displacement``. ``state`` is that state (``PlasticState``: the displacement
-    it belongs to and what the integration points hold); None is material that has not yielded, at no displacement.
-    The call returns ``(forces, stress, state)`` with the state the step ends in, which the next call takes, so a
-    load history is walked call by call. What one call means:
+    The plastic model (``j2``) has no such answer, because its stress depends on the way the material came. With a
+    body of that model one call is one step of the material law, the step the time loop takes at every time step:
+    from the state the material arrives in straight to ``displacement``. ``state`` is that state (``PlasticState``:
+    the displacement it belongs to and what the integration points hold); None is material that has not yielded, at
+    no displacement. The call returns ``(forces, stress, state)`` with the state the step ends in, which the next
+    call takes, so a load history is walked call by call. What one call means:
 
     * Where no material yields during the step, the answer is that of the elastic law the model has below yield and
       does not depend on the steps taken.
-    * Where material yields, it does: the stress is brought back to the yield surface once, at the end of the step,
-      along the trial stress of the whole step. The same displacement reached in one step, in several, or by a
-      detour gives other stresses and other plastic strains. One call from material that has not yielded is
-      therefore not "the" stress of the plastic model at ``displacement``; it is the stress after that one step.
+    * Where material yields, the answer depends on the steps taken: the stress is brought back to the yield surface
+      once, at the end of the step, along the trial stress of the whole step. The same displacement reached in one
+      step, in several, or by a detour gives other stresses and other plastic strains (measured on a bar stretched
+      to a plastic strain of 5 %: in one step the plastic strain is 2.5 % from that of the stress-strain curve, in
+      fifty steps 0.2 %). One call from material that has not yielded is therefore not "the" stress of the plastic
+      model at ``displacement``; it is the stress after that one step.
     * The stress is the nodal stress as a run stores it: where material has yielded it is cut back to what the
       material can carry (``fea.results.yield_limit``). ``state`` holds the values of the integration points.
+    * In single precision the change of displacement of the step is held at the nodes in single precision, as the
+      velocity of a time step is. The small steps of a run lose nothing by that. One call that turns a body far
+      loses digits (measured on yielded steel turned by 137 degrees in one call: 0.4 % of the forces and 0.1 % of the
+      stress, against 1e-11 in double precision, the default).
+
+    Elements of a body with an elastic model are evaluated as in any call, and hold zeros in the state.
 
     The plastic model takes no ``velocity`` here (refused by name): the kernel reads the change of displacement of
     the step where a time step has its velocity, so the forces of a call with the plastic model are those of the
@@ -967,7 +988,7 @@ def internal_forces(
             "internal_forces takes no velocity with the j2 model: the forces that the bulk viscosity and the stiffness damping "
             "answer a velocity with are not built for a step of the plastic model", code="plastic_step_velocity",
             hint="leave velocity out for the forces of the material alone; a run (run_explicit) has the viscous forces of every model")
-    start = _plastic_start(state, mesh)
+    start = _plastic_start(state, mesh, run.yield_laws)
     end = _node_vectors(displacement, mesh.n_nodes, "displacement")
     run.material_step(start, end)
     node, _ = run.fields(False)
