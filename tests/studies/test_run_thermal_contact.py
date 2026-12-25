@@ -158,6 +158,25 @@ def test_parts_that_touch_with_no_contact_exchange_no_heat_and_the_result_says_s
     assert any("conduct heat perfectly" in a.text for a in joined.assumptions)
 
 
+def test_only_the_engine_remark_is_withdrawn_and_a_statement_of_the_owner_stays(mesh):
+    """Two slabs apart with no contact: the engine's remark that touching bodies conduct heat perfectly does not hold and
+    is withdrawn, by its key. A statement of the owner in the very same words is the owner's: it stays, as every
+    statement of the owner does (it was dropped with the engine's). A key that names no remark is an error."""
+    from fea.studies.assumptions import collect_assumptions
+
+    words = "Touching bodies conduct heat perfectly: no contact resistance."
+    film = Convection(faces=F(TOP), coefficient=50.0, ambient_temperature=T_FIXED)
+    result = run_study(mesh, study(thermal=[*study().thermal, film], assumptions=[words, "the pad is 0.2 mm thick."]), MATERIALS,
+                       confidence=False)
+    said = [(a.text, a.source) for a in result.assumptions]
+    assert [row for row in said if row[0] == words] == [(words, "owner")] and ("the pad is 0.2 mm thick.", "owner") in said
+    listed = [a.text for a in collect_assumptions(study(), mesh=mesh, materials=MATERIALS)]
+    without = [a.text for a in collect_assumptions(study(), mesh=mesh, materials=MATERIALS, withdrawn=["perfect_thermal_contact"])]
+    assert words in listed and without == [text for text in listed if text != words]
+    with pytest.raises(ValueError, match="no engine assumption has the key perfect_contact"):
+        collect_assumptions(study(), mesh=mesh, materials=MATERIALS, withdrawn=["perfect_contact"])
+
+
 def test_a_contact_is_put_in_words_with_its_conductance():
     assert item_text(joint(conductance="5 kW/(m^2*K)")) == "Bonded contact: face 6 against face 11, passing heat with a contact conductance of 5000 W/(m²·K)"
     assert item_text(joint()) == "Bonded contact: face 6 against face 11"  # as before

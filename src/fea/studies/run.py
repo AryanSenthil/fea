@@ -551,7 +551,7 @@ def _run_inhouse(mesh: Mesh, study: StudySpec, materials: dict[int, Material], *
                  carry: dict[str, Any]) -> ResultSet:
     """Run one of the in-house linear runners; ``carry`` takes what the confidence card can reuse (the stress
     error estimate), so that the card does not compute it again."""
-    from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
+    from fea.studies.assumptions import collect_assumptions
     from fea.studies.inhouse import Run
 
     started, t0 = _now(), time.perf_counter()
@@ -611,11 +611,11 @@ def _run_inhouse(mesh: Mesh, study: StudySpec, materials: dict[int, Material], *
     summary = {"study_type": study_type.value, "backend": provenance.backend, "n_nodes": mesh.n_nodes,
                "n_elements": mesh.n_tets, "n_dof": int(output.n_dof), **output.summary}
     listed = collect_assumptions(study, mesh=mesh, materials=materials, provenance=provenance,
-                                 modes_found=output.summary.get("n_modes") if study_type is StudyType.MODAL else None)
-    untrue = {e.text for e in ENGINE_ASSUMPTIONS if e.key in output.withdrawn}  # the runner says what holds instead
+                                 modes_found=output.summary.get("n_modes") if study_type is StudyType.MODAL else None,
+                                 withdrawn=output.withdrawn)  # by key: the runner says what holds instead
     return ResultSet(
         study=study.model_dump(mode="json"), steps=output.steps, provenance=provenance, summary=_json_safe(summary),
-        checks=output.checks, assumptions=[*(a for a in listed if a.text not in untrue), *output.assumptions],
+        checks=output.checks, assumptions=[*listed, *output.assumptions],
     )
 
 

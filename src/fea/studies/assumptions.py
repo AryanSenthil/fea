@@ -1045,6 +1045,7 @@ def collect_assumptions(
     mesh_meta: Mapping[str, Any] | None = None,
     modes_found: int | None = None,
     mesh_written: Sequence[str] | None = None,
+    withdrawn: Sequence[str] = (),
 ) -> list[Assumption]:
     """Every assumption of the study for the confidence card: owner statements first, then by topic.
 
@@ -1053,7 +1054,13 @@ def collect_assumptions(
     ``mesh_meta``: the record of the mesh (``Mesh.meta``) when the mesh itself is not loaded. ``modes_found``: the number of
     vibration modes a modal run came back with, so that the row on the modes says it beside the number asked for.
     ``mesh_written``: the mesh settings the owner wrote in the study, also at their defaults (``mesh_settings_not_used``).
+    ``withdrawn``: keys of ``ENGINE_ASSUMPTIONS`` that do not hold for this run, because the runner says what holds
+    instead; those rows are left out. Only the engine's rows go by key: a statement of the owner with the same words
+    stays. A key that names no row is an error of the caller and raises.
     """
+    unknown = sorted(set(withdrawn) - {e.key for e in ENGINE_ASSUMPTIONS})
+    if unknown:
+        raise ValueError(f"no engine assumption has the key {', '.join(unknown)}: nothing to withdraw")
     facts = StudyFacts(study, mesh=mesh, geometry=geometry, materials=materials)
     t = StudyType(study.type)
     f = features(study, facts)
@@ -1109,7 +1116,7 @@ def collect_assumptions(
     rows += _geometry_record(geometry)
     rows += _mesh_record(meta)
     rows += [Assumption(text=e.text, source=e.source, topic=e.topic) for e in ENGINE_ASSUMPTIONS
-             if e.key not in drop and _applies(e.types, e.when, e.unless, t, f)]
+             if e.key not in drop and e.key not in withdrawn and _applies(e.types, e.when, e.unless, t, f)]
     if provenance is not None and runs_on != "explicit":  # the explicit adapter states most of its own options, and then calls this
         rows += given_options(study, runs_on, rows)
     order = {name: i for i, name in enumerate(TOPICS)}
