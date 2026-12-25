@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fea.verify.harness_model import CaseReport, Counts, Miss, TargetResult, VerificationReport
+from fea.verify.harness_model import (
+    NOT_APPLICABLE,
+    CaseReport,
+    Counts,
+    Miss,
+    TargetResult,
+    VerificationReport,
+)
 
 JSON_NAME = "report.json"
 MARKDOWN_NAME = "report.md"
@@ -91,6 +98,21 @@ def _not_run_lines(report: VerificationReport) -> list[str]:
     out += _table(["Case", "Variants", "Targets", "Waiting", "Reason"],
                   [[case, ", ".join(variants), str(n), "yes" if case in waiting else "-", _cell(reason)]
                    for (case, reason, n), variants in merged.items()])
+    return out
+
+
+def _left_out_lines(report: VerificationReport) -> list[str]:
+    """Variants that cannot apply to a kind of study, merged over the cases that share the reason."""
+    merged: dict[tuple[str, str], list[str]] = {}
+    for case in report.cases:
+        for variant, why in case.not_applicable.items():
+            merged.setdefault((variant, why), []).append(case.id)
+    if not merged:
+        return []
+    out = ["## Left out", "", "Variants that cannot apply to a kind of study on any mesh. They were not run and their "
+           f"targets are counted nowhere; the case table shows '{NOT_APPLICABLE}' for them.", ""]
+    out += _table(["Variant", "Cases", "Why"],
+                  [[variant, f"{len(ids)}: {', '.join(ids)}", _cell(why)] for (variant, why), ids in merged.items()])
     return out
 
 
@@ -224,7 +246,9 @@ def markdown(report: VerificationReport) -> str:
                       [[v, level, str(c.total), str(c.passed), str(c.warned), str(c.missed), str(c.not_run)]
                        for v, levels in s.by_level.items() for level, c in levels.items()])
     out += _not_run_lines(report)
-    out += ["## Cases", "", "Each variant column reads pass/miss/not run at the finest level that variant solved. "
+    out += _left_out_lines(report)
+    left_out = f", or '{NOT_APPLICABLE}' where it was left out" if any(c.not_applicable for c in report.cases) else ""
+    out += ["## Cases", "", f"Each variant column reads pass/miss/not run at the finest level that variant solved{left_out}. "
             "'Missed on coarser meshes' counts the targets some variant missed on a level below that one.", ""]
     out += _table(["Case", "Type", "Targets", *report.variants, "Worst miss", "Missed on coarser meshes"],
                   [[c.id, c.study_type, str(c.n_targets), *[c.per_variant.get(v, "-") for v in report.variants],

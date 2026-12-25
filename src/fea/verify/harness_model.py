@@ -169,6 +169,9 @@ class CaseReport(_Record):
     caveats: list[str] = Field(default_factory=list)  # the case builder's traps
     notes: list[str] = Field(default_factory=list)  # the case builder's notes
     harness_notes: list[str] = Field(default_factory=list)  # what the harness has to say about this run
+    #: variant -> why it cannot apply to this kind of study on any mesh. Such a variant was left out on purpose:
+    #: its targets are counted nowhere, not as 'not run'.
+    not_applicable: dict[str, str] = Field(default_factory=dict)
     meshes: list[MeshRecord] = Field(default_factory=list)
     runs: list[RunRecord] = Field(default_factory=list)
     results: list[TargetResult] = Field(default_factory=list)
@@ -322,6 +325,10 @@ def miss_text(m: Miss) -> str:
     return f"{m.case}.{m.target} [{m.variant}, {m.level}]: {size}{band}"
 
 
+#: What a case's line shows under a variant that cannot apply to its kind of study.
+NOT_APPLICABLE = "n/a"
+
+
 def summarize(cases: list[CaseReport], variants: list[str], level_order: list[str]) -> Summary:
     """Counts per variant at each case's finest solved level, the worst misses, one line per case."""
     summary = Summary(n_cases=len(cases), n_targets=sum(len(c.targets) for c in cases))
@@ -335,6 +342,9 @@ def summarize(cases: list[CaseReport], variants: list[str], level_order: list[st
         case.headline, case.headline_level = {}, {}
         coarser: dict[str, set[str]] = {}
         for v in variants:
+            if v in case.not_applicable:  # left out on purpose: nothing to count, nothing waiting
+                line.per_variant[v] = NOT_APPLICABLE
+                continue
             level, results = headline_results(case, v, level_order)
             for x in levels:
                 here = count([r for r in case.results if r.variant == v and r.level == x])
