@@ -760,9 +760,11 @@ def run_numbers(stored: Mapping[str, Any]) -> dict[str, Any]:
 
     ``heat_by_convection`` and ``heat_by_radiation`` (W, what leaves the part) and ``heat_by_own_conditions``, the share of the
     two that the study's own thermal conditions carry and not its environment. ``max_von_mises_over_time``: the highest stress of an explicit
-    run at its stored times, with their number. ``max_von_mises_all_steps``: the highest stress at the integration points over every
-    time step of such a run, which the stored times can miss: with the first recorded time that holds it, the element, and the highest
-    of the same points at the stored times alone. ``wall_force_max``: the largest force a rigid wall carried in an explicit run (N, with
+    run at the nodes at its stored times, with their number. ``max_von_mises_all_steps``: the highest stress at the integration points over every
+    time step of such a run, which the stored times can miss: with the first energy record that holds it (``time``: reached by then,
+    not at that instant), the last record, up to which the stress was followed (``until``: before the end only in a run that stopped),
+    the element, the highest of the same points at the stored times alone, and the most that the stored times show too little of one
+    element's own peak with that element (``missed_most``, ``missed_most_element``). ``wall_force_max``: the largest force a rigid wall carried in an explicit run (N, with
     time, the wall, the window of the average, the largest single record and a sentence). ``peak_stress_source``: where the peak
     stress was read, ``"integration_points"`` (nodal values cut back to what yielded material holds there) or ``"nodes"``
     (``fea.results.yield_limit``); ``result_summary`` says ``"nodes"`` for a result with a peak stress that does not name it.
@@ -774,8 +776,11 @@ def run_numbers(stored: Mapping[str, Any]) -> dict[str, Any]:
                                           "stored_times": stored.get("max_von_mises_stored_times"), "time_steps": stored.get("time_steps")}
     if stored.get("max_von_mises_all_steps") is not None:
         out["max_von_mises_all_steps"] = {"value": stored["max_von_mises_all_steps"], "unit": "Pa", "time": stored.get("max_von_mises_all_steps_time"),
+                                          "until": stored.get("max_von_mises_all_steps_until"),
                                           "element": stored.get("max_von_mises_all_steps_element"),
-                                          "at_stored_times": stored.get("max_von_mises_points_stored"), "time_steps": stored.get("time_steps")}
+                                          "at_stored_times": stored.get("max_von_mises_points_stored"),
+                                          "missed_most": stored.get("max_von_mises_missed"),
+                                          "missed_most_element": stored.get("max_von_mises_missed_element"), "time_steps": stored.get("time_steps")}
     wall = stored.get("wall_force_max")
     if isinstance(wall, Mapping) and wall.get("value") is not None:
         # value: the largest force averaged over 'window' s; peak: the largest single record, which can be a spike of the contact

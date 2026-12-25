@@ -320,9 +320,12 @@ class SummaryOutput(RunFacts):
         "safety_factor_min, temperature_max, temperature_min, plastic_strain_max, reactions (per support), load_balance, heat_balance, "
         "strain_energy, frequencies (Hz), load_factors, critical_load (a buckling result: the applied load times the lowest positive "
         "factor, in words and per load), heat_by_convection, heat_by_radiation and heat_by_own_conditions (a cooling result: what leaves "
-        "the part each way, and the share of it that the study's own conditions carry), max_von_mises_over_time (an explicit run: the highest stress at its "
-        "stored times), max_von_mises_all_steps (an explicit run: the highest stress at the integration points over every time step, with "
-        "'at_stored_times' for what the stored times alone hold there), energy_history (first, last and extreme value of each energy of a dynamic run), "
+        "the part each way, and the share of it that the study's own conditions carry), max_von_mises_over_time (an explicit run: the highest stress at the nodes at its "
+        "stored times), max_von_mises_all_steps (an explicit run: the highest stress at the integration points over every time step; its 'time' is "
+        "the first energy record that holds it, so the stress was reached by then and not at that instant; 'until' is the time up to which the "
+        "stress was followed, 'at_stored_times' what the stored times alone hold at the same points, and 'missed_most' the most that the stored "
+        "times show too little of one element's own peak, in 'missed_most_element'; not to be compared with the nodal max_von_mises_over_time), "
+        "energy_history (first, last and extreme value of each energy of a dynamic run), "
         "and 'steps' with one row per step. 'step' and 'index' are step numbers counted from 0; peaks on time steps also carry "
         "'time' (s). null means the number is not defined."))
     notes: list[str] = Field(description="Warnings and what was left out. Read these before quoting a number.")

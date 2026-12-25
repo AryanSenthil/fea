@@ -141,12 +141,14 @@ def test_what_only_the_run_knows_is_shown(tried, name):
     for result_id, stored in (("res_cooled", {"heat_by_convection": 7.5, "heat_by_radiation": 2.5, "heat_by_own_conditions": {"convection": 1.5, "radiation": 0.0}}),
                               ("res_hit", {"max_von_mises_over_time": 3e8, "max_von_mises_time": 2e-5, "max_von_mises_stored_times": 21,
                                            "max_von_mises_all_steps": 3.6e8, "max_von_mises_all_steps_time": 1.7e-5,
-                                           "max_von_mises_all_steps_element": 12, "max_von_mises_points_stored": 2.9e8})):
+                                           "max_von_mises_all_steps_element": 12, "max_von_mises_points_stored": 2.9e8,
+                                           "max_von_mises_all_steps_until": 2e-5, "max_von_mises_missed": 8e7, "max_von_mises_missed_element": 40})):
         save_result(tried.ws, dataclasses.replace(static_result(tried.mesh), summary=stored), tried.mesh, result_id=result_id)
     cooled, hit = numbers("res_cooled"), numbers("res_hit")
     assert [cooled[k]["value"] for k in ("heat_by_convection", "heat_by_radiation")] == [7.5, 2.5] and cooled["heat_by_own_conditions"]["value"]["convection"] == 1.5
     assert (hit["max_von_mises_over_time"]["value"], hit["max_von_mises_over_time"]["stored_times"]) == (3e8, 21)
     assert (hit["max_von_mises_all_steps"]["value"], hit["max_von_mises_all_steps"]["at_stored_times"], hit["max_von_mises_all_steps"]["element"]) == (3.6e8, 2.9e8, 12)
+    assert [hit["max_von_mises_all_steps"][key] for key in ("until", "missed_most", "missed_most_element")] == [2e-5, 8e7, 40]
     if name == "results.info":
         assert numbers("res_z") == {}  # nothing that its fields do not say
 
