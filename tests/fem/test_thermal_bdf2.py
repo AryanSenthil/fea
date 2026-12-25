@@ -591,6 +591,33 @@ def test_the_stored_values_limit_and_the_output_interval_hold_as_with_backward_e
             th.solve_transient_adaptive(system, C, initial=T_HOT, **{"duration": TAU, "scheme": BDF2, **bad})
 
 
+def test_start_time_places_a_run_on_the_load_histories():
+    """A run that starts at 500 s on a history is the run from 0 on the same history moved 500 s earlier."""
+    mesh = box_mesh((0.1, 0.03, 0.02), (6, 2, 1))
+    mats = {1: _mat(50.0, 7850.0, 460.0)}
+    points = [(0.0, 0.0), (700.0, 0.0), (800.0, 1.0), (1100.0, 0.25), (3000.0, 0.25)]
+
+    def system(shift):
+        history = {"name": "h", "points": [(time - shift, factor) for time, factor in points]}
+        return th.assemble_thermal(mesh, _study([
+            {"kind": "fixed_temperature", "faces": _faces(1), "temperature": 350.0},
+            {"kind": "convection", "faces": _faces(2), "coefficient": 200.0, "ambient_temperature": 290.0},
+            {"kind": "internal_heat", "power": 4.0, "amplitude": "h"}], amplitudes=[history]), mats)
+
+    C = th.assemble_capacity(mesh, mats)
+    for solve, how in ((th.solve_transient, {"dt": 25.0}), (th.solve_transient_adaptive, {"first_step": 25.0})):
+        late = solve(system(0.0), C, initial=300.0, duration=800.0, start_time=500.0, scheme=BDF2, **how)
+        moved = solve(system(500.0), C, initial=300.0, duration=800.0, scheme=BDF2, **how)
+        assert late.times[0] == 500.0 and np.allclose(late.times - 500.0, moved.times, rtol=0.0, atol=1e-9)
+        assert np.allclose(late.temperatures, moved.temperatures, rtol=1e-12, atol=0.0) and late.n_steps == moved.n_steps
+        assert late.stats["heat_input"][0]["specified"] == pytest.approx(moved.stats["heat_input"][0]["specified"], rel=1e-12)
+        put_in = late.stats["heat_input"][0]  # the power came on inside the run: 4 W times 50 s + 187.5 s + 50 s
+        assert put_in["specified"] == pytest.approx(1150.0, rel=1e-12) and put_in["applied"] == pytest.approx(1150.0, rel=1e-3)  # measured 1150.00 J
+        print(f"[measured] run from 500 s, {how}: {late.n_steps} steps, put in {put_in['applied']:.2f} J of 1150 J")
+        i = len(late.times) - 1
+        assert th.heat_balance(system(0.0), late.temperatures[i], capacity=C, rate=late.rate(i), time=float(late.times[i])).relative < BALANCE_RTOL
+
+
 def test_a_solve_that_is_given_is_used_and_can_stop_the_run(uniform_block):
     """The study runner hands in its own linear solve, which is also where a run is cancelled."""
     system, C = uniform_block
