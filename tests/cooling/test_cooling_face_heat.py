@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from cooling_models import box_model
 
+import fea.commands.results  # noqa: F401  (registers results.face)
 from fea.cooling.study import run_cooling_study
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.materials import get_material
@@ -25,8 +26,6 @@ W, T, H = 0.10, 0.004, 0.12
 
 @pytest.fixture(scope="module")
 def cooled(tmp_path_factory):
-    import fea.commands.results  # noqa: F401  (registers results.face)
-
     mesh = box_mesh((W, T, H), (5, 1, 6))
     study = StudySpec(type="electronics_cooling", name="plate", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material="aluminum_6061_t6")],
                       thermal=[HeatFlow(faces=FacesById(ids=[5]), power=POWER)], environment=CoolingEnvironment(emissivity=0.85))
