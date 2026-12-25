@@ -36,8 +36,8 @@ from PIL import Image, ImageDraw, ImageFont
 from fea.core.errors import InputError
 from fea.core.geometry import GeometryModel
 from fea.core.mesh import Mesh
+from fea.viz import card, style
 from fea.viz import info as records
-from fea.viz import style
 from fea.viz.info import LabelInfo, RenderInfo, ViewInfo
 from fea.viz.units import format_number, format_quantity, format_vector  # noqa: F401 - setup.py and callers take them from here
 
@@ -401,10 +401,13 @@ def _vtk():
 class Scene:
     """One off-screen window that renders an id pass and a shaded pass of the same objects."""
 
-    def __init__(self, width: int, height: int, *, ids_only: bool = False):
+    def __init__(self, width: int, height: int, *, ids_only: bool = False, asked: tuple[int, int] | None = None, smallest: int = card.SMALLEST_FACES):
+        """``asked``: the size of the picture this view is a part of, and ``smallest``: the shortest side its command takes (``card.require_room``)."""
         _, _, _, rc, _ = _vtk()
         self.width, self.height = width, height
         self.ss = 1 if ids_only else SUPERSAMPLE
+        card.require_room(self.ss * width, self.ss * height, card.free_bytes(), asked=asked or (width, height), smallest=smallest,
+                          resizable=not ids_only)  # an id-only size is not the caller's
         self.ids_only = ids_only
         self.window = rc.vtkRenderWindow()
         self.window.SetOffScreenRendering(1)
@@ -1169,7 +1172,7 @@ def render_faces(mesh: Mesh | Tessellation, path: str | Path, *, face_ids=None, 
     longest = caption or f"{owner}CAD faces, {heading(*view_direction(view)[:2], len(faces), len(faces))}"
     lay, _ = _layout(canvas, px, ["x"] * (2 + (labels and len(faces) > limit) + (caption is not None)), side_w, longest)
     rgb = _face_rgb(surf, {f: colors[f] for f in faces})
-    with Scene(lay.view[2] - lay.view[0], lay.view[3] - lay.view[1]) as scene:
+    with Scene(lay.view[2] - lay.view[0], lay.view[3] - lay.view[1], asked=(W, H)) as scene:
         scene.add(surf.shape(), cell_rgb=rgb, ids=surf.face, smooth=surf.curved)
         shot = _shoot(scene, surf, view, lay.view[2] - lay.view[0], lay.view[3] - lay.view[1], faces)
     shown = shot.shows(faces) if labels else []
@@ -1307,7 +1310,7 @@ def render_face_sheet(mesh: Mesh | Tessellation, path: str | Path, *, views=SHEE
     px = font_px(pw, ph)
     infos: list[ViewInfo] = []
     cameras: list[records.Camera] = []
-    with Scene(pw, ph - _header_height(px)) as scene:
+    with Scene(pw, ph - _header_height(px), asked=(W, H)) as scene:
         scene.add(surf.shape(), cell_rgb=rgb, ids=surf.face, smooth=surf.curved)
         shots = [_shoot(scene, surf, v, pw, ph - _header_height(px), faces) for v in views]
     seen_faces = [f for f in faces if any(s.shows([f]) for s in shots)]
@@ -1410,7 +1413,7 @@ def highlight_faces(mesh: Mesh | Tessellation, face_ids, path: str | Path, *, ca
     pw = vw // len(views)
     infos: list[ViewInfo] = []
     cameras: list[records.Camera] = []
-    with Scene(pw, vh - _header_height(px)) as scene:
+    with Scene(pw, vh - _header_height(px), asked=(W, H)) as scene:
         scene.add(surf.shape(), cell_rgb=rgb, ids=surf.face, smooth=surf.curved)
         shots = [_shoot(scene, surf, v, pw, vh - _header_height(px), faces) for v in views]
     areas = face_integrals(mesh)[0]

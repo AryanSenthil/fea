@@ -245,6 +245,20 @@ def test_the_same_arguments_return_the_stored_mesh(shop):
     assert not fresh.reused and fresh.mesh_id == again.mesh_id and fresh.counts == again.counts  # deterministic
 
 
+def test_a_stored_mesh_judged_with_other_limits_says_so(shop, monkeypatch):
+    """A quality limit changed in the code: the stored verdict still goes by the old one, and every answer about the mesh names both."""
+    from fea.mesh.quality import QualityThresholds
+
+    ask = {"mesh_id": shop.meshes["l_bracket"]}
+    assert go(shop.ws, "mesh.info", **ask).notes == []
+    monkeypatch.setattr(meshio, "QualityThresholds", lambda: QualityThresholds(poor_scaled_jacobian=0.3))
+    again = go(shop.ws, "mesh.generate", geometry_id=shop.ids["l_bracket"], fidelity="quick")
+    assert again.reused
+    for answer in (again, go(shop.ws, "mesh.info", **ask), go(shop.ws, "mesh.quality", **ask)):
+        (note,) = answer.notes
+        assert "(poor_scaled_jacobian: 0.2 then, 0.3 now)" in note and "reuse=false" in note and answer.usable == "yes"
+
+
 def test_refinements_make_smaller_elements_where_they_were_asked_for(shop):
     gid, holes = shop.ids["l_bracket"], {"by": "cylinder", "radius": "4 mm", "holes_only": True}
     faces = [f.id for f in go(shop.ws, "geometry.faces", geometry_id=gid, select=holes).faces]

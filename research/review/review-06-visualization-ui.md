@@ -11,6 +11,12 @@ Labels: (E) estimate, (U) unverified. "Local check" means a read-only test on ma
 4. **The rest of the field loses for v1.** vtk.js has no unstructured-grid or tetra classes. trame-vtklocal 1.x needs VTK 10, which is not on PyPI. Qt/PySide6 + VTK is the strongest challenger but gives up UI design freedom. Electron has no remaining advantage. Babylon, Filament, wgpu, Rerun, Polyscope and F3D are not FE post-processors. Add ParaView 6.2.1 as a free "open in ParaView" power-user viewer. Skip Catalyst.
 5. **Colormaps: keep viridis (CC0) and batlow (Scientific Colour Maps 9.0.0, MIT, 2026-11-18).** Add the diverging vik and berlin maps from the same set, plus colorcet CET-R4 (a perceptually uniform rainbow, CC-BY-4.0) as the engineer-familiar option ahead of Turbo. Keep one `colormaps.json` LUT file that both renderers read, so the app's view and Claude's renders cannot drift apart.
 
+> **Note, 2026-12-25 (not the reviewer's words).** What the code does today, for items 2 and 3 above, the rows "FE post-processing compute" and "Claude render path"
+> in section 2, and section 3.3: pictures are drawn off screen with VTK's own modules (`src/fea/viz/render.py`, `src/fea/viz/faces.py`),
+> not with PyVista `off_screen`. PyVista only converts a mesh to a VTK grid and takes its surface (`src/fea/viz/grid.py`). Playwright is
+> pinned in the dev group and nothing uses it; there is no app and no viewer bundle yet. The tools are `render_field` and
+> `render_views`, not `render_view`.
+
 ## 2. Verdict table
 
 | Component | Verdict | License | Best-in-class evidence | Customizability | Windows | Last release | Pin |

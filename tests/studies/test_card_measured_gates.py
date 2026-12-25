@@ -156,6 +156,26 @@ def test_the_mesh_error_of_a_curved_part_that_cannot_move_is_not_judged(division
     assert check(run_study(ring, pressed, MATERIALS, backend="inhouse").confidence, "symmetry") is not None
 
 
+@pytest.mark.parametrize("thickness", [1e-5, 2e-5])
+def test_the_displacement_of_a_thin_layer_is_real_and_is_judged(thickness):
+    """A layer held on one side and pressed on the other moves in proportion to its thickness, not to its width."""
+    spec = study(supports=[Fixed(faces=F("z0"))], loads=[PressureLoad(faces=F("z1"), magnitude=1e6)])
+    mesh, result = solve(spec, (16, 16, 1), (0.1, 0.1, thickness))
+    assert check(result.confidence, "symmetry").status == "pass"
+    step = ev.last_step(result, ev.STATIC_STEPS)
+    skewed = np.where(mesh.nodes[:, :1] > 0.05, 1.3, 1.0) * step.node_fields["displacement"]
+    judged, = symmetry_evidence(mesh, spec, MATERIALS, dataclasses.replace(step, node_fields={**step.node_fields, "displacement": skewed})).checks()
+    assert judged.status == "fail"
+
+
+@pytest.mark.parametrize("divisions", [(3, 3, 1), (4, 4, 1), (3, 5, 1)])
+def test_a_plate_on_a_mesh_far_too_coarse_keeps_its_failed_check(divisions):
+    """Its displacement is within the estimated error, and not zero: the plate moves, 5 to 14 times less than it should."""
+    spec = study(supports=[Fixed(faces=F("x0", "x1", "y0", "y1"))], loads=[PressureLoad(faces=F("z1"), magnitude=1e5)])
+    _, result = solve(spec, divisions, (0.06, 0.06, 0.001))
+    assert check(result.confidence, "symmetry").status == "fail" and result.confidence.status == "fail"
+
+
 @pytest.mark.parametrize("newton", [1e-6, 1e6])
 def test_a_small_displacement_that_is_real_is_judged_whatever_its_size(newton):
     """The floor goes with the stresses, so a tiny load does not switch the check off."""

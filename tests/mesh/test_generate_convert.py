@@ -10,14 +10,15 @@ import sys
 import numpy as np
 import pytest
 
-from fea.core.errors import MeshError
+from fea.core.errors import MeshError, NotSupportedError
 from fea.core.mesh import GMSH_TO_VTK_TET10, TET_EDGES, Mesh
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.fem.elemgeom import tet_geometry, tri_geometry
 from fea.fem.shape import tet_rule_degree, tri_rule_degree
-from fea.mesh import generate
+from fea.mesh import generate, tetwild
 from fea.mesh.generate import surface_measures, to_contract, triangle_keys
 from fea.mesh.gmsh_worker import WorkerFailure, match_signatures
+from fea.mesh.surface import Tessellation
 
 MATCH = {"model_size": 100.0, "rel_tol": 1e-4, "bbox_rel_tol": 1e-2, "ambiguity_ratio": 0.1}
 
@@ -149,6 +150,29 @@ def test_triangle_keys_tell_triangles_apart_beyond_the_old_limit():
     assert (twins < n).all() and (np.diff(twins, axis=1) > 0).all()
     (keys,) = triangle_keys(n, twins)
     assert keys[0] != keys[1]
+
+
+def test_more_nodes_than_32_bits_count_are_refused_by_name():
+    """Beyond the 32-bit node numbers a cast would wrap a number round to another node. The array here takes no memory."""
+    ref = box_mesh((1.0, 1.0, 1.0), (1, 1, 1))
+    args = (_as_gmsh(ref), ref.tet_body, ref.tris[:, :3], ref.tri_face, {i: [i] for i in BOX_FACES.values()}, dict.fromkeys(BOX_FACES.values(), 1))
+    assert generate.MOST_NODES == 2**31 - 1
+    with pytest.raises(NotSupportedError, match="2,147,483,648 nodes; more than 2,147,483,647") as err:
+        to_contract(np.broadcast_to(np.zeros(3), (2**31, 3)), *args)
+    assert err.value.code == "mesh_too_large" and "larger element size" in err.value.hint
+    generate.check_node_numbers(2**31 - 1)
+
+
+def test_the_fallback_mesher_refuses_too_many_nodes_too(monkeypatch):
+    ref = box_mesh((1.0, 1.0, 1.0), (1, 1, 1))
+    corners, tets = np.unique(ref.tets[:, :4], return_inverse=True)
+    monkeypatch.setattr(tetwild, "_pytetwild", lambda: None)
+    monkeypatch.setattr(tetwild, "_run_tetwild", lambda *args, **options: (ref.nodes[corners], tets.reshape(-1, 4).astype(np.int64)))
+    monkeypatch.setattr(generate, "MOST_NODES", ref.n_nodes - 1)
+    job = {"size_m": 1.0, "envelope_m": 1e-3, "threads": 1, "size_targets": [], "point_targets": [], "stop_energy": 10.0, "max_iterations": 80, "coarsen": False}
+    with pytest.raises(NotSupportedError, match=f"the mesh has {ref.n_nodes} nodes") as err:
+        tetwild._mesh_surface(Tessellation(ref.nodes, ref.tris[:, :3], ref.tri_face, n_faces=6), job, lambda fraction, message: None)
+    assert err.value.code == "mesh_too_large"
 
 
 def test_to_contract_emits_an_interface_triangle_once_per_side():

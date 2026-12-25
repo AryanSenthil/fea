@@ -1,13 +1,14 @@
 # Build plan: the FEA platform foundation (2026-12-19)
 
 The single document the build starts from, written 2026-12-19 from the eight tool reviews. Labels: (E) = estimate, (U) = unverified.
+Corrected on 2026-12-25 where the code went another way; those places say "as built". What is built is in `build-status.md`.
 
 ## 0. How to use this file
 
 - **Precedence.** `owner-decisions.md` overrides everything, this file included. This file supersedes `synthesis.md` where they differ; the synthesis is background only (review-07 found about 40 contradictions with the owner's decisions). The deck needs a revision pass before anyone builds from it (R07 s1).
 - **Needs vs suggestions.** Only the needs in owner-decisions.md are hard. Every pick, pin, threshold and pass criterion below is Claude's suggestion until the owner reviews it. Section 3 lists what waits on the owner.
 - **Citations.** R01-R08 = `research/review/review-0N`, with section. O11/O12/O13 = `research/raw/opus-11/12/13`. S = synthesis.md. OD = owner-decisions.md. "web 12-19" = one of four read-only checks made today.
-- **Machines.** A = this workstation: 3990X (64 cores), 128 GB, 2x RTX A6000 (sm_86, FP64 = 1/64 of FP32), driver 597.06, Windows 11 26H2, one C: RAID volume (R08). B = the likely target, unconfirmed: 3970X (32 cores), about 128 GB, one A6000 that also drives the display (OD).
+- **Machines.** A = this workstation: 3990X (64 cores), 128 GB, 2x RTX A6000 (sm_86, FP64 = 1/64 of FP32), driver 597.06, Windows 11 26H2, one C: RAID volume (R08). B = the machine in use since 2026-12-24: 3990X (64 cores), 256 GB, one A6000 that also drives the display, driver 595.97, Windows 11 build 22631. The plan had expected a 3970X (32 cores) with about 128 GB (OD); the figures for B below still rest on that.
 
 ## 1. What changed after the review
 
@@ -22,7 +23,7 @@ The single document the build starts from, written 2026-12-19 from the eight too
 9. **Pins move**: build123d 0.14.0 in the dev group only (engine imports `OCP` only); Python 3.14.11; uv + a locked pixi side environment; no PyInstaller or installer (R03; R05; R08).
 10. **Gmsh 5.0.0 stays, with two traps**: MSH 4.2 is the default, so hand over API arrays; official binaries are AGPL-3+ as a whole, which creates no duty while the tool is private (R04 s3.1).
 11. **One command registry, three generated adapters** (FastMCP tool, FastAPI route, cyclopts CLI). An MCP task is a view over a durable SQLite job, because FastMCP's task store is in-memory. Claude Code desktop floor: v2.1.331 (R05 s3.1-3.2; R07; web 12-19).
-12. **Post-processing runs in VTK 9.7.2/PyVista in Python**, not opus-09's Rust core; three.js only displays. WebView2 GPU (WebGL2 and WebGPU on the A6000) verified headless; Claude's renders use Playwright `channel="msedge"` (R06).
+12. **Post-processing runs in VTK 9.7.2 in Python**, not opus-09's Rust core; three.js only displays. WebView2 GPU (WebGL2 and WebGPU on the A6000) verified headless (R06). As built: pictures, Claude's included, are drawn off screen with VTK's own modules (`src/fea/viz/render.py`, `faces.py`); PyVista only converts a mesh to a VTK grid and its surface (`viz/grid.py`). Playwright is in the dev group and nothing uses it.
 13. **Machine A facts**: no D: drive, no backup since leaving OneDrive (git + private remote first), and the driver update is not a day-1 blocker (R08 s1).
 14. **V&V foundation and corrected numbers**: MMS, patch tests, same-mesh ccx parity, free benchmarks; FV52 first flexible mode 45.897 Hz; 3970X FP64 about 1.9 TFLOPS (32 x 3.7 GHz x 16), not 1.5 (R07).
 
@@ -40,7 +41,7 @@ The single document the build starts from, written 2026-12-19 from the eight too
 | Math | FP64 outer loop | own PCG / GMRES-IR | - | ours | Yes | Needed in every design | CPU FP64 | R01 s3.2 |
 | Math | Assembly, kernels | NVIDIA Warp | 1.20.1 | Apache-2.0 | Yes | Only permissive Python-to-CUDA JIT with Windows wheels | CuPy RawKernel | R01; R02 |
 | Math | GPU arrays | CuPy [ctk] | 14.3.0 | MIT | Yes | Standard; lobpcg later | - | R01 |
-| Math | CPU direct | MUMPS (`mumps-seq` + `python-mumps`, pixi) + OpenBLAS or AOCL-BLAS | 5.8.2 / 0.0.6; 0.3.34 or 5.2 | CeCILL-C; BSD-3 | Yes | Beat PARDISO in every MultiSolver case; the oracle's solver | PARDISO via pydiso (D2); CHOLMOD (scikit-sparse 0.5.1) | R01 s3.3 |
+| Math | CPU direct | MUMPS (`mumps-seq` + `python-mumps`, pixi) + OpenBLAS or AOCL-BLAS | 5.8.2 / 0.0.6; 0.3.34 or 5.2 (as built: `oracle/pixi.lock` resolves BLAS to MKL 2026.2.1, closed; no decision records it) | CeCILL-C; BSD-3 | Yes | Beat PARDISO in every MultiSolver case; the oracle's solver | PARDISO via pydiso (D2); CHOLMOD (scikit-sparse 0.5.1) | R01 s3.3 |
 | Math | Eigen | SciPy `eigsh` (ARPACK) | scipy 1.18.1 | BSD-3 | Yes | Shift-invert, generalized, buckling modes; ccx parity | own block Lanczos/LOBPCG; Spectra 1.2.0 | R01 s3.4 |
 | Math | AMG | pyamg now; AMGCL self-build later | 5.4.1; 1.5.1 | MIT | Yes | Rigid-body near-nullspace, FP32/FP64 mixing | AmgX 2.5.0 (scalar only) | R01 s3.5 |
 | Solvers | Reference + fallback | CalculiX MultiSolver zip | v2.24-multisolver-0.2, SHA256 `1BE03CF6...1750` | GPL-2.0+ | Yes | Only open solver covering types 1-7 natively; 624/635 decks | conda-forge `calculix` 2.24 (SPOOLES) as 2nd build | R02 s3.2; R08 |
@@ -57,13 +58,13 @@ The single document the build starts from, written 2026-12-19 from the eight too
 | Meshing | Remesh, morph repair (later) | mmgpy | 0.18.0 | MIT + MMG LGPL-3+ | Yes | Reference open tet remesher | Gmsh `Algorithm3D=7` | R04 s3.2 |
 | Engine | Runtime | CPython via uv | 3.14.11; uv 0.14.0 | PSF; MIT/Apache-2.0 | Yes | Bug-fix status to 2030-10; all wheels exist | 3.12.16 (D12) | R05; R08 |
 | Engine | Side env | pixi | 0.87.0 | BSD-3 | Yes | Locked conda-forge env | micromamba (no lock) | R08 s3 |
-| Engine | Scheduler | in-house: asyncio + SQLite jobs + one Job Object per worker | pywin32 312; psutil 7.2.2; nvidia-ml-py 13.620.70 | ours; PSF; BSD | Yes | GPU lanes, tree kill, processor groups | DBOS (watch) | R05 s3.5 |
+| Engine | Scheduler | in-house: a scheduler thread + SQLite jobs + one Job Object per worker (as built; the plan said asyncio) | pywin32 312; psutil 7.2.2; nvidia-ml-py 13.620.70 | ours; PSF; BSD | Yes | GPU lanes, tree kill, processor groups | DBOS (watch) | R05 s3.5 |
 | Interfaces | MCP | FastMCP [tasks] | 4.2.10 | Apache-2.0 | Yes | Only Python library serving the tasks extension | official `mcp` 2.4.0 (dev client) | R05 s3.2 |
 | Interfaces | HTTP, CLI, schemas, units | FastAPI/Starlette/uvicorn; cyclopts; pydantic; pint | 0.168.3/1.11.1/0.58.0; 5.8.1; 2.14.4; 0.26.2 | MIT, BSD-3, Apache-2.0 | Yes | One model feeds MCP, OpenAPI and CLI | Typer 0.29 | R05 s3.1-3.4 |
 | Storage | Records, fields, tables | SQLite WAL (system of record); h5py VTKHDF, gzip only; Parquet + DuckDB derived | stdlib; 3.16.0; pyarrow 26.0.1; duckdb 2.0.1 | public domain; BSD-3; Apache/MIT | Yes | Zero-ops; ParaView reads VTKHDF | Exodus II export; Zarr rejected | R05 s3.6 |
 | Viz/UI | Shell + display | Tauri + React + three.js (WebGL2) | 2.13.1; 19.3.1; 0.187.0 | MIT/Apache-2.0; MIT | Yes | WebView2 GPU verified; free design | PySide6 6.12.1 + VTK (pivot) | R06 s3.1 |
-| Viz/UI | Post-processing | VTK + PyVista viz worker | 9.7.2; 0.49.3 | BSD-3; MIT | Yes | Quadratic cells, cutters, probes, VTKHDF | - | R06 s3.2 |
-| Viz/UI | Claude's renders | Playwright `channel="msedge"`; PyVista `off_screen` fallback | 1.66.1 | Apache-2.0 | Yes | Same bundle as the app | ParaView 6.2.1 pvpython | R06 s3.3 |
+| Viz/UI | Post-processing | VTK modules in a helper process; PyVista only for the mesh conversion (as built) | 9.7.2; 0.49.3 | BSD-3; MIT | Yes | Quadratic cells, cutters, probes, VTKHDF | - | R06 s3.2 |
+| Viz/UI | Claude's renders | VTK off screen, no browser (as built). Planned: Playwright `channel="msedge"` once there is an app to show the same bundle | 9.7.2; 1.66.1 | BSD-3; Apache-2.0 | Yes | Works without an app | ParaView 6.2.1 pvpython | R06 s3.3 |
 | Dev tooling | VCS, tests, lint, hooks | Git, gh, git-lfs; pytest + regressions + xdist + timeout + hypothesis; ruff; ty; prek | 2.56.1, 2.108.0, 3.8.1; 9.2.0, 3.0.0, 3.9.0, 2.5.0, 6.177.1; 0.17.8; 1.5.0; 0.6.1 | GPL-2, MIT, MPL-2.0 | Yes | Tolerance-based golden numbers; ty alive | mypy 2.5.0; pre-commit 4.7.0 | R08 s3 |
 | Dev tooling | Profiling | py-spy, nvtx; Nsight Systems/Compute | 0.4.4, 0.2.17; 2026.6.1/2026.4.1 | MIT, Apache; NVIDIA | Nsight: No (D3) | No open tool reads CUDA counters | Warp ScopedTimer | R08 s3 |
 | V&V | Harness, sources | pytest tiers T0-T2; SymPy MMS; ccx test decks; code_aster V-docs; Sandia manual; NAFEMS where nothing free exists | asv 0.6.6 | GPL-2+, GNU FDL, public, paid | Mostly (D10) | Free breadth plus the oracle's own suite | - | R07 s3 |
@@ -85,7 +86,7 @@ Options with costs, Claude's recommendation, and the deadline.
 - **D11. Private git remote.** No backup exists; A has one RAID volume. (a) private GitHub via gh; (b) private GitLab; (c) local only. Costs: (a)/(b) the owner signs in, and code moves to a private host; (c) no protection against disk loss. **Recommend (a).** Day 1, first.
 - **D12. Python 3.14 or 3.12?** (a) 3.14.11, one-step fallback (`uv python pin 3.12.16`, re-lock); (b) 3.12.16, security-only, EOL 2028-10. **Recommend (a).** Day 1.
 - **D13. Confirm the solver path** (OD need 8: "confirm before the spike"). (a) CalculiX reference and fallback; Warp + cuDSS takes over a type after parity, with the FP32-factor + FP64-PCG design and measurement 2's kill switch; (b) CalculiX only, GPU for assembly, post and rendering; (c) in-house first. Costs: (a) weeks of solver code (E), capped by the kill switch; (b) gives up GPU solves (need 3); (c) no oracle. **Recommend (a).** Day 1.
-- **D14. Machine B.** Is it the target? GPU count, RAM and display GPU are still needed as text. (a) build on A, validate on B; (b) move now. Costs: (a) B-only issues (shared GPU, TDR) surface later, caught by measurement 16; (b) one GPU for development. **Recommend (a).** Week 1.
+- **D14. Machine B.** (The work runs on B since 2026-12-24, its figures are in section 0; the owner has not ruled.) Is it the target? GPU count, RAM and display GPU are still needed as text. (a) build on A, validate on B; (b) move now. Costs: (a) B-only issues (shared GPU, TDR) surface later, caught by measurement 16; (b) one GPU for development. **Recommend (a).** Week 1.
 - **D15. Standing research recommendations**: Python engine + thin Tauri shell; loopback port with a token; Gmsh 5 + OCCT; gates and a confidence card; Gmsh, ccx, OCCT and solvers in worker processes (now for crash isolation and separate OCCT copies, not licensing). They stand until the owner changes them (OD). **Recommend keeping all.** Week 1 review; nothing waits on it.
 
 ## 4. Conflicts between reviews, resolved
@@ -139,8 +140,8 @@ Options with costs, Claude's recommendation, and the deadline.
 
 **Phase 5: solver and mesher binaries**
 12. Download `ccx-windows-x86_64.zip` (18,375,402 bytes) from the v2.24-multisolver-0.2 GitHub release into `tools\`; expand to `tools\ccx-2.24-ms0.2`; record in `tools.lock.json`. Verify: `(Get-FileHash tools\ccx-windows-x86_64.zip).Hash` = `1BE03CF67FDAA56C4ABF992718F95512B7E9CFB783FCE9BB3717127251BB1750`; the cantilever deck prints "Job finished".
-13. Download `https://gmsh.info/bin/Windows/gmsh-5.0.0-Windows64.zip` (44,935,303 bytes) and the 4.15.2 zip; hash both. Verify: `tools\gmsh-5.0.0-Windows64\gmsh.exe -version` prints 5.0.0.
-14. [APPROVAL] Install pixi 0.87.0 (`winget install --id prefix-dev.pixi -e`, id U). In `oracle\`: `pixi init`; `pixi add calculix=2.24 mumps-seq=5.8.2 python-mumps=0.0.6 scikit-sparse=0.5.1 openblas=0.3.34`; commit `pixi.toml` and `pixi.lock`. Verify: `pixi install --locked`; SPOOLES (conda-forge ccx) agrees with MultiSolver MUMPS to about 1e-6 (E); the MUMPS binding imports (module name U).
+13. Download `https://gmsh.info/bin/Windows/gmsh-5.0.0-Windows64.zip` (44,935,303 bytes) and the 4.15.2 zip; hash both. Verify: `tools\gmsh-5.0.0-Windows64\gmsh.exe -version` prints 5.0.0. As built: not done. Both meshers run from the wheels that `uv.lock` pins, and no code calls a separate `gmsh.exe`.
+14. [APPROVAL] Install pixi 0.87.0 (`winget install --id prefix-dev.pixi -e`, id U). In `oracle\`: `pixi init`; `pixi add calculix=2.24 mumps-seq=5.8.2 python-mumps=0.0.6 scikit-sparse=0.5.1 openblas=0.3.34`; commit `pixi.toml` and `pixi.lock`. As built: `pixi.toml` leaves python-mumps and scikit-sparse open and does not name openblas; the lock holds 0.0.6, 0.5.1 and MKL. Verify: `pixi install --locked`; SPOOLES (conda-forge ccx) agrees with MultiSolver MUMPS to about 1e-6 (E); the MUMPS binding imports (module name U).
 15. Optional, day 2-3 (D4): pixi environment `aster` with `code-aster=18.1.17`. Verify: `pixi run -e aster python -c "import code_aster"`; one shipped linear case runs.
 
 **Phase 6: layer smoke tests**
@@ -148,8 +149,8 @@ Options with costs, Claude's recommendation, and the deadline.
 17. Meshing, R04 s5 1-6: record `General.BuildInfo` (OCC version, contribs); bracket to TET10 with `MaxNumThreads3D=1`, arrays to HDF5 (all type 11; `minDetJac` > 0; volume within 1e-3, E; identical hashes on two runs); MSH 4.2 vs 4.1 through meshio; Verdict vs `minSJ` plus the Gmsh/VTK/C3D10 node-order patch test; pytetwild envelope report.
 18. Solvers and math, R02 s5 1-4 and R01 L1-L6: ccx cantilever within 2% (1x16, 4x16 threads); ccx `*FREQUENCY`/`*BUCKLE` within 2%; Warp element stiffness vs scikit-fem < 1e-12; Warp + cuDSS vs ccx on one mesh < 1e-6, residual < 1e-10, two runs identical; MUMPS lane at 16/32/64 threads; L3 modal (1e-8 vs MUMPS, 1e-6 vs ccx); L4 Euler within 1%; L5 1M-DOF memory; L6 pyamg growth < 30%.
 19. Engine, R05 s5 tests 1, 2, 4, 5, 7: equal schema hashes across `tools/list`, `/openapi.json` and `fea --help`; 401 without token, foreign Host/Origin rejected, `netstat -ano` shows 127.0.0.1 only; workers in processor groups 0 and 1, memory breach kills one, engine kill clears children within 1 s; GPU pin on bus 23:00.0; unit errors give `isError`, HTTP 422, exit 2.
-20. Claude Code tasks, R05 test 3: `claude --version` >= 2.1.331 (desktop app); `.mcp.json` with `Bearer ${FEA_ENGINE_TOKEN}`. Verify: `run_fake_job(5)` returns `resultType: "task"`; cancel leaves no worker; engine restart gives `interrupted`.
-21. Storage and viz, R05 test 6, R06 V2 and V5: TET10 VTKHDF (float32, gzip, two `Steps`); DuckDB reads Parquet and attaches the catalog; PyVista surface, slice, probe and 1024x768 PNG under 2 s cold at 500k DOF; MCP `render_view` inline PNG shows in Claude Code. ParaView 6.2.1 for the TET10 check is an [APPROVAL] install by the owner.
+20. Claude Code tasks, R05 test 3: `claude --version` >= 2.1.331 (desktop app); `.mcp.json` copied from `docs/mcp.json.example`, whose `headersHelper` runs `fea mcp-headers` to fetch the token (as built; `Bearer ${FEA_ENGINE_TOKEN}` reaches only a `claude` started from a terminal that has the variable). Verify: `system_sleep` as a task returns `resultType: "task"`; cancel leaves no worker; engine restart gives `interrupted`. Tests hold these without a Claude program (`tests/interfaces/test_mcp_http.py`, `test_engine_stop.py`, `test_mcp_session.py`); the live session is open.
+21. Storage and viz, R05 test 6, R06 V2 and V5: TET10 VTKHDF (float32, gzip, two `Steps`); DuckDB reads the result's Parquet tables (as built: `results.sql` does not attach the catalog, and its connection is locked against other files); VTK surface, slice, probe and 1024x768 PNG under 2 s cold at 500k DOF; the inline PNG of the MCP tools `render_field` and `render_views` shows in Claude Code (the PNG in the answer is tested, its display is open). ParaView 6.2.1 for the TET10 check is an [APPROVAL] install by the owner.
 22. V&V seed, R07 s4: `verify/targets.yaml` with corrected values; `fea verify --tier T0 --json` (C3D10 patch test to 1e-10, cantilever within 2%, LE10 within 5%); hash `ccx_2.24.test.tar.bz2` and run its decks through MultiSolver to set the known-failure list.
 
 **Phase 7: compilers, profilers, shell (when first needed)**
@@ -186,7 +187,7 @@ Merged from O11 M1-M10, O12 M1-M10, S s14 and the reviews' spikes. Criteria are 
 | 10 | Morphing and reuse: r = 0.6-1.7; cuDSS reuse; batch of 5 and 16; neighbour-factor PCG (O11 M7-M8; O12 M3, M6; R04) | Span >= 1.4x, min SICN >= 0.2, QoI within 2%; reuse >= 1.5x; batch >= 1.3x, no NaN; <= 30 iterations, >= 2x | Whether and when to build morphing (the owner sets when) |
 | 11 | Thermal 300k DOF: AMG-PCG vs cuDSS (O12 M8) | AMG >= 2x to 1e-8 | GPU thermal path |
 | 12 | Caching: identical re-export; repeat study (O11 M9) | Fingerprint matches; repeat < 1 s | Cache keys |
-| 13 | Claude Code loop: background, cancel, restart, idempotency, PNG, hook (S14.5) | Cancel < 2 s; no duplicates; `interrupted` after restart | **Fallback:** `get_job` polling |
+| 13 | Claude Code loop: background, cancel, restart, idempotency, PNG, hook (S14.5) | Cancel < 2 s; no duplicates; `interrupted` after restart | **Fallback:** polling with `job_wait` (as built, always there) |
 | 14 | Rendering: 2M-tet surface; paths A/B/C (S14.6; R06 V3-V4) | Orbit <= 16 ms; field switch <= 100 ms; headless PNG <= 1 s warm, matching | **Pivot:** decimation, PySide6 + VTK, image streaming |
 | 15 | V&V seed on ccx and in-house (S14.7; R07) | 1% displacement, 2% frequency, 5% stress, 0.1% equilibrium; MMS rates within 0.2; singularity flag correct | Static GPU takeover gate |
 | 16 | Machine B: #2, #9, #13 + TDR probe (O12 M9) | Quick <= 1x one accurate wall time | B's lanes; extra display GPU? |

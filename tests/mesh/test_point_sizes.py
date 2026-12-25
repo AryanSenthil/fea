@@ -13,8 +13,9 @@ import pytest
 import test_gmsh_parts as parts
 import write_golden_meshes as golden
 
-from fea.core.errors import InputError
+from fea.core.errors import InputError, MeshError
 from fea.core.study import MeshRecipe
+from fea.mesh import tetwild
 from fea.mesh.generate import POINT_SIZE_REACHED, generate_mesh, mesh_id_for, point_size_report
 from fea.mesh.recipes import POINT_SIZE_GRADING, resolve_recipe
 from fea.mesh.surface import tessellate_model
@@ -149,8 +150,9 @@ def test_the_envelope_is_given_once():
 
 @pytest.mark.parametrize("where", ["outside", "wall"])
 def test_ftetwild_makes_smaller_elements_around_a_point(where):
-    """Every run differs. Four runs at each place: the mean edge in the sphere was 1.05 to 1.10 times the size asked for, far away 3.2 to
-    3.4 times it. Without the point the edges in the sphere are about 3 times that size, so a point that is ignored fails here."""
+    """Every run differs. Five runs at each place: the mean edge in the sphere was 0.90 to 1.01 times the size asked for (standard deviation
+    0.03 at most), and the mean edge far away 3.13 to 3.65 times that in the sphere (0.17 at most), so one mesh has room of five standard
+    deviations. Without the point the edges in the sphere are about 3 times the size, so a point that is ignored fails here."""
     model, size, radius = parts.model("tube"), 1.5, 4.5
     mesh = generate_mesh_tetwild(model, MeshRecipe(size=0.006, point_sizes=[at(ON_TUBE[where], size, radius)], threads=4))
     mesh.validate()
@@ -164,6 +166,30 @@ def test_ftetwild_makes_smaller_elements_around_a_point(where):
     (told,) = mesh.meta["point_sizes"]
     assert told["reached"] and told["n_edges"] == inside.size and told["mean_edge"] == pytest.approx(inside.mean())
     assert mesh.meta["sizing_field"] is True
+
+
+def test_ftetwild_is_given_a_smaller_size_around_a_point_than_was_asked_for(monkeypatch):
+    """Its edges come out longer than its sizing field says; what is reported is held against the size that was asked for."""
+    jobs = []
+
+    def stop(tess, job, *args):
+        jobs.append(job)
+        raise MeshError("stopped by the test", code="stopped")
+
+    monkeypatch.setattr(tetwild, "_run_in_worker", stop)
+    with pytest.raises(MeshError, match="stopped by the test"):
+        generate_mesh_tetwild(parts.model("tube"), MeshRecipe(size=0.006, point_sizes=[at((30, 0, 20), 1.5, 4.5), at((30, 0, 20), 7)]))
+    ((point, size, radius),) = jobs[0]["point_targets"]  # the second is no smaller than the rest
+    assert point == pytest.approx([0.03, 0.0, 0.02]) and size == pytest.approx(0.8 * 1.5 * MM) and radius == pytest.approx(4.5 * MM)
+    assert tetwild.POINT_SIZE_FIELD == 0.8 and jobs[0]["size_m"] == pytest.approx(0.006)
+
+
+def test_a_mesh_stored_with_the_plain_size_around_a_point_is_not_taken_for_a_new_one(monkeypatch):
+    plain, point = MeshRecipe(size=FAR), MeshRecipe(size=FAR, point_sizes=[at((30, 0, 20), 1.5, 4.5)])
+    now = [golden.tetwild_id(r, None) for r in (plain, point)]
+    monkeypatch.setattr(tetwild, "POINT_SIZE_FIELD", 1.0)
+    then = [golden.tetwild_id(r, None) for r in (plain, point)]
+    assert now[0] == then[0] and now[1] != then[1]
 
 
 def test_ftetwild_says_which_points_did_nothing():

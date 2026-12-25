@@ -32,7 +32,7 @@ from fea.viz.units import (  # noqa: F401 - part of this module's surface
 )
 
 # ------------------------------------------------------------------------------------------ fonts
-#: DejaVu Sans ships with matplotlib (a PyVista dependency) and covers Greek, degree, micro, superscripts.
+#: DejaVu Sans ships with matplotlib (a declared dependency) and covers Greek, degree, micro, superscripts.
 FONT_REGULAR_FILE = "DejaVuSans.ttf"
 FONT_BOLD_FILE = "DejaVuSans-Bold.ttf"
 

@@ -66,7 +66,10 @@ it the element size follows the average wall, which does not see the rib.
 - A face name in a STEP file can sit on another face after a design change. `--face-rules` of `fea geometry import`, or
   a `rule` beside a name in the study, says by geometry where the name must be; the part or the study stops when it is not.
 - Only STEP files are read, not IGES.
-- `--element-colours flat` of `fea render field` and `fea render views` gives each element its own colour, not smoothed.
+- `--element-colours flat` of `fea render field`, `fea render views` and `fea render animation` gives each element its own
+  colour, not smoothed.
+- A picture that does not fit in the free memory of the graphics card is refused; the hint says what size fits, or to wait
+  for the solve that fills the card.
 - `fea results export-series <result>` writes every step for ParaView: open its `steps.pvd`.
 
 ## What the verdicts mean
@@ -81,10 +84,14 @@ peak stress fails its check. Deflection and reactions usually hold. Read the str
 
 An error band such as `stress within about 15 percent` covers the calculation only. No band and no verdict covers wrong
 loads, supports or material data: read the list of assumptions for those. A setting that the run did not use
-is named in the answer.
+is named in the answer. That list also gives the outside size of the part: compare it with the real one, because the app
+cannot tell a file with the wrong unit from a right one.
 
 `Stress against yielding` warns that an elastic study went past the yield strength: the real part gives way there, so run a
-nonlinear static study. A temperature without a unit is read as kelvin; the check before a run says so.
+nonlinear static study. A temperature without a unit is read as kelvin; the check before a run says so. Where the von Mises
+stress is zero in theory, as in a part held on every face and heated, the card says that there is no peak to judge.
+
+A warning that files of the program were changed after it was started means: restart the engine and run the study again.
 
 ## Choose the graphics card
 
@@ -120,8 +127,9 @@ A study that is still running is cut off and marked `interrupted`. Finished resu
 `--job-time-limit 3600` (seconds) and `--job-memory-limit 64` (GB) on a command that runs as a job stop that job when it
 passes the limit. `fea job limit` does it for a job that is there already, and `job_time_limit_s` in `machine.toml` for
 every job. When a program that the job started is refused memory and the job can do without it, the job goes on, and its
-events say that the limit was reached. A job that fails after that ends with `out_of_memory`, unless its error is about the
-request itself (a wrong input, something not supported): that error stays and mentions the refusal. `fea job remove` deletes the records and logs of finished jobs for good; studies, meshes and results stay.
+events say that the limit was reached. A job that fails right after that (within 2 seconds) ends with `out_of_memory`. A later
+failure keeps its own error, and so does one that has nothing to do with memory (a wrong input, something not supported, a
+missing program, a part that failed its check); the details of the error mention the refusal. `fea job remove` deletes the records and logs of finished jobs for good; studies, meshes and results stay.
 
 ## Where results are kept
 
@@ -161,7 +169,8 @@ by tier also checks how fast the error of the built-in solvers falls on finer me
 Tier T0 is the ten quick cases (minutes, on the graphics card). All 32 on three meshes take about an hour with the
 built-in solvers alone (`--backends "['inhouse']"`) and several hours with CalculiX too, most of it for its contact
 cases. `--device` chooses the card or the CPU, and `--name <name> --reuse` goes on with an
-earlier run of that name. `verify list` gives an estimate for each tier, from runs on a 64-core machine. The reports are kept in `verify`.
+earlier run of that name. `verify list` gives an estimate for each tier; it was timed on
+another workstation, so take it as a guide only. The reports are kept in `verify`.
 
 ## If it does not work
 

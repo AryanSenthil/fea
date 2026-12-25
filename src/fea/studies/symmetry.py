@@ -64,10 +64,15 @@ SAMPLE_NODES = 20_000
 MIN_FOUND = 0.5
 #: A temperature field that spans less than this share of its highest value (K) is one temperature: nothing to compare.
 FLAT_TEMPERATURE = 1e-6
-#: A displacement below this share of what the stresses can give (highest stress component over Young's modulus,
-#: times the part's diagonal) is error of the mesh: nothing to compare. Measured on parts held on every face: where the
-#: answer is zero, 1e-16 on flat sides and 3e-8 to 4e-5 on curved ones (the most on two elements); under gravity 0.01 or more.
-FLAT_DISPLACEMENT = 1e-4
+#: A displacement below this share of what the stresses can give is error of the mesh: nothing to compare. That measure is the mean
+#: strain of the part (stress over the stiffness of a layer that cannot widen) times its wall, 2 x volume / surface area: a thin layer
+#: moves in proportion to its thickness, and one steep peak of the stress says nothing about the whole. Measured with Poisson ratios
+#: from 0 to 0.4999: at most 0.007 where the answer is zero (parts held on every face and heated; 0.0196 on a
+#: ring with one element over a quarter turn), and 0.14 or more where it is not. Between, and below, lie only layers heated between two
+#: held faces: 0.028 at a thickness of 1/1000 of the side, 0.003 at 1/10000 (they move at the rim alone).
+FLAT_DISPLACEMENT = 0.02
+#: Why a part that does not move is not judged.
+NOTHING_MOVES = "the setup is symmetric, and the displacement is zero to within the error of the mesh: there are no two sides to compare"
 #: Above this number of elements the search for the mirrored points costs more than the check is worth.
 MAX_ELEMENTS = 2_000_000
 #: Digits to which two numbers of a study (a force, a film coefficient) must agree.
@@ -248,14 +253,22 @@ def symmetry_planes(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materi
 
 # ----------------------------------------------------------------------------- the answer
 def _mesh_error(mesh: Mesh, materials: Mapping[int, Material], step: ResultStep, used: np.ndarray) -> float:
-    """The largest displacement (m) that is still nothing but error of the mesh, from the stresses of the same step."""
+    """The largest displacement (m) that is still nothing but error of the mesh, from the stresses of the same step.
+
+    A mesh that is too coarse is no reason to leave a displacement out: a stiff answer of a thin plate moves far more than this."""
     stress = step.node_fields.get("stress")
     if stress is None:
         return 0.0
-    lo, hi = mesh.bbox()
-    top = float(np.nanmax(np.abs(np.asarray(stress, dtype=np.float64).reshape(mesh.n_nodes, -1)[used]), initial=0.0))
-    stiffest = max(materials[int(b)].youngs_modulus for b in mesh.body_ids())
-    return FLAT_DISPLACEMENT * top / stiffest * float(np.linalg.norm(hi - lo))
+    largest = np.abs(np.asarray(stress, dtype=np.float64).reshape(mesh.n_nodes, -1)).max(axis=1)
+    if not np.isfinite(largest[used]).all():
+        return 0.0
+    volume = np.abs(mesh.corner_volumes())
+    stiffness = np.ones(int(mesh.tet_body.max()) + 1)
+    for body in mesh.body_ids():
+        m = materials[int(body)]
+        stiffness[int(body)] = m.youngs_modulus * (1.0 - m.poisson_ratio) / ((1.0 + m.poisson_ratio) * (1.0 - 2.0 * m.poisson_ratio))
+    strain = float(volume @ (largest[mesh.tets[:, :4]].mean(axis=1) / stiffness[mesh.tet_body]) / volume.sum())
+    return FLAT_DISPLACEMENT * strain * 2.0 * float(volume.sum()) / float(mesh.tri_areas_normals()[0].sum())
 
 
 def symmetry_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep | None, *,
@@ -264,6 +277,7 @@ def symmetry_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mate
 
     The field is read at up to ``SAMPLE_NODES`` nodes and, by the shape functions of the element there, at their mirrored
     points. The difference is measured against the largest displacement of the part, or against the span of its temperatures.
+    A displacement that is all error of the mesh (``FLAT_DISPLACEMENT``) accuses nobody.
     """
     from fea.results.query import PointLocator
 
@@ -286,8 +300,7 @@ def symmetry_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mate
         if name == "temperature" and scale <= FLAT_TEMPERATURE * float(size.max()):
             return SymmetryEvidence()
         if name == "displacement" and scale <= _mesh_error(mesh, materials, step, used):
-            return SymmetryEvidence(reason="the setup is symmetric, and the displacement is zero to within the error of the mesh: "
-                                            "there are no two sides to compare")
+            return SymmetryEvidence(reason=NOTHING_MOVES)
         step_by = max(1, math.ceil(len(used) / SAMPLE_NODES))
         nodes = np.unique(np.append(used[::step_by], used[int(np.argmax(size))]))
         locator = PointLocator(mesh)

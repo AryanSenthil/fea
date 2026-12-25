@@ -645,7 +645,19 @@ def _notes(ws: Workspace, stored: StoredMesh, gate: dict[str, Any] | None) -> li
     except FeaError:
         out.append("the geometry this mesh was made from is no longer stored, so its face ids cannot be looked up or shown; the same STEP file imported "
                    "with the same options gets the same geometry_id back")
+    if changed := changed_limits(stored):
+        out.append(f"the elements of this stored mesh were judged with other quality limits than those of today ({listed(changed)}), and what is said of them here "
+                   "still goes by the old ones; a study run judges them again, and so does mesh.generate with reuse=false")
     return out
+
+
+def changed_limits(stored: StoredMesh) -> list[str]:
+    """The quality limits that were changed in the code after this mesh was judged, as ``name: then, now``."""
+    then = (stored.meta.get("quality") or {}).get("thresholds")
+    if not isinstance(then, dict):
+        return []
+    now = QualityThresholds().model_dump()
+    return [f"{name}: {then.get(name, 'none')} then, {now.get(name, 'none')} now" for name in dict.fromkeys([*now, *then]) if then.get(name) != now.get(name)]
 
 
 def summary(ws: Workspace, stored: StoredMesh, *, unreadable: str | None = None) -> dict[str, Any]:

@@ -68,7 +68,7 @@ An argument in **bold** must be given.
 
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
-| `render.animation` | Animate a field over the time or load steps of a result: a GIF, an animated PNG and the single frames. | job, writes | **`result_id`**, **`field`**, `steps`, `max_frames`, `frame_ms`, `view`, `width`, `height`, `title`, `value_range`, `colormap`, `bands`, `deformation_scale`, `faces`, `bodies`, `show_edges` |
+| `render.animation` | Animate a field over the time or load steps of a result: a GIF, an animated PNG and the single frames. | job, writes | **`result_id`**, **`field`**, `steps`, `max_frames`, `frame_ms`, `view`, `width`, `height`, `title`, `value_range`, `colormap`, `bands`, `deformation_scale`, `faces`, `bodies`, `show_edges`, `element_colours` |
 | `render.field` | Picture of a field on the deformed part, with the range, the extremes and a description in words. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `element_colours`, `view`, `direction`, `camera` |
 | `render.modes` | Animate mode or buckling shapes: a GIF, an animated PNG and the single frames for each. | job, writes | **`result_id`**, `steps`, `n_frames`, `view`, `width`, `height`, `colormap`, `bands` |
 | `render.vectors` | Picture of a vector field as arrows on the surface: reaction forces, heat flux, displacement, velocity or acceleration. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `view`, `max_arrows` |

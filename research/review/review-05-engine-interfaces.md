@@ -111,6 +111,11 @@ Challengers:
 
 ### 3.5 Job scheduler and worker supervision (key question 3)
 
+> **Note, 2026-12-25 (not the reviewer's words).** What the code does today: the `jobs` table (`src/fea/engine/store.py`) has no
+> lease and no heartbeat, and the scheduler is a thread, not an asyncio dispatcher (`src/fea/engine/scheduler.py`). The scheduler watches
+> its worker processes, each in a Job Object that ends with the engine; a job left `running` by an engine that died is marked
+> `interrupted` at the next start (`src/fea/engine/service.py`).
+
 **Winner: in-house.** The design (E for line counts and details marked so):
 
 - **Jobs.** A SQLite `jobs` table holds state, lane, lease and heartbeat. Lanes are `gpu0`, `gpu1` and `cpuN` (4 x 16 threads on A, 2 x 16 on B). An asyncio dispatcher owns all writes, and workers report JSON lines on stdout (stage, progress, residuals).

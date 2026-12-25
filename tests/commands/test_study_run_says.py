@@ -68,6 +68,16 @@ def test_an_amplitude_that_nothing_follows_is_on_the_stored_card(shop):
     assert answer["confidence"]["status"] == "warn" and answer["warnings"] == answer["confidence"]["checks"]["warn"] + answer["confidence"]["checks"]["fail"]
 
 
+def test_the_stored_card_gives_the_unit_and_the_size_of_the_part_as_the_check_does(shop):
+    """A file in the wrong unit is seen by its size alone, so the size has to be on the result and not only in the check before the run."""
+    study_id = bar_study(shop, "Size of the part")
+    _, card = run(shop, study_id)
+    rows = [a["text"] for a in card["assumptions"] if a["topic"] == "geometry"]
+    size, = [t for t in rows if "on the outside" in t and "compare this size with the real part" in t]
+    assert len([t for t in rows if "were read as" in t]) == 1
+    assert size in [a.text for a in study_commands.assess(shop.ws, study_id, None).assumptions]
+
+
 # ------------------------------------------------------------------------------- a mesh whose size was not made
 def test_a_mesh_whose_size_was_not_used_is_warned_of_by_the_check_and_the_run(shop, tmp_path):
     """A mesh from before the size correction: Gmsh's own size at the CAD points won over the larger one that was asked for."""

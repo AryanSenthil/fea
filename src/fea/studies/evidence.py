@@ -176,6 +176,16 @@ CUT_NO_BAND = ("the peak stress was cut back to the yield stress of the material
 #: Why a result with yielded material has no displacement band from one mesh either: the estimate knows elastic energy only.
 YIELDED_NO_DISPLACEMENT = ("the material has yielded, and the error estimate of one mesh is for elastic material: the plastic strain, "
                            f"which adds to the displacement, is not in it; to get a band, {FINER_MESH}")
+#: Strain that changes the shape over strain that changes the volume, at the peak, below which a stress is even in all directions. Measured with
+#: Poisson ratios from 0 to 0.4999: at most 0.011 where the von Mises stress is zero (0.0143 on a ring with one element over a quarter
+#: turn), 0.18 or more in plates, blocks, layers and parts with one face free. Lower only in a layer heated between two held faces, whose
+#: stress is even but for its rim: 0.019 at a thickness of 1/1000 of the side.
+EVEN_STRESS = 0.02
+#: Why a result whose von Mises stress is zero has no band of it.
+ZERO_NO_BAND = "the von Mises stress is zero to within the error of this result, and a share of zero is no band"
+#: Why a part without any stress has no displacement band from one mesh: the estimate is a share of its stress.
+STRESS_FREE_NO_DISPLACEMENT = ("the part is free of stress, and the error estimate of one mesh is a share of the stress: here it would "
+                               f"compare rounding errors; to get a band, {FINER_MESH}")
 #: Why a large-deformation result has no band from one mesh.
 LARGE_NO_BAND = ("the run follows large deformation, and the error estimate of one mesh is made for small displacement and small "
                  f"strain; to get a band, {FINER_MESH}")
@@ -314,6 +324,7 @@ class EquilibriumEvidence:
     length_scale: float = 0.0  # the part's bounding-box diagonal, m
     #: Sum of nodal force magnitudes, set only when the loads balance themselves by design.
     reference_magnitude: float | None = None
+    round_off: float = 0.0  # N, what rounding alone can leave of the thermal forces inside the part (``_thermal_round_off``)
     load_factor: float = 1.0
 
     @property
@@ -324,7 +335,7 @@ class EquilibriumEvidence:
         if not self.available:
             return []
         check = equilibrium_gate(self.applied, self.reaction, reference_magnitude=self.reference_magnitude,
-                                 length_scale=self.length_scale, defaults=defaults)
+                                 length_scale=self.length_scale, round_off=self.round_off, defaults=defaults)
         return [_with(check, {"applied_force": self.applied[:3], "applied_moment": self.applied[3:],
                               "reaction_force": None if self.reaction is None else self.reaction[:3],
                               "reaction_moment": None if self.reaction is None else self.reaction[3:],
@@ -428,6 +439,10 @@ class PeakStressEvidence:
     #: The estimate is for elastic material and small deformation (``_without_elastic_bands``).
     no_stress_band: str = ""
     no_displacement_band: str = ""
+    #: The von Mises stress of the whole part is zero to within the error of the "mesh", or what "rounding" leaves
+    #: (``zero_stress``); empty where there is a stress to judge.
+    zero_within: str = ""
+    largest_component: float | None = None  # Pa, the largest stress component, when ``zero_within``
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -442,12 +457,14 @@ class PeakStressEvidence:
             return [_with(check, {"unusable": self.unusable, **self.details})]
         check = stress_peak_gate(self.peak, self.location, self.error_at_peak, self.singular or False,
                                  fidelity=fidelity, singular_kind=self.singular_kind or "geometry", at_yield=self.at_yield,
-                                 plastic_strain=self.plastic_strain, cut_from=self.cut_from, defaults=defaults)
+                                 plastic_strain=self.plastic_strain, cut_from=self.cut_from, zero_within=self.zero_within,
+                                 largest_component=self.largest_component, defaults=defaults)
+        zero = {"zero_within": self.zero_within, "largest_component": self.largest_component} if self.zero_within else {}
         more = ({PEAK_STRESS_SOURCE: self.peak_source or AT_INTEGRATION_POINTS, "max_plastic_strain": self.plastic_strain,
                  "capped_by_yield": True} if self.at_yield else {})
         return [_with(check, {"peak": self.peak, "error_at_peak": self.error_at_peak,
                               "relative_error": self.relative_error, "singular": bool(self.singular),
-                              "singular_kind": self.singular_kind or None, **more, **self.details})]
+                              "singular_kind": self.singular_kind or None, **more, **zero, **self.details})]
 
     def bands(self, defaults: GateDefaults | None = None) -> list[ErrorBand]:
         """Stress and displacement bands from the error estimate; no stress band at a suspected singularity.
@@ -468,15 +485,18 @@ class PeakStressEvidence:
                                convergence="divergent")
         if self.at_yield:  # no elastic band, singular or not: the stress there is the material's, whatever the mesh
             refused = unknown_band("stress", CUT_NO_BAND if self.plastic_strain == 0.0 else YIELDED_NO_BAND, method="estimator")
+        elif self.zero_within:
+            refused = unknown_band("stress", ZERO_NO_BAND, method="estimator", convergence="unknown")
+        no_band = bool(self.singular or self.at_yield or self.zero_within)
         eta = self.relative_error
         if eta is None or not math.isfinite(eta):
-            return [refused] if self.singular or self.at_yield else []
+            return [refused] if no_band else []
         stress, displacement = estimator_bands(eta, peak_error=self.error_at_peak, defaults=defaults)
         if self.no_stress_band:
             stress = unknown_band("stress", self.no_stress_band, method="estimator")
         if self.no_displacement_band:
             displacement = unknown_band("displacement", self.no_displacement_band, method="estimator")
-        return [refused if self.singular or self.at_yield else stress, displacement]
+        return [refused if no_band else stress, displacement]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -797,6 +817,27 @@ def solver_evidence(result: ResultSet) -> SolverEvidence:
 
 
 # --------------------------------------------------------------------------- equilibrium and energy
+def _thermal_round_off(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep, d: GateDefaults) -> float:
+    """The sum of reaction magnitudes (N) that is rounding error in a study whose only load is a temperature.
+
+    The reactions of such a study are what is left of the forces of the thermal strain, which are large and cancel. A sum below
+    ``round_off_band`` of theirs is no reaction. Zero, which excuses nothing, where those forces cannot be worked out again
+    from the study and the step (a temperature field out of a load).
+    """
+    from fea.fem.loads import assemble_loads
+
+    if any(isinstance(load, TEMPERATURE_FIELD_LOADS) for load in study.loads):
+        return 0.0
+    change = None
+    if study.type == StudyType.THERMAL_STRESS:
+        temperature = _node_field(mesh, step, "temperature", None)
+        if temperature is None:
+            return 0.0
+        change = np.where(np.isfinite(temperature), temperature - study.reference_temperature, 0.0)
+    forces = assemble_loads(mesh, study, materials, delta_t_nodal=change).reshape(-1, 3)
+    return d.round_off_band * float(np.linalg.norm(forces, axis=1).sum())
+
+
 def equilibrium_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep | None, *,
                          defaults: GateDefaults | None = None) -> EquilibriumEvidence:
     """Resultant force and moment of the study's loads and of the result's reaction forces, about the part's centre.
@@ -827,13 +868,18 @@ def equilibrium_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, M
     reacted = None
     if reaction is not None:
         reacted = (*resultant(mesh, reaction, about)[0].tolist(), *resultant(mesh, reaction, about)[1].tolist())
+    round_off = 0.0
     if load_sum == 0.0:
         if reaction is not None:
             reference = float(np.linalg.norm(reaction, axis=1).sum()) or None
+            try:
+                round_off = _thermal_round_off(mesh, study, materials, step, d)
+            except FeaError as exc:
+                log.debug("the rounding error of the reactions could not be told: %s", exc)
     elif float(np.linalg.norm(force)) < d.self_balanced_load_fraction * load_sum:
         reference = load_sum
     return EquilibriumEvidence(applied=(*force.tolist(), *moment.tolist()), reaction=reacted, about=tuple(about.tolist()),
-                               length_scale=float(np.linalg.norm(hi - lo)), reference_magnitude=reference,
+                               length_scale=float(np.linalg.norm(hi - lo)), reference_magnitude=reference, round_off=round_off,
                                load_factor=float(step.value))
 
 
@@ -1132,6 +1178,72 @@ def _location(found: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- peak stress
+def _stress_floor(mesh: Mesh, materials: Mapping[int, Material], u: np.ndarray | None) -> float:
+    """The stress (Pa) below which a value is rounding error beside the displacement of the part (``STRESS_ROUND_OFF``)."""
+    if u is None:
+        return 0.0
+    lo, hi = mesh.bbox()
+    largest = float(np.nanmax(np.abs(u[np.unique(mesh.tets)]), initial=0.0))
+    stiffest = max(materials[int(b)].youngs_modulus for b in mesh.body_ids())
+    return STRESS_ROUND_OFF * stiffest * largest / float(np.linalg.norm(hi - lo)) if math.isfinite(largest) else 0.0
+
+
+def zero_stress(mesh: Mesh, materials: Mapping[int, Material], stress: np.ndarray, measure: np.ndarray, u: np.ndarray | None, stress_ip: Any,
+                estimate: Any, around: np.ndarray, *, defaults: GateDefaults | None = None) -> str:
+    """Is the von Mises stress of a result zero to within its own error? "mesh", "rounding", or empty when it is not.
+
+    A part under equal stress in all directions (held on every face and heated, or pressed from all sides) has none, and
+    what a mesh of curved elements shows is error alone. "mesh" needs all of these:
+
+    * the stress at the largest value is even: the strain that changes the shape there is below ``EVEN_STRESS`` of the one that
+      changes the volume. That is the sign of such a part; the others only guard it. Strains are compared, not stresses, because
+      a nearly incompressible material carries a high pressure beside any real stress;
+    * the error estimate of the whole part is at most ``estimator_max_reliable``: above it, it stands for nothing;
+    * the shape-changing part of the stress is no more than its error can be. If the true one is zero, its energy norm is at
+      most the estimated error over ``estimator_effectivity[0]`` (the same reading as the stress band). The reverse does not hold:
+      the norm of a real stress on a coarse mesh is within its error too, so this alone shows nothing;
+    * the elements at the peak (``around``) agree: there the estimated error is above ``estimator_max_reliable``. A small place
+      with a real stress would be lost in the whole part; a peak that is resolved any better is judged as a peak.
+
+    "rounding": the largest value is below ``round_off_band`` of the largest stress component, the share below which no
+    number is stated, or below ``STRESS_ROUND_OFF`` of what the displacement could give (a part that expands freely).
+    """
+    from fea.core.results import von_mises
+    from fea.fem.elemgeom import tet_jacobian_det
+    from fea.fem.shape import tet_rule
+
+    d = _d(defaults)
+    used = np.unique(mesh.tets)
+    node = int(used[np.argmax(measure[used])])
+    peak = float(measure[node])
+    if peak <= max(d.round_off_band * float(np.abs(stress[used]).max()), _stress_floor(mesh, materials, u)):
+        return "rounding"
+    if estimate is None or stress_ip is None or not float(estimate.relative_error) <= d.estimator_max_reliable:
+        return ""
+    nu = max(materials[int(body)].poisson_ratio for body in np.unique(mesh.tet_body[around]))
+    # peak / 3G against pressure / K, with K / 3G = 2 (1 + nu) / (9 (1 - 2 nu))
+    if peak * 2.0 * (1.0 + nu) > EVEN_STRESS * 9.0 * (1.0 - 2.0 * nu) * abs(float(stress[node, :3].sum())) / 3.0:
+        return ""
+    values = np.asarray(stress_ip, dtype=np.float64)
+    error_sq = np.asarray(estimate.element_error) ** 2
+    if not float(error_sq.sum()) > 0.0:
+        return ""
+    points, weights = tet_rule(values.shape[1])
+    shape_sq = np.empty(mesh.n_tets)  # per element: the integral of the shape-changing part of s : C^-1 : s
+    factor = np.zeros(int(mesh.tet_body.max()) + 1)
+    for body in mesh.body_ids():
+        m = materials[int(body)]
+        factor[int(body)] = 2.0 * (1.0 + m.poisson_ratio) / (3.0 * m.youngs_modulus)
+    for start in range(0, mesh.n_tets, ENERGY_BLOCK):
+        sl = slice(start, start + ENERGY_BLOCK)
+        wdet, _ = tet_jacobian_det(mesh.nodes, mesh.tets[sl], points, weights)
+        shape_sq[sl] = factor[mesh.tet_body[sl]] * np.einsum("eq,eq->e", wdet, von_mises(values[sl]) ** 2)
+    if float(shape_sq.sum()) * d.estimator_effectivity[0] ** 2 > float(error_sq.sum()):
+        return ""
+    err, own = float(error_sq[around].sum()), float(shape_sq[around].sum())
+    return "mesh" if err > d.estimator_max_reliable**2 * (err + own) else ""
+
+
 def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: ResultStep | None, study: StudySpec, *,
                          estimate: Any = None, make_estimate: bool = True, capped: bool = False,
                          defaults: GateDefaults | None = None) -> PeakStressEvidence:
@@ -1152,6 +1264,9 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
     holds no static load step, as it does for no step at all. A mesh series must not give such a peak a band.
     ``capped`` says that the result's peak is capped by yielding (``capped_by_yield``): such a step then gives a record
     whether or not its peak is a suspect, because the card has to say that of the peak in every study type.
+
+    A von Mises stress that is zero to within the error of the result (``zero_stress``) has no peak: where its largest value
+    sits is chance, so the screen is not asked and the record says ``zero_within``.
     """
     from fea.fem import error, recovery
     from fea.results import singular as rule
@@ -1193,8 +1308,10 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         if make_estimate and estimate is None and stress_ip is not None:
             estimate = error.zz_estimate(mesh, dict(materials), np.asarray(stress_ip, dtype=np.float64))
         local = total = None
+        around = np.flatnonzero((mesh.tets == node).any(axis=1))
+        top = float(np.abs(stress[np.unique(mesh.tets)]).max())
+        zero = zero_stress(mesh, materials, stress, measure, u, stress_ip, estimate, around, defaults=d)
         if estimate is not None:
-            around = np.flatnonzero((mesh.tets == node).any(axis=1))
             err = float(np.sum(estimate.element_error[around] ** 2))
             energy = float(np.sum(estimate.element_energy_norm[around] ** 2))
             local = math.sqrt(err / (err + energy)) if err + energy > 0.0 else 0.0
@@ -1217,7 +1334,7 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         return PeakStressEvidence(reason=f"the stress could not be examined ({_why(exc)})")
 
     singular = kind = ""
-    if suspects.peak_in_zone and len(suspects.nodes):
+    if suspects.peak_in_zone and len(suspects.nodes) and not zero:
         gap = np.linalg.norm(mesh.nodes[suspects.nodes] - mesh.nodes[suspects.peak_node], axis=1)
         nearest = int(np.argmin(gap))
         near, bits = int(suspects.nodes[nearest]), int(suspects.reason[nearest])
@@ -1232,9 +1349,11 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
                  steep_peak_growth=d.steep_peak_growth, sliding_support_safe_angle_deg=d.sliding_support_safe_angle_deg)
     if screen_only:
         notes["step"] = step.label or step.kind
+    stress_free = zero == "rounding" and top <= _stress_floor(mesh, materials, u)
     return PeakStressEvidence(peak=float(found["value"]), location=_location(found), error_at_peak=local,
+                              no_displacement_band=STRESS_FREE_NO_DISPLACEMENT if stress_free else "",
                               relative_error=total, no_estimate=why_none, singular=singular, singular_kind=kind,
-                              details=_plain(notes))
+                              zero_within=zero, largest_component=top if zero else None, details=_plain(notes))
 
 
 # --------------------------------------------------------------------------- heat balance
@@ -2431,6 +2550,8 @@ def card_for_result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materi
         bands = [b for b in bands if b.quantity != "stress"]
         if "stress" not in d.required_bands.get(ev.study_type, []):  # a study type that states no stress band gets none
             own = [b for b in own if b.quantity != "stress"]
+    elif ev.peak_stress is not None and ev.peak_stress.zero_within:  # the values of a series are its errors: no band of zero
+        bands = [b for b in bands if b.quantity != "stress"]
     names = {c.name for c in measured}
     handed = [c for c in (*result.checks, *checks) if c.name not in names and c.name not in (FIDELITY, EVIDENCE)]
     made = names | {CHECK_ALIASES.get(c.name, c.name) for c in handed}  # a runner's own name for a gate counts

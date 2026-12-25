@@ -16,8 +16,9 @@ like a cancelled one (told first, killed after the grace period) and ends ``fail
 
 At its memory limit Windows refuses the job more memory. The process that asked may be a program the command started, and
 the worker then lives on. So the scheduler tells the worker, and the job's events, what the job object reported
-(``_tell_refused``); a command that fails after that ends ``out_of_memory`` with its own error in the details, unless its
-error says that the request itself was wrong or is not supported: that one stays, with the refusal in its details.
+(``_tell_refused``); a command that fails right after that ends ``out_of_memory`` with its own error in the details. An error
+that no lack of memory brings about (a wrong request, something not supported, a missing program, a part that failed its gate)
+stays, and so does one that comes later than ``worker.REFUSAL_COUNTS_SECONDS`` after the last refusal: the refusal is then in its details.
 
 A lost card: when Windows resets the graphics card under a job (``fea.engine.gpu_loss``), the CUDA state of that worker
 is dead for good. The worker leaves with ``EXIT_GPU_LOST`` and the job is run once more, in the same lane, by a new
@@ -349,7 +350,7 @@ class _Worker:
     finished_seen: float | None = None  # monotonic time the catalog first showed a final state
     next_memory_check: float = 0.0
     memory_seen: int = 0
-    memory_told: bool = False  # the worker and the events know that the job object refused memory
+    memory_told: int = 0  # the job's peak (bytes, refused requests included) when the worker was last told of a refusal
     command: str = ""  # the job's command, for the line a job that waits for this lane gets
 
 
@@ -894,14 +895,19 @@ class Scheduler:
             self._kill(w)
 
     def _tell_refused(self, w: _Worker) -> None:
-        """Say once, in the events and to the worker, that a process of the job was refused memory at the job's cap."""
-        if w.job_object is None or w.memory_limit_bytes is None or w.memory_told or w.killed:
+        """Say that a process of the job was refused memory at the job's cap: once in the events, and to the worker each time.
+
+        The worker goes by the time of the last one: a refusal just before the command failed is taken for its reason. Windows posts
+        its message for the first refusal only; a later one shows when it takes the job's peak further past the cap, and not otherwise."""
+        if w.job_object is None or w.memory_limit_bytes is None or w.killed:
             return
         stats = w.job_object.stats()
-        if stats["memory_limit_hit"]:
-            w.memory_told = True
-            used = min(stats["peak_job_memory_bytes"], w.memory_limit_bytes)  # the peak counts the refused request too
-            self.catalog.add_event(w.job_id, "log", limits.refused_memory_text(w.memory_limit_bytes, used))
+        peak = stats["peak_job_memory_bytes"]  # it counts a refused request too
+        if stats["memory_limit_hit"] and (not w.memory_told or peak > max(w.memory_told, w.memory_limit_bytes)):
+            used = min(peak, w.memory_limit_bytes)
+            if not w.memory_told:
+                self.catalog.add_event(w.job_id, "log", limits.refused_memory_text(w.memory_limit_bytes, used))
+            w.memory_told = max(peak, 1)
             self._send(w, f"memory_limit {used}")
 
     def _reap(self) -> None:
@@ -979,15 +985,17 @@ class Scheduler:
         if self.catalog.get_job(w.job_id).done:
             return
         where = {"lane": w.lane.name, "log": str(w.log_path)}
+        refused = bool((stats or {}).get("memory_limit_hit"))
+        used = w.memory_seen or min((stats or {}).get("peak_job_memory_bytes") or 0, w.memory_limit_bytes or 0)
         if w.stop_reason == "cancel":
             self.catalog.finish_job(w.job_id, "cancelled")
         elif w.stop_reason == "interrupt":
             self.catalog.finish_job(w.job_id, "interrupted", error=_interrupted("the engine stopped while this job was running"))
-        elif w.stop_reason == "memory" or (stats or {}).get("memory_limit_hit"):
-            used = w.memory_seen or min((stats or {}).get("peak_job_memory_bytes") or 0, w.memory_limit_bytes or 0)
+        elif w.stop_reason == "time":  # also when a process of it was refused memory before: that did not stop the job
+            error = limits.time_error(w.time_limit or 0.0, w.time_used, **where)
+            self.catalog.finish_job(w.job_id, "failed", error=limits.with_refused_memory(w.memory_limit_bytes or 0, used, error) if refused else error)
+        elif w.stop_reason == "memory" or refused:
             self.catalog.finish_job(w.job_id, "failed", error=limits.memory_error(w.memory_limit_bytes, used, **where))
-        elif w.stop_reason == "time":
-            self.catalog.finish_job(w.job_id, "failed", error=limits.time_error(w.time_limit or 0.0, w.time_used, **where))
         elif code == _worker.EXIT_GPU_LOST:  # it could not be run again
             self.catalog.finish_job(w.job_id, "failed", error={
                 "code": GPU_LOST, "message": "the GPU stopped answering while the job ran, and the job could not be run again",

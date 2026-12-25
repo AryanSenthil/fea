@@ -524,7 +524,7 @@ def residual_gate(relative_residual: float | None, limit: float | None = None, *
 
 # --------------------------------------------------------------------------- equilibrium
 def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, limit: float | None = None, *,
-                     reference_magnitude: float | None = None, length_scale: float | None = None,
+                     reference_magnitude: float | None = None, length_scale: float | None = None, round_off: float = 0.0,
                      defaults: GateDefaults | None = None) -> Check:
     """Grade applied loads against support reactions, force and moment, as a fraction of the applied magnitude.
 
@@ -536,6 +536,9 @@ def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, lim
     nodal force magnitudes (``nodal_resultant``) as the reference whenever the applied resultant is zero by
     design (self-equilibrated loads, pure thermal loading). The moment imbalance is measured against
     ``max(|applied moment|, force scale * length_scale)``; give the part's size as ``length_scale``.
+
+    ``round_off``: the sum of nodal force magnitudes that rounding alone can leave (N). When neither the loads nor the
+    reference are larger, no force is real: a part that is heated and free to expand has nothing to balance.
     """
     d = _d(defaults)
     lo, hi = _limits(limit, d.equilibrium_pass, d.equilibrium_fail)
@@ -564,6 +567,9 @@ def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, lim
     imb_m = float(np.linalg.norm(a[3:] + r[3:])) if a.size == 6 else 0.0
     scale_m = max(ma, scale_f * float(length_scale)) if length_scale is not None else ma
 
+    if 0.0 < scale_f <= round_off:
+        return Check(name=EQUILIBRIUM, unit=RATIO, status="pass", value=0.0, limit=lo,
+                     message=f"No load is applied and the supports carry nothing. What is left ({scale_f:.2g} N) is rounding error.")
     if scale_f == 0.0:
         if imb_f == 0.0 and imb_m == 0.0:
             return Check(name=EQUILIBRIUM, unit=RATIO, status="pass", value=0.0, limit=lo,
@@ -1181,6 +1187,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      fidelity: str = "accurate", label: str = "von Mises stress",
                      singular_kind: Literal["geometry", "support", "load", "point"] = "geometry", unusable: str = "",
                      at_yield: bool = False, plastic_strain: float | None = None, cut_from: float | None = None,
+                     zero_within: Literal["", "mesh", "rounding"] = "", largest_component: float | None = None,
                      defaults: GateDefaults | None = None) -> Check:
     """Say whether the headline stress can be trusted, or sits on a suspected singularity.
 
@@ -1207,6 +1214,11 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
     strain there depends on the mesh. A ``plastic_strain`` of exactly zero means that nothing has yielded yet at the
     integration points and only the stress carried to the nodes passed the yield stress; ``cut_from`` is then the largest
     such nodal value before it was cut back, for the text.
+
+    ``zero_within`` says that the whole field is zero to within the error of the "mesh", or to within what "rounding"
+    leaves (``fea.studies.evidence.zero_stress``). An error relative to zero means nothing and the place of the largest value
+    is chance, so nothing is graded: a note with that finding, neither a pass nor a failure. ``largest_component`` (Pa) is
+    the largest stress component of the part, for the text: equal stress in all directions has no von Mises stress.
     """
     d = _d(defaults)
     _check_fidelity(fidelity)
@@ -1240,6 +1252,14 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                              "yielded there, so the stress is capped by yielding (set by the yield curve of the material, not "
                              f"by the mesh) and no stress band is given. Judge the part by the plastic strain{strain}, which is "
                              f"the number that grows there.{corner}")
+    if zero_within:
+        left = ("is no more than the estimated error of the stress on this mesh" if zero_within == "mesh" else "is what rounding leaves")
+        carried = "" if largest_component is None or not largest_component > 0.0 or zero_within == "rounding" and largest_component <= 1e3 * peak else (
+            f" The part is not free of stress: its largest stress component is {_stress_text(largest_component)}, and the stress is the "
+            f"same in all directions, which the {label} does not show.")
+        return Check(name=STRESS_PEAK, unit=RATIO, status="info", value=None, limit=None,
+                     message=f"The {label} is zero to within the error of this result: its largest value, {_stress_text(peak)}{where}, "
+                             f"{left}. There is no peak to judge, and no stress band is given.{carried}")
     if is_singular_suspect:
         if singular_kind not in SINGULAR_ADVICE:
             raise InputError(f"unknown kind of singularity '{singular_kind}'", code="bad_singular_kind",

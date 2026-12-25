@@ -8,12 +8,12 @@
 <tr><td style="padding:10px 14px">STEP healing, units and face-rule drift</td><td style="padding:10px 14px" class="warn">High, high</td><td style="padding:10px 14px">Raw-STEP gate; recorded healing; unit and name checks</td></tr>
 <tr><td style="padding:10px 14px">Silent wrong answers: GPU solver or setup</td><td style="padding:10px 14px">Medium, high</td><td style="padding:10px 14px">Residual, equilibrium gates; CalculiX parity; validator</td></tr>
 <tr><td style="padding:10px 14px">The GPU is under 2× the CPU</td><td style="padding:10px 14px">Medium, medium</td><td style="padding:10px 14px">Kill switch: GPU keeps assembly and rendering only</td></tr>
-<tr><td style="padding:10px 14px">cuDSS bugs we can’t fix (closed)</td><td style="padding:10px 14px">Medium, high</td><td style="padding:10px 14px">One solver interface; MUMPS fallback; STRUMPACK (D1)</td></tr>
-<tr><td style="padding:10px 14px">Nonlinear and contact work keeps growing</td><td style="padding:10px 14px" class="warn">High, high</td><td style="padding:10px 14px">Stays on CalculiX; contact in steps</td></tr>
-<tr><td style="padding:10px 14px">A single checker on contact</td><td style="padding:10px 14px">Medium, high</td><td style="padding:10px 14px">code_aster as a second checker (D4); contact benchmarks</td></tr>
+<tr><td style="padding:10px 14px">cuDSS bugs we can’t fix (closed)</td><td style="padding:10px 14px">Medium, high</td><td style="padding:10px 14px">One solver interface; MUMPS fallback; STRUMPACK (D1) not tried</td></tr>
+<tr><td style="padding:10px 14px">Nonlinear and contact work keeps growing</td><td style="padding:10px 14px" class="warn">High, high</td><td style="padding:10px 14px">Own solver built; static contact stays on CalculiX</td></tr>
+<tr><td style="padding:10px 14px">A single checker on contact</td><td style="padding:10px 14px">Medium, high</td><td style="padding:10px 14px">code_aster (D4) not set up; contact benchmarks</td></tr>
 <tr><td style="padding:10px 14px">Sharp-corner peaks push walls too thick</td><td style="padding:10px 14px">High, medium</td><td style="padding:10px 14px">Singularity gate, stand-off stress, fillet suggestion</td></tr>
-<tr><td style="padding:10px 14px">No backup until the git remote exists</td><td style="padding:10px 14px">Low, high</td><td style="padding:10px 14px">First step of day 1: a private git remote (D11)</td></tr>
+<tr><td style="padding:10px 14px">No backup until the git remote exists (it does now)</td><td style="padding:10px 14px">Low, high</td><td style="padding:10px 14px">Done: the code has a git remote (D11)</td></tr>
 <tr><td style="padding:10px 14px">MCP and Claude Code keep changing</td><td style="padding:10px 14px">High, medium</td><td style="padding:10px 14px">Thin MCP layer on SQLite jobs; pinned versions; tests</td></tr>
 </table>
-<div class="footer"><p>Sources: synthesis risk register, build-plan.md, review-07</p><p class="page"></p></div>
+<div class="footer"><p>Risks as of 2026-12-19, containment as of 2026-12-25 · sources: build-plan.md, build-status.md</p><p class="page"></p></div>
 </section>

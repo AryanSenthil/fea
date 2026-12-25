@@ -166,8 +166,9 @@ def test_measured_walls_that_ask_for_too_much_or_are_given_twice_are_refused(sho
 
 
 def test_the_second_mesher_makes_smaller_elements_around_a_point_too(shop):
-    """Every run of fTetWild differs. In 120 meshes the mean edge in the sphere was 1.10 to 1.51 times the size asked for (median 1.24,
-    standard deviation 0.07), and 4 of them were above 1.4: the limit of 1.4 is for the mean of five meshes, each of which reaches the size."""
+    """Every run of fTetWild differs. In 14 meshes the mean edge in the sphere was 0.97 to 1.17 times the size asked for (mean 1.05, standard
+    deviation 0.06), so 1.4 holds for each mesh. With the plain size in the sizing field it was 1.10 to 1.51 times in 120 meshes (median
+    1.24, 4 of them above 1.4), so the mean of five meshes tells the two apart."""
     ws, ids = shop
     point = [{"point": ["30 mm", "15 mm", "3 mm"], "size": "1 mm", "radius": "3 mm"}]
     args = {"geometry_id": ids["block"], "fidelity": "custom", "size": "5 mm", "mesher": "tetwild", "threads": 4}
@@ -175,10 +176,10 @@ def test_the_second_mesher_makes_smaller_elements_around_a_point_too(shop):
     for _ in range(5):
         made = go(ws, "mesh.generate", point_sizes=point, reuse=False, **args)
         (told,) = Mesh.load(ws.mesh_dir(made.mesh_id) / "mesh.h5").meta["point_sizes"]
-        assert made.mesher == "ftetwild" and not made.reused and told["reached"] and told["n_edges"] > 100
+        assert made.mesher == "ftetwild" and not made.reused and told["reached"] and told["n_edges"] > 100 and told["mean_edge"] < 1.4e-3, told
         assert not any("point size" in n for n in made.notes)
         edges.append(told["mean_edge"])
-    assert len(set(edges)) > 1 and sum(edges) / len(edges) < 1.4e-3, edges  # five meshes, not one read five times
+    assert len(set(edges)) > 1 and sum(edges) / len(edges) < 1.2e-3, edges  # five meshes, not one read five times
     outside = go(ws, "mesh.generate", point_sizes=[{"point": ["30 mm", "15 mm", "3 mm"], "size": "0.4 mm"}], **args)  # one small element
     (told,) = Mesh.load(ws.mesh_dir(outside.mesh_id) / "mesh.h5").meta["point_sizes"]
     assert told["reached"] or any("point size 0" in n for n in outside.notes)  # reached, or said

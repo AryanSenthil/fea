@@ -19,8 +19,12 @@ def plate():
 
 def is_high(info, points) -> np.ndarray:
     """Whether each place is drawn in the colour of the top of the scale (yellow) or of its bottom (dark violet), in shade or light."""
-    image = np.asarray(Image.open(info.path).convert("RGB")).astype(int)
-    px = render._project(info.cameras[0], (0, 0, *SIZE), points)
+    return high_in(info.path, info.cameras[0], points)
+
+
+def high_in(path, camera, points) -> np.ndarray:
+    image = np.asarray(Image.open(path).convert("RGB")).astype(int)
+    px = render._project(camera, (0, 0, *SIZE), points)
     r, g, b = image[SIZE[1] - 1 - np.floor(px[:, 1]).astype(int), np.floor(px[:, 0]).astype(int)].T
     high, low = (g > 2 * b) & (r > 2 * b), b > 1.5 * g
     assert (high ^ low).all(), "a colour that is neither end of the scale"
@@ -84,6 +88,37 @@ def test_the_colours_move_with_the_deformed_shape(plate, tmp_path):
     info = render.render_field(plate, values, tmp_path / "p.png", view="top", displacement=u, deformation_scale=1.0, **OPTIONS)
     middle = (plate.nodes + u)[plate.tris[top, 3:]].mean(axis=1)
     np.testing.assert_array_equal(is_high(info, middle), values[plate.tri_tet[top]] == 1.0)
+
+
+def test_every_frame_of_an_animation_has_the_colours_of_its_own_step(plate, tmp_path):
+    """Two elements that share an edge take turns: both sides of the edge keep the colour of their own element."""
+    top = np.flatnonzero(plate.tri_face == BOX_FACES["z1"])
+    middle = plate.nodes[plate.tris[top, 3:]].mean(axis=1)
+    first = int(np.argmin(np.linalg.norm(middle - (0.45, 0.25, 0.1), axis=1)))
+    shared = [len(np.intersect1d(plate.tris[top[first], :3], plate.tris[t, :3])) for t in top]
+    second = next(k for k, n in enumerate(shared) if n == 2 and plate.tri_tet[top[k]] != plate.tri_tet[top[first]])
+    edge = plate.nodes[np.intersect1d(plate.tris[top[first], :3], plate.tris[top[second], :3])].mean(axis=0)
+    beside = np.array([0.8 * edge + 0.2 * middle[first], 0.8 * edge + 0.2 * middle[second]])
+    owners = plate.tri_tet[top[[first, second]]]
+    u = np.zeros_like(plate.nodes)
+
+    def load(k):
+        values = np.zeros(plate.n_tets)
+        values[owners[k]] = 7.0 - k
+        return values, u
+
+    options = {k: v for k, v in OPTIONS.items() if k != "annotate_extremes"}
+    info = render.render_step_frames(plate, load, ["a", "b"], tmp_path / "f", view="top", gif=False, apng=False, bands=None, **options)
+    for k, path in enumerate(info.frames):
+        np.testing.assert_array_equal(high_in(path, info.camera, middle), plate.tri_tet[top] == owners[k])
+        np.testing.assert_array_equal(high_in(path, info.camera, beside), [k == 0, k == 1])
+    assert info.frame_ranges == [(0.0, 7.0), (0.0, 6.0)] and info.value_range == (0.0, 7.0) and render.ELEMENT_NOTE in info.notes
+    gap = render.render_step_frames(plate, lambda k: (np.where(np.arange(plate.n_tets) == owners[0], np.nan, k + 1.0), None), ["a", "b"], tmp_path / "g",
+                                    gif=False, apng=False, **options)
+    assert any("In 2 of 2 frames" in n and "in some elements" in n for n in gap.notes)
+    with pytest.raises(InputError) as e:
+        render.render_step_frames(plate, lambda k: (np.zeros(plate.n_nodes), None), ["a", "b"], tmp_path / "h", **options)
+    assert e.value.code == "bad_field_shape"
 
 
 def test_only_the_chosen_part_is_judged_and_a_wrong_shape_is_refused(plate, tmp_path):

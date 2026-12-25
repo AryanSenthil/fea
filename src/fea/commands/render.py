@@ -97,6 +97,7 @@ View = Literal["iso", "iso_back", "front", "back", "right", "left", "top", "bott
 Clip = Literal["x", "-x", "y", "-y", "z", "-z"]
 ColorMap = Literal["viridis", "cividis", "coolwarm", "turbo"]
 FieldColorMap = Literal["viridis", "cividis", "coolwarm", "turbo", "safety_factor"]
+ElementColours = Literal["smoothed", "flat"]
 Bands = Annotated[int, Field(ge=2, le=MAX_BANDS)] | Literal["continuous"]
 
 VIEW_DOC = ("Where the camera stands: iso (+x, -y, +z), iso_back (-x, +y, +z), front (-y), back (+y), right (+x), "
@@ -109,6 +110,9 @@ SAFETY_DOC = (" safety_factor, for safety factors only: red below 1, orange from
 BANDS_DOC = f"Number of equal colour steps, 2 to {MAX_BANDS}, or 'continuous' for a smooth scale. Default: {DEFAULT_BANDS}."
 SCALE_DOC = ("Factor on the drawn displacement. 'auto' makes the largest one about 10 % of the model size, never below true scale "
              "except for a mode shape, which has none; 1 is true scale; 0 draws the undeformed shape. The answer states the factor.")
+
+ELEMENT_DOC = ("For a field stored per element, such as stress_error: 'smoothed' averages it at the nodes, which flattens its peaks; 'flat' gives each "
+               "element one colour, its own value. A field per node takes only 'smoothed'.")
 
 
 # ------------------------------------------------------------------------------------ shared inputs
@@ -155,9 +159,7 @@ class FieldPictureArgs(SizeArgs):
     clip_origin: Point | None = Field(None, description="Point the cut goes through: numbers in m, or text with units. Default: the middle of the model.")
     clip_normal: Direction | None = Field(None, description="For a slanted cut, in place of 'clip': the side this direction points to is removed.")
     show_edges: bool = Field(False, description="Draw the element edges.")
-    element_colours: Literal["smoothed", "flat"] = Field("smoothed", description=(
-        "For a field stored per element, such as stress_error: 'smoothed' averages it at the nodes, which flattens its peaks; 'flat' gives each "
-        "element one colour, its own value. A field per node takes only 'smoothed'."))
+    element_colours: ElementColours = Field("smoothed", description=ELEMENT_DOC)
 
     @model_validator(mode="after")
     def _one_cut(self):
@@ -388,14 +390,14 @@ def _node_scalar(res: OpenResult, name: str, step: int | None) -> tuple[NamedFie
     share = np.bincount(nodes, weights=weight, minlength=mesh.n_nodes)
     values = np.divide(total, share, out=np.full(mesh.n_nodes, np.nan), where=share > 0)
     return f, values, [f"{f.name} is stored per element; the picture shows its volume-weighted average at each node, so its peaks "
-                       "are smoothed. results.extreme gives the element values, and element_colours 'flat' of render.field and render.views draws them."]
+                       "are smoothed. results.extreme gives the element values, and element_colours 'flat' of render.field, render.views and render.animation draws them."]
 
 
-def _picture_scalar(res: OpenResult, args: FieldPictureArgs) -> tuple[NamedField, Any, list[str], bool]:
-    """The field, its values, notes, and whether the values are one per element (a flat colour each) or one per node."""
+def _picture_scalar(res: OpenResult, args: FieldPictureArgs | RenderAnimationArgs, step: int | None) -> tuple[NamedField, Any, list[str], bool]:
+    """The field on a step, its values, notes, and whether the values are one per element (a flat colour each) or one per node."""
     if not _is_flat(args):
-        return *_node_scalar(res, args.field, args.step), False
-    f = res.scalar(args.field, res.pick_step(args.step), also=("displacement",))
+        return *_node_scalar(res, args.field, step), False
+    f = res.scalar(args.field, res.pick_step(step), also=("displacement",))
     if f.location != "element":
         raise InputError(f"'{f.name}' has a value at every node, not one per element", code="not_an_element_field",
                          hint="leave out element_colours; 'flat' is for fields stored per element, which results.fields shows with location 'element'")
@@ -538,7 +540,7 @@ def render_field(ctx: Context, args: RenderFieldArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes, flat = _picture_scalar(res, args)
+    f, values, notes, flat = _picture_scalar(res, args, args.step)
     view: Any = args.view
     towards = VIEWS[args.view][0]
     if args.camera is not None:
@@ -571,7 +573,7 @@ def render_views(ctx: Context, args: RenderViewsArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes, flat = _picture_scalar(res, args)
+    f, values, notes, flat = _picture_scalar(res, args, args.step)
     options = {**_options(res, args), **_field_options(res, args, f), "views": args.views, "per_element": flat}
     cut, cut_text = _cut(res, args)
     if cut is not None and not any(_facing(VIEWS[v][0], cut["normal"]) >= CUT_FACING for v in args.views):
@@ -770,6 +772,7 @@ class RenderAnimationArgs(ResultArgs):
     faces: FaceIds | None = Field(None, description="Draw only these CAD face ids. Default: the whole outer surface.")
     bodies: BodyIds | None = Field(None, description=BODIES_DOC)
     show_edges: bool = Field(False, description="Draw the element edges.")
+    element_colours: ElementColours = Field("smoothed", description=ELEMENT_DOC)
 
     @model_validator(mode="after")
     def _colours_fit(self):
@@ -855,12 +858,12 @@ def render_animation(ctx: Context, args: RenderAnimationArgs) -> AnimationOutput
     chosen, notes = _played(res, args)
     faces, bodies = res.check_faces(args.faces), res.check_bodies(args.bodies)
     refs = [res.step_ref(k) for k in chosen]
-    f, _, about = _node_scalar(res, args.field, chosen[-1])
-    if f.location == "element":
+    f, _, about, flat = _picture_scalar(res, args, chosen[-1])
+    if f.location == "element" and not flat:
         notes += about
 
     def load(i: int) -> tuple[Any, Any]:
-        at, values, _ = _node_scalar(res, args.field, chosen[i])
+        at, values, _, _ = _picture_scalar(res, args, chosen[i])
         return values, at.step.node_fields.get("displacement")
 
     def on_frame(done: int, total: int) -> None:
@@ -872,7 +875,7 @@ def render_animation(ctx: Context, args: RenderAnimationArgs) -> AnimationOutput
     with _all_or_nothing(folder) as partial:
         info = run_picture("render_step_frames", res.mesh, load, [f"Step {step_text(r)}" for r in refs], partial, title=title, subtitle=run_line(res.info),
                            field=f.name, step_kind=f.ref.kind, deformation_scale=args.deformation_scale, view=args.view, show_edges=args.show_edges,
-                           value_range=args.value_range, size=(args.width, args.height), faces=faces, bodies=bodies, frame_ms=args.frame_ms,
+                           value_range=args.value_range, size=(args.width, args.height), faces=faces, bodies=bodies, frame_ms=args.frame_ms, per_element=flat,
                            on_frame=on_frame, **_colours(args))
     ctx.progress(1.0, "animation written")
     if _uneven([r.value for r in refs]):

@@ -44,7 +44,7 @@ SHORT_TEXT_LIMIT = 80
 MAX_NODES_DEFAULT = 300_000
 SOLVE_TIMEOUT_DEFAULT_S = 3600.0
 #: About how many minutes every case up to a tier takes on three mesh levels: (in-house alone, both engines). From
-#: runs on 2026-12-23 on the 64-core machine with one compute card and other work on it. T0 is measured; the others are
+#: runs on 2026-12-23 on the first workstation, whose compute card drove no display, not on this machine. T0 is measured; the others are
 #: rounded up for levels not measured, and with both engines assume that CalculiX's contact solves (static Hertz on the
 #: fine mesh, the two bars on the medium and fine ones) use up the default time limit. A guide, not a limit.
 TIER_MINUTES = {"T0": (5, 12), "T1": (25, 360), "T2": (60, 400)}
@@ -99,8 +99,8 @@ class TargetItem(BaseModel):
 class TierItem(BaseModel):
     tiers: list[str] = Field(description="pass this as 'tiers' to verify.run")
     n_cases: int
-    minutes_inhouse: int = Field(description="about how long with backends=['inhouse'], three mesh levels")
-    minutes_both: int = Field(description="about how long with CalculiX too; its contact solves run to solve_timeout, so a lower one shortens it")
+    minutes_inhouse: int = Field(description="about how long with backends=['inhouse'], three mesh levels, timed on another workstation")
+    minutes_both: int = Field(description="about how long with CalculiX too; its contact solves run to solve_timeout, so a lower one shortens it, timed on another workstation")
     use: str
 
 

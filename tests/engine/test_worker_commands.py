@@ -12,7 +12,13 @@ import time
 
 from pydantic import BaseModel, Field
 
-from fea.core.errors import InputError, NotSupportedError, SolverError
+from fea.core.errors import (
+    GateFailure,
+    InputError,
+    NotSupportedError,
+    SolverError,
+    ToolMissingError,
+)
 from fea.engine.registry import command
 
 
@@ -143,14 +149,26 @@ def _hungry_program(ctx, args):
 
 class RefusedIn(BaseModel):
     then: str = "solver"  # how the command fails afterwards
+    after: float = 0.0  # seconds it goes on for before that, without looking at a cancel
+    again: bool = False  # ask for still more after them, and be refused a second time
 
 
-@command("etest.refused_itself", summary="Be refused memory in the worker itself, then fail at once with another error", input=RefusedIn,
+@command("etest.refused_itself", summary="Be refused memory in the worker itself, then fail with another error", input=RefusedIn,
          long_running=True)
 def _refused_itself(ctx, args):
     try:
         bytearray(900 << 20)
     except MemoryError:
+        time.sleep(args.after)
+        if args.again:
+            try:
+                bytearray(1200 << 20)
+            except MemoryError:
+                pass
+        if args.then == "tool":
+            raise ToolMissingError("ccx is not installed") from None
+        if args.then == "gate":
+            raise GateFailure("the part is open") from None
         if args.then == "input":
             raise InputError("there is no face 99", code="unknown_face", details={"face": 99}) from None
         if args.then == "unsupported":

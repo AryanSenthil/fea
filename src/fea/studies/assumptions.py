@@ -21,6 +21,7 @@ was not (``settings_not_used`` has those as a mapping).
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -63,11 +64,11 @@ from fea.studies.describe import (
     material_display_name,
     moving_air,
 )
-from fea.studies.gates import healing_assumptions
+from fea.studies.gates import HEALING_APPROVED_CODE, healing_assumptions
 from fea.studies.preflight import material_yield, study_flags, sudden_items, untimed_items
 
 __all__ = ["DEFAULT_ASSUMPTIONS", "ENGINE_ASSUMPTIONS", "TOPICS", "collect_assumptions", "given_options", "group_assumptions", "mesh_settings_not_used",
-           "mesh_settings_text", "settings_not_used"]
+           "mesh_settings_text", "settings_not_used", "with_geometry"]
 
 #: Topics in the order the confidence card shows them; owner statements without a topic go under "general".
 TOPICS = ("general", "geometry", "material", "load", "support", "contact", "mesh", "solver", "physics", "scope")
@@ -163,9 +164,12 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
       when="has_bonded_contact"),
     E("penalty_contact", "contact", "Sliding contact uses a penalty method: a small penetration is allowed, and "
       "friction follows Coulomb's law with a constant coefficient.", NONLINEAR, when="has_sliding_contact"),
-    # it does not name the option of the time step: given_options leaves out the owner's row for a key that another row names
-    E("loose_rebound", "contact", "The bounce of one loose part is not a firm number: in tests of a rattling part the rebound speed scattered "
-      "by up to 24 % at the default time step (0.9 of the largest stable one), and by 3.3 % at half of it (0.45), which a study can ask for. Do not read one single bounce.",
+    # Measured with the explicit engine by tests/studies/test_loose_rebound.py: a 20 mm steel cube, free, at 5 m/s between two rigid walls,
+    # started 1.0 to 2.2 um off the first one. Spread of the speed between the starts, as a share of 5 m/s: below 1 % in the first ten
+    # flights (a flight ends with a hit), about half or more from the eleventh on; with half the default time step the same from the thirteenth on.
+    E("loose_rebound", "contact", "The bounce of one loose part is not a firm number: each hit (each touch of a wall or of another part) enlarges the smallest difference of the one before. "
+      "In a test of a cube rattling between two walls, starts about a micrometre apart gave the same speed within 1 % for ten hits, and after "
+      "a few more hits speeds that had nothing in common; a smaller time step does not cure that. Do not read one single bounce after many hits.",
       frozenset({_S.DYNAMIC}), when="loose_parts_touch"),
     E("perfect_thermal_contact", "contact", "Touching bodies conduct heat perfectly: no contact resistance.",
       THERMAL, when="multi_body"),
@@ -185,7 +189,7 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
       "load reversed was not: solver.extra['buckling_negative_modes'] = 1 looks at that too.", EIGEN - {_S.MODAL},
       unless="buckling_both_ways"),
     E("buckling_both_ways", "solver", "The reversed loads were looked at too (solver.extra['buckling_negative_modes']): a negative "
-      "factor is buckling with every load reversed.", EIGEN - {_S.MODAL}, when="buckling_both_ways", source="owner"),
+      "factor is buckling with every load reversed.", EIGEN - {_S.MODAL}, when="buckling_both_ways"),
     # physics
     E("small_displacement", "physics", "Displacements and rotations are small: the stiffness is computed on the "
       "undeformed shape, so results scale linearly with the load.", LINEAR),
@@ -452,7 +456,7 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         straight_mesh=meta.get("curved") is False,
         explicit=t in (_S.QUASI_STATIC, _S.DYNAMIC) and study.transient is not None and study.transient.scheme == "explicit",
         loose_parts_touch=(t == _S.DYNAMIC and study.transient is not None and study.transient.scheme == "explicit" and _can_touch(study)
-                           and (multi or not study.supports) and not _small_explicit_step(study)),
+                           and (multi or not study.supports)),
         in_time=t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient),
         dead_pressure="dead" in (study.nonlinear.pressure, study.solver.extra.get("nl_pressure"), study.solver.extra.get("explicit_pressure")),
         first_increment_given=t == _S.QUASI_STATIC and study.transient is not None
@@ -572,7 +576,32 @@ def _geometry_record(geometry: GeometryModel | None) -> list[Assumption]:
             out.append(Assumption(text=f"Geometry healing within tolerance ({h.operation}): {h.message}{dev}.",
                                   source="engine", topic="geometry"))
     # changes beyond tolerance: the confidence card's own wording, so the card lists each one once
-    return out + healing_assumptions(geometry.healing)
+    approved = any(c.code == HEALING_APPROVED_CODE for c in geometry.gate.checks)
+    return out + healing_assumptions(geometry.healing, approved=approved) + _size_as_read(geometry)
+
+
+def with_geometry(rows: list[Assumption], geometry: GeometryModel | None, *, stated: int = 0) -> list[Assumption]:
+    """``rows`` with those about the geometry (its unit, its healing, its outside size) that are not among them yet, at their topic's place.
+
+    The engines build their lists from the mesh alone; the run knows the geometry and adds this to the result of every one of them.
+    ``stated``: how many of the owner's own statements stand first; they stay there."""
+    have = {a.text for a in rows}
+    more = [a for a in _geometry_record(geometry) if a.text not in have]
+    later = TOPICS[TOPICS.index("geometry") + 1:]
+    at = next((i for i, a in enumerate(rows) if i >= stated and a.topic in later), len(rows))
+    return [*rows[:at], *more, *rows[at:]]
+
+
+def _size_as_read(geometry: GeometryModel) -> list[Assumption]:
+    """The outside size in the unit of the file. A file that states the wrong unit gives a part of a plausible size, 25.4 or 1000 times
+    off, and nothing in the file or the study can show it: only a person who knows the part can."""
+    lo, hi = geometry.bbox[:3], geometry.bbox[3:]
+    sides = [(b - a) / geometry.unit_scale_to_m for a, b in zip(lo, hi, strict=True)]
+    if not all(math.isfinite(s) for s in sides):
+        return []
+    size = " x ".join(f"{s:.5g}" for s in sides)
+    return [Assumption(text=f"Read in {geometry.length_unit}, '{geometry.name}' is {size} {geometry.length_unit} on the outside. The app cannot tell a wrong unit "
+                            "from a right one: compare this size with the real part.", source="engine", topic="geometry")]
 
 
 #: How the mesher came to its element size (``ResolvedRecipe.size_source``) in words.
@@ -836,12 +865,6 @@ def _why_on_cpu(study: StudySpec, provenance: Provenance, name: str) -> str:
     return "; the notes of the run say why" if notes else ""
 
 
-def _small_explicit_step(study: StudySpec) -> bool:
-    """The study asks for half the default share of the stable time step or less, at which the rebound of loose parts settled."""
-    share = study.solver.extra.get("explicit_dt_safety")
-    return isinstance(share, (int, float)) and share <= 0.45
-
-
 def _can_touch(study: StudySpec) -> bool:
     """Whether an explicit run of the study has anything that can touch."""
     extra = study.solver.extra
@@ -882,6 +905,8 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
                 unused(study.transient, "transient", ("initial_increment",), steps)
             if s.precision == "emulated":
                 not_used["solver.precision = 'emulated'"] = "an explicit run computes in single precision with it, the same as with 'mixed'"
+            if s.extra.get("explicit_pressure") is not None and not any(isinstance(x, PressureLoad) for x in study.loads):
+                unused_keys({"explicit_pressure": "the study has no pressure load"})
             if not _can_touch(study):
                 unused_keys(dict.fromkeys((k for k in s.extra if k.startswith("explicit_contact_")), "nothing can touch in this study"))
         return set(), out, not_used
@@ -909,8 +934,10 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
         pressed = any(isinstance(x, PressureLoad) for x in study.loads)
         if not pressed:
             unused(study.nonlinear, "nonlinear", ("pressure", "load_stiffness"), "the study has no pressure load")
+            unused_keys({k: "the study has no pressure load" for k in ("nl_pressure", "nl_load_stiffness") if s.extra.get(k) is not None})
         elif more.get("options", {}).get("pressure") == "dead":
             unused(study.nonlinear, "nonlinear", ("load_stiffness",), "the pressure does not follow the deformed faces")
+            unused_keys({k: "the pressure does not follow the deformed faces" for k in ("nl_load_stiffness",) if s.extra.get(k) is not None})
         if "nl_rule_points" in s.extra and s.integration == "full":  # "calculix" also sets the rule of the loads, so it still acts
             unused(s, "solver", ("integration",), "solver.extra['nl_rule_points'] gives the number of points itself")
         replaced.add("solver_tolerance")
@@ -974,6 +1001,8 @@ def _without_effect(study: StudySpec) -> dict[str, str]:
     if study.reference_temperature != _field_default(study, "reference_temperature") and not study_flags(study)["temperature_to_strain"]:
         out[f"reference_temperature = {format_quantity(study.reference_temperature, 'temperature')}"] = (
             "nothing in this study changes the temperature of a part that can strain" if t in STRUCT else f"{a_study} has no strain to measure from it")
+    if study.solver.extra.get("error_estimate") is False and t not in (_S.STATIC, _S.THERMAL_STRESS):
+        out["solver.extra['error_estimate'] = False"] = "the stress error is estimated in a static and a thermal stress study only"
     return out
 
 
@@ -999,8 +1028,22 @@ def _older_names(study: StudySpec, engine: str) -> dict[str, tuple[str, Any]]:
     return {path: (key, value) for key, value in study.solver.extra.items() if value is not None and key in read and (path := newer_name(key))}
 
 
+#: How a row says that the settings in front of these words had no part in the run.
+_NOT_USED = re.compile(r" (?:was|were) given and (?:is|are) not used: ")
+
+
+def _states_option(row: Assumption, key: str, owners_words: Sequence[str]) -> bool:
+    """Whether a row already tells what became of a key of ``solver.extra``: a row that gives the setting as the owner's, or one that says
+    it was not used. Any other row that names the key (advice, a reason, the owner's free text) does not say what was given."""
+    if row.text in owners_words:
+        return False
+    unused = _NOT_USED.search(row.text)
+    about = row.text[:unused.start()] if unused else row.text if row.source == "owner" else ""
+    return re.search(rf"\b{re.escape(key)}\b", about) is not None
+
+
 def given_options(study: StudySpec, engine: str, said: list[Assumption]) -> list[Assumption]:
-    """One owner row for each key of ``solver.extra`` that the engine of the run read and that no row in ``said`` names."""
+    """One owner row for each key of ``solver.extra`` that the engine of the run read, unless a row in ``said`` states it (``_states_option``)."""
     from fea.studies.extras import keys_read, newer_name, option_tables
 
     read, tables = keys_read(engine, StudyType(study.type).value) if study.solver.extra else frozenset(), option_tables() if study.solver.extra else {}
@@ -1010,7 +1053,7 @@ def given_options(study: StudySpec, engine: str, said: list[Assumption]) -> list
             continue
         default, meaning = next((table[key] for table in tables.values() if key in table), (None, ""))
         plain = list(default) if isinstance(default, tuple) else default
-        if value is None or (value == plain and key not in _GIVEN_BY_KEY.values()) or newer_name(key) or any(re.search(rf"\b{re.escape(key)}\b", a.text) for a in said):
+        if value is None or (value == plain and key not in _GIVEN_BY_KEY.values()) or newer_name(key) or any(_states_option(a, key, study.assumptions) for a in said):
             continue
         usual = "" if plain is None else f"; {plain!r} by default"
         out.append(Assumption(text=f"solver.extra['{key}'] is {value!r} (as given{usual}). {meaning}".rstrip(), source="owner", topic="solver"))

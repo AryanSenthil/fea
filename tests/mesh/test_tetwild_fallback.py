@@ -105,12 +105,18 @@ def test_every_cad_face_receives_triangles(meshed, name):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_planar_faces_are_tagged_exactly(meshed, name):
+    """Every triangle on a planar face carries its tag, and none is tilted, except for a sliver at an edge: fTetWild may lower a corner
+    by the envelope there, which tilts a triangle only two envelopes high a good deal. The plane is still the right face up to
+    45 degrees (cos 0.707), where the face on the other side of a right-angled edge fits as well.
+
+    Every run differs. On the tube the worst cosine was below 0.99 in 6 of 164 meshes and below 0.9 in 2 (0.84 and 0.76); where it was measured
+    (0.84), the two tilted slivers were 6e-5 of the area of their face. On the other parts it was 0.9988 or more in 12 meshes each."""
     item = meshed(name)
     mesh, tess, model = item["mesh"], item["tess"], item["model"]
     tol = mesh.meta["envelope_m"]
     x = mesh.nodes[mesh.tris[:, :3]]
     centroid = x.mean(axis=1)
-    _, normal = mesh.tri_areas_normals()
+    area, normal = mesh.tri_areas_normals()
     _, cad_normal = tess.areas_normals()
     worst_alignment = 1.0
     for face in model.faces:
@@ -122,7 +128,9 @@ def test_planar_faces_are_tagged_exactly(meshed, name):
         tagged = mesh.tri_face == face.id
         # every triangle tagged with this face lies on its plane and faces the same way
         assert (np.abs(x[tagged] @ n - offset) <= tol).all()
-        worst_alignment = min(worst_alignment, float((normal[tagged] @ n).min()))
+        alignment = normal[tagged] @ n
+        assert area[tagged][alignment <= 0.9].sum() < 1e-3 * area[tagged].sum()
+        worst_alignment = min(worst_alignment, float(alignment.min()))
         # every triangle on the plane, facing the same way, inside the face's box, carries this tag
         lo, hi = np.asarray(face.bbox[:3]) - tol, np.asarray(face.bbox[3:]) + tol
         on_plane = ((np.abs(x @ n - offset) <= tol).all(axis=1) & (normal @ n > 0.999)
@@ -130,7 +138,7 @@ def test_planar_faces_are_tagged_exactly(meshed, name):
         assert on_plane.sum() > 0
         assert (mesh.tri_face[on_plane] == face.id).all()
     print(f"\n{name}: worst normal alignment of a planar-face triangle {worst_alignment:.6f}")
-    assert worst_alignment > 0.9
+    assert worst_alignment > 0.7
 
 
 def test_progress_and_timings_are_reported(meshed):
@@ -266,16 +274,19 @@ def test_surface_with_a_gap_still_meshes():
 
 # ------------------------------------------------------- sizes, refinement, reruns
 def test_two_sizes_time_and_counts():
+    """Every run differs: in 12 pairs of meshes half the size gave 3.1 to 5.1 times the elements (mean 4.3, standard deviation 0.58), so
+    the mean of four pairs is judged, and every pair against a wider limit."""
     tess = tessellate(SHAPES["l_shape"][0](), MM)
     rows = []
-    for rel in (0.1, 0.05):
+    for rel in 4 * (0.1, 0.05):
         t0 = time.perf_counter()
         mesh = generate_mesh_tetwild(tess, MeshRecipe(size=rel * tess.diagonal()))
         rows.append((rel, time.perf_counter() - t0, mesh.n_tets, mesh.n_nodes, mesh.meta["timings_s"]["tetwild"]))
     print("\nL-shape: size/diag, total s, tets, TET10 nodes, fTetWild s")
     for row in rows:
         print(f"  {row[0]:.2f} {row[1]:6.2f} {row[2]:7d} {row[3]:7d} {row[4]:6.2f}")
-    assert rows[1][2] > 3 * rows[0][2]
+    ratios = [fine[2] / coarse[2] for coarse, fine in zip(rows[::2], rows[1::2], strict=True)]
+    assert np.mean(ratios) > 3 and min(ratios) > 2.5, ratios
 
 
 @pytest.mark.parametrize("name", NAMES)

@@ -1,13 +1,13 @@
 # Working assumptions
 
-Status: 2026-12-23. This follows the owner's decision of that day (by voice, recorded in [owner-decisions.md](owner-decisions.md)): no parameter is defined up front. Every adjustable value has a working value, the owner uses the app, and values are tuned from what use shows.
+Status: 2026-12-23; what the app says was held against the code again on 2026-12-25. This follows the owner's decision of that day (by voice, recorded in [owner-decisions.md](owner-decisions.md)): no parameter is defined up front. Every adjustable value has a working value, the owner uses the app, and values are tuned from what use shows.
 
 ## How to read this
 
 - The app has 148 adjustable values. Each one below has the value it works with today. None needs a decision now.
 - To change one, say it to Claude in plain words (each row gives an example), or set the field the row names. After that, the result lists the value as yours and no longer as a default.
 - Every result says what it assumed: ask for its confidence card, or read the assumptions in the answer of a run. A setting that a run cannot use is refused or named as not used.
-- 90 of the values show themselves when you try the app: a wrong value gives a warning, a refusal or a result that looks wrong. 58 do not; the cases that matter are in part 2, which is the part to read.
+- 92 of the values show themselves when you try the app: a wrong value gives a warning, a refusal or a result that looks wrong. 56 do not; the cases that matter are in part 2, which is the part to read.
 - 52 values have no measurement behind them. They are marked "a guess". The others name the test or timing they rest on.
 - The working value is today's value in every row. Two rules were added on 2026-12-23: a CAD repair that changes the volume by more than 1 % waits for the owner's OK, and real CAD exports should be tried before the import limits are trusted.
 
@@ -41,11 +41,11 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
 ### Mesh and joints
 
 - **Mesh settings written inside a study (size, level) are not used by a run; the stored mesh decides.**
-  - The app says: study.check and the answer of study.run say so. The stored result does not: results.confidence, results.info and results.summary carry no word of it.
+  - The app says: study.check and the answer of study.run say so, and since 2026-12-25 the stored result too: a row on the card, repeated by results.info and results.summary.
   - What to do: Ask for a new mesh (mesh.generate) and run on it; look at the mesh named on the card.
-- **With your own coarse element size the card still speaks of accurate fidelity.**
-  - The app says: Card: "Run at accurate fidelity". The size row says "as given", results.info gives the size, and the error bands are judged by the accurate targets.
-  - What to do: Read the error band and the element size, not the word accurate.
+- **With your own coarse element size the card still judges by the accurate targets.**
+  - The app says: Card: "Run on the 10 mm mesh", without the word accurate. The error bands are held against the accurate targets all the same.
+  - What to do: Read the error band and the element size, not only the colour of the card.
 - **A small hole or fillet with 8 (quick) or 16 elements per circle: the stress peak reads low and looks normal.**
   - The app says: A row with the elements per circle, and the mesh error at the peak when the estimate runs.
   - What to do: For the value you use as strength: refine that face and run a second mesh.
@@ -65,8 +65,8 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: The check passes. Every import answer has a line with size, volume and mass to compare (compare_with_cad); a repair that changes the volume by more than 1 % waits for your OK.
   - What to do: Compare volume and mass with the CAD system once per file.
 - **The file states a wrong unit, or none: every length is off by 25.4 or 1000.**
-  - The app says: No unit: a warning that mm were assumed. Wrong unit: only the size line, unless the part is below 1 mm or above 50 m.
-  - What to do: Look at the size in the first answer. The unit cannot be corrected in the app: export the file again.
+  - The app says: No unit: a warning that mm were assumed. Wrong unit: the size line of the import, and since 2026-12-25 a row on every card with the outside size in the unit of the file, to compare with the real part. The app cannot tell that a unit is wrong unless the part is below 1 mm or above 50 m.
+  - What to do: Look at the size in the first answer or on the card. The unit cannot be corrected in the app: export the file again.
 - **A check for self-crossing or overlapping bodies that ran out of time counts as a warning.**
   - The app says: The warning names the check that did not finish, and may_simulate stays true.
   - What to do: For parts with thousands of faces use limits unchecked="fail" or a longer time limit.
@@ -74,7 +74,7 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
 ### Temperatures
 
 - **A bare number is kelvin: 260 or 300 meant as degrees Celsius is solved as -13 or 27 degC.**
-  - The app says: 25 stops the run, 200 warns, from 253.15 to 2,000 nothing is said; the card shows the value in degC.
+  - The app says: 25 stops the run, 200 warns, above 253.15 K one note lists the temperatures as they were read, in K and degC; no warning.
   - What to do: Always write the unit, for example "300 degC", and read the temperatures on the card.
 - **The part is taken as free of stress at 20 degC, also when it was soldered, cast, cured or shrink-fitted.**
   - The app says: A line with the value, marked as the default. With two or more materials also a note that parts joined hot are free of stress near that temperature; with one material no such note.
@@ -83,7 +83,7 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: A row on the card: touching bodies conduct heat perfectly.
   - What to do: Draw the paste or glue as a thin body, or add the resistance by hand.
 - **A warm-up without a given step takes 100 equal steps; a fast start is blurred.**
-  - The app says: The card says only that the first step was chosen by the solver, not how long it is.
+  - The app says: The card gives the number of steps and how long each one is.
   - What to do: Give transient.initial_increment for anything faster than about a tenth of the duration, and halve it once to compare.
 
 ### Past yield and large motion
@@ -92,10 +92,10 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: A row on the card.
   - What to do: For weights and cables use a force, or pressure = dead.
 - **Small-strain plasticity (j2_small, or large deformation switched off) at large strain.**
-  - The app says: Nothing: at 47 % plastic strain neither the check nor the card warned.
+  - The app says: A warning on the card above 5 % plastic strain (small_strain_range). Nothing before the run.
   - What to do: Leave large deformation on. If it is off, look at the plastic strain and repeat the run with it on above a few percent.
 - **A linear result above yield at a local peak is only a number, the part would really yield there.**
-  - The app says: The headline gives the safety factor (below 1). The hint before the run comes only when the part looks like an overloaded beam. No row on the card.
+  - The app says: The headline gives the safety factor (below 1). The hint before the run comes only when the part looks like an overloaded beam. The card warns (stress_above_yield) and says how much of the part is past yield.
   - What to do: Read the safety factor every time; below 1 run a nonlinear study.
 
 ### Solver
@@ -107,7 +107,7 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: A warning before the run above 0.495 (material_plausible: elements can lock and come out too stiff); nothing on the size of the error.
   - What to do: Keep integration = standard, compare two meshes, and do not use the stress near bores without a check.
 - **A solid plate held only along its bottom edges is softer than theory (up to 10 % in the fourth frequency).**
-  - The app says: Nothing in your own study; only the benchmark report shows it.
+  - The app says: A row on the card when every support is on an edge, with the benchmark's numbers.
   - What to do: Hold the side faces, or accept that supports on edges are soft.
 
 ### Error bands
@@ -145,9 +145,9 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
 - **Each contact gives a little: about 0.8 to 0.9 of an element layer per joint.**
   - The app says: The depth is stated; a warning comes only above 10 % of the smallest element.
   - What to do: For stacks of pressed parts use small elements at the joints or a stiffer contact (0.1).
-- **The rebound of one loose part scatters by up to 24 %.**
-  - The app says: Nothing; the energy rows pass.
-  - What to do: Use explicit_dt_safety = 0.45 for rattling parts, and do not read one single bounce.
+- **The rebound of one loose part is not a firm number after many hits.**
+  - The app says: A row on the card when loose parts can touch. In a test, starts about a micrometre apart agreed within 1 % for ten hits (a hit is one touch of a wall) and had nothing in common a few hits later. The energy rows pass.
+  - What to do: Do not read one single bounce after many hits. A smaller time step does not cure the scatter.
 - **Sharp edges can cut through each other between two stored times.**
   - The app says: The check says that it did not look between the stored times.
   - What to do: Shorten output_interval for edge-on-edge hits, and use small elements there.
@@ -170,7 +170,7 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: The card says that the air moves between the fins at the full speed and that no air bypasses them.
   - What to do: Enter the speed between the fins; if unknown, try half of it.
 - **Pin fins, round fins and tilted fins count as open faces: too much cooling.**
-  - The app says: Only the number of faces that were taken as channels, and the general sentence about open air.
+  - The app says: A row on the card: any gap that is not between flat faces square to the CAD axes is cooled as if in the open, which is too much. Also the number of faces that were taken as channels.
   - What to do: Compare that number with your fins; otherwise give your own convection value.
 - **A closed box, warm neighbours or a board below the part are not known to the app.**
   - The app says: A row: each face is treated as if alone in open air.
@@ -179,10 +179,10 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
   - The app says: A row with both values.
   - What to do: Give the warmest air the part will see.
 - **A face that looks at a hot neighbour radiates too much (view factor 1).**
-  - The app says: The card names the emissivity and the surroundings; nothing about neighbours.
+  - The app says: The card names the emissivity and the surroundings, and says that parts do not radiate to each other.
   - What to do: Give such faces their own radiation condition with view_factor.
 - **The error shares of the cooling formulas are mostly judgement; the temperature band can be too narrow.**
-  - The app says: The band is shown; not that its shares are judgement in most formulas.
+  - The app says: The band is shown, and a row says to expect the film values 10 to 35 % off, about 50 % where the flow strikes a face; not that these shares are judgement in most formulas.
   - What to do: Measure one part and compare before you rate a product by it.
 
 ### Pictures
@@ -194,7 +194,7 @@ A wrong value here gives a result that looks normal. For each: what goes wrong, 
 ### Engine
 
 - **Constants changed in the code act only after a restart of the engine, and stored meshes keep their old verdict.**
-  - The app says: Nothing.
+  - The app says: Since 2026-12-25 a warning on every result that was computed after a file of the program changed (program_files_changed). mesh.info and mesh.generate name the quality limits that changed since a stored mesh was judged; a study run judges its elements again. Nothing when the limits of the comparison with the CAD volume and areas changed.
   - What to do: Restart the engine after an edit; mesh again with reuse=false.
 
 ## 3. Closed since the first trials
@@ -215,6 +215,7 @@ These were silent when agents first tried the app as new users. Each is now used
 - film_band called unknown: gone (tried)
 - accurate modal card asking for a check that is never made: gone (tried)
 - sizes above a tenth of the part ignored: used now (tried)
+- closed by 2026-12-25 (read in the code and its tests, not tried again): unused mesh settings on the stored result, small-strain plasticity above 5 %, a linear result above yield, parts held by edges only, the bounce of a loose part, gaps between pins, the length of the time steps of a warm-up
 
 ## 4. All values
 
@@ -440,13 +441,13 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - Shows by trying: yes. Behind it: Broken test parts: surface up to 10.8 mm away (scratch/mesh_tetwild/REPORT.md).
 - Set in: src/fea/commands/mesh.py: mesher, envelope; src/fea/mesh/tetwild.py: DEFAULT_ENVELOPE_REL (row `fallback-mesher`)
 
-**What happens when the second mesher crashes**: no second try; no memory limit of its own
+**What happens when the second mesher crashes**: it is run once more by itself, and the mesh says so; no memory limit unless one is given
 
-- What it does: Turns a crash into a clear error instead of a wrong mesh.
-- Change it: Say "try again": the same call often works. Memory: FEA_LANE_MEMORY_GB=32 before the engine starts.
+- What it does: Gets past a rare crash; a second one is a clear error instead of a wrong mesh.
+- Change it: Memory for one mesh: mesh.generate memory_limit_gb=32; for every job: FEA_LANE_MEMORY_GB=32 before the engine starts. The one retry: code only.
 - Wrong if: Many parts in one go through this mesher.
 - Shows by trying: yes. Behind it: About 1 crash in 1,200 runs (scratch/mesh_tetwild/REPORT.md).
-- Set in: src/fea/commands/_meshmake.py: run_tetwild; src/fea/mesh/tetwild.py: worker_crashed (row `fallback-mesher-crash-and-memory`)
+- Set in: src/fea/commands/_meshmake.py: _generate_with_one_retry; src/fea/mesh/tetwild.py: worker_crashed (row `fallback-mesher-crash-and-memory`)
 
 **Time limit of one meshing job**: 1 hour
 
@@ -468,9 +469,9 @@ Each row: the working value, what it does, how to change it, when it would be wr
 
 - What it does: Keeps a run tied to a mesh that has been looked at.
 - Change it: Say "make a mesh with 1 mm elements and run on it": mesh.generate size="1 mm", then study.run mesh_id=.... study.update mesh={...} only records a wish.
-- Wrong if: You change the size in the study and expect a new mesh: study.check and the answer of study.run say that it was not used, the stored result does not.
-- Shows by trying: no. Behind it: Tried: a study with its own mesh settings ran on the stored mesh; check and answer said so, results.confidence and results.info did not.
-- Set in: src/fea/commands/study.py: mesh_settings_not_used; src/fea/studies/run.py: mesh_asked (row `mesh-settings-in-study`)
+- Wrong if: You change the size in the study and expect a new mesh: study.check, the answer of study.run and the card of the stored result say that it was not used.
+- Shows by trying: yes. Behind it: Tried: a study with its own mesh settings ran on the stored mesh, and check and answer said so. The stored result says it since 2026-12-25.
+- Set in: src/fea/commands/study.py: KEPT_WITH_RESULT, mesh_settings_not_used; src/fea/studies/run.py: mesh_asked (row `mesh-settings-in-study`)
 
 **Spread of the node count that mesh.plan gives**: 0.3 to 2.5 times the estimate as limits, 0.7 to 1.4 as the likely range; with local refinements 0.35 to 2.4 and 0.4 to 1.7
 
@@ -625,8 +626,8 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - What it does: Picks how stress follows strain beyond yield.
 - Change it: Say "no plasticity" or name the law. Field: nonlinear={"plasticity": false}, solver={"extra": {"nl_model": "j2_small"}} (both tried; with a pressure j2_small needs pressure="dead").
 - Wrong if: j2_small, or large_deformation=false, above a few percent of strain. A material with a yield strength but no curve is taken as perfectly plastic.
-- Shows by trying: no. Behind it: Agrees with CalculiX to 0.2 to 0.4 %; j2_small to 1.6e-5 (1e-7 with the CalculiX rule). Tried: j2_small at 47 % plastic strain gives no warning.
-- Set in: src/fea/nonlinear/extras.py: nl_model; src/fea/core/study.py: plasticity (row `plasticity-model`)
+- Shows by trying: yes. Behind it: Agrees with CalculiX to 0.2 to 0.4 %; j2_small to 1.6e-5 (1e-7 with the CalculiX rule). The card warns above 5 % plastic strain with j2_small or without large deformation.
+- Set in: src/fea/nonlinear/extras.py: nl_model; src/fea/core/study.py: plasticity; src/fea/results/yield_limit.py: SMALL_STRAIN_LIMIT (row `plasticity-model`)
 
 **Load steps of a nonlinear run**: first 0.1 of the load, smallest 1e-6, largest 1.0, at most 500 steps
 
@@ -754,7 +755,7 @@ Each row: the working value, what it does, how to change it, when it would be wr
 
 **Mesh error at the stress peak that warns or fails**: accurate: warns above 5 %, fails above 10 %; quick: 15 % and 30 %
 
-- What it does: Tells whether the highest stress can be read as a number.
+- What it does: Tells whether the highest stress can be read as a number. A von Mises stress that is zero to within the error of the result is not judged; the card says so.
 - Change it: For one part: "refine the mesh at the peak" (mesh.generate refinements or point_sizes). The limits: code only.
 - Wrong if: You only need the stress away from the peak: the failed row can then be ignored.
 - Shows by trying: yes. Behind it: none: a guess (set together with the band targets)
@@ -800,21 +801,21 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - Shows by trying: no. Behind it: The estimate was at least 5 times the true error of the hottest place (scratch/integ_confidence/REPORT.md).
 - Set in: src/fea/studies/gates.py: temperature_error_safety, temperature_error_floor (row `temperature-band`)
 
-**Error band from two or more meshes**: safety 1.25 with three meshes that converge as expected, otherwise 3; two meshes count as first order; sizes must differ by 1.3; meshes within 10 % of the same element count are not used
+**Error band from two or more meshes**: safety 1.25 with three meshes that converge as expected, otherwise 3; two meshes count as first order; sizes must differ by 1.3; an earlier result on a mesh closer than that is left out
 
 - What it does: Extrapolates to an infinitely fine mesh and states the distance as the band.
 - Change it: Say "run it with 4 mm elements, then with 2 mm". The second study.run uses the earlier results by itself (tried with 3 meshes: the card names them). The factors: code only.
 - Wrong if: Two meshes that agree by accident; the coarse one must be run first and nothing else may change.
 - Shows by trying: yes. Behind it: Held in 45 of 45 cases with three or more meshes and 72 of 74 with two (scratch/integ_confidence/REPORT.md).
-- Set in: src/fea/studies/gates.py: gci_safety_three_mesh, gci_safety_two_mesh, two_mesh_order, least_squares_safety, min_refinement_ratio, accurate_min_meshes; src/fea/commands/study.py: MESHES_ALIKE (row `mesh-series-bands`)
+- Set in: src/fea/studies/gates.py: gci_safety_three_mesh, gci_safety_two_mesh, two_mesh_order, least_squares_safety, min_refinement_ratio, accurate_min_meshes; src/fea/commands/study.py: SERIES_SIZE_RATIO (row `mesh-series-bands`)
 
-**Limits for force, energy and heat balance and for the solve**: passes / fails at: force 1e-3 / 1e-2, energy 1e-4 / 1e-2, heat 1e-3 / 1e-2, solve 1e-8 / 1e-6, modes 1e-6 / 1e-4, matrix symmetry 0.02 / 0.10
+**Limits for force, energy and heat balance and for the solve**: passes / fails at: force 1e-3 / 1e-2, energy 1e-4 / 1e-2, heat 1e-3 / 1e-2, solve 1e-8 / 1e-6, modes 1e-6 / 1e-4, mirror symmetry of the answer 0.02 / 0.10
 
-- What it does: Shows that what goes in comes out again.
+- What it does: Shows that what goes in comes out again. The symmetry limits are for a part, supports and loads that mirror: the largest difference between the answer and its mirror image, as a share of the largest value.
 - Change it: code only
 - Wrong if: Hardly ever; a hit points to a real fault or a tolerance set too loose.
 - Shows by trying: yes. Behind it: Linear runs lie far below them. A solver tolerance of 1e-3 was tried: the solve row fails.
-- Set in: src/fea/studies/gates.py: equilibrium_pass, energy_pass, thermal_balance_pass, residual_pass, eigen_residual_pass, symmetry_pass, self_balanced_load_fraction (row `balance-gates`)
+- Set in: src/fea/studies/gates.py: equilibrium_pass, energy_pass, thermal_balance_pass, residual_pass, eigen_residual_pass, symmetry_pass, symmetry_fail, self_balanced_load_fraction (row `balance-gates`)
 
 **Buckling: when the card says the part yields first, or that a mode is only a wrinkle**: yield judged on the stress that 5 % of a body exceeds; wrinkle: largest motion within 3 elements of a support edge and less than 1 % of the volume moving
 
@@ -874,11 +875,11 @@ Each row: the working value, what it does, how to change it, when it would be wr
 
 ### Loads, start values and temperatures (7)
 
-**A temperature written without a unit**: is kelvin: 25 means 25 K; blocked or warned below 173.15 K; warned from 173.15 to 253.15 K; nothing said from there to 2,000 K
+**A temperature written without a unit**: is kelvin: 25 means 25 K; blocked or warned below 173.15 K; warned from 173.15 to 253.15 K; from there to 2,000 K a note without a warning
 
 - What it does: Reads every bare number in SI units and points out the cold ones.
 - Change it: Always write the unit: "25 degC". For real cold work: study.run override_checks=["temperature_plausible"]. The limits: code only.
-- Wrong if: 260 or 300 typed as a bare number and meant in degrees Celsius: solved as -13 and 27 degC; only the card shows the value in degC.
+- Wrong if: 260 or 300 typed as a bare number and meant in degrees Celsius: solved as -13 and 27 degC; a note before the run and the card show the value in degC.
 - Shows by trying: no. Behind it: Tried: 25 blocks when it enters the solve, 200 warns, 260 and 300 pass.
 - Set in: src/fea/core/units.py: Temperature; src/fea/studies/preflight.py: cold_temperature, cool_temperature_range, temperature_range (row `bare-temperature-number`)
 
@@ -944,8 +945,8 @@ Each row: the working value, what it does, how to change it, when it would be wr
 
 - What it does: Keeps an explicit run stable.
 - Change it: Say "halve the time step". Field: solver={"extra": {"explicit_dt_safety": 0.45}} (0.6 tried).
-- Wrong if: Loose parts that rattle: half the step brings the scatter of the rebound from 24 % to 3.3 %.
-- Shows by trying: no. Behind it: Rebound of a loose mass (scratch/explicit_contact/REPORT.md). An unstable run stops by itself.
+- Wrong if: You expect a firm rebound of a loose part after many hits: a smaller step does not cure the scatter.
+- Shows by trying: no. Behind it: A cube rattling between two walls (tests/studies/test_loose_rebound.py). An unstable run stops by itself.
 - Set in: src/fea/explicit/extras.py: explicit_dt_safety (row `time-step-safety`)
 
 **Energy error that warns or stops an explicit run**: warns above 1 %, stops at 5 % of the largest energy
@@ -1285,10 +1286,10 @@ Each row: the working value, what it does, how to change it, when it would be wr
 **Colours and colour range**: 10 bands from smallest to largest value; viridis, or blue-grey-red for signed values
 
 - What it does: Turns values into colours.
-- Change it: Say "same colour scale for both runs" or "colours from 0 to 200 MPa". Field: render.field value_range=[0, 2e8] in SI numbers (tried); not for mode shapes. Bands and colours: code only.
+- Change it: Say "same colour scale for both runs" or "colours from 0 to 200 MPa". Field: render.field value_range=[0, 2e8] in SI numbers (tried); not for mode shapes. Bands and colours: render.field bands=20 (or "continuous"), colormap="cividis".
 - Wrong if: Two pictures with automatic ranges: equal colours are not equal stress; a note names a range for both.
 - Shows by trying: yes. Behind it: none: a guess
-- Set in: src/fea/viz/style.py: DEFAULT_BANDS, SEQUENTIAL, DIVERGING; src/fea/commands/render.py: value_range (row `colour-scale`)
+- Set in: src/fea/viz/style.py: DEFAULT_BANDS, SEQUENTIAL, DIVERGING; src/fea/commands/render.py: value_range, bands, colormap (row `colour-scale`)
 
 **Picture size and number of labelled faces**: results 1280 x 960, parts 1600 x 1200, mode shapes 800 x 600 with 12 frames; the 40 largest faces get a number
 
@@ -1308,9 +1309,9 @@ Each row: the working value, what it does, how to change it, when it would be wr
 
 ### Engine and machine (11)
 
-**Which graphics card computes**: the cards without a monitor (card 1 today); a card that does not exist: card 0, or the job lane is refused
+**Which graphics card computes**: the cards without a monitor, or the only card of the machine; a named card that does not exist: the engine does not start
 
-- What it does: Keeps the card with the monitor free.
+- What it does: Keeps the card with the monitor free where there is a second one.
 - Change it: Set FEA_GPU_DEVICE=0 (or "none"), or gpu_device = 0 in machine.toml, and restart the engine (tried). gpu_lanes, when set, decides instead.
 - Wrong if: You plug the monitor into the other card: the jobs change cards. Results do not depend on it.
 - Shows by trying: yes. Behind it: Tried 0, none, a word (refused) and 9: system.settings names the card that jobs use.
@@ -1321,16 +1322,16 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - What it does: Splits the processor between jobs (at most 8 jobs, 8 GiB each, 16 GiB kept free).
 - Change it: Set FEA_CPU_THREADS=32, FEA_CPU_LANES=2 or FEA_LANE_THREADS=8 and restart the engine (threads 4 tried).
 - Wrong if: One very large CPU job: fewer, wider lanes. Results do not depend on it.
-- Shows by trying: yes. Behind it: none: a guess (fits 64 cores and 128 GB)
+- Shows by trying: yes. Behind it: none: a guess (made for 64 cores and 128 GB; works the same with 64 cores and 256 GB)
 - Set in: src/fea/core/config.py: cpu_threads, cpu_lanes, lane_threads; src/fea/engine/scheduler.py: GPU_LANE_THREADS, MAX_CPU_LANES, MIN_LANE_MEMORY_BYTES, RESERVED_MEMORY_BYTES (row `cpu-lanes-and-threads`)
 
 **Memory and time limit of one job**: none (meshing: 1 hour)
 
 - What it does: Would stop a job that eats the machine.
-- Change it: Say "stop that job". Memory: FEA_LANE_MEMORY_GB=60 and restart. A time limit: code only.
+- Change it: Say "stop that job". For one job: job.limit, or --job-time-limit and --job-memory-limit on the command line. For every job: FEA_LANE_MEMORY_GB=60 or FEA_JOB_TIME_LIMIT_S=7200 and restart.
 - Wrong if: Huge models: the desktop may stall.
 - Shows by trying: yes. Behind it: A former cap of 28 GB stopped solves that the machine could do.
-- Set in: src/fea/core/config.py: lane_memory_gb (row `job-memory-and-time-limits`)
+- Set in: src/fea/core/config.py: lane_memory_gb; src/fea/engine/limits.py: TIME_LIMIT_KEY (row `job-memory-and-time-limits`)
 
 **Jobs that need the whole machine**: not used by any command; such a job would wait its turn
 

@@ -414,8 +414,8 @@ class JobObject:
 
         ``memory_limit_hit`` is True when a memory-limit message arrived, False when the job has no memory cap,
         and None (not known) when it has a cap and no message arrived: Windows may drop the message, so its
-        absence does not show that the cap held. ``abnormal_exits`` counts the messages that arrived, so it is
-        a lower bound.
+        absence does not show that the cap held; and it posts that message once in the life of a job, however
+        often memory is refused. ``abnormal_exits`` counts the messages that arrived, so it is a lower bound.
         """
         acc = self._accounting()
         lim = self._limits()

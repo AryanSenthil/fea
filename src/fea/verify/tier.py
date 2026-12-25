@@ -13,7 +13,7 @@ folder of the tier that did not finish; cases are read back only when nothing th
 
 Exit codes, for a scheduler:
 
-* 0: every target that was read is inside its band, and every solve that was started finished;
+* 0: every target that was read is inside its band, and no solve failed or left a target that counts without a value;
 * 1: a target missed its band;
 * 2: the command line is wrong;
 * 3: no miss, but a solve, a mesh or a case failed, a solve ended without the value of a target, or no target at all
@@ -51,7 +51,7 @@ log = logging.getLogger(__name__)
 
 EXIT_PASSED, EXIT_MISSED, EXIT_USAGE, EXIT_UNCHECKED, EXIT_BROKEN, EXIT_TIME = 0, 1, 2, 3, 4, 5
 MEANING = {
-    EXIT_PASSED: "every target that was read is inside its band and every solve that was started finished",
+    EXIT_PASSED: "every target that was read is inside its band, and no solve failed or left a target that counts without a value",
     EXIT_MISSED: "a target missed its band",
     EXIT_UNCHECKED: "no target missed, but a solve, a mesh or a case failed, or a target or all of them could not be read, so "
                     "something was not checked",

@@ -151,7 +151,7 @@ def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved
     from fea.core.study import LocalSize
     from fea.core.study import MeshRecipe as Recipe
     from fea.mesh.generate import one_writer
-    from fea.mesh.tetwild import agreed_envelope
+    from fea.mesh.tetwild import POINT_SIZE_FIELD, agreed_envelope
 
     envelope = agreed_envelope(envelope, recipe)  # one value, whichever way it was given: the same request, the same mesh id
     # the sizes Gmsh would use, so the fallback does not lower the fidelity in silence
@@ -162,6 +162,8 @@ def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved
                    extra={k: v for k, v in recipe.extra.items() if k.startswith("tetwild_")})
     inputs = {"mesher": FTETWILD, "version": _version("pytetwild"), "format": FORMAT_VERSION, "geometry_id": model.id, "brep_sha256": file_sha256(model.brep_path),
               "recipe": asked.model_dump(mode="json", exclude={"threads"}), "envelope": envelope}
+    if asked.point_sizes:  # meshes stored before the field was made finer around points are not what is made now
+        inputs["point_size_field"] = POINT_SIZE_FIELD
     mesh_id = content_id("mesh", inputs)
     folder = ctx.workspace.mesh_dir(mesh_id)
     if not reuse and (folder / RECORD_NAME).is_file() and (folder / ARRAYS_NAME).is_file():

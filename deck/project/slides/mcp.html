@@ -1,13 +1,13 @@
 <section id="mcp">
 <div class="head">
 <p class="eyebrow">MCP DESIGN</p>
-<h2>Claude’s toolbox: 25 commands around one study</h2>
+<h2>Claude’s toolbox: 68 commands around one study</h2>
 </div>
 <div class="grid4" style="gap:24px">
-<div class="card" style="padding:24px 28px"><p class="label">SET UP</p><p class="tool" style="line-height:1.35">import_geometry<br>inspect_geometry<br>select_faces<br>detect_contacts<br>find_material<br>propose_setup<br>put_study<br>validate_study</p></div>
-<div class="card" style="padding:24px 28px"><p class="label">RUN</p><p class="tool" style="line-height:1.35">run_study<br>plan_sweep<br>run_sweep<br>get_job<br>cancel_job</p></div>
-<div class="card" style="padding:24px 28px"><p class="label">RESULTS</p><p class="tool" style="line-height:1.35">get_summary<br>query_results<br>compare_runs<br>render_view<br>check_convergence<br>fit_response<br>export_results</p></div>
-<div class="card" style="padding:24px 28px"><p class="label">CONTEXT</p><p class="tool" style="line-height:1.35">get_project<br>get_ui_state<br>explain<br>log_decision<br>read_ledger</p></div>
+<div class="card" style="padding:24px 28px"><p class="label">SET UP</p><p class="tool" style="line-height:1.35">geometry_import<br>geometry_faces<br>geometry_gate<br>materials_list<br>mesh_generate<br>study_create<br>study_update<br>study_check</p></div>
+<div class="card" style="padding:24px 28px"><p class="label">RUN</p><p class="tool" style="line-height:1.35">study_run<br>study_mesh_series<br>job_wait<br>job_get<br>job_cancel</p></div>
+<div class="card" style="padding:24px 28px"><p class="label">RESULTS</p><p class="tool" style="line-height:1.35">results_summary<br>results_confidence<br>results_probe<br>results_sql<br>render_field<br>render_views<br>results_export_vtu</p></div>
+<div class="card" style="padding:24px 28px"><p class="label">CONTEXT</p><p class="tool" style="line-height:1.35">study_list<br>study_diff<br>results_list<br>system_settings<br>system_doctor</p></div>
 </div>
 <div class="spacer"></div>
 <div class="grid3">
@@ -15,5 +15,5 @@
 <div><h3>Long runs</h3><p>MCP tasks sit on durable SQLite jobs, so a restart loses nothing. Floor: Claude Code v2.1.331 (desktop app).</p></div>
 <div><h3>Small answers</h3><p>Summaries stay under 2,000 tokens (suggested); Claude Code caps a tool’s output at 25,000.</p></div>
 </div>
-<div class="footer"><p>Tool names are suggested; build steps 1–2 need about 15 · sources: build-plan.md, review-05</p><p class="page"></p></div>
+<div class="footer"><p>A selection, as built on 2026-12-25 · every command: docs/commands.md · sweeps, response fits and a decision log are not built</p><p class="page"></p></div>
 </section>

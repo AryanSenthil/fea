@@ -219,10 +219,10 @@ class _Canvas:
     def __init__(self, width: int, height: int):
         _, _, _, rc, _ = _vtk()
         self.w, self.h = int(width), int(height)
+        samples = card.samples_for(self.w, self.h, style.MULTISAMPLES)  # first: it refuses a picture that does not fit
         rw = rc.vtkRenderWindow()
         rw.SetOffScreenRendering(1)
         rw.SetSize(self.w, self.h)
-        samples = card.samples_that_fit(self.w, self.h, style.MULTISAMPLES, card.free_bytes())
         rw.SetMultiSamples(samples)
         self.notes: list[str] = []
         if samples < style.MULTISAMPLES:
@@ -1597,6 +1597,7 @@ def render_mode_frames(
     w, h = _check_size(size)
     if n_frames < 2:
         raise InputError("n_frames must be at least 2")
+    card.require_room(w, h, card.free_bytes())  # before the folder is made
     u = _check_values(mesh, mode_shape, 3)
     umag = np.linalg.norm(u, axis=1)
     umax = float(umag.max())
@@ -1704,12 +1705,13 @@ def render_step_frames(
     gif: bool = True,
     apng: bool = True,
     frame_ms: int = 200,
+    per_element: bool = False,
     on_frame: Callable[[int, int], None] | None = None,
 ) -> FramesInfo:
     """A scalar field over the steps of a result: one PNG per step, an animated GIF and an animated PNG (Pillow, no extra package).
 
-    ``load(k)`` gives the node values (SI) of frame k and its displacement, or None for the undeformed shape; it is called
-    twice per frame, so that only one step is in memory at a time. ``captions[k]`` says which step frame k shows; it is written
+    ``load(k)`` gives the values of frame k (SI, one per node; with ``per_element`` one per element, each drawn in one
+    colour) and its displacement, or None for the undeformed shape; it is called twice per frame, so that only one step is in memory at a time. ``captions[k]`` says which step frame k shows; it is written
     above the part with the largest and smallest value of that step. Colours, deformation factor and camera are the same in
     all frames: the legend spans the values of all of them unless ``value_range`` is set, and the automatic factor is
     that of the largest displacement. The last frame stands for ``LAST_FRAME_MS``. At most ``MAX_STEP_FRAMES`` frames of at
@@ -1726,8 +1728,8 @@ def render_step_frames(
     if max(w, h) > MAX_STEP_FRAME_PIXELS:
         raise InputError(f"a frame of an animation is at most {MAX_STEP_FRAME_PIXELS} pixels a side, got {w} x {h}", code="frame_too_large",
                          hint="ask for a smaller size; a single picture may be larger")
+    card.require_room(w, h, card.free_bytes())  # before every step is read
     unit, label = _resolve_unit_label(unit, label, field, step_kind, title)
-    judged = selected_nodes(mesh, faces=faces, bodies=bodies)
     surf = surface_arrays(mesh, faces=faces, bodies=bodies)
     n_steps = n * (2 + bool(gif) + bool(apng))
     done = itertools.count()
@@ -1745,7 +1747,8 @@ def render_step_frames(
     for k in range(n):
         step()
         values, u = load(k)
-        v = _check_values(mesh, values)[judged]
+        picked = _picture_values(mesh, values, per_element, faces=faces, bodies=bodies)
+        v = picked.values[picked.judged]
         ok = np.isfinite(v)
         undefined += not ok.all()
         ranges.append((float(v[ok].min()), float(v[ok].max())) if ok.any() else None)
@@ -1760,6 +1763,8 @@ def render_step_frames(
         raise InputError("the field has no finite value on the shown part in any frame", code="empty_field")
     ends = np.array([min(r[0] for r in known), max(r[1] for r in known)])
     fld = _prepare_field(ends, np.arange(2), unit=unit, label=label, value_range=value_range, colormap=colormap, bands=bands, ceiling=_ceiling(field))
+    if per_element:
+        fld.notes.append(ELEMENT_NOTE)
     _, scale, note = _deformation(mesh, u_largest, deformation_scale)
     if scale is not None:
         note += " The same factor in every frame."
@@ -1795,8 +1800,8 @@ def render_step_frames(
             step()
             values, u = load(k)
             disp = None if scale is None or u is None else scale * np.nan_to_num(np.asarray(u, dtype=np.float64))
-            shown = fld.unit.to_display(_check_values(mesh, values))
-            scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=shown, clip=None)
+            shown = fld.unit.to_display(np.asarray(values, dtype=np.float64))  # its shape was checked in the first pass
+            scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=shown, clip=None, per_element=per_element)
             renderer.RemoveAllViewProps()
             _draw_scene(renderer, scene, fld, show_edges=show_edges, show_undeformed=show_undeformed, height=h)
             for i, actor in enumerate(captions_drawn):
@@ -1810,7 +1815,7 @@ def render_step_frames(
     gif_path, apng_path = _write_animations(directory, "steps", paths, _open_frame, gif=gif, apng=apng, duration=duration, step=step)
     notes = [*fld.notes, *canvas.notes]
     if undefined:
-        notes.append(f"In {undefined} of {n} frames the field has no defined value at some nodes; they are drawn grey and left out of the range.")
+        notes.append(f"In {undefined} of {n} frames the field has no defined value {'in some elements' if per_element else 'at some nodes'}; they are drawn grey and left out of the range.")
     return FramesInfo(
         frames=paths, gif=str(gif_path) if gif_path else None, apng=str(apng_path) if apng_path else None, width=w, height=h,
         deformation_scale=scale, deformation_note=note, camera=camera, display_unit=fld.unit.symbol, value_range=(fld.lo, fld.hi),

@@ -27,7 +27,8 @@ What this path gives up compared with the main mesher:
 * **No interface triangles between touching bodies**, ``recipe.min_size`` is ignored, and local sizes
   (``refinements``, ``elements_per_circle``, ``point_sizes``) act only through fTetWild's sizing field, which it
   applies during optimization, so they are targets rather than limits. ``meta["point_sizes"]`` says what became of
-  each point: a sphere no larger than one element often gets elements up to twice the size.
+  each point. The mesher is given ``POINT_SIZE_FIELD`` times the size of a point, because its edges come out longer than
+  its sizing field says; a sphere no larger than one element can still get larger elements.
 """
 
 from __future__ import annotations
@@ -107,6 +108,13 @@ DEFAULT_STOP_ENERGY = 10.0
 DEFAULT_MAX_ITERATIONS = 80
 #: Local size grows by this much per unit distance from a refined face.
 SIZING_GRADING = 0.5
+#: The sizing field holds this many times the size asked for around a point. fTetWild's edges are longer than its field says and differ
+#: from run to run. Mean edge in the sphere over the size asked for, at 1.0 and at 0.8: in a flat block 1.26 (1.18 to 1.36, 12 meshes)
+#: and 1.05 (0.97 to 1.17, 14 meshes), on a tube 1.09 and 0.91, inside its wall 1.10 and 0.95 (5 meshes each). The spread stays the same
+#: (standard deviation 0.06 in the block); what goes is the excess. It takes about 15 to 50 percent more elements in the whole mesh of those parts, and up
+#: to a fifth more time in the mesher. Other settings do not help: 5 passes give what 80 give (the stop energy is
+#: reached before), and with a stop energy of 5 the block's mesh was not ready after ten minutes, where 10 takes a second.
+POINT_SIZE_FIELD = 0.8
 #: Background grid cells along the longest side of the sizing field.
 SIZING_GRID_CELLS = 40
 #: The grid gets extra planes around the spheres of the point sizes, in the order given, until it would have more points than this
@@ -239,7 +247,7 @@ def generate_mesh_tetwild(
         "size_m": size_m,
         "envelope_m": envelope_m,
         "size_targets": [[ids, s] for ids, s in targets if s < size_m],
-        "point_targets": [[list(p.point), p.size, p.radius] for p in points if p.transition > 0.0],
+        "point_targets": [[list(p.point), POINT_SIZE_FIELD * p.size, p.radius] for p in points if p.transition > 0.0],
         "threads": int(recipe.threads or (lane.threads if lane is not None else DEFAULT_THREADS)),
         "stop_energy": float(extra.get(EXTRA_STOP_ENERGY, DEFAULT_STOP_ENERGY)),
         "max_iterations": int(extra.get(EXTRA_MAX_ITERATIONS, DEFAULT_MAX_ITERATIONS)),
@@ -421,6 +429,8 @@ def _remove_folder(folder: Path) -> None:
 # ------------------------------------------------------------------ inside the worker
 def _mesh_surface(tess: Tessellation, job: dict[str, Any], report: Progress) -> Mesh:
     """Mesh a surface with the resolved settings of ``generate_mesh_tetwild``; ``tetwild_worker.py`` calls this."""
+    from fea.mesh.generate import check_node_numbers
+
     timings: dict[str, float] = {}
     size_m, envelope_m, threads = job["size_m"], job["envelope_m"], job["threads"]
     diag = tess.diagonal()
@@ -448,6 +458,7 @@ def _mesh_surface(tess: Tessellation, job: dict[str, Any], report: Progress) -> 
     t0 = time.perf_counter()
     points, tet4 = _clean_tets(points, tet4)
     nodes, tets = tet4_to_tet10(points, tet4)
+    check_node_numbers(len(nodes))
     tris, tri_tet, tri_local = boundary_tris(tets)
     timings["tet10"] = time.perf_counter() - t0
 

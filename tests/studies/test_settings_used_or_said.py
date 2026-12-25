@@ -23,6 +23,7 @@ from fea.core.study import (
     LocalSize,
     MeshRecipe,
     PointSize,
+    PressureLoad,
     SolverOptions,
     TransientOptions,
 )
@@ -215,6 +216,24 @@ def test_an_option_named_inside_a_longer_one_still_has_its_row():
     study = make("static", solver=inhouse(extra={"error_estimate": False}))
     said_already = [type(study_row)(text="solver.extra['error_estimate_more'] is 1", source="owner") for study_row in collect_assumptions(study)[:1]]
     assert len(given_options(study, "linear", said_already)) == 1
+
+
+PRESSED = [PressureLoad(faces=F(2), magnitude=1e4)]
+
+
+@pytest.mark.parametrize("kind, extra, more, why", [
+    ("nonlinear_static", {"nl_pressure": "dead"}, {}, "the study has no pressure load"),
+    ("nonlinear_static", {"nl_load_stiffness": "none"}, {}, "the study has no pressure load"),
+    ("nonlinear_static", {"nl_pressure": "dead", "nl_load_stiffness": "none"}, {"loads": PRESSED}, "the pressure does not follow the deformed faces"),
+    ("dynamic", {"explicit_pressure": "dead"}, {"transient": TransientOptions(duration=2.0e-6, scheme="explicit")}, "the study has no pressure load"),
+    ("modal", {"error_estimate": False}, {"loads": []}, "the stress error is estimated in a static and a thermal stress study only"),
+])
+def test_an_option_without_effect_is_said_not_to_be_used(kind, extra, more, why):
+    """Given under its older name, or in a study whose results it does not change."""
+    result = run(make(kind, solver=inhouse(extra=extra), **more), confidence=False)
+    key = list(extra)[-1]
+    assert unused(result) == {f"solver.extra['{key}'] = {extra[key]!r}": why}
+    assert len([a for a in result.assumptions if key in a.text and f"not used: {why}" in a.text]) == 1
 
 
 # ------------------------------------------------------------------------------------------ the file's unit

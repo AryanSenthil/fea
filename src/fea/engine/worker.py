@@ -97,6 +97,11 @@ GPU_WARM_UP_POLL_SECONDS = 0.05
 #: How long a worker whose job seems to have met its memory limit waits for the scheduler to say so (seconds). The
 #: scheduler looks every 0.02 s; no word means that a smaller limit inside the job refused the memory.
 MEMORY_WORD_SECONDS = 2.0
+#: A failure is put down to a refusal of memory when the last one came at most this long before it (seconds). A program that is
+#: refused memory gives up at once; a command that went on for longer had done without it.
+REFUSAL_COUNTS_SECONDS = 2.0
+#: How long a worker whose last refusal is older than that waits for word of a newer one (seconds): some rounds of the scheduler.
+NEWER_WORD_SECONDS = 0.2
 
 
 class GpuWarmUp:
@@ -262,6 +267,7 @@ class _Control:
         self.time_limit: tuple[float, float] | None = None  # the limit the job was stopped at and the time it had taken (seconds)
         self.memory_refused = threading.Event()  # a process of this job was refused memory at the job's cap ...
         self.memory_used = 0  # ... when the job had taken this much (bytes)
+        self.memory_refused_at = 0.0  # when the word of the last refusal came (time.monotonic)
         self.on_engine_gone: Any = None  # set by run_job once it can clean up
         fd = os.dup(0)  # private copy; children must not inherit the control pipe
         nul = os.open(os.devnull, os.O_RDONLY)
@@ -284,7 +290,7 @@ class _Control:
                         self.time_limit = (float(limit), float(used))
                         self.cancel.set()
                     elif word.startswith("memory_limit "):
-                        self.memory_used = int(word.split()[1])
+                        self.memory_used, self.memory_refused_at = int(word.split()[1]), time.monotonic()
                         self.memory_refused.set()
         except OSError:
             pass
@@ -420,7 +426,8 @@ class WorkerContext:
         self.lane = lane
         #: The memory cap this whole job runs under; None for none. A command that starts a program with a cap of its own stays below it.
         self.memory_limit_bytes = memory_limit_bytes
-        self.request_refused = False  # the command ended with an error about the request itself, which memory has no part in
+        self.own_reason = False  # the command ended with an error that no lack of memory brings about
+        self.failed_at = 0.0  # when the command raised its error (time.monotonic)
         self._reporter = reporter
         self._cancel = cancel
 
@@ -485,7 +492,14 @@ def _execute(
     """Run the command; returns (state, result, error). Never raises."""
     import traceback
 
-    from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError
+    from fea.core.errors import (
+        FeaError,
+        GateFailure,
+        InputError,
+        JobCancelled,
+        NotSupportedError,
+        ToolMissingError,
+    )
     from fea.engine import limits
     from fea.engine.gpu_loss import lost_gpu_error
     from fea.engine.registry import error_json, result_json, validate_args
@@ -506,15 +520,17 @@ def _execute(
             return "failed", None, limits.time_error(*control.time_limit, lane=ctx.lane, log=str(log_path))
         return "cancelled", None, None
     except FeaError as exc:
+        ctx.failed_at = time.monotonic()
         if (lost := lost_gpu_error(exc)) is not None:
             return "failed", None, error_json(lost)
         log.error("the command failed: %s: %s", exc.code, exc.message)
-        ctx.request_refused = isinstance(exc, (InputError, NotSupportedError))
+        ctx.own_reason = isinstance(exc, (InputError, NotSupportedError, ToolMissingError, GateFailure))
         return "failed", None, error_json(exc)
     except MemoryError:
         traceback.print_exc()
         return "failed", None, limits.memory_error(ctx.memory_limit_bytes, _committed_bytes(), lane=ctx.lane, log=str(log_path))
     except BaseException as exc:  # noqa: BLE001 - a job must always end with a recorded state
+        ctx.failed_at = time.monotonic()
         if (lost := lost_gpu_error(exc)) is not None:
             return "failed", None, error_json(lost)
         # the record names an incident; the exception's text and traceback go to this job's log under that id
@@ -554,6 +570,14 @@ def _memory_refused(control: _Control, limit: int, job_object: str | None) -> in
         if seen is None or seen[1] <= limit or not control.memory_refused.wait(MEMORY_WORD_SECONDS):
             return None
     return control.memory_used
+
+
+def _refused_before(control: _Control, failed_at: float) -> bool:
+    """Whether the last refusal of memory came so shortly before the command failed that it can be the reason."""
+    since = failed_at - REFUSAL_COUNTS_SECONDS
+    if control.memory_refused_at < since:  # the word of a second refusal may still be on its way
+        time.sleep(NEWER_WORD_SECONDS)
+    return control.memory_refused_at >= since
 
 
 def _cuda_loaded() -> bool:
@@ -693,7 +717,7 @@ def run_job(
     if control is not None and memory_limit_bytes and state in ("succeeded", "failed"):
         used = _memory_refused(control, memory_limit_bytes, memory_job)  # for a job that succeeds the scheduler's event says it
         if used is not None and error is not None and error["code"] not in ("out_of_memory", "job_time_limit", GPU_LOST):
-            if ctx.request_refused:
+            if ctx.own_reason or not _refused_before(control, ctx.failed_at):
                 error = limits.with_refused_memory(memory_limit_bytes, used, error)
             else:
                 error = limits.refused_memory_error(memory_limit_bytes, used, error, lane=lane, log=str(log_path))

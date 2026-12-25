@@ -93,6 +93,8 @@ _STAGES = list(STAGE_FRACTION)
 _FLIP_TET10 = np.array([0, 2, 1, 3, 6, 5, 4, 7, 9, 8], dtype=np.int64)
 #: Below this many corner nodes the three corners of a triangle fit into one 64-bit number (the cube root of 2^64 is 2.64 million).
 PACKED_CORNERS = 2_600_000
+#: Most nodes a mesh can have: ``Mesh`` and its file number them in 32 bits.
+MOST_NODES = int(np.iinfo(np.int32).max)
 
 _HINTS = {
     "geometry_mismatch": "the cached .brep and the geometry model disagree; import the geometry again",
@@ -422,6 +424,13 @@ def triangle_keys(n_corner: int, *triangles: np.ndarray) -> list[np.ndarray]:
     return [p * base + c[:, 2] for p, c in zip(leading, ordered, strict=True)]
 
 
+def check_node_numbers(n_nodes: int) -> None:
+    """Refuse a mesh with more nodes than the 32-bit node numbers of ``Mesh`` can count."""
+    if n_nodes > MOST_NODES:
+        raise NotSupportedError(f"the mesh has {n_nodes:,} nodes; more than {MOST_NODES:,} cannot be numbered in a mesh file", code="mesh_too_large",
+                                hint="give a larger element size, and refine only the faces that matter")
+
+
 def to_contract(
     nodes: np.ndarray,
     gmsh_tets: np.ndarray,
@@ -440,6 +449,7 @@ def to_contract(
     that two glued bodies share (one id, owned by ``face_body``), the second body: its triangles are
     returned once, on the owner's side, so their normals point out of the owning body.
     """
+    check_node_numbers(nodes.shape[0])
     tets = np.ascontiguousarray(gmsh_tets[:, GMSH_TO_VTK_TET10], dtype=np.int64)
     # A left-handed element (corners and curved Jacobian both negative) is renumbered. One whose corners
     # alone are inverted, while the curved element is not, is refused: renumbering it would turn the
@@ -457,9 +467,6 @@ def to_contract(
             code="invalid_elements", hint=_HINTS["invalid_elements"], details={"elements": bad[:50].tolist()},
         )
 
-    if nodes.shape[0] > np.iinfo(np.int32).max:
-        raise NotSupportedError(f"the mesh has {nodes.shape[0]:,} nodes; more than {np.iinfo(np.int32).max:,} cannot be numbered in a mesh file", code="mesh_too_large",
-                                hint="give a larger element size, and refine only the faces that matter")
     # Key every tetrahedron face by its sorted corner nodes, numbered among the corner nodes only.
     corner_ids = np.unique(tets[:, :4])
     n_corner = int(corner_ids.shape[0])

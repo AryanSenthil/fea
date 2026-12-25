@@ -35,6 +35,7 @@ from typing import Any, Literal
 import numpy as np
 
 from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError
+from fea.core.geometry import GeometryModel
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
 from fea.core.results import Assumption, Check, Provenance, ResultSet
@@ -118,6 +119,8 @@ PARTICIPATION_NOTES = {
            "moves the whole body (what a base excitation does), so its participation factors and effective masses "
            "differ slightly from these on the same mesh",
 }
+#: Name of the note on a result that was computed while the program's own files were newer than the program in memory.
+CHECK_CODE = "program_files_changed"
 #: The failed check on the partial result of a run that stopped early (the explicit adapter writes its own).
 CHECK_COMPLETED = "run_completed"
 
@@ -679,6 +682,27 @@ def _name_unused_settings(result: ResultSet, study: StudySpec, mesh: Mesh, mesh_
     result.checks[:] = [*(c for c in result.checks if c.name != CHECK_UNUSED), check]
 
 
+def _state_geometry(result: ResultSet, study: StudySpec, geometry: Any) -> None:
+    """The unit the file was read in, its healing and its outside size among the assumptions, whichever engine built the result."""
+    if not isinstance(geometry, GeometryModel):  # a caller may have the gate report alone, for the card
+        return
+    from fea.studies.assumptions import with_geometry
+
+    result.assumptions = with_geometry(result.assumptions, geometry, stated=len(study.assumptions))
+
+
+def _name_changed_code(result: ResultSet) -> None:
+    """One warning when files of the program were edited after this process started: the run went by what was loaded before."""
+    from fea.core.source import changed_since_start
+
+    if changed := changed_since_start():
+        shown = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        result.checks.append(Check(
+            name=CHECK_CODE, status="warn", kind="note", details={"files": changed},
+            message=f"Files of the program were changed after it was started ({shown}). This run may have used them as they were before: a "
+                    "constant changed in the code acts only after a restart of the engine."))
+
+
 def _attach_card(result: ResultSet, mesh: Mesh, study: StudySpec, materials: dict[int, Material], *,
                  reuse: Mapping[str, Any] | None = None, **evidence: Any) -> None:
     """Build the confidence card; when that is not possible the result stays, with a note check that says why.
@@ -797,6 +821,8 @@ def _keep_partial(exc: FeaError, mesh: Mesh, study: StudySpec, materials: dict[i
         if not any(check.name == CHECK_COMPLETED for check in partial.checks):
             partial.checks.append(_stopped_check(exc, partial))
         _name_unused_settings(partial, study, mesh, mesh_asked)
+        _state_geometry(partial, study, evidence.get("geometry"))
+        _name_changed_code(partial)
         if confidence:
             _attach_card(partial, mesh, study, materials, **evidence)
     except Exception:  # the error on its way out is the one the caller must see
@@ -987,6 +1013,8 @@ def run_study(
         if text not in result.provenance.notes:
             result.provenance.notes.append(text)
     _name_unused_settings(result, study, mesh, mesh_asked)
+    _state_geometry(result, study, geometry)
+    _name_changed_code(result)
     if confidence:
         compared = None
         if compare_solvers:

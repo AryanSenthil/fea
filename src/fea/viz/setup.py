@@ -32,6 +32,7 @@ from fea.core.errors import InputError
 from fea.core.materials import get_material
 from fea.core.mesh import Mesh
 from fea.core.study import STRUCTURAL_TYPES, THERMAL_TYPES, StudySpec, is_resolved
+from fea.viz import card
 from fea.viz.faces import (
     DEFAULT_SIZE,
     FONT_MIN_PX,
@@ -1037,7 +1038,7 @@ def render_setup(mesh: Mesh, study: StudySpec, path: str | Path, *, view: ViewSp
     extra = [s[2].points for s in syms] + [line for lines in walls.values() for line in lines]
     grey = _rgb(PART_GREY)
     rgb = np.array([tint.get(int(f), grey) for f in surf.face], dtype=np.uint8)
-    with Scene(vw, vh) as scene:
+    with Scene(vw, vh, asked=(W, H)) as scene:
         scene.add(surf.shape(), cell_rgb=rgb, ids=surf.face, smooth=surf.curved)
         for _, kind, poly, _ in syms:
             scene.add(poly, color=COLORS[kind], ids=SYMBOL_ID, smooth=True, solid=False)
@@ -1320,7 +1321,7 @@ def render_mesh(mesh: Mesh, path: str | Path, *, quality: np.ndarray | str | Non
         rgb = _ramp(np.nan_to_num(q[tet_of_tri], nan=lo if worse == "low" else hi), lo, hi, worse == "low")
     else:
         rgb = np.broadcast_to(np.array(_rgb(PART_GREY), np.uint8), (len(surf.face), 3))
-    with Scene(vw, vh) as scene:
+    with Scene(vw, vh, asked=(W, H), smallest=card.SMALLEST_MESH) as scene:
         scene.add(surf.shape(), cell_rgb=rgb, ids=surf.src + 1, smooth=False)
         cam = fit_camera(surf.points, view, vw, vh)
         frame = scene.render(cam)

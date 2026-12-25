@@ -1,7 +1,8 @@
-# Engine build status (2026-12-23)
+# Engine build status (2026-12-23, corrected against the code on 2026-12-25)
 
 Detail is in `scratch/coord/ledger.md`; every engine has a `REPORT.md` in its `scratch/` folder. Numbers were measured on
-machine A by the builders unless marked otherwise. Nothing is committed to git yet (deferred by the owner).
+machine A by the builders unless marked otherwise. The `scratch/` folders stayed on machine A and are not in the repository. The code
+is in git with a remote on GitHub since 2026-12-24. Counts and timings below are those of 2026-12-23 unless a line says otherwise.
 
 ## Where it stands
 
@@ -14,9 +15,10 @@ machine A by the builders unless marked otherwise. Nothing is committed to git y
   such result says so. A second method, `explicit_contact_scheme` = "points", is within 1.3 % on all three meshes.
 - New study inputs are in: moment loads, supports on edges, linear or stored temperature fields, mesh size at a point,
   view factor for radiation, solver controls, start velocity, rigid walls and general contact. Each engine uses an input
-  or refuses it by name; none ignores one silently (table in `scratch/contract_growth/FIELDS.md`).
+  or refuses it by name; none ignores one silently (`python -m fea.studies.inputs` prints the table).
 - Full test suite on 2026-12-23: 7,010 tests, one failure, which was in the test itself and is fixed; the explicit engine's
-  own 253 tests ran separately: 252 pass, one is skipped. 
+  own 253 tests ran separately: 252 pass, one is skipped. On 2026-12-25, on the second machine (commit c708ad3): 10,133 passed,
+  7 skipped, 1 failed (`tests/ccx/test_review_model.py`, fixed on the solver stream's branch).
 - Accuracy run on 2026-12-23, 32 known problems with 142 numbers, each on up to three meshes (52 minutes; reports in
   `verify/reports/2026-12-23/`). On the finest mesh solved, **140 of 142 numbers are inside their limit on at least one
   engine**. The table counts each engine alone.
@@ -72,7 +74,7 @@ About 108,000 lines of engine code and 82,000 lines of tests. Tests are counts f
 | CalculiX route | Every study type but cooling films, on the same mesh, as the second opinion | 485 |
 | Studies | Pre-run check, assumptions list, runners, confidence card, evidence | 893 |
 | Results and pictures | Store, tables (Parquet and SQL), queries, summary; field, mode, mesh and set-up pictures | 273 |
-| Engine and interfaces | Durable jobs in worker processes, GPU routing; MCP server, HTTP API and command line from one registry of 61 commands | 902 |
+| Engine and interfaces | Durable jobs in worker processes, GPU routing; MCP server, HTTP API and command line from one registry of 68 commands (2026-12-25) | 902 |
 | Commands | geometry, mesh, materials, study, set-up, results, render, verify, system | 375 |
 | Verification | 32 cases with 142 numbers from closed forms or published benchmarks | 1,404 |
 
@@ -130,8 +132,9 @@ known answer:
 | one mesh, lowest buckling factor | 22 | 22 | no band for 34 more |
 | one mesh, highest steady temperature | 80 | 80 | |
 
-The one-mesh rows count each mesh twice, once per integration rule. There is no one-mesh band for higher modes,
-transient temperatures, large deformation or dynamic events; the card says so.
+The one-mesh rows count each mesh twice, once per integration rule. There is no one-mesh band for
+transient temperatures, large deformation, yielded material or dynamic events; the card says so. Higher modes and higher
+buckling factors have one since 2026-12-25, by the rule of the lowest; how often it holds has not been counted.
 
 ## Faults the reviews and fixes found (worth knowing)
 
@@ -198,24 +201,30 @@ Contact in events
   become the default once its friction and border faults are solved.
 
 Geometry and mesh
-- The gate cannot tell a valid but different solid. Recommended: healing that changes volume by more than about
-  1 % always waits for an OK, even inside tolerance. Not done yet.
+- The gate cannot tell a valid but different solid. Healing that changes the volume of the part or of a body by more than
+  1 % always waits for an OK, even inside tolerance: done on 2026-12-23 (`VOLUME_CHANGE_NEEDS_APPROVAL_REL` in
+  `src/fea/geometry/heal.py`, `tests/geometry/test_healing_volume.py`). The 1 % is a judgement.
 - Accepting repairs is flagged so a client asks the owner before it runs.
-- fTetWild: results differ from run to run; about 1 crash in 1,200 runs (contained; retry once recommended); no
-  default timeout or memory limit. Its warnings block a solve unless accepted.
+- fTetWild: results differ from run to run; about 1 crash in 1,200 runs (contained, and run once more by itself since
+  2026-12-25). `mesh.generate` ends after 1 hour unless told otherwise; a memory limit exists only when one is given
+  (`memory_limit_gb`). Its warnings block a solve unless accepted.
 - Mesher fidelity table: quick is diagonal/25, accurate is diagonal/60 with 3 elements through a wall (about 850,000
   nodes on thin parts). At quick the recipe uses 1 element through a wall while the thickness module suggests 2.
 - All geometry tests use OpenCascade-written files. Real CAD exports have not been tried.
 
 Engine and interfaces
-- If the configured GPU is missing, work falls back to card 0 (the display card on machine A) with a warning.
+- When no card is configured the engine takes one that drives no display, else the only card. A configured card that the
+  machine lacks is refused when the engine starts; only GPU work in the engine's own process would fall back to card 0.
 - `fea doctor` exits 0 even when a check fails.
 - HTTP: port 47815, no TLS, 32 MiB body limit, one engine per state folder.
 - Picture limits: 60 s in the queue, 120 s per picture, 300 s per export.
-- Engine jobs: an exclusive job waits its turn in the queue; no memory cap per job by default, so one job can take
-  the machine's memory; idle solver processes are closed after 300 s; GPU warm-up is built but off (it did not make
+- Engine jobs: an exclusive job waits its turn in the queue; no memory or time limit per job by default, so one job can take
+  the machine's memory (limits can be set for the machine or for one job: `lane_memory_gb`, `job_time_limit_s`, `job.limit`);
+  idle solver processes are closed after 300 s; GPU warm-up is built but off (it did not make
   a job faster).
-- MCP has not been tried with a live Claude Code session yet.
+- MCP has not been tried with a live Claude Code session yet. A test plays one: it starts the engine and connects as the guide
+  says, and takes a part to its confidence card and a picture through tool calls only (`tests/interfaces/test_mcp_session.py`).
+  What Claude itself does with the tools and whether it shows the picture is still open.
 - A bare number is SI, so an ambient temperature of 25 means 25 K; the pre-run check warns. Keep, or require a
   unit on absolute temperatures.
 - Looser import limits are approved by a flag the assistant sets; the stricter choice is a separate command the
@@ -224,8 +233,8 @@ Engine and interfaces
 
 ## Approvals held (nothing was installed without one)
 
-NVIDIA driver update, Visual Studio Build Tools, CUDA toolkit, Rust and Tauri, power plan, Dev Drive, GitHub CLI and
-a git remote, ParaView, OpenFOAM, Microsoft MPI.
+NVIDIA driver update, Visual Studio Build Tools, CUDA toolkit, Rust and Tauri, power plan, Dev Drive, GitHub CLI,
+ParaView, OpenFOAM, Microsoft MPI. The git remote exists since 2026-12-24.
 
 ## Known gaps
 

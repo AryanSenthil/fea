@@ -220,7 +220,7 @@ def test_a_worker_refused_memory_names_the_limit_however_soon_it_fails(one_lane,
 
 
 @needs_job_objects
-@pytest.mark.parametrize(("then", "code"), [("input", "unknown_face"), ("unsupported", "element_not_supported")])
+@pytest.mark.parametrize(("then", "code"), [("input", "unknown_face"), ("unsupported", "element_not_supported"), ("tool", "tool_missing"), ("gate", "geometry_gate_failed")])
 def test_a_wrong_request_stays_one_after_a_refusal(one_lane, then, code):
     rig = one_lane()
     job = rig.wait(_submit(rig, "etest.refused_itself", {"then": then}, memory_limit_bytes=CAP))
@@ -228,6 +228,28 @@ def test_a_wrong_request_stays_one_after_a_refusal(one_lane, then, code):
     refused = job.error["details"]["memory_refused"]
     assert refused["memory_limit_bytes"] == CAP and 0 < refused["memory_used_bytes"] <= CAP and "was refused" in refused["message"]
     assert then != "input" or job.error["details"]["face"] == 99
+
+
+@needs_job_objects
+@pytest.mark.parametrize(("again", "code"), [(False, "solver_failed"), (True, "out_of_memory")])
+def test_a_failure_long_after_a_refusal_keeps_its_own_error_unless_there_was_a_new_one(one_lane, again, code):
+    """The command did without the memory for three seconds, so that refusal is not the reason; one right before the failure is."""
+    rig = one_lane()
+    job = rig.wait(_submit(rig, "etest.refused_itself", {"then": "solver", "after": 3.0, "again": again}, memory_limit_bytes=CAP))
+    assert job.state == "failed" and job.error["code"] == code
+    details = job.error["details"]
+    assert details["command_error"]["code"] == "solver_failed" if again else "was refused" in details["memory_refused"]["message"]
+    assert sum("reached its memory limit" in e.message for e in job.events) == 1
+
+
+@needs_job_objects
+def test_a_job_killed_at_its_time_limit_says_so_although_it_was_refused_memory_before(one_lane):
+    """It does not listen, so the scheduler records how it ended: the time limit stopped it, not the refusal it had lived with."""
+    rig = one_lane()
+    job = rig.wait(_submit(rig, "etest.refused_itself", {"after": 60.0}, memory_limit_bytes=CAP, time_limit_s=4.0))
+    assert any("of the time limit: process tree killed" in e.message for e in job.events)
+    assert job.state == "failed" and job.error["code"] == "job_time_limit" and "time limit of 4 s" in job.error["message"]
+    assert "was refused" in job.error["details"]["memory_refused"]["message"] and job.error["details"]["time_limit_s"] == 4.0
 
 
 @needs_job_objects
