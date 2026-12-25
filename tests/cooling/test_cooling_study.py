@@ -11,7 +11,7 @@ from scipy.optimize import brentq
 
 from fea.cooling import PlateFinHeatSink, air, heat_sink_estimate
 from fea.cooling.study import run_cooling_study, supported
-from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError, SelectionError
+from fea.core.errors import FeaError, InputError, JobCancelled, SelectionError
 from fea.core.geometry import BodiesById, FacesById, FacesByPlane
 from fea.core.materials import get_material
 from fea.core.study import (
@@ -295,7 +295,9 @@ def test_loose_part_is_reported():
     mesh, model = block_part([0, 0.02, 0.03, 0.05], [0, 0.02], [0, 0.02], np.array([1, 0, 2]).reshape(3, 1, 1))
     r = run_cooling_study(mesh, study_of(heat(1.0)), {1: ALUMINIUM, 2: ALUMINIUM}, model)
     check = next(c for c in r.checks if c.name == "separate_parts")
-    assert check.status == "warn" and check.details == {"bodies": [[1], [2]]}
+    # the two blocks are 10 mm apart: they touch nowhere, and no heat passes from one to the other
+    assert check.status == "warn" and check.details == {"bodies": [[1], [2]], "groups_without_heat_exchange": 2, "touching_without_contact": []}
+    assert "2 parts that exchange no heat with each other" in check.message
     assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the second block has no heat
 
 
@@ -360,7 +362,8 @@ def test_standing_fins_run_cooler_than_lying_fins():
     ({"thermal_options": ThermalOptions(transient=True)}, "missing_transient", "no time options"),
     ({"type": "static"}, "study_type_not_supported", "static"),
     ({"solver": SolverOptions(backend="ccx")}, "backend_not_supported", "CalculiX"),
-    ({"contacts": [Contact(kind="frictionless", faces_a=faces(1), faces_b=faces(2))]}, "contact_not_supported", "frictionless"),
+    # a contact that can part has no perfect thermal contact: it must say how much heat crosses (tests/cooling/test_cooling_contact.py)
+    ({"contacts": [Contact(kind="frictionless", faces_a=faces(1), faces_b=faces(2))]}, "contact_conductance_missing", "frictionless"),
 ])
 def test_refused_studies(change, code, words):
     size = (0.05, 0.05, 0.01)
@@ -393,9 +396,10 @@ def test_refused_inputs():
     with pytest.raises(SelectionError, match="no face is left"):
         run_cooling_study(mesh, study_of(FixedTemperature(faces=faces(1, 2, 3, 4, 5, 6), temperature=300.0)), {1: ALUMINIUM}, model)
     apart, two = block_part([0, 0.02, 0.03, 0.05], [0, 0.02], [0, 0.02], np.array([1, 0, 2]).reshape(3, 1, 1))
-    bond = Contact(kind="bonded", faces_a=faces(2), faces_b=faces(7))
-    with pytest.raises(NotSupportedError, match="share no nodes"):
+    bond = Contact(kind="bonded", faces_a=faces(2), faces_b=faces(7))  # two faces that look at each other across a 10 mm gap
+    with pytest.raises(InputError, match="do not lie against each other") as e:
         run_cooling_study(apart, study_of(heat(1.0), contacts=[bond]), {1: ALUMINIUM, 2: ALUMINIUM}, two)
+    assert e.value.code == "contact_faces_apart"
 
 
 # ------------------------------------------------------------------ what the result says of its settings

@@ -7,6 +7,10 @@ correlation with its valid range and stated uncertainty, and the heat that left.
 
 With ``thermal_options.transient`` the same model is followed in time from a uniform start temperature
 (``fea.cooling.transient``): the films are settled in the same way inside every time step.
+
+Parts that are meshed apart exchange heat only through a contact of the study (``fea.fem.thermal_contact``): with its
+conductance, or as perfect contact when it is bonded and gives none. Where such parts lie against each other they are
+not cooled, with a contact or without; the ``separate_parts`` check names the places no contact joins.
 """
 
 from __future__ import annotations
@@ -62,7 +66,8 @@ MAX_IDS_IN_TEXT = 12
 
 # ------------------------------------------------------------------ what can run
 #: Refusals that are a mistake in the study, not a limit of this adapter.
-SETUP_ERRORS = frozenset({"missing_environment", "radiation_given_twice", "missing_transient"})
+SETUP_ERRORS = frozenset({"missing_environment", "radiation_given_twice", "missing_transient", "contact_conductance_missing",
+                          "contact_on_shared_nodes", "contact_faces_apart"})
 #: Key of ``solver.extra`` that asks the heat solver for time steps that adapt. A cooling study in time takes equal steps.
 ADAPTIVE_STEP_OPTION = "adaptive_time_step"
 #: Keys of ``solver.extra`` that belong to this adapter alone; a misspelt one is refused.
@@ -81,11 +86,9 @@ def _refusal(study: StudySpec) -> tuple[str, str, str] | None:
         return late
     if study.solver.backend == "ccx":
         return "backend_not_supported", "CalculiX has no film correlations", "use solver.backend 'auto' or 'inhouse'"
-    loose = next((c for c in study.contacts if c.kind != "bonded"), None)
-    if loose is not None:
-        return ("contact_not_supported", f"a {loose.kind} contact has no heat transfer model here",
-                "make the contact bonded, or leave it out if the parts do not touch")
-    return _radiating_twice(study)
+    from fea.fem.thermal_contact import refusal
+
+    return refusal(study) or _radiating_twice(study)  # what the mesh shows about a contact comes later (``_check_contacts``)
 
 
 def _time_refusal(study: StudySpec) -> tuple[str, str, str] | None:
@@ -193,12 +196,12 @@ def _check_geometry(mesh: Mesh, geometry: GeometryModel) -> None:
 
 
 def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[list[int], np.ndarray, list[str]]:
-    """Faces to cool, the triangles of the mesh that touch the fluid, and notes on what was left out."""
+    """Faces to cool, the share of every triangle of the mesh that touches the fluid, and notes on what was left out."""
     shares = exposure.shares(mesh)
     own = {i for c in study.thermal if hasattr(c, "faces") for i in c.faces.ids}
     notes: list[str] = []
     if study.environment.faces is None:
-        exposed = ~exposure.covered & ~exposure.enclosed
+        exposed = exposure.open_share()
         wanted = [i for i in shares if i not in own]
         if own:
             notes.append(f"not cooled, because they carry a thermal condition of their own: {_names(own)}")
@@ -206,7 +209,7 @@ def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[lis
         if closed:
             notes.append(f"not cooled, because they line a closed cavity: {_names(closed)}")
     else:
-        exposed = ~exposure.covered
+        exposed = exposure.open_share(cavities_closed=False)
         wanted = sorted(set(study.environment.faces.ids))
         unknown = [i for i in wanted if i not in shares]
         if unknown:
@@ -230,11 +233,24 @@ def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[lis
 
 
 def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
-    """Bonded contacts need shared nodes: there is no tie between separate meshes here."""
-    for k, c in enumerate(study.contacts):
-        if not np.intersect1d(mesh.face_nodes(c.faces_a.ids), mesh.face_nodes(c.faces_b.ids)).size:
-            raise NotSupportedError(f"bonded contact {k} joins faces that share no nodes, so no heat would cross it",
-                                    code="contact_not_supported", hint="mesh with conformal_interfaces on")
+    """Refuse a contact that the nodes of the mesh show to be wrong, before anything is worked out: a conductance, or a
+    contact that can part, between faces that share nodes. Whether the faces of a contact touch at all is found when
+    its interface is worked out (``fea.fem.thermal_contact.assemble_contacts``), and refused there."""
+    from fea.fem.thermal_contact import refusal
+
+    _refuse(refusal(study, mesh))
+
+
+def _parts_check(mesh: Mesh, exposure: Exposure, contacts: list[Any]) -> Check | None:
+    """What the run did with parts of the mesh that share no nodes; None when the mesh is one part.
+
+    ``fea.fem.thermal_contact.parts_check`` with what the exposure already found: a warning where two parts lie against
+    each other with no contact (no heat crosses there, and they are not cooled there), and when parts are left that
+    exchange no heat with the others.
+    """
+    from fea.fem.thermal_contact import parts_check
+
+    return parts_check(mesh, contacts, groups=exposure.separate_groups, touching=exposure.touching, cooled=True)
 
 
 # ------------------------------------------------------------------ what is reported
@@ -299,17 +315,27 @@ def _film_statements(states: Iterable[CoolingConditions], still_without_gravity:
 
 
 def _assumptions(study: StudySpec, mesh: Mesh, geometry: GeometryModel, materials: dict[int, Material],
-                 solved: Solved, notes: list[str], provenance: Provenance) -> list[Assumption]:
-    """The study's own list, with its general remarks on cooling replaced by what this run really did."""
+                 solved: Solved, notes: list[str], provenance: Provenance, parts: Check | None = None) -> list[Assumption]:
+    """The study's own list, with its general remarks on cooling replaced by what this run really did.
+
+    ``parts`` is the check on parts that share no nodes. When it warns, some of them exchange no heat, and the general
+    remark that touching bodies conduct heat perfectly is replaced by what the check found."""
     from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
 
-    general = {e.text for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_")}
+    apart = parts is not None and parts.status == "warn"
+    general = {e.text for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_") or (apart and e.key == "perfect_thermal_contact")}
     listed = collect_assumptions(study, mesh=mesh, geometry=geometry, materials=materials, provenance=provenance)
     rows = [a for a in listed if a.text not in general]
+    if apart:
+        rows.append(Assumption(text=parts.message, source="engine", topic="contact"))
     rows += [a for a in solved.cooling.general_assumptions if a.source != "default"]  # the study's list already states the defaults
     env = study.environment
     rows += _film_statements(solved.states, env.fluid if env is not None and not any(env.gravity) else "", bool(solved.summary.get("transient")))
     rows += solved.statements
+    if solved.system.contacts:
+        from fea.fem.thermal_contact import statements
+
+        rows += statements(solved.system.contacts)
     rows += [Assumption(text=f"{n[0].upper()}{n[1:]}.", source="engine", topic="load") for n in notes]
     return rows
 
@@ -404,6 +430,9 @@ def heat_record(study: StudySpec, balance: Any, leaving: dict[int, tuple[float, 
     own_off = {kind: sum((-e["power"] for e in by_condition if e["source"] == "study" and e["kind"] == kind), 0.0) for kind in given_off}
     heat = {"heat_in": float(balance.power_in), "heat_out": float(balance.power_out), "imbalance": float(balance.imbalance),
             "relative": float(balance.relative), "by_condition": by_condition}
+    if balance.by_contact:  # heat that stays inside the model: from faces_a to faces_b of each contact between separate meshes, W
+        heat["by_contact"] = [{"contact": int(e["index"]), "faces_a": [int(i) for i in e["faces_a"]], "faces_b": [int(i) for i in e["faces_b"]],
+                               "heat": float(e["power"])} for e in balance.by_contact]
     return heat, given_off, own_off
 
 
@@ -416,7 +445,7 @@ def _solve_steady(run: Any, solve: StudyThermalSolve, first: CoolingConditions, 
                   options: dict[str, Any], environment: Environment, geometry: GeometryModel) -> Solved:
     """The steady state: conduction and films repeated until they agree, then the heat balance and the film band.
     It is called inside the solve stage of ``run_cooling_study``."""
-    from fea.fem import thermal
+    from fea.fem import thermal, thermal_contact
     from fea.studies.gates import thermal_balance_gate
     from fea.studies.inhouse import heat_round_off, peak
 
@@ -449,10 +478,12 @@ def _solve_steady(run: Any, solve: StudyThermalSolve, first: CoolingConditions, 
             "films": _face_records(geometry, cooling, surface, solve, leaving),
             "film_iterations": settled.iterations, "film_history": [float(x) for x in settled.history],
             "film_tolerance": float(options["film_tolerance"]), "not_cooled": sorted(cooling.skipped),
-            "heat_balance": heat, **band,
+            "heat_balance": heat, **band, **thermal_contact.step_meta(system.contacts, temperature),
         })
     checks = [thermal_balance_gate(balance.power_in, balance.power_out, round_off=heat_round_off(system, temperature)), settled.check,
               _film_check(cooling, environment), *band_checks]
+    if system.contacts:
+        checks.append(thermal_contact.contact_check(system.contacts, temperature))
     return Solved(cooling, system, temperature, flux, [step], checks, heat, given_off, own_off, settled.iterations,
                   {"transient": False, **band}, states=(cooling,))
 
@@ -525,11 +556,9 @@ def run_cooling_study(
     system, temperature, flux, heat, given_off, own_off = solved.system, solved.temperature, solved.flux, solved.heat, solved.given_off, solved.own_off
 
     checks = [solver_check(solver), *solved.checks]
-    if len(exposure.separate_groups) > 1:
-        checks.append(Check(name="separate_parts", kind="note", status="warn",
-                            message=f"The mesh is in {len(exposure.separate_groups)} parts that share no nodes: no heat passes between them, "
-                                    "and faces where they touch are cooled as if they were open.",
-                            details={"bodies": exposure.separate_groups}))
+    parts = _parts_check(mesh, exposure, system.contacts)
+    if parts is not None:
+        checks.append(parts)
 
     main = solver.main
     device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
@@ -565,6 +594,7 @@ def run_cooling_study(
         "heat_by_radiation": given_off["radiation"] + own_off["radiation"],
         # the share of these two that the study's own conditions carry, not the environment
         "heat_by_own_conditions": own_off, "film_iterations": solved.film_solves, **solved.summary,
+        **({"heat_by_contact": heat["by_contact"]} if "by_contact" in heat else {}),
     }
     return ResultSet(study=study.model_dump(mode="json"), steps=solved.steps, provenance=provenance, summary=summary, checks=checks,
-                     assumptions=_assumptions(study, mesh, geometry, materials, solved, notes, provenance))
+                     assumptions=_assumptions(study, mesh, geometry, materials, solved, notes, provenance, parts))

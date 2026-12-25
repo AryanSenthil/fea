@@ -14,7 +14,8 @@ part starts at one temperature and the heat it stores is counted. Two things are
 The result has one step per stored time. Each holds the film records, the heat balance of its time step, and the heat put
 in, given off and stored up to then; the summary holds the last state and the totals of the run. A fixed temperature
 holds from the start, as in a transient thermal study: its nodes are at it at t = 0, and the heat that jump would take
-is not in these books.
+is not in these books. Heat that crosses a contact between parts that are meshed apart stays inside the model: each
+step lists it (``contacts``), and it is in none of the sums.
 
 The band the film uncertainties leave is followed beside the run: two more histories from the same start, each time
 step taken with the films of the run moved to the low or to the high end of their uncertainty. As in the steady study the
@@ -129,7 +130,7 @@ def solve_in_time(run: Any, solve: StudyThermalSolve, films: Callable[..., Cooli
     run, with every film at the low and at the high end of its uncertainty all the way. It is called inside the solve
     stage of the run.
     """
-    from fea.fem import thermal
+    from fea.fem import thermal, thermal_contact
     from fea.studies.gates import thermal_balance_gate
     from fea.studies.inhouse import HEAT_ROUNDOFF_FACTOR, heat_round_off
 
@@ -204,6 +205,7 @@ def solve_in_time(run: Any, solve: StudyThermalSolve, films: Callable[..., Cooli
                     "films": _face_records(geometry, k.cooling, k.surface, solve, k.leaving),
                     "film_iterations": len(k.history), "film_history": k.history, "film_tolerance": tolerance,
                     "not_cooled": sorted(k.cooling.skipped), "heat_balance": k.heat, "energy": k.energy, **band,
+                    **thermal_contact.step_meta(system.contacts, k.temperature),
                 }))
 
     gate, when = worst
@@ -215,6 +217,8 @@ def solve_in_time(run: Any, solve: StudyThermalSolve, films: Callable[..., Cooli
     checks = [gate, marched.check, correlations]
     if banded:
         checks.append(_band_check([k.time for k in kept], low, high, tops[0.0], environment.air_temperature))
+    if system.contacts:
+        checks.append(thermal_contact.contact_check(system.contacts, kept[-1].temperature, " at the end of the run"))
     for entry in _history_energy(step.histories(), dt, n_steps):
         if entry["relative_error"] > thermal.HISTORY_ENERGY_WARN:
             run.note(f"thermal condition {entry['index']} ({entry['kind']}): the time steps put in {entry['applied']:.4g} J, its amplitude "

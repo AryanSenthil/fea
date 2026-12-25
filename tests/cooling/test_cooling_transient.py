@@ -559,7 +559,7 @@ def touching() -> Contact:
     ({"solver": SolverOptions(extra={"adaptive_time_step": True})}, NotSupportedError, "adaptive_time_step_not_supported", "equal time steps"),
     ({"solver": SolverOptions(extra={"adaptive_time_step": {"tolerance": 0.01}})}, NotSupportedError, "adaptive_time_step_not_supported", "equal time steps"),
     ({"solver": SolverOptions(backend="ccx")}, NotSupportedError, "backend_not_supported", "CalculiX"),
-    ({"contacts": [touching()]}, NotSupportedError, "contact_not_supported", "frictionless"),
+    ({"contacts": [touching()]}, InputError, "contact_conductance_missing", "frictionless"),
     ({"environment": None}, InputError, "missing_environment", "no cooling environment"),
 ])
 def test_what_a_run_in_time_still_refuses_is_refused_by_name(change, error, code, words):

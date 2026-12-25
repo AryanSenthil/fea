@@ -2,6 +2,13 @@
 
 Both go through ``fea.fem.thermal``. The runner takes a ``fea.studies.inhouse.Run`` and returns an ``Output``
 with temperature, nodal heat flux and the heat the fixed temperatures put in, plus the heat balance check.
+
+A contact of the study between faces that share no nodes passes heat across (``fea.fem.thermal_contact``). Each step
+then lists its contacts with the heat that crosses (``meta["contacts"]``), a check reports them, and the result's
+assumptions say what was assumed: the conductance, perfect contact for a bonded one, and the area that found a partner.
+
+Parts of the mesh that share no nodes exchange heat through those contacts alone. A check says so (``separate_parts``),
+and warns where two parts lie against each other with no contact and when parts are left that exchange no heat.
 """
 
 from __future__ import annotations
@@ -12,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from fea.core.errors import InputError, NotSupportedError
-from fea.core.results import Check, ResultStep
+from fea.core.results import Assumption, Check, ResultStep
 from fea.studies.inhouse import (
     CHECK_HEAT_BALANCE,
     Output,
@@ -56,11 +63,14 @@ def run_thermal(run: Run) -> Output:
         solver.close()
     for text in system.notes:
         run.note(f"thermal: {text}")
+    parts = _parts_check(mesh, system)
+    if parts is not None:
+        checks = [*checks, parts]
     run.info["thermal"] = {
         "nonlinear": bool(system.nonlinear), "n_fixed_temperatures": int(np.size(system.fixed)),
         **{k: v for k, v in system.stats.items() if isinstance(v, (bool, int, float))},
     }
-    return Output(steps, [solver_check(solver), *checks], summary, solver, mesh.n_nodes)
+    return Output(steps, [solver_check(solver), *checks], summary, solver, mesh.n_nodes, **_statements(system, parts))
 
 
 def _check_transient(study: Any) -> None:
@@ -75,6 +85,49 @@ def _check_transient(study: Any) -> None:
             "transient heat conduction is integrated with backward Euler (implicit) only",
             code="explicit_thermal", hint="set transient.scheme to 'implicit'",
         )
+
+
+def _parts_check(mesh: Any, system: Any) -> Check | None:
+    """The check on parts of the mesh that share no nodes; None when the mesh is one part."""
+    from fea.fem.thermal_contact import parts_check
+
+    return parts_check(mesh, system.contacts)
+
+
+def _statements(system: Any, parts: Check | None) -> dict[str, Any]:
+    """What was assumed about the heat between parts, as keywords of ``Output``; nothing for one mesh without contacts.
+
+    When the check on separate parts warns, some of them exchange no heat: the general remark that touching bodies
+    conduct heat perfectly is withdrawn, and what the check found is stated in its place.
+    """
+    from fea.fem.thermal_contact import statements
+
+    out: dict[str, Any] = {}
+    rows = []
+    if parts is not None and parts.status == "warn":
+        rows.append(Assumption(text=parts.message, source="engine", topic="contact"))
+        out["withdrawn"] = ["perfect_thermal_contact"]
+    rows += statements(system.contacts)
+    if rows:
+        out["assumptions"] = rows
+    return out
+
+
+def _contact_meta(system: Any, temperature: np.ndarray) -> dict[str, Any]:
+    """The contacts that pass heat as a step's ``meta`` holds them, with the heat that crosses each at these temperatures."""
+    if not system.contacts:
+        return {}
+    from fea.fem.thermal_contact import step_meta
+
+    return step_meta(system.contacts, temperature)
+
+
+def _contact_checks(system: Any, temperature: np.ndarray, when: str = "") -> list[Check]:
+    if not system.contacts:
+        return []
+    from fea.fem.thermal_contact import contact_check
+
+    return [contact_check(system.contacts, temperature, when)]
 
 
 def _fields(run: Run, thermal: Any, system: Any, temperature: np.ndarray, reaction: np.ndarray | None) -> dict[str, np.ndarray]:
@@ -94,12 +147,16 @@ def _reaction_heat(thermal: Any, system: Any, temperature: np.ndarray) -> np.nda
 
 
 def _balance_summary(balance: Any) -> dict[str, Any]:
-    return {
+    out = {
         "heat_in": float(balance.power_in), "heat_out": float(balance.power_out), "heat_stored_rate": float(balance.stored),
         "heat_imbalance_relative": float(balance.relative),
         "heat_by_condition": [{"kind": e["kind"], "index": int(e["index"]), "ids": [int(i) for i in e["ids"]],
                                "power": float(e["power"])} for e in balance.by_condition],
     }
+    if balance.by_contact:  # heat that stays inside the model: from faces_a to faces_b of each contact, W
+        out["heat_by_contact"] = [{"contact": int(e["index"]), "faces_a": [int(i) for i in e["faces_a"]],
+                                   "faces_b": [int(i) for i in e["faces_b"]], "heat": float(e["power"])} for e in balance.by_contact]
+    return out
 
 
 def _temperature_summary(mesh: Any, temperature: np.ndarray, flux: np.ndarray) -> dict[str, Any]:
@@ -124,10 +181,10 @@ def _steady(run: Run, thermal: Any, system: Any, solver: StudySolver) -> tuple[l
         fields = _fields(run, thermal, system, temperature, _reaction_heat(thermal, system, temperature))
         balance = thermal.heat_balance(system, temperature)
     step = ResultStep(index=0, kind="thermal", value=1.0, label="steady temperature", node_fields=fields,
-                      meta={"heat_in": float(balance.power_in), "heat_out": float(balance.power_out)})
+                      meta={"heat_in": float(balance.power_in), "heat_out": float(balance.power_out), **_contact_meta(system, temperature)})
     summary = {**_temperature_summary(run.mesh, temperature, fields["heat_flux"]), **_balance_summary(balance),
                "transient": False}
-    return [step], [heat_balance_check(system, temperature, balance)], summary
+    return [step], [heat_balance_check(system, temperature, balance), *_contact_checks(system, temperature)], summary
 
 
 def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
@@ -159,7 +216,7 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
             time_value = float(result.times[k])
             steps.append(ResultStep(index=len(steps), kind="time", value=time_value, label=f"time {time_value:.6g} s",
                                     node_fields=_fields(run, thermal, system, temperature, reaction),
-                                    meta={"time_step": float(result.dt)}))
+                                    meta={"time_step": float(result.dt), **_contact_meta(system, temperature)}))
         last = result.temperatures[-1]
         if keep_all and stored >= 2:
             rate = (last - result.temperatures[-2]) / result.dt
@@ -188,4 +245,4 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any,
     }
     put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
     put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
-    return steps, [check], summary
+    return steps, [check, *_contact_checks(system, last, " at the end of the run")], summary

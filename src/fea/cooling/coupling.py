@@ -100,7 +100,10 @@ class StudyThermalSolve:
 
     The study's own thermal conditions (heat sources, fixed temperatures) are assembled once and kept; each call
     only rebuilds the film and radiation terms of the cooled faces. ``exposed`` marks the triangles of
-    ``mesh.tris`` that touch the fluid (default: all); the rest of a cooled face gets nothing. ``solve(A, b)`` is
+    ``mesh.tris`` that touch the fluid (default: all); the rest of a cooled face gets nothing. It may also give the
+    share of each triangle that touches the fluid, between 0 and 1: a triangle that another part covers in part is
+    cooled over its open share, spread evenly over the triangle. The study's contacts between meshes that share no
+    nodes pass heat as ``fea.fem.thermal.assemble_thermal`` puts them in. ``solve(A, b)`` is
     the linear solver. After a call ``temperature`` holds the nodal field [K] and ``system`` the assembled system.
     ``tolerance`` [K] is how closely radiation is solved while the films still change (default: to round-off, always);
     then call ``finish`` once at the end.
@@ -116,16 +119,20 @@ class StudyThermalSolve:
         self._thermal, self._mesh, self._solve, self._tolerance = thermal, mesh, solve, tolerance
         self._ids = np.unique(np.asarray(list(face_ids), dtype=np.int64))
         chosen = np.isin(mesh.tri_face, self._ids)
-        if exposed is not None:
-            chosen &= exposed
+        share = None if exposed is None else np.asarray(exposed, dtype=np.float64)
+        if share is not None:
+            chosen &= share > 0.0
         self._tris = mesh.tris[chosen]
         self._owner = np.searchsorted(self._ids, mesh.tri_face[chosen])
         self._shape, self._weight, _, _ = tri_geometry(mesh.nodes, self._tris, *tri_rule_degree(thermal.SURFACE_RULE_DEGREE))
+        if share is not None and (share[chosen] < 1.0).any():
+            self._weight = self._weight * share[chosen][:, None]
         self._area = self._per_face(self._weight)
         if not (self._area > 0.0).all():
             raise InputError(f"face {self._ids[np.argmin(self._area)]} has no surface that touches the fluid", code="empty_selection")
         self._own = thermal.assemble_thermal(mesh, study, materials, rule_points=rule_points or thermal.CONDUCTIVITY_RULE_POINTS)
-        reached = thermal.floating_bodies(mesh, np.unique(self._tris).astype(np.int64)) if self._own.floating_bodies else []
+        reached = (thermal.floating_bodies(mesh, np.unique(self._tris).astype(np.int64), self._own.contact_links())
+                   if self._own.floating_bodies else [])
         self._floating = sorted(set(self._own.floating_bodies) & set(reached))
         self._film = self._film_source = np.zeros(self._ids.size)
         self._radiating: dict[float, np.ndarray] = {}
