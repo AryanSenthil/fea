@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 import scipy.sparse.linalg as sla
+from explicit_cases import quarter_cylinder
 from test_contact_limits import random_scene
 from test_contact_search import pin_in_hole
 from test_contact_support import (
@@ -24,9 +25,10 @@ from test_contact_support import (
 )
 
 from fea.core.errors import InputError
-from fea.core.testing import box_mesh
-from fea.explicit.contact import ContactOptions, RigidWall, SurfacePair
-from fea.explicit.contact_surface import POINTS, exterior_faces
+from fea.core.testing import BOX_FACES, box_mesh
+from fea.explicit import lumped_mass, stable_time_step
+from fea.explicit.contact import DEFAULT_PENALTY, ContactOptions, RigidWall, SurfacePair
+from fea.explicit.contact_surface import FLAT_RATE, POINTS, exterior_faces, point_faces
 from fea.fem.assembly import assemble_stiffness
 from fea.fem.recovery import extrapolate_to_nodes, strain_stress_ip
 
@@ -110,6 +112,38 @@ def test_an_even_depth_gives_the_loads_of_a_uniform_pressure():
     seen = p.contact.record()
     assert seen["active"] == POINTS * (mesh.tri_face == A_BOTTOM).sum() and seen["max_penetration"] == pytest.approx(depth, rel=1e-9)
     assert seen["penalty"] == pytest.approx(0.5 * pressure * SIDE**2 * depth, rel=1e-9)  # half force times depth
+
+
+#: Stiffness of a flat face on a wall with contact at points over that with contact at nodes, at the same penalty. Measured:
+#: the foot of the Taylor bar's mesh 0.5206 (2 cells across the radius) and 0.5207 (3); boxes 0.44 to 0.65.
+FOOT_STIFFNESS_RATIO = {(2, 20): 0.5206, (3, 30): 0.5207}
+
+
+@pytest.mark.parametrize("cells", list(FOOT_STIFFNESS_RATIO))
+def test_at_the_same_penalty_a_flat_foot_is_half_as_stiff_with_contact_at_points_as_with_contact_at_nodes(cells):
+    """Both stiffnesses against their closed forms, on the mesh of the Taylor bar (tests/explicit/test_impact_wall.py).
+
+    At nodes every node has a spring in proportion to its own mass: penalty omega^2 times the mass of the foot's nodes. At points
+    the whole wall has one stiffness per area, so that an even depth gives an even pressure (the patch test), and the triangle
+    with the least mass behind its area sets it, wherever on the surface it lies: penalty omega^2 FLAT_RATE / (largest rate) times
+    the area of the foot. That is why a foot goes about twice as deep into a wall with contact at points."""
+    mesh = quarter_cylinder(3.2e-3, 32.4e-3, *cells)
+    materials = {1: steel()}
+    depth = 1.0e-7
+    push = np.zeros((mesh.n_nodes, 3))
+    push[:, 2] = -depth
+    stiffness = {scheme: Particles(mesh, materials, walls=[FLOOR], options=ContactOptions(scheme=scheme, initial_penetration="allow")).evaluate(push)[:, 2].sum() / depth
+                 for scheme in ("nodes", "points")}
+    mass = lumped_mass(mesh, materials)
+    omega2 = (2.0 / stable_time_step(mesh, materials)) ** 2
+    foot = mesh.tri_face == BOX_FACES["z0"]
+    faces = point_faces(mesh, np.arange(mesh.n_tris), mass)
+    area = faces.weight[foot].sum()
+    assert area == pytest.approx(np.pi * 3.2e-3**2 / 4.0, rel=1e-4)  # the quarter circle: measured 5e-5 and 1e-5 below
+    assert stiffness["nodes"] == pytest.approx(DEFAULT_PENALTY * omega2 * mass[np.unique(mesh.tris[foot])].sum(), rel=1e-9)
+    assert stiffness["points"] == pytest.approx(DEFAULT_PENALTY * omega2 * FLAT_RATE / faces.rate.max() * area, rel=1e-9)
+    assert stiffness["points"] / stiffness["nodes"] == pytest.approx(FOOT_STIFFNESS_RATIO[cells], abs=1e-3)
+    assert faces.rate[foot].max() < faces.rate.max()  # the triangle that sets it is not on the foot: it never touches the wall
 
 
 # --------------------------------------------------------------------------------------- momentum and friction

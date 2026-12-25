@@ -43,6 +43,17 @@ ROD_IMPULSE_TOL = 0.12
 #: with the end held, by (cells across the radius, cells along the rod). On the mesh of the test above it misses
 #: ROD_SHORTENING_TOL (contact at nodes: -0.75 %); on a mesh half again as fine it is inside (contact at nodes: -0.12 %).
 ROD_POINTS_SHORTENING = {(2, 20): -0.0128, (3, 30): -0.0060}
+#: Why 'points' is further off (measured 2026-12-25). The measure above is the rod's length as the extent of all its nodes, so it
+#: counts as rod what lies behind the wall: the depth of the foot in the wall, and mid-edge nodes of the crushed layer at the foot
+#: that have come through the foot face. At the same penalty the foot is 0.52 times as stiff with contact at points as with
+#: contact at nodes (test_contact_points.py), and it goes twice as deep. Largest depth [m], (nodes, points):
+ROD_DEPTH = {(2, 20): (64.3e-6, 125.7e-6), (3, 30): (57.7e-6, 81.6e-6)}
+#: The rod's length from the wall plane to its top takes that out. Shortening by it, against the run with the end held:
+#: (nodes, points). Both methods are within 0.4 % on both meshes, and 'points' is the closer one.
+ROD_TO_THE_WALL = {(2, 20): (0.0037, 0.0031), (3, 30): (0.0023, 0.0021)}
+ROD_TO_THE_WALL_TOL = 0.005
+#: With four times the penalty the foot of the coarse mesh goes 51 micrometres deep and the first measure is inside its limit.
+ROD_POINTS_STIFFER = (4.0, -0.0053, 50.8e-6)
 
 
 def test_an_elastic_bar_leaves_a_rigid_wall_after_two_transits_with_the_speed_it_came_with():
@@ -152,12 +163,14 @@ def test_a_dropped_ball_bounces_back_to_its_height_again_and_again():
     assert energy["external"][-1] == pytest.approx(mass.sum() * gravity * (drop - height[-1]), rel=1e-3)  # the work of gravity
 
 
-def taylor_study(held: bool, scheme: str | None = None) -> StudySpec:
+def taylor_study(held: bool, scheme: str | None = None, penalty: float | None = None) -> StudySpec:
     copper = material(name="copper, perfectly plastic", E=110e9, nu=0.3, rho=8970.0, yield_strength=314e6)
     planes = ("x0", "y0", "z0") if held else ("x0", "y0")  # two symmetry planes, and the wall as a support or as contact
     extra = {} if held else {"explicit_rigid_walls": [{"point": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "name": "anvil"}]}
     if scheme is not None:
         extra["explicit_contact_scheme"] = scheme
+    if penalty is not None:
+        extra["explicit_contact_penalty"] = penalty
     return StudySpec(
         name="copper rod against a wall", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material=copper)],
         supports=[Frictionless(faces=FacesById(ids=[BOX_FACES[f]])) for f in planes],
@@ -177,6 +190,11 @@ def test_the_taylor_bar_against_a_rigid_wall_through_contact_matches_the_run_wit
         assert result.summary["completed"] and {c.name: c.status for c in result.checks}["energy_balance"] == "pass"
     assert shapes[False][0] == pytest.approx(shapes[True][0], rel=ROD_SHORTENING_TOL)
     assert shapes[False][1] == pytest.approx(shapes[True][1], rel=ROD_WIDENING_TOL)
+    to_the_wall = (ROD_LENGTH - shape[:, 2].max()) / shapes[True][0] - 1.0  # the rod's length from the wall plane to its top
+    print(f"[measured] Taylor bar (2, 20), contact at nodes: shortening to the wall plane {100 * to_the_wall:+.2f} % against the held end, "
+          f"depth {1e6 * result.summary['contact']['max_penetration']:.1f} um")
+    assert to_the_wall == pytest.approx(ROD_TO_THE_WALL[2, 20][0], abs=1e-3) and 0.0 < to_the_wall < ROD_TO_THE_WALL_TOL
+    assert result.summary["contact"]["max_penetration"] == pytest.approx(ROD_DEPTH[2, 20][0], rel=0.1)
 
     summary, status = result.summary, {c.name: c.status for c in result.checks}
     assert status["contact_penetration"] == status["contact_energy"] == status["contact_released"] == "pass"
@@ -197,6 +215,9 @@ def test_the_taylor_bar_with_contact_at_points_shortens_less_than_with_its_end_h
     """The number quoted for the contact method 'points': 1.28 % less shortening than the held end, against a limit of 1 %.
 
     It is a miss of the coarse mesh: with three cells across the radius the same comparison is 0.6 % apart.
+
+    The cause is the depth of the foot in the wall, which this measure counts as rod (see ROD_DEPTH): measured from the wall
+    plane the rod is as long as with contact at nodes, 0.31 % and 0.21 % from the held end.
     """
     copper = taylor_study(True).materials[0].material
     mesh = quarter_cylinder(ROD_RADIUS, ROD_LENGTH, *cells)
@@ -211,3 +232,29 @@ def test_the_taylor_bar_with_contact_at_points_shortens_less_than_with_its_end_h
     print(f"[measured] Taylor bar {cells}, contact at points against the held end: shortening {100 * apart:+.2f} %")
     assert apart == pytest.approx(ROD_POINTS_SHORTENING[cells], abs=1.5e-3)
     assert (abs(apart) > ROD_SHORTENING_TOL) == (cells == (2, 20))
+    to_the_wall = (ROD_LENGTH - shape[:, 2].max()) / shortening[True] - 1.0
+    depth = result.summary["contact"]["max_penetration"]
+    print(f"[measured] Taylor bar {cells}, contact at points: shortening to the wall plane {100 * to_the_wall:+.2f} %, depth {1e6 * depth:.1f} um, "
+          f"lowest node {1e6 * shape[:, 2].min():+.1f} um")
+    assert to_the_wall == pytest.approx(ROD_TO_THE_WALL[cells][1], abs=1e-3) and 0.0 < to_the_wall < ROD_TO_THE_WALL_TOL
+    assert depth == pytest.approx(ROD_DEPTH[cells][1], rel=0.1) and depth > 1.3 * ROD_DEPTH[cells][0]
+    assert shape[:, 2].min() < -depth  # nodes inside the rod lie deeper behind the wall than its surface does
+
+
+def test_the_taylor_bar_with_contact_at_points_and_a_stiffer_contact_is_inside_the_limit_on_the_coarse_mesh():
+    """What the miss of the test above comes from: the contact is soft. Four times the penalty, and the same measure is inside."""
+    factor, expected, deep = ROD_POINTS_STIFFER
+    cells = (2, 20)
+    copper = taylor_study(True).materials[0].material
+    mesh = quarter_cylinder(ROD_RADIUS, ROD_LENGTH, *cells)
+    shortening = {}
+    for held in (True, False):
+        result = run_explicit_study(mesh, taylor_study(held, None if held else "points", None if held else factor * contact.DEFAULT_PENALTY), {1: copper})
+        shape = mesh.nodes + result.steps[-1].node_fields["displacement"]
+        shortening[held] = ROD_LENGTH - np.ptp(shape[:, 2])
+        assert result.summary["completed"] and {c.name: c.status for c in result.checks}["energy_balance"] == "pass"
+    apart = shortening[False] / shortening[True] - 1.0
+    depth = result.summary["contact"]["max_penetration"]
+    print(f"[measured] Taylor bar {cells}, contact at points, {factor:g} times the penalty: shortening {100 * apart:+.2f} %, depth {1e6 * depth:.1f} um")
+    assert abs(apart) < ROD_SHORTENING_TOL and apart == pytest.approx(expected, abs=1.5e-3)
+    assert depth == pytest.approx(deep, rel=0.1) and depth < 0.5 * ROD_DEPTH[cells][1]
