@@ -62,11 +62,13 @@ from fea.core.study import (
     ForceLoad,
     Frictionless,
     Gravity,
+    LinearTemperature,
     MomentLoad,
     PressureLoad,
     StudySpec,
     StudyType,
     TemperatureChange,
+    TemperatureFromResult,
     added_inputs,
     is_resolved,
 )
@@ -78,6 +80,7 @@ from fea.explicit.options import (
     FacePressure,
     NodalLoad,
     PrescribedMotion,
+    ThermalStrain,
 )
 from fea.explicit.study_contact import (
     CONTACT_DEFAULTS,
@@ -99,7 +102,10 @@ from fea.fem.loads import (
     find_amplitude,
     initial_velocity_field,
     selector_ids,
+    temperature_change_field,
+    uniform_temperature_change,
 )
+from fea.fem.shape import tet10_shape, tet_rule
 
 log = logging.getLogger(__name__)
 
@@ -108,6 +114,9 @@ OPTION_PREFIX = "explicit_"
 AUTO = "auto"
 PRESSURE_DEAD = "dead"
 PRESSURE_FOLLOWER = "follower"
+#: Loads that give temperatures, which the engine turns into thermal strain. (Temperatures of a stored result are not
+#: among them: the runner is not handed stored results.)
+TEMPERATURE_LOADS = (TemperatureChange, LinearTemperature)
 #: Study types the engine runs.
 EVENT_TYPES = (StudyType.DYNAMIC, StudyType.QUASI_STATIC)
 #: Output steps over the event when the study gives no output interval (the step at time zero comes on top).
@@ -175,6 +184,9 @@ class Plan:
     #: moment keeps its size and direction while they turn; the others are nodal forces that stay as they are at the
     #: start. Known once the mesh and the materials are.
     deformed_moments: tuple[int, ...] = ()
+    #: the loads (their place in ``study.loads``) that give temperatures: the bodies strain by their expansion
+    #: coefficient times the change from the stress-free temperature
+    temperature_loads: tuple[int, ...] = ()
     fixed_dofs: np.ndarray | None = None  # known once the mesh is
     prescribed: list[PrescribedMotion] | None = None
     initial_velocity: np.ndarray | None = None  # (n_nodes, 3) m/s, or None for a start at rest
@@ -369,12 +381,13 @@ def _study_problems(study: StudySpec, options: dict[str, Any]) -> list[Problem]:
             out.append(Problem("empty_support", f"support {index} (displacement) prescribes no component", "give at least one of ux, uy, uz", True))
     has_pressure = False
     for index, load in enumerate(study.loads):
-        if isinstance(load, TemperatureChange):
-            out.append(Problem("thermal_strain_not_supported", f"load {index} is a temperature change: the explicit engine has no thermal strain",
-                               "use backend 'ccx', or leave the temperature change out"))
+        if isinstance(load, TemperatureFromResult):
+            out.append(Problem("stored_temperature_not_supported",
+                               f"load {index} takes its temperatures from a stored result, and the explicit engine is not handed stored results",
+                               "give the temperatures as a temperature_change or a temperature_linear load, or use backend 'ccx'"))
         elif isinstance(load, PressureLoad):
             has_pressure = True
-        elif not isinstance(load, (*SURFACE_LOADS, Gravity)):
+        elif not isinstance(load, (*SURFACE_LOADS, *TEMPERATURE_LOADS, Gravity)):
             out.append(Problem("load_not_supported", f"load {index} of kind '{getattr(load, 'kind', type(load).__name__)}' is not available"))
     if has_pressure and options["explicit_pressure"] == PRESSURE_FOLLOWER and not study.nonlinear.large_deformation:
         out.append(Problem("follower_pressure_not_supported",
@@ -595,6 +608,7 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
         plan.notes.append("transient.initial_increment is not used: the explicit time step follows from the stability limit")
     if study.solver.linear_solver:
         plan.notes.append(f"solver.linear_solver '{study.solver.linear_solver}' is not used: an explicit run solves no linear system")
+    plan.temperature_loads = tuple(index for index, load in enumerate(study.loads) if isinstance(load, TEMPERATURE_LOADS))
     has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
     if study.nonlinear.large_deformation and options["explicit_pressure"] != PRESSURE_DEAD:
         plan.pressure = PRESSURE_FOLLOWER
@@ -615,6 +629,7 @@ def plan_study(study: StudySpec, mesh: Mesh | None = None, materials: Mapping[in
             problems += found
             problems += _pressure_problems(mesh, study, plan)
             plan.deformed_moments = _deformed_moments(mesh, study, plan)
+            problems += _temperature_problems(mesh, study, materials, plan)
             if not study.initial_velocity:
                 plan.initial_velocity, found = _initial_velocity(mesh, options[VELOCITY_KEY])
                 problems += found
@@ -678,6 +693,49 @@ def _deformed_moments(mesh: Mesh, study: StudySpec, plan: Plan) -> tuple[int, ..
     return tuple(out)
 
 
+def _temperature_changes(mesh: Mesh, study: StudySpec) -> np.ndarray | None:
+    """Change from the stress-free temperature (n_tets, 4) in K at the engine's integration points, of the study's
+    temperature loads in full (no history applied); None without one. A uniform change is kept per element, because
+    bodies that share nodes may change by different amounts; a field is interpolated with the shape functions."""
+    change = None
+    delta = uniform_temperature_change(mesh, study)
+    if delta is not None:
+        change = np.repeat(delta[:, None], 4, axis=1)
+    nodal = temperature_change_field(mesh, study)
+    if nodal is not None:
+        at_points = nodal[mesh.tets] @ tet10_shape(tet_rule(4)[0]).T
+        change = at_points if change is None else change + at_points
+    return change
+
+
+def _expansions(mesh: Mesh, materials: Mapping[int, Material], change: np.ndarray) -> np.ndarray:
+    """Linear thermal expansion (n_tets, 4): the expansion coefficient of each body times its temperature change."""
+    out = np.zeros(change.shape)
+    for body in mesh.body_ids():
+        elems = mesh.body_tets([int(body)])
+        if not change[elems].any():
+            continue
+        material = materials[int(body)]
+        if material.thermal_expansion is None:
+            raise InputError(f"material '{material.name}' of body {int(body)} has no thermal expansion coefficient",
+                             code="missing_thermal_expansion",
+                             hint="give the material a thermal_expansion value, or remove the temperature change from this body")
+        out[elems] = material.thermal_expansion * change[elems]
+    return out
+
+
+def _temperature_problems(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material] | None, plan: Plan) -> list[Problem]:
+    """What is wrong with the temperature loads on this mesh: the shared load functions say it with the study's own load
+    numbers (a selection of no body, a temperature below absolute zero, two temperatures at one node), and a heated body
+    needs an expansion coefficient."""
+    if not plan.temperature_loads or any(isinstance(load, TemperatureFromResult) for load in study.loads):
+        return []
+    change = _temperature_changes(mesh, study)
+    if change is not None and materials is not None:
+        _expansions(mesh, materials, change)
+    return []
+
+
 # ------------------------------------------------------------------------------------------ engine inputs
 def nodal_loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan) -> list[NodalLoad]:
     """The study's dead loads as one load pattern per history, from ``fea.fem.loads.assemble_loads``: forces, pressures
@@ -693,6 +751,22 @@ def nodal_loads(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material],
     for name, loads in groups.items():
         pattern = assemble_loads(mesh, study.model_copy(update={"loads": loads}), materials)  # the full loads: no time given
         out.append(NodalLoad(pattern.reshape(-1, 3), _history(study, name, ramp)))
+    return out
+
+
+def thermal_strains(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], plan: Plan) -> list[ThermalStrain]:
+    """The study's temperature loads as thermal strains, one record per load history: the expansion coefficient of each
+    body times its change from the stress-free temperature, at the integration points. The temperatures are given by the
+    loads; no heat flows during the event."""
+    ramp = plan.duration if plan.quasi_static else None
+    groups: dict[str | None, list] = {}
+    for index in plan.temperature_loads:
+        groups.setdefault(study.loads[index].amplitude, []).append(study.loads[index])
+    out = []
+    for name, loads in groups.items():
+        change = _temperature_changes(mesh, study.model_copy(update={"loads": loads}))  # in full: no time given
+        if change is not None and change.any():
+            out.append(ThermalStrain(_expansions(mesh, materials, change), _history(study, name, ramp)))
     return out
 
 

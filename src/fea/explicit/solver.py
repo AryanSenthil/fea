@@ -31,6 +31,7 @@ from fea.explicit.options import (
     CONTACT_HISTORY_KEYS,
     ENERGY_KEYS,
     MATERIAL_MODELS,
+    THERMAL_ENERGY_KEYS,
     ContactSetup,
     ExplicitOptions,
     ExplicitResult,
@@ -38,6 +39,7 @@ from fea.explicit.options import (
     FacePressure,
     NodalLoad,
     PrescribedMotion,
+    ThermalStrain,
 )
 from fea.explicit.setup import build_reference
 from fea.fem.shape import tet10_grad, tet_rule, tri6_grad, tri6_shape, tri_rule_degree
@@ -211,6 +213,37 @@ def _pressures(mesh: Mesh, pressure) -> dict | None:
     }
 
 
+#: A thermal expansion at amplitude 1 beyond this is refused: it is no thermal strain, and the finite-strain models
+#: divide by one plus it.
+MAX_THERMAL_EXPANSION = 0.5
+
+
+def _thermal(mesh: Mesh, thermal) -> tuple[np.ndarray, list] | None:
+    """The thermal strains as one array (n_histories, n_tets, 4) of expansions at amplitude 1 and their amplitudes; None
+    without one."""
+    if thermal is None:
+        return None
+    items = (thermal,) if isinstance(thermal, ThermalStrain) else tuple(thermal)
+    if not items:
+        return None
+    values, amplitudes = [], []
+    for item in items:
+        if not isinstance(item, ThermalStrain):
+            raise InputError(f"thermal must be ThermalStrain records, got {type(item).__name__}")
+        x = np.asarray(item.expansion, dtype=np.float64)
+        if x.shape == (mesh.n_tets,):
+            x = np.repeat(x[:, None], 4, axis=1)
+        if x.shape != (mesh.n_tets, 4) or not np.isfinite(x).all():
+            raise InputError(f"the expansion of a thermal strain must hold one finite value per element ({mesh.n_tets},) or per "
+                             f"integration point ({mesh.n_tets}, 4)")
+        if np.abs(x).max(initial=0.0) > MAX_THERMAL_EXPANSION:
+            raise InputError(f"a thermal expansion of {np.abs(x).max():.3g} is no thermal strain (the limit is {MAX_THERMAL_EXPANSION:g})",
+                             hint="the expansion is the coefficient times the temperature change, a number like 0.001")
+        values.append(x)
+        amplitudes.append(item.amplitude)
+    return np.stack(values), amplitudes
+
+
 def _moments(mesh: Mesh, moment) -> list[dict]:
     """What every moment that keeps its direction needs, from the undeformed faces (``FaceMoment``).
 
@@ -346,7 +379,7 @@ class _Run:
     """Device state of one explicit run and the operations the time loop needs."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None,
-                 pressure=None, moment=None):
+                 pressure=None, moment=None, thermal=None):
         wp, self.dev = _resolve_device(device)
         self.wp = wp
         self.k = K.kernels(dtype)
@@ -437,6 +470,16 @@ class _Run:
                 yraw=wp.zeros(n, dtype=V, device=dev), sums=wp.zeros((blocks, 2), dtype=wp.vec3d, device=dev),
                 outer=wp.zeros(blocks, dtype=wp.mat33d, device=dev), par=wp.zeros(2, dtype=wp.vec3d, device=dev)))
         self.moment_nodes = arr(np.unique(np.concatenate([m["node"] for m in turning])), wp.int32) if turning else None
+        # thermal strain: the expansion of every integration point at amplitude 1, one layer and one amplitude per history;
+        # the element kernel keeps the expansion of the step (x_ip), what it does to the stored energy (g_ip) and the sum (e_heat)
+        heat = _thermal(mesh, thermal)
+        self.therm_amplitudes = [] if heat is None else heat[1]
+        self.n_therm = len(self.therm_amplitudes)
+        self.amp_therm = wp.zeros((rows, max(self.n_therm, 1)), dtype=S, device=dev)
+        self.therm = wp.zeros((1, 1), dtype=k.V4, device=dev) if heat is None else arr(heat[0].astype(npf), k.V4)
+        n_heat = ne if heat is not None else 1
+        self.x_ip, self.g_ip = wp.zeros((n_heat, 4), dtype=S, device=dev), wp.zeros((n_heat, 4), dtype=S, device=dev)
+        self.e_heat = wp.zeros(n_heat, dtype=wp.float64, device=dev)
         if faces is not None:
             self.press = SimpleNamespace(
                 tri=arr(faces["tri"], wp.int32), xrel=arr(faces["xrel"].astype(npf), V), p=arr(faces["p"].astype(npf), S),
@@ -474,6 +517,8 @@ class _Run:
             self.state += [self.ebar, self.alpha]
         if self.vel is not self.v:
             self.state.append(self.vel)
+        if self.n_therm:
+            self.state += [self.x_ip, self.g_ip, self.e_heat]
         # contact: an object that writes nodal forces between the element kernel and the nodal update, lowers the
         # step bound of the step, and keeps its own changing arrays in ``state`` (rolled back with the rest)
         self.contact = None
@@ -494,10 +539,11 @@ class _Run:
     def _launch_forces(self) -> None:
         wp, k, dev = self.wp, self.k, self.dev
         wp.launch(
-            k.element_forces, dim=self.ne, device=dev,
+            k.element_forces_heat if self.n_therm else k.element_forces, dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.hard_off, self.hard_eps, self.hard_sig,
                     self.dnref, self.jit, self.wdet, self.gm, self.u, self.v, self.scal, self.b1, self.b2,
-                    self.ebar, self.alpha, self.dt_elem, self.floc, self.e_plast, self.e_visc, self.qv_ip],
+                    self.ebar, self.alpha, self.dt_elem, self.floc, self.e_plast, self.e_visc, self.qv_ip,
+                    self.cnt, self.amp_therm, self.therm, self.n_therm, self.x_ip, self.g_ip, self.e_heat],
         )
         if self.contact is not None:
             # here u is u(n+1) and v the half-step velocity; the element kernel has left its step bound in scal[2]
@@ -546,6 +592,11 @@ class _Run:
             for kk, amplitude in enumerate(self.fol_amplitudes):
                 table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
             self.amp_fol.assign(table.astype(self.npf))
+        if self.n_therm:
+            table = np.zeros((self.max_chunk, self.n_therm))
+            for kk, amplitude in enumerate(self.therm_amplitudes):
+                table[:n, kk] = 1.0 if amplitude is None else [float(amplitude(float(t))) for t in times]
+            self.amp_therm.assign(table.astype(self.npf))
         if self.n_bc:
             table = np.zeros((self.max_chunk, self.n_bc))
             for kk, amplitude in enumerate(self.bc_amplitudes):
@@ -607,7 +658,8 @@ class _Run:
     # ---------------------------------------------------------------- reporting
     def energies(self) -> np.ndarray:
         """Sums over the mesh: kinetic, kinetic of constrained dofs, nodal internal work, external work, damping loss,
-        leapfrog term, stored elastic energy, plastic dissipation, viscous dissipation."""
+        leapfrog term, stored elastic energy, plastic dissipation, viscous dissipation, and what the change of the
+        temperatures has put into the stored energy (zero without thermal strain)."""
         wp, k = self.wp, self.k
         wp.launch(
             k.node_energy, dim=self.nn, device=self.dev,
@@ -616,9 +668,10 @@ class _Run:
         wp.launch(
             k.elem_energy, dim=self.ne, device=self.dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.dnref, self.jit, self.wdet, self.u, self.ebar,
-                    self.e_plast, self.e_visc, self.elem_e],
+                    self.e_plast, self.e_visc, self.elem_e, self.x_ip, self.n_therm],
         )
-        return np.concatenate([np.asarray(wp.utils.array_sum(self.node_e)), np.asarray(wp.utils.array_sum(self.elem_e))])
+        heat = float(wp.utils.array_sum(self.e_heat)) if self.n_therm else 0.0
+        return np.concatenate([np.asarray(wp.utils.array_sum(self.node_e)), np.asarray(wp.utils.array_sum(self.elem_e)), [heat]])
 
     def body_energies(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Kinetic and internal energy (stored elastic plus plastic) of every body in ``bodies``; None for one body, or for more
@@ -658,7 +711,7 @@ class _Run:
         wp.launch(
             k.recover_stress, dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.dnref, self.jit, self.u, self.ebar, self.alpha,
-                    self.sig_ip, self.sig_loc, self.eps_loc],
+                    self.sig_ip, self.sig_loc, self.eps_loc, self.x_ip, self.n_therm],
         )
         wp.launch(
             k.node_average, dim=self.nn, device=dev,
@@ -702,13 +755,15 @@ def internal_forces(
     device: int | str | None = None,
     dtype: str = "float64",
     options: ExplicitOptions = ExplicitOptions(),
+    thermal: ThermalStrain | Sequence[ThermalStrain] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Internal nodal forces (n_nodes, 3) in newtons and nodal Cauchy stress (n_nodes, 6) for a displacement field.
 
     One evaluation of the element kernel with no time stepping: for checks against a stiffness matrix
     and for looking at a material model. Elastic models only (the plastic model needs a load history).
+    ``thermal``: thermal strains, taken at time zero.
     """
-    run = _Run(mesh, materials, None, None, None, None, device, dtype, options)
+    run = _Run(mesh, materials, None, None, None, None, device, dtype, options, thermal=thermal)
     if run.has_j2:
         raise NotSupportedError("internal_forces evaluates elastic models only; the j2 model needs a load history")
     run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
@@ -872,6 +927,7 @@ def run_explicit(
     contact: ContactSetup | None = None,
     pressure: FacePressure | Sequence[FacePressure] | None = None,
     moment: FaceMoment | Sequence[FaceMoment] | None = None,
+    thermal: ThermalStrain | Sequence[ThermalStrain] | None = None,
 ) -> ExplicitResult:
     """Integrate the motion of a TET10 mesh from rest or ``initial_velocity`` for ``duration`` seconds.
 
@@ -885,6 +941,10 @@ def run_explicit(
     Their forces are worked out at every step on the deformed positions of the faces, add up to no force and to the
     moment about every point, and are part of the external force and of the external work. A moment whose forces
     stay as they are at the start is a nodal force in ``f_ext`` (``fea.fem.loads.moment_vector``).
+
+    ``thermal``: ``ThermalStrain`` records, the linear expansion ``alpha dT`` of every element or integration point
+    times a function of time. The temperatures are given: no heat flows. The energy record then has the key
+    ``thermal`` (``THERMAL_ENERGY_KEYS``), what the change of the temperatures put into the stored energy.
 
     ``contact``: surface pairs and rigid walls for the contact module (``ContactSetup``). Its forces enter every
     step, its energies join the energy record (``CONTACT_ENERGY_KEYS``) and ``ExplicitResult.contact`` keeps
@@ -904,7 +964,8 @@ def run_explicit(
     """
     _check_inputs(duration, output_interval, dtype, options)
     t_setup = time.perf_counter()
-    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure, moment)
+    run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure, moment,
+               thermal)
     wp, opts = run.wp, options
     bound = run.initial_forces()
     if not (math.isfinite(bound) and bound > 0.0):
@@ -920,7 +981,7 @@ def run_explicit(
     dt_initial = dt_safe
     chunk_limit, good_chunks, rollbacks = run.max_chunk, 0, 0
 
-    energy_keys = ENERGY_KEYS + (CONTACT_ENERGY_KEYS if run.contact is not None else ())
+    energy_keys = ENERGY_KEYS + (THERMAL_ENERGY_KEYS if run.n_therm else ()) + (CONTACT_ENERGY_KEYS if run.contact is not None else ())
     history: dict[str, list[float]] = {key: [] for key in energy_keys}
     body_history: list[tuple[np.ndarray, np.ndarray]] = []  # kinetic and internal energy of every body, per energy record
     touching: dict[str, list] = {key: [] for key in CONTACT_HISTORY_KEYS}  # the contact object's record, per energy record
@@ -933,23 +994,26 @@ def run_explicit(
 
     def record(t: float, write_fields: bool, dt_step: float) -> None:
         nonlocal output_time, largest_energy
-        ke, ke_c, w_nodal, w_ext, w_damp, leap, strain, w_plast, w_visc = run.energies()
+        ke, ke_c, w_nodal, w_ext, w_damp, leap, strain, w_plast, w_visc, w_heat = run.energies()
         leap *= dt_step * dt_step  # dt^2 m a^2 / 8: what the kinetic energy at a step has over the leapfrog product
         if not start:
-            start.update(kinetic=ke, constrained=ke_c, leapfrog=ke + strain - leap)
+            start.update(kinetic=ke, constrained=ke_c, leapfrog=ke + strain - w_heat - leap)
         external = w_ext + (ke_c - start["constrained"])  # supports with prescribed motion also change the kinetic energy they carry
         seen = run.contact.record() if run.contact is not None else None
         w_contact = float(seen["nodal_work"]) if seen is not None else 0.0  # work of the contact forces on the free dofs
-        total = ke + strain + w_plast + w_visc + w_damp - external - w_contact
+        total = ke + strain + w_plast + w_visc + w_damp - external - w_contact - w_heat
         # The largest so far, not the energies of this moment: at the top of a bounce, or when a body comes back to rest, all of
         # them are near zero together, and the round-off left over would read as an error of 100 %.
-        largest_energy = max(largest_energy, abs(ke), abs(strain) + abs(w_plast), abs(external), abs(w_damp), abs(w_visc), abs(w_contact))
+        largest_energy = max(largest_energy, abs(ke), abs(strain) + abs(w_plast), abs(external), abs(w_damp), abs(w_visc), abs(w_contact),
+                             abs(w_heat))
         error = abs(total - start["kinetic"]) / largest_energy
         # the same balance with the leapfrog kinetic energy: free of the O((omega dt)^2) ripple of central differences
         leap_error = abs(total - leap - start["leapfrog"]) / largest_energy
         values = (t, ke, strain + w_plast, strain, w_plast, w_visc, w_damp, external, total, error, w_nodal, total - leap, leap_error)
         for key, value in zip(ENERGY_KEYS, values, strict=True):
             history[key].append(float(value))
+        if run.n_therm:
+            history[THERMAL_ENERGY_KEYS[0]].append(float(w_heat))
         by_body = run.body_energies()
         if by_body is not None:
             body_history.append(by_body)

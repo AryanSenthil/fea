@@ -12,7 +12,9 @@ block and the blocks added in one thread, both in a fixed order, so these too re
 
 Kinematics are total Lagrangian: gradients are taken with respect to the reference configuration
 and strains come from the displacement gradient ``H`` (not from ``F - I``), so float32 keeps its
-relative accuracy at small strain. Displacements are always stored in float64 and each element works with
+relative accuracy at small strain. Thermal strain is a given linear expansion ``x`` of every integration point: the
+linear model takes it off its strain, the finite-strain models see ``F / (1 + x)`` (``element_forces_heat``, the element
+kernel of a run that has it; ``element_forces`` is the same text compiled without those lines). Displacements are always stored in float64 and each element works with
 displacements relative to its first node, so in float32 a long rigid flight does not eat the strain
 digits (measured: without this a translating block gained 3 % energy in 66 000 steps). Stresses are Kirchhoff stresses ``tau = J sigma``; the nodal
 force of node ``a`` is ``sum_q w_q tau_q F_q^{-T} grad_X N_a``.
@@ -165,6 +167,79 @@ def kernels(dtype: str) -> SimpleNamespace:
         return tau, jm1, wave
 
     @wp.func
+    def log1p_d(x: f64):
+        y = wp.log(f64(1.0) + x)
+        if wp.abs(x) < f64(1.0e-4):
+            y = x * (f64(1.0) - x * (f64(0.5) - x * (f64(1.0) / f64(3.0) - x * f64(0.25))))
+        return y
+
+    @wp.func
+    def to_d(h: M):
+        return wp.mat33d(
+            f64(h[0, 0]), f64(h[0, 1]), f64(h[0, 2]), f64(h[1, 0]), f64(h[1, 1]), f64(h[1, 2]), f64(h[2, 0]), f64(h[2, 1]), f64(h[2, 2])
+        )
+
+    @wp.func
+    def energy_d(md: int, la: f64, mm: f64, hd: wp.mat33d, ebd: wp.mat33d, x: f64):
+        """Stored energy per reference volume, in float64, from the energy function of the material: at the displacement
+        gradient ``hd``, the stored ``bbar_e - I`` of the plastic model ``ebd`` and the linear thermal expansion ``x``.
+        The finite-strain models are taken at the mechanical deformation ``F / (1 + x)`` and times the volume the
+        expansion gives the material. With ``x = 0`` it is the energy function at ``hd``, bit for bit."""
+        half = f64(0.5)
+        eye = wp.identity(3, f64)
+        psi = f64(0.0)
+        if md == 0:
+            eps = half * (hd + wp.transpose(hd)) - x * eye
+            psi = half * la * wp.trace(eps) * wp.trace(eps) + mm * wp.ddot(eps, eps)
+        else:
+            hm = (hd - x * eye) / (f64(1.0) + x)
+            ht = wp.transpose(hm)
+            if md == 2:
+                eg = half * (hm + ht + ht * hm)
+                psi = half * la * wp.trace(eg) * wp.trace(eg) + mm * wp.ddot(eg, eg)
+            else:
+                i2 = (
+                    hm[0, 0] * hm[1, 1] - hm[0, 1] * hm[1, 0] + hm[0, 0] * hm[2, 2] - hm[0, 2] * hm[2, 0]
+                    + hm[1, 1] * hm[2, 2] - hm[1, 2] * hm[2, 1]
+                )
+                jm1 = wp.trace(hm) + i2 + wp.determinant(hm)
+                lnj = log1p_d(jm1)
+                if md == 1:
+                    psi = mm * (wp.trace(hm) + half * wp.ddot(hm, hm) - lnj) + half * la * lnj * lnj
+                else:
+                    ed = ebd - (wp.trace(ebd) / f64(3.0)) * eye
+                    kap = la + f64(2.0) * mm / f64(3.0)
+                    psi = half * kap * (jm1 + half * jm1 * jm1 - lnj) + half * mm * (half * wp.ddot(ed, ed) - wp.determinant(ed))
+            psi = psi * (f64(1.0) + x) * (f64(1.0) + x) * (f64(1.0) + x)
+        return psi
+
+    @wp.func
+    def mechanical(h: M, x: S):
+        """Displacement gradient of F / (1 + x): the part of the deformation the material sees when heat alone would
+        stretch every line by 1 + x. With x = 0 it is h, bit for bit."""
+        r = S(1.0) / (S(1.0) + x)
+        return r * h - (x * r) * wp.identity(3, S)
+
+    @wp.func
+    def volume_energy(kap: S, jm1: S):
+        """Energy per volume of the volume change of the plastic model: kappa / 2 ((J^2 - 1) / 2 - ln J)."""
+        return S(0.5) * kap * (jm1 + S(0.5) * jm1 * jm1 - log1p_s(jm1))
+
+    @wp.func
+    def stored_energy(md: int, la: S, mm: S, h: M):
+        """Energy per volume of the elastic finite-strain models, in the working precision. It is used for the energy that
+        heating puts into the material only, where it is the smaller term by the size of the strain."""
+        ht = wp.transpose(h)
+        psi = S(0.0)
+        if md == 2:
+            e = S(0.5) * (h + ht + ht * h)
+            psi = S(0.5) * la * wp.trace(e) * wp.trace(e) + mm * wp.ddot(e, e)
+        else:
+            lnj = log1p_s(jminus1(h))
+            psi = mm * (wp.trace(h) + S(0.5) * wp.ddot(h, h) - lnj) + S(0.5) * la * lnj * lnj
+        return psi
+
+    @wp.func
     def relative(u: wp.array(dtype=wp.vec3d), n: int, origin: wp.vec3d):
         """Displacement of node n relative to ``origin``, in the working precision."""
         d = u[n] - origin
@@ -221,144 +296,232 @@ def kernels(dtype: str) -> SimpleNamespace:
         v[i] = V(S(vh[0]), S(vh[1]), S(vh[2]))
         u[i] = ui
 
-    @wp.kernel(enable_backward=False, module=mod)
-    def element_forces(
-        conn: wp.array2d(dtype=wp.int32),
-        mat: wp.array(dtype=wp.int32),
-        model: wp.array(dtype=wp.int32),
-        lam: wp.array(dtype=S),
-        mu: wp.array(dtype=S),
-        hard_off: wp.array(dtype=wp.int32),
-        hard_eps: wp.array(dtype=S),
-        hard_sig: wp.array(dtype=S),
-        dnref: wp.array2d(dtype=V),
-        jit: wp.array2d(dtype=M),
-        wdet: wp.array(dtype=V4),
-        gm: wp.array2d(dtype=V6),
-        u: wp.array(dtype=wp.vec3d),
-        v: wp.array(dtype=V),
-        scal: wp.array(dtype=f64),
-        b1: S,
-        b2: S,
-        ebar: wp.array2d(dtype=V6),
-        alpha: wp.array2d(dtype=S),
-        dt_elem: wp.array(dtype=S),
-        floc: wp.array2d(dtype=V),
-        e_plast: wp.array(dtype=f64),
-        e_visc: wp.array(dtype=f64),
-        qv_ip: wp.array2d(dtype=S),
-    ):
-        """Stress update at the four integration points, element nodal forces and the element's stable step."""
-        e = wp.tid()
-        m = mat[e]
-        md = model[m]
-        la = lam[m]
-        mm = mu[m]
-        dt = S(scal[1])
-        dte = dt_elem[e]
-        eye = wp.identity(3, S)
-        ue = M103()
-        ve = M103()
-        fe = M103()
-        n0 = conn[e, 0]
-        u0 = u[n0]
-        v0 = v[n0]
-        for a in range(10):
-            n = conn[e, a]
-            ue[a] = relative(u, n, u0)  # a rigid shift of the element changes no gradient
-            ve[a] = v[n] - v0
-        w4 = wdet[e]
-        moment = M()  # sum of w * wave * grad N_a (x) grad N_a / m_a, scaled: its largest eigenvalue bounds the frequency
-        fwd = eye  # F^-1 at the integration point (the identity for the linear model)
-        ev_min = S(0.0)
-        d_plast = f64(0.0)
-        d_visc = f64(0.0)
-        for q in range(4):
-            jt = jit[e, q]
-            w = w4[q]
-            gq = M103()
-            h = M()
-            hdot = M()
+    def element_kernel(heat: bool):
+        """The element kernel, without or with thermal strain. They are two kernels from one text: where ``heat`` is
+        false the lines for thermal strain are left out when the kernel is compiled, so a run without heat pays nothing
+        for them (as one kernel with a test at run time it lost a fifth of its speed on the finite-strain models)."""
+
+        @wp.kernel(enable_backward=False, module=mod)
+        def element_forces(
+            conn: wp.array2d(dtype=wp.int32),
+            mat: wp.array(dtype=wp.int32),
+            model: wp.array(dtype=wp.int32),
+            lam: wp.array(dtype=S),
+            mu: wp.array(dtype=S),
+            hard_off: wp.array(dtype=wp.int32),
+            hard_eps: wp.array(dtype=S),
+            hard_sig: wp.array(dtype=S),
+            dnref: wp.array2d(dtype=V),
+            jit: wp.array2d(dtype=M),
+            wdet: wp.array(dtype=V4),
+            gm: wp.array2d(dtype=V6),
+            u: wp.array(dtype=wp.vec3d),
+            v: wp.array(dtype=V),
+            scal: wp.array(dtype=f64),
+            b1: S,
+            b2: S,
+            ebar: wp.array2d(dtype=V6),
+            alpha: wp.array2d(dtype=S),
+            dt_elem: wp.array(dtype=S),
+            floc: wp.array2d(dtype=V),
+            e_plast: wp.array(dtype=f64),
+            e_visc: wp.array(dtype=f64),
+            qv_ip: wp.array2d(dtype=S),
+            cnt: wp.array(dtype=wp.int32),
+            amp_therm: wp.array2d(dtype=S),
+            therm: wp.array2d(dtype=V4),
+            n_therm: int,
+            x_ip: wp.array2d(dtype=S),
+            g_ip: wp.array2d(dtype=S),
+            e_heat: wp.array(dtype=f64),
+        ):
+            """Stress update at the four integration points, element nodal forces and the element's stable step.
+
+            Thermal strain (the kernel made with ``heat``; the other one has none of this in it, and its arguments for it
+            are not read): the linear expansion ``x`` of a point is the
+            sum of ``therm[k, e][q]`` times the amplitude of history k at this step. The linear model takes ``x`` off the
+            strain. The finite-strain models see ``F / (1 + x)`` and their Kirchhoff stress is scaled by ``(1 + x)^3``, the
+            definition of ``fea.nonlinear``: the Cauchy stress is that of the material at the mechanical deformation.
+            ``x_ip`` keeps ``x`` for the energy and stress kernels, and ``e_heat`` adds up what the change of ``x`` puts into
+            the stored energy at a fixed shape, ``d psi / d x`` (kept in ``g_ip``) times the change, by the trapezoid rule
+            (and the work of the viscous pressure on the expansion, which answers the volume rate the material sees):
+            with it the leapfrog energy of a linear model at a fixed step stays constant to round-off, as it does without
+            heat. At the evaluation of the start (no step yet, so no motion goes with the change) it is the difference of
+            the energy function itself, so a temperature that is there from the start costs the balance nothing.
+            """
+            e = wp.tid()
+            m = mat[e]
+            md = model[m]
+            la = lam[m]
+            mm = mu[m]
+            dt = S(scal[1])
+            dte = dt_elem[e]
+            eye = wp.identity(3, S)
+            ue = M103()
+            ve = M103()
+            fe = M103()
+            n0 = conn[e, 0]
+            u0 = u[n0]
+            v0 = v[n0]
             for a in range(10):
-                g = jt * dnref[q, a]
-                gq[a] = g
-                h += wp.outer(ue[a], g)
-                hdot += wp.outer(ve[a], g)
-            tau = M()
-            wave = la + S(2.0) * mm
-            evr = wp.trace(hdot)
-            finv_t = eye
-            if md == 0:
-                tau, jm1, wave = hyperelastic(md, la, mm, h)
-            else:
-                f = eye + h
-                finv = wp.inverse(f)
-                fwd = finv
-                finv_t = wp.transpose(finv)
-                evr = wp.trace(hdot * finv)
-                if md == 3:
-                    # J2 flow with isotropic hardening, multiplicative split, radial return on the
-                    # Kirchhoff stress (Simo 1988). State: ebar = bbar_e - I and the plastic strain.
-                    dh = dt * hdot
-                    hrel = dh * wp.inverse(f - dh)  # f_rel - I, with f_rel = F(n+1) F(n)^-1
-                    c = pow_m23_m1(jminus1(hrel))
-                    frel = eye + hrel
-                    et = c * eye + (S(1.0) + c) * (
-                        hrel + wp.transpose(hrel) + hrel * wp.transpose(hrel)
-                        + frel * mat6(ebar[e, q]) * wp.transpose(frel)
-                    )
-                    tre = wp.trace(et) / S(3.0)
-                    st = mm * (et - tre * eye)
-                    qtr = wp.sqrt(S(1.5) * wp.ddot(st, st))
-                    mub = mm * (S(1.0) + tre)
-                    al = alpha[e, q]
-                    dal, sy_new, sy_old = radial_return(qtr, S(3.0) * mub, al, hard_off[m], hard_off[m + 1], hard_eps, hard_sig)
-                    if dal > S(0.0):
-                        st = st * (sy_new / qtr)
-                        alpha[e, q] = al + dal
-                        d_plast += f64(w * S(0.5) * (sy_old + sy_new) * dal)
-                    # store bbar_e - I with det(bbar_e) = 1: trace/3 - 1 = |e|^2 / 6 - det(e) / 3 to third order in e.
-                    # (Keeping the trial trace, as in the 1988 algorithm, lets the stored energy grow with plastic flow.)
-                    ed = st / mm
-                    ebar[e, q] = sym6(ed + (wp.ddot(ed, ed) / S(6.0) - wp.determinant(ed) / S(3.0)) * eye)
-                    jm1 = jminus1(h)
-                    kap = la + S(2.0) * mm / S(3.0)
-                    tau = S(0.5) * kap * jm1 * (jm1 + S(2.0)) * eye + st
-                    jj = S(1.0) + jm1
-                    wave = kap * wp.max(S(1.0), jj * jj) + S(4.0) * mub / S(3.0) + norm_inf(tau)
-                else:
+                n = conn[e, a]
+                ue[a] = relative(u, n, u0)  # a rigid shift of the element changes no gradient
+                ve[a] = v[n] - v0
+            w4 = wdet[e]
+            moment = M()  # sum of w * wave * grad N_a (x) grad N_a / m_a, scaled: its largest eigenvalue bounds the frequency
+            fwd = eye  # F^-1 at the integration point (the identity for the linear model)
+            ev_min = S(0.0)
+            d_plast = f64(0.0)
+            d_visc = f64(0.0)
+            d_heat = f64(0.0)
+            for q in range(4):
+                jt = jit[e, q]
+                w = w4[q]
+                gq = M103()
+                h = M()
+                hdot = M()
+                for a in range(10):
+                    g = jt * dnref[q, a]
+                    gq[a] = g
+                    h += wp.outer(ue[a], g)
+                    hdot += wp.outer(ve[a], g)
+                x = S(0.0)  # linear thermal expansion of this point at this step
+                x3 = S(0.0)  # (1 + x)^3 - 1: the volume it adds
+                xo = S(0.0)  # the expansion of the step before
+                psi = S(0.0)  # stored energy per volume of the mechanical deformation
+                if wp.static(heat):
+                    for kth in range(n_therm):
+                        x += amp_therm[cnt[0], kth] * therm[kth, e][q]
+                    x3 = x * (S(3.0) + x * (S(3.0) + x))
+                    xo = x_ip[e, q]
+                tau = M()
+                wave = la + S(2.0) * mm
+                evr = wp.trace(hdot)
+                finv_t = eye
+                if md == 0:
                     tau, jm1, wave = hyperelastic(md, la, mm, h)
-            # bulk viscosity: linear term in both directions, quadratic term in compression only
-            qv = wave * dte * evr * (b1 - b2 * b2 * dte * wp.min(evr, S(0.0)))
-            tau = tau + qv * eye
-            # work of the viscous pressure over the step by the trapezoid rule, as the nodal forces do it.
-            # (Using the new pressure alone overstates the loss of motion the step does not resolve.)
-            d_visc += f64(w * S(0.5) * (qv_ip[e, q] + qv) * evr * dt)
-            qv_ip[e, q] = qv
-            ev_min = wp.min(ev_min, evr)
-            if md != 0:
-                # the current gradients are F^-T grad_X N_a, so their moment is F^-T (the stored reference moment) F^-1
-                moment += (w * wave) * (finv_t * mat6(gm[e, q]) * fwd)
-            for a in range(10):
-                g = gq[a]
+                    if wp.static(heat):
+                        tau = tau - ((S(3.0) * la + S(2.0) * mm) * x) * eye
+                else:
+                    f = eye + h
+                    finv = wp.inverse(f)
+                    fwd = finv
+                    finv_t = wp.transpose(finv)
+                    evr = wp.trace(hdot * finv)
+                    if md == 3:
+                        # J2 flow with isotropic hardening, multiplicative split, radial return on the
+                        # Kirchhoff stress (Simo 1988). State: ebar = bbar_e - I and the plastic strain.
+                        dh = dt * hdot
+                        hrel = dh * wp.inverse(f - dh)  # f_rel - I, with f_rel = F(n+1) F(n)^-1
+                        c = pow_m23_m1(jminus1(hrel))
+                        frel = eye + hrel
+                        et = c * eye + (S(1.0) + c) * (
+                            hrel + wp.transpose(hrel) + hrel * wp.transpose(hrel)
+                            + frel * mat6(ebar[e, q]) * wp.transpose(frel)
+                        )
+                        tre = wp.trace(et) / S(3.0)
+                        st = mm * (et - tre * eye)
+                        qtr = wp.sqrt(S(1.5) * wp.ddot(st, st))
+                        mub = mm * (S(1.0) + tre)
+                        al = alpha[e, q]
+                        dal, sy_new, sy_old = radial_return(qtr, S(3.0) * mub, al, hard_off[m], hard_off[m + 1], hard_eps, hard_sig)
+                        if dal > S(0.0):
+                            st = st * (sy_new / qtr)
+                            alpha[e, q] = al + dal
+                            lost = w * S(0.5) * (sy_old + sy_new) * dal
+                            if wp.static(heat):
+                                lost = (S(1.0) + x3) * lost  # per volume of the material, which the expansion has grown
+                            d_plast += f64(lost)
+                        # store bbar_e - I with det(bbar_e) = 1: trace/3 - 1 = |e|^2 / 6 - det(e) / 3 to third order in e.
+                        # (Keeping the trial trace, as in the 1988 algorithm, lets the stored energy grow with plastic flow.)
+                        ed = st / mm
+                        ebar[e, q] = sym6(ed + (wp.ddot(ed, ed) / S(6.0) - wp.determinant(ed) / S(3.0)) * eye)
+                        jm1 = jminus1(h)
+                        if wp.static(heat):
+                            # the flow above sees the shape change only, which an expansion alike in all directions leaves
+                            # alone; the volume change is that of the mechanical deformation
+                            jm1 = (jm1 - x3) / (S(1.0) + x3)
+                        kap = la + S(2.0) * mm / S(3.0)
+                        tau = S(0.5) * kap * jm1 * (jm1 + S(2.0)) * eye + st
+                        jj = S(1.0) + jm1
+                        wave = kap * wp.max(S(1.0), jj * jj) + S(4.0) * mub / S(3.0) + norm_inf(tau)
+                        if wp.static(heat):
+                            psi = volume_energy(kap, jm1) + S(0.5) * mm * (S(0.5) * wp.ddot(ed, ed) - wp.determinant(ed))
+                    else:
+                        hm = h
+                        if wp.static(heat):
+                            hm = mechanical(h, x)
+                        tau, jm1, wave = hyperelastic(md, la, mm, hm)
+                        if wp.static(heat):
+                            psi = stored_energy(md, la, mm, hm)
+                evm = evr  # the volume rate the material sees
+                if wp.static(heat):
+                    # d psi / d x at a fixed shape, per reference volume: -tr(sigma) for the linear model, and
+                    # (1 + x)^2 (3 psi_m - tr(tau_m)) for psi = (1 + x)^3 psi_m(F / (1 + x))
+                    gx = -wp.trace(tau)
+                    if md != 0:
+                        gx = (S(1.0) + x) * (S(1.0) + x) * (S(3.0) * psi - wp.trace(tau))
+                        tau = (S(1.0) + x3) * tau
+                        wave = (S(1.0) + x3) * wave  # the stiffness per reference volume grows with the stress
+                    dx = x - xo
+                    if dt > S(0.0):
+                        d_heat += f64(w * S(0.5) * (g_ip[e, q] + gx) * dx)
+                    else:  # the start: the energy function itself at this shape, with the expansion and with the one before
+                        eb = wp.mat33d()
+                        if md == 3:
+                            eb = to_d(mat6(ebar[e, q]))
+                        hd = to_d(h)
+                        d_heat += f64(w) * (energy_d(md, f64(la), f64(mm), hd, eb, f64(x)) - energy_d(md, f64(la), f64(mm), hd, eb, f64(xo)))
+                    g_ip[e, q] = gx
+                    x_ip[e, q] = x
+                    if dt > S(0.0):  # heat alone moves no material against its neighbours: take its volume rate off
+                        if md != 0:
+                            evm = evr - S(3.0) * dx / ((S(1.0) + x) * dt)
+                        else:
+                            evm = evr - S(3.0) * dx / dt
+                # bulk viscosity: linear term in both directions, quadratic term in compression only
+                qv = wave * dte * evm * (b1 - b2 * b2 * dte * wp.min(evm, S(0.0)))
+                tau = tau + qv * eye
+                # work of the viscous pressure over the step by the trapezoid rule, as the nodal forces do it.
+                # (Using the new pressure alone overstates the loss of motion the step does not resolve.)
+                # What it does on the volume the material sees is lost; what it does on the thermal expansion is part of
+                # what the heating puts in, like the work of the other stresses on it.
+                qm = S(0.5) * (qv_ip[e, q] + qv)
+                d_visc += f64(w * qm * evm * dt)
+                if wp.static(heat):
+                    d_heat -= f64(w * qm * (evr - evm) * dt)
+                qv_ip[e, q] = qv
+                ev_min = wp.min(ev_min, evm)
                 if md != 0:
-                    g = finv_t * g
-                fe[a] = fe[a] + w * (tau * g)
-        for a in range(10):
-            floc[e, a] = fe[a]
-        dt0 = dte  # the linear model keeps its reference gradients, and with them its step
-        if md != 0:
-            # the step follows the steepest direction of the current gradients: a flattened element is limited by its thickness
-            dt0 = S(2.0) / wp.sqrt(largest_eigenvalue(moment))
-        xi = b1 - b2 * b2 * dt0 * ev_min
-        dt_elem[e] = dt0
-        step = f64(dt0 * (wp.sqrt(S(1.0) + xi * xi) - xi))
-        # The stored minimum only falls, so an element that is not below it can skip the atomic: without
-        # this test a million threads contend for one address at the start of every step (measured 1.9 ms).
-        if step < scal[2]:
-            wp.atomic_min(scal, 2, step)
-        e_plast[e] = e_plast[e] + d_plast
-        e_visc[e] = e_visc[e] + d_visc
+                    # the current gradients are F^-T grad_X N_a, so their moment is F^-T (the stored reference moment) F^-1
+                    moment += (w * wave) * (finv_t * mat6(gm[e, q]) * fwd)
+                for a in range(10):
+                    g = gq[a]
+                    if md != 0:
+                        g = finv_t * g
+                    fe[a] = fe[a] + w * (tau * g)
+            for a in range(10):
+                floc[e, a] = fe[a]
+            dt0 = dte  # the linear model keeps its reference gradients, and with them its step
+            if md != 0:
+                # the step follows the steepest direction of the current gradients: a flattened element is limited by its thickness
+                dt0 = S(2.0) / wp.sqrt(largest_eigenvalue(moment))
+            xi = b1 - b2 * b2 * dt0 * ev_min
+            dt_elem[e] = dt0
+            step = f64(dt0 * (wp.sqrt(S(1.0) + xi * xi) - xi))
+            # The stored minimum only falls, so an element that is not below it can skip the atomic: without
+            # this test a million threads contend for one address at the start of every step (measured 1.9 ms).
+            if step < scal[2]:
+                wp.atomic_min(scal, 2, step)
+            e_plast[e] = e_plast[e] + d_plast
+            e_visc[e] = e_visc[e] + d_visc
+            if wp.static(heat):
+                e_heat[e] = e_heat[e] + d_heat
+
+        return element_forces
+
+    element_forces = element_kernel(False)
+    element_forces_heat = element_kernel(True)
 
     @wp.kernel(enable_backward=False, module=mod)
     def pressure_faces(
@@ -640,19 +803,6 @@ def kernels(dtype: str) -> SimpleNamespace:
             total += elem_e[item[p]][0] + elem_e[item[p]][1]
         out[b] = total
 
-    @wp.func
-    def log1p_d(x: f64):
-        y = wp.log(f64(1.0) + x)
-        if wp.abs(x) < f64(1.0e-4):
-            y = x * (f64(1.0) - x * (f64(0.5) - x * (f64(1.0) / f64(3.0) - x * f64(0.25))))
-        return y
-
-    @wp.func
-    def to_d(h: M):
-        return wp.mat33d(
-            f64(h[0, 0]), f64(h[0, 1]), f64(h[0, 2]), f64(h[1, 0]), f64(h[1, 1]), f64(h[1, 2]), f64(h[2, 0]), f64(h[2, 1]), f64(h[2, 2])
-        )
-
     @wp.kernel(enable_backward=False, module=mod)
     def elem_energy(
         conn: wp.array2d(dtype=wp.int32),
@@ -668,18 +818,20 @@ def kernels(dtype: str) -> SimpleNamespace:
         e_plast: wp.array(dtype=f64),
         e_visc: wp.array(dtype=f64),
         out: wp.array(dtype=wp.vec3d),
+        x_ip: wp.array2d(dtype=S),
+        has_therm: int,
     ):
         """Per element: stored elastic energy from the energy function of its material, plastic and viscous dissipation.
 
         The energy function is evaluated in float64 whatever the working precision, so the energy
-        balance measures the solution and not the arithmetic of the check.
+        balance measures the solution and not the arithmetic of the check. With thermal strain (``has_therm``) it is
+        that of the mechanical deformation, times the volume the expansion ``x_ip`` gives the material.
         """
         e = wp.tid()
         m = mat[e]
         md = model[m]
         la = f64(lam[m])
         mm = f64(mu[m])
-        half = f64(0.5)
         total = f64(0.0)
         u0 = u[conn[e, 0]]
         for q in range(4):
@@ -687,30 +839,13 @@ def kernels(dtype: str) -> SimpleNamespace:
             h = M()
             for a in range(10):
                 h += wp.outer(relative(u, conn[e, a], u0), jt * dnref[q, a])
-            hd = to_d(h)
-            ht = wp.transpose(hd)
-            psi = f64(0.0)
-            if md == 0:
-                eps = half * (hd + ht)
-                psi = half * la * wp.trace(hd) * wp.trace(hd) + mm * wp.ddot(eps, eps)
-            elif md == 2:
-                eg = half * (hd + ht + ht * hd)
-                psi = half * la * wp.trace(eg) * wp.trace(eg) + mm * wp.ddot(eg, eg)
-            else:
-                i2 = (
-                    hd[0, 0] * hd[1, 1] - hd[0, 1] * hd[1, 0] + hd[0, 0] * hd[2, 2] - hd[0, 2] * hd[2, 0]
-                    + hd[1, 1] * hd[2, 2] - hd[1, 2] * hd[2, 1]
-                )
-                jm1 = wp.trace(hd) + i2 + wp.determinant(hd)
-                lnj = log1p_d(jm1)
-                if md == 1:
-                    psi = mm * (wp.trace(hd) + half * wp.ddot(hd, hd) - lnj) + half * la * lnj * lnj
-                else:
-                    eb = to_d(mat6(ebar[e, q]))
-                    ed = eb - (wp.trace(eb) / f64(3.0)) * wp.identity(3, f64)
-                    kap = la + f64(2.0) * mm / f64(3.0)
-                    psi = half * kap * (jm1 + half * jm1 * jm1 - lnj) + half * mm * (half * wp.ddot(ed, ed) - wp.determinant(ed))
-            total += f64(wdet[e][q]) * psi
+            x = f64(0.0)
+            if has_therm != 0:
+                x = f64(x_ip[e, q])
+            eb = wp.mat33d()
+            if md == 3:
+                eb = to_d(mat6(ebar[e, q]))
+            total += f64(wdet[e][q]) * energy_d(md, la, mm, to_d(h), eb, x)
         out[e] = wp.vec3d(total, e_plast[e], e_visc[e])
 
     @wp.kernel(enable_backward=False, module=mod)
@@ -728,8 +863,11 @@ def kernels(dtype: str) -> SimpleNamespace:
         sig_ip: wp.array2d(dtype=V6),
         sig_loc: wp.array2d(dtype=V6),
         eps_loc: wp.array2d(dtype=S),
+        x_ip: wp.array2d(dtype=S),
+        has_therm: int,
     ):
-        """Cauchy stress at the integration points, and stress and plastic strain extrapolated to the ten nodes."""
+        """Cauchy stress at the integration points, and stress and plastic strain extrapolated to the ten nodes. With
+        thermal strain (``has_therm``) it is the stress of the material at the mechanical deformation (``x_ip``)."""
         e = wp.tid()
         m = mat[e]
         md = model[m]
@@ -746,14 +884,21 @@ def kernels(dtype: str) -> SimpleNamespace:
                 h += wp.outer(relative(u, conn[e, a], u0), jt * dnref[q, a])
             tau = M()
             jm1 = S(0.0)
+            x = S(0.0)
+            if has_therm != 0:
+                x = x_ip[e, q]
             if md == 3:
                 eb = mat6(ebar[e, q])
-                jm1 = jminus1(h)
+                x3 = x * (S(3.0) + x * (S(3.0) + x))
+                jm1 = (jminus1(h) - x3) / (S(1.0) + x3)
                 kap = la + S(2.0) * mm / S(3.0)
                 tau = S(0.5) * kap * jm1 * (jm1 + S(2.0)) * eye + mm * (eb - (wp.trace(eb) / S(3.0)) * eye)
                 ptotal += alpha[e, q]
-            else:
+            elif md == 0:
                 tau, jm1, wave = hyperelastic(md, la, mm, h)
+                tau = tau - ((S(3.0) * la + S(2.0) * mm) * x) * eye
+            else:
+                tau, jm1, wave = hyperelastic(md, la, mm, mechanical(h, x))
             s = sym6(tau) / (S(1.0) + jm1)
             sig_ip[e, q] = s
             total += s
@@ -809,7 +954,8 @@ def kernels(dtype: str) -> SimpleNamespace:
 
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
-        begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, gather_update=gather_update,
+        begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, element_forces_heat=element_forces_heat,
+        gather_update=gather_update,
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,
         node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
