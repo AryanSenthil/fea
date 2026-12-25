@@ -8,6 +8,7 @@ from typing import get_args
 
 import numpy as np
 import pytest
+from PIL import Image
 from stored_results import FORCE, checked
 from test_results_runs import save_run
 
@@ -17,7 +18,6 @@ from fea.core.testing import box_mesh
 from fea.engine.registry import LocalContext, call
 from fea.viz import style
 
-Image = pytest.importorskip("PIL.Image")
 SMALL = {"width": 640, "height": 480}
 STRESS = {"result_id": "res_static", "field": "stress.von_mises", **SMALL}
 

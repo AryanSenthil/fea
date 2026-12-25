@@ -3,7 +3,6 @@
 ``TABLE`` is the record: one row per field of the contract (``fea.core.study``, ``fea.core.materials``). A row holds
 the check that covers the field, the status it gives, and a study with a senseless value, which the test runs. A
 field that is added to the contract makes ``test_every_field_has_a_row`` fail until it has a row here.
-``scratch/fix_preflight/field_table.py`` prints the table for the report.
 """
 
 from __future__ import annotations

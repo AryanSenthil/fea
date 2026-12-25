@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import math
 
-import pytest
-
-pytest.importorskip("OCP")
-
-from OCP.BRep import BRep_Builder  # noqa: E402
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut  # noqa: E402
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon  # noqa: E402
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism  # noqa: E402
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec  # noqa: E402
-from OCP.TopoDS import TopoDS_Compound  # noqa: E402
+from OCP.BRep import BRep_Builder
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
+from OCP.TopoDS import TopoDS_Compound
 
 MM = 1e-3  # unit_scale_to_m of every shape here
 

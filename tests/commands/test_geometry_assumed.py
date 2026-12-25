@@ -20,7 +20,6 @@ MM3 = 1e-9
 
 def _parts():
     """The part builders of the geometry tests."""
-    pytest.importorskip("OCP")
     name = "geometry_part_builders"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "geometry" / "test_importer_parts.py")

@@ -158,7 +158,7 @@ def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved
     asked = Recipe(fidelity=recipe.fidelity, size=resolved.size, elements_per_circle=resolved.elements_per_circle or None, curved=False,
                    conformal_interfaces=recipe.conformal_interfaces, deterministic=False, threads=recipe.threads,
                    refinements=[LocalSize(faces=FacesById(ids=r.face_ids), size=r.size) for r in resolved.refinements],
-                   point_sizes=recipe.point_sizes,  # fTetWild refuses these
+                   point_sizes=recipe.point_sizes,
                    extra={k: v for k, v in recipe.extra.items() if k.startswith("tetwild_")})
     inputs = {"mesher": FTETWILD, "version": _version("pytetwild"), "format": FORMAT_VERSION, "geometry_id": model.id, "brep_sha256": file_sha256(model.brep_path),
               "recipe": asked.model_dump(mode="json", exclude={"threads"}), "envelope": envelope}
@@ -237,7 +237,7 @@ def _as_record(mesh: Mesh, model: GeometryModel, recipe: MeshRecipe, resolved: R
     crashed = [f"{c['message']}, so it was run once more; this mesh is of the second run" for c in raw.get("crashed_attempts") or []]
     settings["notes"] = [*crashed, *settings["notes"], *(f"fTetWild ignored {x}" for x in raw.get("ignored_options") or [])]
     seconds = {k: v for k, v in (raw.get("timings_s") or {}).items() if k != "total"}
-    keep = ("envelope_m", "hausdorff", "face_tagging", "volume", "bodies", "tessellation", "ignored_options", "assumptions", "threads", "crashed_attempts")
+    keep = ("envelope_m", "hausdorff", "face_tagging", "volume", "bodies", "tessellation", "ignored_options", "assumptions", "threads", "crashed_attempts", "point_sizes")
     return js({
         "mesher": FTETWILD, "mesh_id": mesh_id, "geometry_id": model.id, "geometry_name": model.name, "unit_scale_to_m": model.unit_scale_to_m,
         "curved": False, "deterministic": False, "recipe": recipe.model_dump(mode="json"), "resolved": settings,

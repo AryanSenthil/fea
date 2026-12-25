@@ -32,7 +32,7 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -369,6 +369,20 @@ def clean_partial(workspace: Workspace | str | Path) -> int:
 
 
 # ----------------------------------------------------------------------------- export
+def write_pvd(path: str | Path, files: Sequence[tuple[float, str]]) -> Path:
+    """Write a ``.pvd`` index, which ParaView opens as one series: (time, file name relative to the index) per step."""
+    from xml.sax.saxutils import quoteattr
+
+    path = Path(path)
+    rows = [f'    <DataSet timestep="{float(t)!r}" part="0" file={quoteattr(name)}/>' for t, name in files]
+    text = "\n".join(['<?xml version="1.0"?>', '<VTKFile type="Collection" version="0.1" byte_order="LittleEndian">', "  <Collection>",
+                      *rows, "  </Collection>", "</VTKFile>", ""])
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}{PARTIAL_SUFFIX}")
+    tmp.write_text(text, encoding="utf-8")
+    _rename(tmp, path)
+    return path
+
+
 def export_vtu(workspace: Workspace | str | Path, result_id: str, step: int, path: str | Path) -> Path:
     """Write one step as a plain binary ``.vtu`` (zlib) for tools that do not read VTKHDF."""
     from vtkmodules.util.numpy_support import numpy_to_vtk

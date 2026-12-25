@@ -188,6 +188,9 @@ class RunArgs(_Args):
     device: Literal["cpu", "gpu"] | None = Field(None, description="force the in-house solvers onto this device; default as each case asks")
     name: str | None = Field(None, pattern=RUN_NAME_PATTERN,
                              description="folder name of this run under <workspace>/verify; default run_<UTC time>")
+    manufactured: bool | None = Field(None, description=(
+        "also solve problems with a chosen exact solution in-house and judge how fast the error falls (seconds); "
+        "default yes, unless 'cases' or 'study_types' pick some cases or the in-house solvers are left out"))
     reuse: bool = Field(False, description="continue the run called 'name': read back its cases whose definition, settings, code and machine are unchanged")
 
 
@@ -243,6 +246,8 @@ class ReportSummary(BaseModel):
     levels_not_solved: list[str] = Field(default_factory=list, description="mesh levels asked for and not solved, with the reason; "
                                          "the counts use the finest level that was solved")
     unconfirmed: list[str] = Field(default_factory=list, description="values read against an unconfirmed reference: not counted")
+    manufactured: list[str] = Field(default_factory=list, description=(
+        "one line per manufactured solution of the in-house engine, not in the counts; empty when the run was not asked for them"))
     cases: list[CaseRunItem] = Field(description="one line per case; with 'case' only that case")
     reused: list[str] = Field(default_factory=list, description="cases read back from an earlier run in the folder, not solved again")
     complete: bool = Field(True, description="false when the run was cancelled or had not finished")
@@ -276,6 +281,14 @@ def _levels(summary: Any) -> tuple[list[str], list[str]]:
                                    if len(lines) > LEVELS_LISTED else [])
 
 
+def _manufactured(report: Any) -> list[str]:
+    out = []
+    for r in report.manufactured:
+        value = "" if r.value is None else f" {r.value:.4g}, asked {f'{r.expected:g} within {r.limit:g}' if r.expected else f'at most {r.limit:g}'}"
+        out.append(_clip(f"{r.name}: {r.verdict}{value}{f' ({r.reason})' if r.reason else ''}", 2 * SHORT_TEXT_LIMIT) or "")
+    return out
+
+
 def _summary(report: Any, name: str, folder: Path) -> ReportSummary:
     s = report.summary
     not_run, more = _not_run(s)
@@ -293,7 +306,7 @@ def _summary(report: Any, name: str, folder: Path) -> ReportSummary:
         cases=[CaseRunItem(id=c.id, status=c.status, counts=c.per_variant, worst_miss=_clip(c.worst_miss),
                            coarser_misses=c.coarser_misses) for c in s.cases],
         levels_not_solved=levels, unconfirmed=[_clip(x) or "" for x in s.unconfirmed[:NOT_RUN_LISTED]],
-        reused=report.reused, complete=report.complete,
+        manufactured=_manufactured(report), reused=report.reused, complete=report.complete,
         seconds=report.seconds, json_path=str(folder / "report.json"), markdown_path=str(folder / "report.md"),
         notes=[*[_clip(n) or "" for n in report.notes], *more, *more_levels],
     )
@@ -322,7 +335,8 @@ def run(ctx: Context, args: RunArgs) -> ReportSummary:
     keeps the report of the cases already finished. A target outside its fail band is a miss; a solve that did
     not happen, or that passed solve_timeout, is 'not run' with the reason. A run that was cancelled is continued with
     its name and reuse=true: finished cases are read back when nothing they depend on has changed, and solved again
-    when something has. Returns the summary; the full tables are in the two report files
+    when something has. A run by tier, or of every case, also solves manufactured solutions in-house: problems with a chosen
+    exact answer, whose error must fall at the design rate of the element. Returns the summary; the full tables are in the two report files
     (JSON and Markdown) under <workspace>/verify/<name>. Read it again later with verify.report. A selection that leaves
     no case is refused, with the study types and tiers there are: a run of no case has no miss, and is no pass."""
     from fea.verify.cases import all_cases
@@ -337,13 +351,16 @@ def run(ctx: Context, args: RunArgs) -> ReportSummary:
     if args.reuse and args.name is None:
         raise InputError("reuse needs the name of the run to continue", code="reuse_needs_a_name",
                          hint="give name=...; verify.report lists the runs of this workspace")
+    wanted = args.manufactured
+    if wanted is None:
+        wanted = "inhouse" in args.backends and args.cases is None and args.study_types is None
     name = args.name or datetime.now(UTC).strftime("run_%Y%m%dT%H%M%SZ")
     workdir = _runs_root(ctx) / name
     report = run_all(
         args.cases, backends=list(args.backends), levels=args.levels, workdir=workdir, integration=args.integration,
         threads=args.threads, max_nodes=args.max_nodes, timeout=args.solve_timeout, study_types=args.study_types,
         tiers=args.tiers, progress=ctx.progress, cancel=ctx.check_cancelled,
-        device=args.device, reuse=args.reuse,
+        device=args.device, reuse=args.reuse, manufactured=wanted,
     )
     pointer = _runs_root(ctx) / LAST_POINTER
     pointer.write_text(json.dumps({"run": name, "finished": report.finished}), encoding="utf-8")

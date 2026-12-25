@@ -1,14 +1,16 @@
-"""The engine launcher: one process, one loopback port, serving the desktop app, Claude Code and the CLI.
+"""The engine launcher: one process, one loopback port, serving Claude Code, the CLI and other clients on this machine.
 
 ``python -m fea.interfaces.server`` starts it. The HTTP API (``fea.interfaces.http``) is at
-``/api``; the MCP server (``fea.interfaces.mcp.create_mcp``) is mounted at ``/mcp`` when that
-module is importable. Both sit behind the same token, Host and Origin checks.
+``/api``; the MCP server (``fea.interfaces.mcp.create_mcp``) is mounted at ``/mcp``. Both sit
+behind the same token, Host and Origin checks. A command module or an MCP server that cannot be
+loaded keeps the engine from starting: an engine that lacks commands would look like a whole one.
 
 Default port 47815: below Windows' dynamic port range (49152-65535), so an outgoing connection
-can never be holding it; outside this machine's reserved port ranges (5357, 13508, 27339,
-50000-50059 from ``netsh int ipv4 show excludedportrange``); and away from the ports dev tools
-favour (3000, 5000, 5173, 8000, 8080, 8765, 8888). ``--port`` or ``FEA_ENGINE_PORT`` changes it;
-port 0 picks a free one, which the discovery file then reports.
+can never be holding it; and away from the ports dev tools favour (3000, 5000, 5173, 8000, 8080,
+8765, 8888). Windows can reserve ports for itself, which differs between machines: where
+``netsh int ipv4 show excludedportrange protocol=tcp`` lists the default, the engine cannot use it.
+``--port`` or ``FEA_ENGINE_PORT`` changes it; port 0 picks a free one, which the discovery file
+then reports.
 
 How MCP is mounted (from the FastMCP 4.2.10 source, ``server/mixins/transport.py`` and
 ``server/http.py``): ``mcp.http_app(path="/mcp")`` returns a Starlette app whose lifespan starts
@@ -47,7 +49,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 
 import fea
-from fea.core.errors import FeaError, InputError
+from fea.core.errors import FeaError, InputError, ToolMissingError
 from fea.engine.api import Engine
 from fea.interfaces import auth
 from fea.interfaces.auth import is_loopback
@@ -62,6 +64,7 @@ MCP_PATH = "/mcp"
 SHUTDOWN_GRACE_SECONDS = 5.0
 #: Pending connections the listening socket queues while the engine starts.
 LISTEN_BACKLOG = 128
+_REPAIR_HINT = "a part of this build does not load: `uv sync --locked` in the project folder repairs its environment"
 
 
 class EngineAlreadyRunning(FeaError):
@@ -121,17 +124,14 @@ def mount_mcp(app: FastAPI, mcp_server: Any) -> Any:
     return mcp_app
 
 
-def _create_mcp(engine: Engine) -> Any | None:
+def _create_mcp(engine: Engine) -> Any:
     try:
         from fea.interfaces.mcp import create_mcp
-    except ImportError as exc:
-        log.warning("MCP is not served: fea.interfaces.mcp cannot be imported (%s)", exc)
-        return None
-    try:
+
         return create_mcp(engine)
-    except Exception:  # noqa: BLE001 - the HTTP API still serves; health reports mcp: false
-        log.exception("MCP is not served: create_mcp failed")
-        return None
+    except Exception as exc:
+        raise ToolMissingError(f"the MCP server cannot be built: {type(exc).__name__}: {exc}", code="mcp_unavailable",
+                               hint=f"{_REPAIR_HINT}; --no-mcp starts the engine without it") from exc
 
 
 class EngineServer:
@@ -209,7 +209,7 @@ class EngineServer:
         }
 
     def write_discovery(self) -> None:
-        """Announce this engine (port, process id, token file, start time) to the CLI and the desktop app."""
+        """Announce this engine (port, process id, token file, start time) to the CLI and other clients."""
         import json
 
         auth.ensure_state_dir(self.state_dir)
@@ -309,7 +309,7 @@ def build_server(
 
     The caller owns ``engine`` until this returns; then ``EngineServer.close()`` (or the end of ``run()``) closes it.
     ``token`` None loads the per-user token file, creating it on first start. ``mcp`` is "auto"
-    (mount ``fea.interfaces.mcp.create_mcp(engine)`` if importable), None (no MCP) or a FastMCP
+    (mount ``fea.interfaces.mcp.create_mcp(engine)``), None (no MCP) or a FastMCP
     server to mount. ``allowed_hosts`` adds ``Host`` values for a non-loopback bind.
     """
     host = "127.0.0.1" if host.lower() == "localhost" else host.strip("[]")
@@ -394,7 +394,7 @@ def serve(
             from fea.core.config import apply_runtime_env
 
             apply_runtime_env()
-            load_command_modules()
+            require_command_modules()
             engine = make_engine(workspace, local=local)
         server = build_server(
             engine, host=host, port=port, token=token, state_dir=state_dir, allowed_origins=allowed_origins,
@@ -417,7 +417,7 @@ def serve(
 
 
 def load_command_modules() -> tuple[list[str], dict[str, str]]:
-    """Import every module under ``fea.commands``; one that fails to import is logged and skipped."""
+    """Import every module under ``fea.commands``; one that fails to import is logged and named in the second part of the answer."""
     import fea.commands as pkg
 
     loaded, failed = [], {}
@@ -432,21 +432,25 @@ def load_command_modules() -> tuple[list[str], dict[str, str]]:
     return loaded, failed
 
 
+def require_command_modules() -> None:
+    """``load_command_modules`` for an engine that is about to serve: a module that does not import is an error."""
+    _, failed = load_command_modules()
+    if failed:
+        raise ToolMissingError("commands of this build cannot be loaded: " + "; ".join(f"{name}: {why}" for name, why in failed.items()),
+                               code="command_unavailable", hint=f"{_REPAIR_HINT}; `fea commands --debug` lists what fails")
+
+
 def make_engine(workspace: str | Path | None = None, *, local: bool = False) -> Engine:
-    """The real engine service when ``fea.engine.service`` exists (and ``local`` is False), else ``LocalEngine``."""
+    """The engine service, or with ``local`` the in-process ``LocalEngine``."""
     from fea.core.config import settings
     from fea.core.workspace import Workspace
     from fea.engine.local import LocalEngine
 
     ws = Workspace(Path(workspace) if workspace is not None else settings().workspace)
     if not local:
-        try:
-            from fea.engine.service import EngineService
-        except ModuleNotFoundError as exc:
-            if exc.name != "fea.engine.service":
-                raise
-        else:
-            return EngineService(ws)
+        from fea.engine.service import EngineService
+
+        return EngineService(ws)
     log.info("using the in-process LocalEngine (jobs run in threads and are not persisted)")
     return LocalEngine(ws)
 
@@ -458,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help=f"port (default ${PORT_ENV} or {DEFAULT_PORT}; 0 picks a free one)")
     parser.add_argument("--workspace", default=None, help="workspace folder (default: settings().workspace)")
     parser.add_argument("--state-dir", default=None, help=f"folder for the token and discovery files (default ${auth.STATE_DIR_ENV} or {auth.STATE_DIR_NAME} in your user profile folder)")
-    parser.add_argument("--local", action="store_true", help="use the in-process LocalEngine even if the engine service exists")
+    parser.add_argument("--local", action="store_true", help="use the in-process LocalEngine instead of the engine service")
     parser.add_argument("--no-mcp", action="store_true", help="do not mount the MCP server at /mcp")
     parser.add_argument("--allow-origin", action="append", default=[], help="a browser origin allowed to call the engine (repeatable)")
     parser.add_argument("--allow-non-loopback", action="store_true", help="allow listening beyond this machine (not recommended)")

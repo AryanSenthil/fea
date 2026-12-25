@@ -103,6 +103,8 @@ class CommandSpec:
     #: Optional per-job answer to "does this job need a GPU lane?", given the validated arguments. It
     #: overrides ``gpu`` for routing only; a command's interface never changes with its arguments.
     gpu_for: Callable[[Any], bool] | None = None
+    #: The job wants a GPU lane and also has something to do without one: it takes a CPU lane in an engine that has no GPU lane.
+    gpu_optional: bool = False
     #: The job takes the whole machine: every lane, all cores, no memory cap. Other jobs wait for it.
     exclusive: bool = False
     #: Optional per-job answer to "does this job need the whole machine?", given the validated arguments.
@@ -144,6 +146,7 @@ def command(
     gpu: bool = False,
     tags: tuple[str, ...] = (),
     gpu_for: Callable[[Any], bool] | None = None,
+    gpu_optional: bool = False,
     exclusive: bool = False,
     exclusive_for: Callable[[Any], bool] | None = None,
     destructive: bool | None = None,
@@ -163,8 +166,8 @@ def command(
         REGISTRY[name] = CommandSpec(
             name=name, summary=summary, input_model=input, output_model=output, handler=fn,
             description=description or (fn.__doc__ or "").strip(), long_running=long_running,
-            read_only=read_only, gpu=gpu, tags=tags, gpu_for=gpu_for, exclusive=exclusive, exclusive_for=exclusive_for,
-            destructive=destructive, idempotent=idempotent,
+            read_only=read_only, gpu=gpu, tags=tags, gpu_for=gpu_for, gpu_optional=gpu_optional, exclusive=exclusive,
+            exclusive_for=exclusive_for, destructive=destructive, idempotent=idempotent,
         )
         return fn
 

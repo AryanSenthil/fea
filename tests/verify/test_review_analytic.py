@@ -1,8 +1,8 @@
-"""Regression tests for the independent review of ``fea.verify.analytic`` (scratch/codex/review-analytic.md).
+"""Regression tests for the independent review of ``fea.verify.analytic``, which is not in the repository.
 
 One test (or a small group) per finding, numbered A1..A22 as in the review. Every expected number here is worked
-out in the test from the governing equations, an ODE solve, high-precision arithmetic or a value derived in
-``scratch/fix_verify/derive_*.py``; none is copied from the function under test.
+out in the test from the governing equations, an ODE solve, high-precision arithmetic or a value derived by
+a script that was not kept; none is copied from the function under test.
 """
 
 from __future__ import annotations
@@ -242,7 +242,7 @@ def test_a8_timoshenko_moment_is_ei_times_the_rotation_gradient(which):
 
 
 # ------------------------------------------------------------------------------------------------ A9
-#: Ritz solutions of Engesser's energy functional (scratch/fix_verify/derive_column.py), L = 1, EI = 1.
+#: Ritz solutions of Engesser's energy functional (the script was not kept), L = 1, EI = 1.
 RITZ_FIXED_PINNED = {20.1907: 9.635616474, 200.0: 18.174664641, 2000.0: 19.969168381}
 
 

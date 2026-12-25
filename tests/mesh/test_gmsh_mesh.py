@@ -7,25 +7,19 @@ Meshes are small (a few thousand tetrahedra, about one second each) and shared b
 from __future__ import annotations
 
 import importlib.metadata
-import importlib.util
 import json
 import re
 import sys
 
 import numpy as np
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-
-from fea.core.geometry import FacesById  # noqa: E402
-from fea.core.mesh import TET_EDGES  # noqa: E402
-from fea.core.study import LocalSize  # noqa: E402
-from fea.fem.elemgeom import tet_geometry, tri_geometry  # noqa: E402
-from fea.fem.shape import tet_rule_degree, tri_rule_degree  # noqa: E402
+from fea.core.geometry import FacesById
+from fea.core.mesh import TET_EDGES
+from fea.core.study import LocalSize
+from fea.fem.elemgeom import tet_geometry, tri_geometry
+from fea.fem.shape import tet_rule_degree, tri_rule_degree
 
 MM = parts.MM
 SINGLE = {"box": {"size": 0.005}, "plate": {"size": 0.004}, "tube": {"size": 0.005}, "l": {"size": 0.004}}
@@ -231,7 +225,7 @@ def test_gmsh_never_loads_in_this_process():
 # ------------------------------------------------------------- the quality gate
 @pytest.mark.parametrize("name", list(SINGLE))
 def test_the_certified_quality_gate_passes_and_its_report_is_stored_with_the_mesh(name):
-    quality = pytest.importorskip("fea.mesh.quality")
+    from fea.mesh import quality
     mesh = parts.mesh(name, **SINGLE[name])
     checks = quality.quality_checks(mesh)
     assert checks and not [c for c in checks if c.status == "fail"], [c.message for c in checks if c.status == "fail"]

@@ -58,8 +58,6 @@ def one_json(out: str):
 @pytest.fixture(scope="module", params=["mini", "real"])
 def engine_http(request, tmp_path_factory):
     """(url, token file, engine) of an HTTP engine serving the test commands."""
-    if request.param == "real":
-        pytest.importorskip("fea.interfaces.http")
     folder = tmp_path_factory.mktemp(f"http_{request.param}")
     engine = LocalEngine(Workspace(folder / "ws"), max_workers=4)
     token_file = folder / "token"
@@ -344,22 +342,24 @@ def test_commands_lists_every_registered_command(capsys):
     assert "load_errors" in data and data["modules"]["clitest.echo"] == "test_cli_cmds"
 
 
-def test_broken_command_module_is_reported_not_fatal(capsys, monkeypatch, tmp_path):
+def test_a_broken_command_module_fails_the_list_and_not_the_other_commands(capsys, monkeypatch, tmp_path):
     (tmp_path / "broken_cli_mod.py").write_text("raise ImportError('this module is broken on purpose')\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setenv("FEA_EXTRA_COMMAND_MODULES", "test_cli_cmds,broken_cli_mod")
     monkeypatch.setattr(icli, "_LOADED", False)
     monkeypatch.setattr(icli, "_LOAD_ERRORS", {})
     code, out, err = fea(capsys, "commands", "--debug")
-    assert code == 0 and "broken on purpose" in one_json(out)["load_errors"]["broken_cli_mod"]
+    assert code == 1 and "broken on purpose" in one_json(out)["load_errors"]["broken_cli_mod"]
     code, out, err = fea(capsys, "commands")
-    assert code == 0 and "failed to load" in err
+    assert code == 1 and "failed to load" in err  # a list that lacks commands is not a success
+    assert "clitest.echo" in {row["name"] for row in one_json(out)["commands"]}  # what there is, is listed all the same
     code, out, _ = fea(capsys, "--local", "clitest", "deep", "make-thing")
     assert code == 0
 
 
 def test_schema_prints_valid_json_schemas(capsys):
-    jsonschema = pytest.importorskip("jsonschema")
+    import jsonschema
+
     code, out, _ = fea(capsys, "schema", "clitest.echo")
     doc = one_json(out)
     assert code == 0 and doc["name"] == "clitest.echo" and doc["long_running"] is False
@@ -410,7 +410,8 @@ def test_version(capsys):
 def test_fingerprints_match_the_registry():
     prints = cli_fingerprint()
     assert set(prints) == set(REGISTRY)
-    http = pytest.importorskip("fea.interfaces.http")
+    from fea.interfaces import http
+
     assert prints == http.registry_fingerprint()
 
 

@@ -9,26 +9,23 @@ from __future__ import annotations
 import math
 
 import pytest
-
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut  # noqa: E402
-from OCP.BRepCheck import BRepCheck_Analyzer  # noqa: E402
-from OCP.BRepPrimAPI import (  # noqa: E402
+import test_importer_parts as parts
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeCone,
     BRepPrimAPI_MakeCylinder,
     BRepPrimAPI_MakeSphere,
     BRepPrimAPI_MakeTorus,
 )
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt  # noqa: E402
-from OCP.Interface import Interface_Static  # noqa: E402
-from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID  # noqa: E402
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from OCP.Interface import Interface_Static
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
 
-from fea.core.config import OCCT_STATIC_LOCK  # noqa: E402
-from fea.core.workspace import Workspace  # noqa: E402
-from fea.geometry import gate, importer, store  # noqa: E402
-from fea.geometry.fixtures.catalog import _resolve_params, catalog  # noqa: E402
+from fea.core.config import OCCT_STATIC_LOCK
+from fea.core.workspace import Workspace
+from fea.geometry import gate, importer, store
+from fea.geometry.fixtures.catalog import _resolve_params, catalog
 
 INLINE = gate.GateOptions(isolation="inline")
 R = 50.0

@@ -196,7 +196,7 @@ def test_fluid_temperature_range(env, status):
 
 
 def test_fluid_ranges_are_those_of_the_cooling_model():
-    fluids = pytest.importorskip("fea.cooling.fluids")
+    from fea.cooling import fluids
     lim = PreflightLimits()
     assert (lim.air_temperature_range, lim.water_temperature_range) == (fluids.AIR_RANGE_K, fluids.WATER_RANGE_K)
     assert lim.air_pressure_range == fluids.AIR_PRESSURE_RANGE
@@ -233,14 +233,12 @@ def test_still_air_without_gravity_warns():
 ])
 @pytest.mark.parametrize("model", [dict(mesh=MESH, geometry=GEOMETRY), dict(mesh=MESH), {}])
 def test_flow_regime(env, status, word, model):
-    pytest.importorskip("fea.cooling")
     c = named(check_study(cooling(env), **model), "flow_regime")[0]
     assert c.status == status and word in c.message
 
 
 def test_the_regime_number_is_grashof_over_reynolds_squared():
     """By hand for air at 40 °C and a 0.1 m wall 30 K warmer: film 55 °C, nu 1.847e-5 m²/s (Incropera, Table A.4)."""
-    pytest.importorskip("fea.cooling")
     c = named(check_study(cooling(air(velocity=(0.4, 0, 0)))), "flow_regime")[0]
     grashof = 9.80665 * 30.0 / 328.15 * 0.1**3 / 1.847e-5**2
     assert c.value == pytest.approx(grashof / (0.4 * 0.1 / 1.847e-5) ** 2, rel=0.02)
@@ -359,7 +357,6 @@ def test_bad_face_selections_in_the_environment():
 
 
 def test_hole_faces_get_no_cooling():
-    pytest.importorskip("fea.cooling")
     model = box_geometry(hole=0.004)
     assert ("cooled_faces_present", "fail") in problems(check_study(cooling(air(faces=F(7))), geometry=model))
     c = named(check_study(cooling(), geometry=model), "hole_faces_not_cooled")[0]
@@ -441,7 +438,7 @@ def test_contacts_and_separate_parts():
     cooling(contacts=[Contact(kind="frictional", friction=0.2, faces_a=F(2), faces_b=F(7))]),
 ])
 def test_preflight_blocks_whatever_the_cooling_run_refuses(study):
-    runner = pytest.importorskip("fea.cooling.study")
+    from fea.cooling import study as runner
     assert not runner.supported(study)[0]
     failed = blocking(check_study(study, mesh=two_part_mesh()))
     assert len(failed) == 1, [c.name for c in failed]  # one reason, with no second message that contradicts it
@@ -458,7 +455,6 @@ def test_a_face_between_two_bodies_is_not_an_outer_face():
 
 # -------------------------------------------------------------------------------- the estimate beforehand
 def estimate(study, **model):
-    pytest.importorskip("fea.cooling")
     return named(check_study(study, **(model or dict(geometry=GEOMETRY))), "cooling_temperature_estimate")[0]
 
 
@@ -469,7 +465,8 @@ def test_the_estimate_solves_the_real_conduction_problem(env):
 
     The conductivity is so high that the part has no gradient, which is what the estimate assumes.
     """
-    c, thermal = pytest.importorskip("fea.cooling"), pytest.importorskip("fea.fem.thermal")
+    from fea import cooling as c
+    from fea.fem import thermal
     study = cooling(env)
     T = estimate(study).value
     faces = cooled_face_ids(study, StudyFacts(study, geometry=GEOMETRY))
@@ -507,7 +504,7 @@ def test_no_estimate_when_it_would_mislead():
 
 
 def test_a_failure_inside_the_cooling_model_does_not_stop_preflight(monkeypatch):
-    c = pytest.importorskip("fea.cooling")
+    from fea import cooling as c
     from fea.core.errors import InputError
 
     def broken(*args, **kw):

@@ -11,8 +11,11 @@ import pytest
 
 from fea.core.geometry import BodiesById, EdgesBetween, FacesById, FacesByName
 from fea.core.materials import get_material
+from fea.core.mesh import Mesh
 from fea.core.results import Provenance, ResultSet, ResultStep
 from fea.core.study import (
+    Contact,
+    Displacement,
     EdgeDisplacement,
     Fixed,
     ForceLoad,
@@ -57,6 +60,25 @@ def solved(mesh, study, materials=STEEL):
 
 def says_moments(summary):
     return any("moments of the reactions do not balance" in n for n in summary["notes"])
+
+
+# --------------------------------------------------------------------------------------------- two bodies that touch
+def test_contact_between_bodies_cancels_and_the_note_says_so():
+    """1000 N down on the upper of two stacked blocks: the floor holds 1000 N. The contact between them acts on both, so nothing is missing."""
+    low, top = box_mesh((0.1, 0.1, 0.05), (2, 2, 1)), box_mesh((0.1, 0.1, 0.05), (2, 2, 1), origin=(0.0, 0.0, 0.05))
+    mesh = Mesh(nodes=np.vstack([low.nodes, top.nodes]), tets=np.vstack([low.tets, top.tets + low.n_nodes]), tet_body=np.r_[low.tet_body, top.tet_body + 1],
+                tris=np.vstack([low.tris, top.tris + low.n_nodes]), tri_face=np.r_[low.tri_face, top.tri_face + 6],
+                tri_tet=np.r_[low.tri_tet, top.tri_tet + low.n_tets], tri_local=np.r_[low.tri_local, top.tri_local])
+    up = FacesById(ids=[BOX_FACES["z1"] + 6])
+    sides = [Displacement(faces=FacesById(ids=[BOX_FACES[f], BOX_FACES[f] + 6]), **{"u" + f[0]: 0.0}) for f in ("x0", "y0")]
+    study = spec([ForceLoad(faces=up, vector=(0.0, 0.0, -1000.0))], supports=[Fixed(faces=faces("z0")), *sides], bodies=(1, 2),
+                 kind="nonlinear_static",
+                 contacts=[Contact(kind="frictionless", faces_a=faces("z1"), faces_b=FacesById(ids=[BOX_FACES["z0"] + 6]))])
+    _, s = solved(mesh, study, {1: get_material("steel"), 2: get_material("steel")})
+    row = s["load_balance"]
+    assert row["applied"] == pytest.approx([0.0, 0.0, -1000.0]) and row["reaction"][2] == pytest.approx(1000.0, rel=1e-6)
+    assert row["imbalance"] < 1e-6
+    assert "cancels in the sum" in row["note"] and "spring" not in row["note"] and "contact between bodies acts on both" in s["moment_balance"]["note"]
 
 
 # ------------------------------------------------------------------------------------------- the applied moment, by hand

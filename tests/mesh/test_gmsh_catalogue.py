@@ -1,24 +1,18 @@
 """The real path end to end: a catalogue part written as STEP, imported by the geometry engine, meshed by Gmsh.
 
-Skipped when the geometry engine's fixtures or store are not there. Uses the ``quick`` recipe (about a second each).
+Uses the ``quick`` recipe (about a second each).
 """
 
 from __future__ import annotations
 
-import importlib.util
-
 import numpy as np
 import pytest
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-catalog = pytest.importorskip("fea.geometry.fixtures.catalog")
-store = pytest.importorskip("fea.geometry.store")
-
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.core.workspace import Workspace  # noqa: E402
-from fea.mesh.generate import generate_mesh  # noqa: E402
+from fea.core.study import MeshRecipe
+from fea.core.workspace import Workspace
+from fea.geometry import store
+from fea.geometry.fixtures import build
+from fea.mesh.generate import generate_mesh
 
 PARTS = ("l_bracket", "thin_wall_box", "stepped_shaft", "heat_sink", "two_plate_assembly")
 # quick recipe (8 elements per circle), curved elements, against the volume OpenCASCADE integrates for the part
@@ -33,7 +27,7 @@ def imported(tmp_path_factory):
     workspace = Workspace(root / "ws").ensure()
     out = {}
     for name in PARTS:
-        fixture = catalog.build(name, root / "step")
+        fixture = build(name, root / "step")
         out[name] = (fixture, store.import_step(fixture.step_path, workspace))
     return out
 

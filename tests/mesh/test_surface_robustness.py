@@ -205,7 +205,6 @@ def test_winding_number_on_a_face_is_a_half_not_a_side():
 
 # -------------------------------------------------------------------- OpenCascade shapes
 def test_reported_weld_gap_covers_vertices_merged_by_distance():
-    pytest.importorskip("OCP")
     from OCP.BRep import BRep_Builder
     from OCP.TopoDS import TopoDS_Compound
     from test_surface_shapes import MM, box
@@ -224,7 +223,6 @@ def test_reported_weld_gap_covers_vertices_merged_by_distance():
 
 
 def test_cad_volumes_follow_the_models_body_order(tmp_path):
-    pytest.importorskip("OCP")
     from OCP.BRep import BRep_Builder
     from OCP.TopoDS import TopoDS_Compound
     from test_surface_shapes import MM, box, model_from_shape
@@ -245,7 +243,6 @@ def test_cad_volumes_follow_the_models_body_order(tmp_path):
 
 
 def test_a_mirrored_part_is_still_outward():
-    pytest.importorskip("OCP")
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
     from test_surface_shapes import MM, tube

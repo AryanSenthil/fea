@@ -61,7 +61,7 @@ GPU_BACKENDS = frozenset({"cudss"})
 #: preconditioner only. A study that asks for "mixed" gets this precision for them; a precision the study names
 #: ("double", "emulated") is used as given. "emulated" is cuDSS's emulated float64 (53-bit mantissa), for cards whose
 #: native float64 is slow: measured through this runner it factors 2 to 3 times faster than "double" in 5 % more
-#: memory, with the same frequencies and load factors (scratch/integ_studies/REPORT.md, round 2). It is a word for
+#: memory, with the same frequencies and load factors. It is a word for
 #: the GPU solver only: a CPU solver factors in native float64 whatever is asked.
 EIGEN_PRECISION = "emulated"
 #: What is kept of a factorization's own statistics in the provenance (sizes and memory, where the backend says).

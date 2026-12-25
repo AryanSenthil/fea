@@ -137,7 +137,7 @@ def test_a_usual_mode_count_is_silent(study, nodes):
     (8019, 400, 18.02 - 2.4, 1.5), (8019, 800, 47.86 - 2.4, 1.5),  # buckling, less its static solve
 ])
 def test_the_time_of_a_mode_count_follows_the_timed_runs(unknowns, modes, measured, factor):
-    """Seconds of in-house runs on 4 processor threads (scratch/fourth_fix/core-check/time_modes.py, time_buckling.py)."""
+    """Seconds of in-house runs on 4 processor threads."""
     lim = PreflightLimits()
     linear, square = lim.mode_seconds
     assert factor in (1.0, lim.buckling_mode_time_factor)

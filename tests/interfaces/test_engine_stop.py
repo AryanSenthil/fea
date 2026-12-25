@@ -212,9 +212,20 @@ def test_mcp_headers_prints_an_empty_object_without_an_engine(capsys, state, mon
     assert fea(capsys, "mcp-headers") == (0, "{}\n", "")
 
 
+@pytest.fixture
+def project(tmp_path) -> Path:
+    """A project folder laid out as the set-up leaves it: ``.venv/Scripts/fea.exe`` and the start script. The launcher is
+    a copy of the one beside the Python that runs the tests, wherever that environment is."""
+    folder = tmp_path / "a project"
+    for source, place in ((Path(sys.executable).with_name("fea.exe"), ".venv/Scripts"), (ROOT / "scripts" / "start-engine.ps1", "scripts")):
+        (folder / place).mkdir(parents=True)
+        shutil.copy(source, folder / place)
+    return folder
+
+
 @windows_only
 @pytest.mark.parametrize("shell", ["cmd", "bash"])
-def test_the_example_for_claude_code_works_as_it_stands(state, shell):
+def test_the_example_for_claude_code_works_as_it_stands(state, project, shell):
     if shell == "bash" and not GIT_BASH.is_file():
         pytest.skip("Git Bash is not installed")
     server = json.loads((ROOT / "docs" / "mcp.json.example").read_text(encoding="utf-8"))["mcpServers"]["fea"]
@@ -224,7 +235,7 @@ def test_the_example_for_claude_code_works_as_it_stands(state, shell):
     for url, wanted in ((MCP_URL, {"Authorization": f"Bearer {token}"}), ("http://127.0.0.1:1/mcp", {})):
         env = {**os.environ, "CLAUDE_CODE_MCP_SERVER_URL": url}
         command: dict = {"args": helper, "shell": True} if shell == "cmd" else {"args": [str(GIT_BASH), "-c", helper]}
-        done = subprocess.run(**command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(**command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
         assert done.returncode == 0 and done.stderr == "" and json.loads(done.stdout) == wanted
 
 
@@ -232,8 +243,8 @@ def test_the_example_for_claude_code_works_as_it_stands(state, shell):
 
 
 @windows_only
-def test_the_start_script_starts_and_stops_an_engine(state):
-    script = f"& '{ROOT / 'scripts' / 'start-engine.ps1'}'"
+def test_the_start_script_starts_and_stops_an_engine(state, project):
+    script = f"& '{project / 'scripts' / 'start-engine.ps1'}'"
 
     def powershell(command: str) -> list[str]:
         encoded = base64.b64encode((command + "; exit $LASTEXITCODE").encode("utf-16-le")).decode()

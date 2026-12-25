@@ -155,6 +155,9 @@ class FieldPictureArgs(SizeArgs):
     clip_origin: Point | None = Field(None, description="Point the cut goes through: numbers in m, or text with units. Default: the middle of the model.")
     clip_normal: Direction | None = Field(None, description="For a slanted cut, in place of 'clip': the side this direction points to is removed.")
     show_edges: bool = Field(False, description="Draw the element edges.")
+    element_colours: Literal["smoothed", "flat"] = Field("smoothed", description=(
+        "For a field stored per element, such as stress_error: 'smoothed' averages it at the nodes, which flattens its peaks; 'flat' gives each "
+        "element one colour, its own value. A field per node takes only 'smoothed'."))
 
     @model_validator(mode="after")
     def _one_cut(self):
@@ -177,8 +180,9 @@ class ShownExtreme(BaseModel):
     kind: Literal["max", "min"]
     value: float
     text: str = Field(description="As written in the picture.")
-    node: int
-    position: list[float] = Field(description="Undeformed position (x, y, z) in m.")
+    node: int | None = Field(description="null in a picture with one colour per element.")
+    element: int | None = Field(None, description="The element, in such a picture.")
+    position: list[float] = Field(description="Undeformed position (x, y, z) in m; for an element the middle of its side in the picture, or of the element.")
     where: str = Field(description=(
         "visible, or why the picture does not show the place: far side (or a face seen edge-on), inside, behind the cut, or cut away."))
 
@@ -267,7 +271,12 @@ def _show_record(res: OpenResult, f: NamedField, info: Any, args: SizeArgs) -> d
     return js({"field": f.name, "step": f.ref.step, "step_kind": f.ref.kind, "last_step": f.ref.step == res.n_steps - 1,
                "arrows": info.kind == "vectors", "faces": sorted(args.faces) if args.faces else None,
                "bodies": sorted(args.bodies) if args.bodies else None, "colour_range": list(info.value_range), "field_range": list(info.data_range),
-               "colormap": info.colormap, "bands": info.bands})
+               "colormap": info.colormap, "bands": info.bands, "flat": _is_flat(args)})
+
+
+def _is_flat(args: Any) -> bool:
+    """True when each element gets one colour."""
+    return getattr(args, "element_colours", None) == "flat"
 
 
 def _write_record(path: Path, record: dict[str, Any]) -> None:
@@ -310,7 +319,7 @@ def _other_run(res: OpenResult, f: NamedField, shown: dict[str, Any]) -> OtherPi
             image = path.with_suffix(".png")
             try:
                 old = json.loads(path.read_text(encoding="utf-8"))
-                same = all(old[k] == shown[k] for k in ("field", "step_kind", "arrows", "faces", "bodies"))
+                same = all(old[k] == shown[k] for k in ("field", "step_kind", "arrows", "faces", "bodies")) and old.get("flat", False) == shown["flat"]
                 if not same or not (old["step"] == shown["step"] or old["last_step"] and shown["last_step"]) or not image.is_file():
                     continue
                 colours, values = tuple(map(float, old["colour_range"])), tuple(map(float, old["field_range"]))
@@ -379,7 +388,21 @@ def _node_scalar(res: OpenResult, name: str, step: int | None) -> tuple[NamedFie
     share = np.bincount(nodes, weights=weight, minlength=mesh.n_nodes)
     values = np.divide(total, share, out=np.full(mesh.n_nodes, np.nan), where=share > 0)
     return f, values, [f"{f.name} is stored per element; the picture shows its volume-weighted average at each node, so its peaks "
-                       "are smoothed. results.extreme gives the element values."]
+                       "are smoothed. results.extreme gives the element values, and element_colours 'flat' of render.field and render.views draws them."]
+
+
+def _picture_scalar(res: OpenResult, args: FieldPictureArgs) -> tuple[NamedField, Any, list[str], bool]:
+    """The field, its values, notes, and whether the values are one per element (a flat colour each) or one per node."""
+    if not _is_flat(args):
+        return *_node_scalar(res, args.field, args.step), False
+    f = res.scalar(args.field, res.pick_step(args.step), also=("displacement",))
+    if f.location != "element":
+        raise InputError(f"'{f.name}' has a value at every node, not one per element", code="not_an_element_field",
+                         hint="leave out element_colours; 'flat' is for fields stored per element, which results.fields shows with location 'element'")
+    import numpy as np
+
+    bad = int((~np.isfinite(f.values)).sum())
+    return f, f.values, [f"{f.name} has no defined value in {bad} of {len(f.values)} elements; they are drawn grey and left out of the range"] if bad else [], True
 
 
 def _undefined_note(n: int, f: NamedField, treated: str) -> list[str]:
@@ -515,7 +538,7 @@ def render_field(ctx: Context, args: RenderFieldArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes = _node_scalar(res, args.field, args.step)
+    f, values, notes, flat = _picture_scalar(res, args)
     view: Any = args.view
     towards = VIEWS[args.view][0]
     if args.camera is not None:
@@ -526,7 +549,7 @@ def render_field(ctx: Context, args: RenderFieldArgs) -> PictureOutput:
     cut, cut_text = _cut(res, args)
     chosen = args.camera is not None or args.direction is not None or "view" in args.model_fields_set
     view, turned = _cut_view(view, towards, cut, chosen)
-    options = {**_options(res, args), **_field_options(res, args, f), "view": view}
+    options = {**_options(res, args), **_field_options(res, args, f), "view": view, "per_element": flat}
     name = view if isinstance(view, str) else "custom"
     path = _file(res, f"{f.name}_step{f.ref.step}_{name}", args)
     info = run_picture("render_field", res.mesh, values, path, title=_title(res, f.ref, args.title), check_cancelled=ctx.check_cancelled, **options)
@@ -548,8 +571,8 @@ def render_views(ctx: Context, args: RenderViewsArgs) -> PictureOutput:
     from fea.viz.render import VIEWS
 
     res = open_result(ctx.workspace, args.result_id)
-    f, values, notes = _node_scalar(res, args.field, args.step)
-    options = {**_options(res, args), **_field_options(res, args, f), "views": args.views}
+    f, values, notes, flat = _picture_scalar(res, args)
+    options = {**_options(res, args), **_field_options(res, args, f), "views": args.views, "per_element": flat}
     cut, cut_text = _cut(res, args)
     if cut is not None and not any(_facing(VIEWS[v][0], cut["normal"]) >= CUT_FACING for v in args.views):
         better = _view_words(_view_of_cut(cut["normal"]))
@@ -680,6 +703,7 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
             raise InputError(f"step {step_text(res.step_ref(k))} is not a mode shape", code="not_a_mode", hint=f"mode shapes are steps {listed(modes)}")
     out: list[ModeAnimation] = []
     stills: list[ImageOutput] = []
+    drawn: dict[str, None] = {}  # what the renderer has to say, each once
     for i, k in enumerate(chosen):
         ctx.check_cancelled()
         ref = res.step_ref(k)
@@ -697,6 +721,7 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
             info = run_picture("render_mode_frames", res.mesh, f.values, partial, n_frames=args.n_frames, title=title, subtitle=run_line(res.info), view=args.view,
                                size=(args.width, args.height), colormap=args.colormap, bands=None if args.bands == "continuous" else args.bands or DEFAULT_BANDS,
                                on_frame=on_frame)
+        drawn.update(dict.fromkeys(info.notes))
         node = int(np.argmax((np.asarray(f.values) ** 2).sum(axis=1)))
         place = js(res.mesh.nodes[node])
         what = f"frequency {value_text(ref.value, 'Hz')}" if ref.kind == "mode" else f"buckling at load factor {ref.value:.6g}"
@@ -710,7 +735,7 @@ def render_modes(ctx: Context, args: RenderModesArgs) -> RenderModesOutput:
                                  animation=ImageOutput(path=gif, mime_type="image/gif", width=info.width, height=info.height, caption=f"Mode shape step {k}, {what}.")))
     ctx.check_cancelled()
     ctx.progress(1.0, "animations written")
-    notes = ["a mode shape has no physical amplitude; the drawn size is chosen so that the motion can be seen"]
+    notes = ["a mode shape has no physical amplitude; the drawn size is chosen so that the motion can be seen", *drawn]
     together = sum(Path(m.gif_path).stat().st_size for m in out)
     if together > INLINE_ANIMATION_BYTES:
         out = [m.model_copy(update={"animation": still, "still": True}) for m, still in zip(out, stills, strict=True)]

@@ -97,7 +97,7 @@ def shop(tmp_path_factory):
 
 # ------------------------------------------------------------------------------------------ registry
 def test_registered_with_honest_flags_and_valid_schemas():
-    jsonschema = pytest.importorskip("jsonschema")
+    import jsonschema
     for name in EVERY:
         spec = get_command(name)
         assert spec.summary.endswith(".") and len(spec.summary) < 120 and spec.summary.count(". ") == 0, (name, spec.summary)

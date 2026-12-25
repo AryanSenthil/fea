@@ -8,13 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("build123d")
-importer = pytest.importorskip("fea.geometry.importer")
-inspect = pytest.importorskip("fea.geometry.inspect")
-
-from fea.core.errors import GeometryError  # noqa: E402
-from fea.verify.cases import BenchmarkCase, EdgeSupport, GeometryFacts, get_case  # noqa: E402
-from fea.verify.cases.registry import CASE_MODULES  # noqa: E402
+from fea.core.errors import GeometryError
+from fea.geometry import importer, inspect
+from fea.verify.cases import BenchmarkCase, EdgeSupport, GeometryFacts, get_case
+from fea.verify.cases.registry import CASE_MODULES
 
 NORMAL_TOL = 1e-9
 POINT_TOL_MM = 1e-6
@@ -318,9 +315,9 @@ def test_naming_rejects_unnamed_doubly_named_and_unmatched_faces():
 
 # ------------------------------------------------------------------ selectors
 def test_selectors_resolve_to_the_intended_faces(built):
-    select = pytest.importorskip("fea.geometry.select")
     from fea.core.geometry import GateReport, GeometryModel
     from fea.core.study import is_resolved, resolve_study
+    from fea.geometry import select
 
     model = GeometryModel(
         id="test", name=built.case.id, source_path=str(built.step.path), source_sha256="0" * 64,

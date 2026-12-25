@@ -73,7 +73,6 @@ from fea.viz.faces import (
     outline_mask,
     view_direction,
 )
-from fea.viz.units import format_value
 
 __all__ = ["format_quantity", "format_vector", "render_mesh", "render_setup", "setup_summary"]
 
@@ -989,7 +988,7 @@ def _tag_text(item: dict) -> str:
     if k == "general_contact":
         return f"{item['tag']} contact" + (f", friction {item['friction']:.3g}" if item["friction"] else "")
     if k == "initial_velocity":
-        return f"{item['tag']} {format_value(float(np.linalg.norm(item['velocity'])), 'm/s')}"
+        return f"{item['tag']} {format_quantity(float(np.linalg.norm(item['velocity'])), 'velocity')}"
     if k == "gravity":
         return f"{item['tag']} g {format_quantity(float(np.linalg.norm(item['acceleration'])), 'acceleration')}"
     if k == "fixed_temperature":

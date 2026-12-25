@@ -25,8 +25,9 @@ What this path gives up compared with the main mesher:
   writes ``__tracked_surface.stl`` into the current folder, cannot be interrupted, and a crash of it would
   take the caller down. The CAD shape is tessellated here; everything after that happens in the worker.
 * **No interface triangles between touching bodies**, ``recipe.min_size`` is ignored, and local sizes
-  (``refinements``, ``elements_per_circle``) act only through fTetWild's sizing field, which it applies
-  during optimization, so they are targets rather than limits.
+  (``refinements``, ``elements_per_circle``, ``point_sizes``) act only through fTetWild's sizing field, which it
+  applies during optimization, so they are targets rather than limits. ``meta["point_sizes"]`` says what became of
+  each point: a sphere no larger than one element often gets elements up to twice the size.
 """
 
 from __future__ import annotations
@@ -51,12 +52,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from fea.core import errors
-from fea.core.errors import FeaError, InputError, JobCancelled, MeshError, NotSupportedError, ToolMissingError
+from fea.core.errors import FeaError, InputError, JobCancelled, MeshError, ToolMissingError
 from fea.core.geometry import GeometryModel
 from fea.core.mesh import Mesh, boundary_tris
 from fea.core.study import MeshRecipe
 from fea.core.testing import tet4_to_tet10
 from fea.core.units import to_si
+from fea.mesh.recipes import POINT_SIZE_GRADING, resolve_point_sizes
 from fea.mesh.surface import (
     SurfaceLocator,
     Tessellation,
@@ -107,6 +109,9 @@ DEFAULT_MAX_ITERATIONS = 80
 SIZING_GRADING = 0.5
 #: Background grid cells along the longest side of the sizing field.
 SIZING_GRID_CELLS = 40
+#: The grid gets extra planes around the spheres of the point sizes, in the order given, until it would have more points than this
+#: (about ten spheres that share no plane). A sphere beyond that and smaller than a grid cell may be missed; the mesh record tells.
+SIZING_GRID_POINTS = 500_000
 #: The sampled Hausdorff distance uses every point up to this many per direction, then every second one, ...
 #: (so fewer than twice this many).
 HAUSDORFF_MAX_POINTS = 100_000
@@ -168,7 +173,7 @@ def generate_mesh_tetwild(
 
     ``envelope`` (m, or text with units) bounds how far the mesh surface may move from the input
     surface; without it the recipe's ``envelope`` is used, and by default ``DEFAULT_ENVELOPE_REL`` of the
-    bounding-box diagonal. Two different values are refused, and so are the recipe's ``point_sizes``.
+    bounding-box diagonal. Two different values are refused.
 
     fTetWild runs in a worker process, in a new folder inside ``workdir`` (default: the system's temporary
     folder) that is removed afterwards unless ``keep_files``; ``meta["run_folder"]`` then names it.
@@ -200,9 +205,6 @@ def generate_mesh_tetwild(
         raise InputError("generate_mesh_tetwild needs a GeometryModel or a Tessellation")
     if not diag > 0:
         raise InputError("the geometry has no extent")
-    if recipe.point_sizes:
-        raise NotSupportedError("fTetWild cannot make smaller elements around a point (mesh.point_sizes)", code="input_not_supported",
-                                hint="use the Gmsh mesher, or give the faces near the point a smaller size (mesh.refinements)")
     envelope = agreed_envelope(envelope, recipe)
     envelope_rel_default = float(extra.get(EXTRA_ENVELOPE_REL, DEFAULT_ENVELOPE_REL))
     envelope_m = envelope_rel_default * diag if envelope is None else to_si(envelope, "m")
@@ -228,6 +230,8 @@ def generate_mesh_tetwild(
     size_m = to_si(recipe.size, "m") if recipe.size is not None else DEFAULT_EDGE_LENGTH_REL[recipe.fidelity] * diag
     if not size_m > 0:
         raise InputError(f"the element size must be positive, got {recipe.size}")
+    box = (*model.bbox[:3], *model.bbox[3:]) if model is not None else tuple(np.concatenate(tess.bbox()).tolist())
+    points = resolve_point_sizes(recipe, size_m, box, [])
     job = {
         "model_id": model.id if model is not None else None,
         "body_ids": [b.id for b in model.bodies] if model is not None and len(model.bodies) == tess.n_bodies else None,
@@ -235,6 +239,7 @@ def generate_mesh_tetwild(
         "size_m": size_m,
         "envelope_m": envelope_m,
         "size_targets": [[ids, s] for ids, s in targets if s < size_m],
+        "point_targets": [[list(p.point), p.size, p.radius] for p in points if p.transition > 0.0],
         "threads": int(recipe.threads or (lane.threads if lane is not None else DEFAULT_THREADS)),
         "stop_energy": float(extra.get(EXTRA_STOP_ENERGY, DEFAULT_STOP_ENERGY)),
         "max_iterations": int(extra.get(EXTRA_MAX_ITERATIONS, DEFAULT_MAX_ITERATIONS)),
@@ -242,8 +247,12 @@ def generate_mesh_tetwild(
         "ignored_options": ignored,
     }
     mesh = _run_in_worker(tess, job, report, deadline, timeout, cancel, workdir, keep_files, memory_limit_bytes, lane)
+    if points:
+        from fea.mesh.generate import measure_point_sizes
+
+        mesh.meta["point_sizes"] = measure_point_sizes(mesh, points)
     mesh.meta["timings_s"] = {**timings, **mesh.meta["timings_s"], "total": time.perf_counter() - t_start}
-    for text in mesh.meta["warnings"]:
+    for text in [*mesh.meta["warnings"], *(p["message"] for p in mesh.meta.get("point_sizes", []) if "message" in p)]:
         log.warning("%s", text)
     if recipe.deterministic:
         log.warning("fTetWild output is not deterministic; the recipe asked for a deterministic mesh")
@@ -419,7 +428,7 @@ def _mesh_surface(tess: Tessellation, job: dict[str, Any], report: Progress) -> 
     lo, hi = tess.bbox()
     center = 0.5 * (lo + hi)
     scale = 2.0 ** round(math.log2(NORMALIZED_DIAGONAL / diag))
-    sizing = _sizing_field(tess, job["size_targets"], size_m)
+    sizing = _sizing_field(tess, job["size_targets"], size_m, job["point_targets"])
     withheld = _coincident_copies(tess, COINCIDENT_TOL_ENVELOPES * envelope_m)
     t0 = time.perf_counter()
     _pytetwild()
@@ -583,10 +592,27 @@ def _size_targets(model: GeometryModel | None, recipe: MeshRecipe, ignored: list
     return targets
 
 
-def _sizing_field(tess: Tessellation, targets: list[tuple[list[int], float]],
-                  size_m: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Background grid of target edge lengths for local refinements, or None when there are none."""
-    if not targets:
+def _planes_at_points(axes: list[np.ndarray], points: list[tuple[list[float], float, float]], h: float) -> list[np.ndarray]:
+    """The grid's axes with planes at the radius and half the radius of each sphere, so that a sphere smaller than a cell is not missed."""
+    for point, _, radius in points:
+        new = []
+        for axis, c in zip(axes, point, strict=True):
+            planes = c + radius * np.array([-1.0, -0.5, 0.5, 1.0])
+            planes = planes[(planes > axis[0]) & (planes < axis[-1])]
+            gap = np.abs(planes[:, None] - axis).min(axis=1)
+            new.append(np.sort(np.concatenate([axis, planes[gap > min(1e-3 * h, 0.1 * radius)]])))
+        if math.prod(len(a) for a in new) > SIZING_GRID_POINTS:
+            break
+        axes = new
+    return axes
+
+
+def _sizing_field(tess: Tessellation, targets: list[tuple[list[int], float]], size_m: float,
+                  points: list[tuple[list[float], float, float]] = ()) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Background grid of target edge lengths for local refinements, or None when there are none.
+
+    ``targets`` are faces with a size; ``points`` are spheres (centre, size, radius), outside which the size grows as with Gmsh."""
+    if not targets and not points:
         return None
     lo, hi = tess.bbox()
     pad = 0.05 * (hi - lo).max() + size_m
@@ -594,8 +620,9 @@ def _sizing_field(tess: Tessellation, targets: list[tuple[list[int], float]],
     h = (hi - lo).max() / SIZING_GRID_CELLS
     counts = np.maximum(1, np.ceil((hi - lo) / h).astype(int))
     axes = [np.linspace(lo[k], lo[k] + counts[k] * h, counts[k] + 1) for k in range(3)]
+    axes = _planes_at_points(axes, points, h)
     grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
-    nx, ny, nz = counts
+    nx, ny, nz = (len(a) - 1 for a in axes)
 
     def nid(i, j, k):
         return (i * (ny + 1) + j) * (nz + 1) + k
@@ -614,6 +641,9 @@ def _sizing_field(tess: Tessellation, targets: list[tuple[list[int], float]],
             continue
         dist, _, _ = SurfaceLocator(tess.vertices, tess.triangles[tri_idx]).nearest(grid)
         values = np.minimum(values, s + SIZING_GRADING * dist)
+    for point, s, radius in points:
+        outside = np.maximum(np.linalg.norm(grid - np.asarray(point), axis=1) - radius, 0.0)
+        values = np.minimum(values, s + POINT_SIZE_GRADING * outside)
     return grid, bg_tets.astype(np.int32), values
 
 

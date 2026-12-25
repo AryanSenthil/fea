@@ -1,7 +1,7 @@
 """The in-process engine with thread jobs: what a caller may rely on when several threads use it at once.
 
-The first block holds one test per finding of the independent review (``scratch/codex/review-contracts.md``,
-findings 2 and 6 to 12); each failed before the fix. The rest covers the seam additions: events after a
+The first block holds one test per finding of the independent review of the contracts
+(findings 2 and 6 to 12; the review itself is not in the repository); each failed before the fix. The rest covers the seam additions: events after a
 sequence number, a blocking wait for events, idempotency keys, lifecycle, outputs through the output model.
 """
 

@@ -107,6 +107,49 @@ def test_read_only_files_go_too(workspace, catalog):
     assert list((workspace.root / "runs").iterdir()) == []
 
 
+def test_a_read_only_file_outside_keeps_its_protection_when_the_job_holds_a_second_name_of_it(workspace, catalog, tmp_path):
+    """The attribute is the file's and not the name's: clearing it to delete the name in the job folder cleared it outside too."""
+    outside = tmp_path / "precious.txt"
+    outside.write_text("keep", encoding="ascii")
+    os.chmod(outside, 0o444)
+    job = _finished(catalog)
+    os.link(outside, workspace.run_dir(job) / "deep" / "same_file.txt")
+    before = outside.stat()
+    assert before.st_nlink == 2
+    try:
+        _go(workspace, "job.remove", job_ids=[job])
+        after = outside.stat()
+        assert list((workspace.root / "runs").iterdir()) == [] and outside.read_text(encoding="ascii") == "keep"
+        assert after.st_nlink == 1 and after.st_mode == before.st_mode and not os.access(outside, os.W_OK)
+        assert getattr(after, "st_file_attributes", 0) == getattr(before, "st_file_attributes", 0)
+    finally:
+        os.chmod(outside, 0o644)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a read-only file is deleted like any other elsewhere")
+def test_a_drive_that_cannot_delete_by_handle_never_costs_a_file_outside_its_protection(workspace, catalog, tmp_path, monkeypatch):
+    from fea.engine import removal
+
+    def refuse(path):
+        raise OSError("not supported by this file system")
+
+    outside = tmp_path / "precious.txt"
+    outside.write_text("keep", encoding="ascii")
+    job = _finished(catalog)
+    folder = workspace.run_dir(job)
+    os.link(outside, folder / "same_file.txt")
+    for path in (outside, folder / "worker.log"):
+        os.chmod(path, 0o444)
+    try:
+        monkeypatch.setattr(removal, "_delete_name", refuse)
+        assert not removal.delete_tree(folder)  # what cannot go without harm stays, and the caller is told
+        assert [p.name for p in folder.iterdir()] == ["same_file.txt"] and not os.access(outside, os.W_OK)
+        monkeypatch.undo()
+        assert removal.delete_tree(folder) and not folder.exists() and not os.access(outside, os.W_OK)
+    finally:
+        os.chmod(outside, 0o644)
+
+
 def test_jobs_are_removed_by_age(workspace, catalog):
     old, new = _finished(catalog), _finished(catalog, state="failed")
     live = catalog.create_job("etest.sleep", {})[0].id

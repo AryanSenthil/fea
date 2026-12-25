@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from fea.verify.harness_model import CaseReport, Counts, Miss, TargetResult, VerificationReport
+from fea.verify.harness_model import CaseReport, Counts, Miss, TargetResult, VerificationReport, nothing_read
 
 JSON_NAME = "report.json"
 MARKDOWN_NAME = "report.md"
@@ -120,8 +120,11 @@ def summary_lines(report: VerificationReport, worst: int = 5) -> list[str]:
         out.append("")
         out += _table(["#", "Case.target", "Variant", "Level", "Value", "Reference", "Error", "Fail band", "x band"],
                       [_miss_row(i, m) for i, m in enumerate(s.worst_misses[:worst], start=1)])
+    elif nothing_read(report):
+        out += ["**No target was read, so nothing was compared with a reference.**", ""]
     else:
-        out += ["No target missed.", ""]
+        left = sum(c.not_run for c in s.per_variant.values())
+        out += ["No target missed." if not left else f"No target that was read missed; {left} were not run.", ""]
     return out
 
 
@@ -159,6 +162,22 @@ def _unconfirmed_lines(report: VerificationReport) -> list[str]:
     lines = report.summary.unconfirmed
     return ["## Unconfirmed references", "", "Values read against a reference that is not confirmed. They are not "
             "counted as a pass or a miss.", "", *[f"- {_cell(x)}" for x in lines], ""] if lines else []
+
+
+def _manufactured_lines(report: VerificationReport) -> list[str]:
+    if not report.manufactured:
+        return []
+    rows = []
+    for r in report.manufactured:
+        asked = "-" if r.limit is None else f"{r.expected:g} within {r.limit:g}" if r.expected else f"at most {r.limit:g}"
+        verdict = {"pass": "pass", "miss": "MISS"}.get(r.verdict, "not run") + (f": {r.reason}" if r.reason else "")
+        rows.append([r.name, r.quantity, " > ".join(_g(h, 3) for h in r.sizes) or "-",
+                     " > ".join("not finite" if e is None else _g(e, 3) for e in r.errors) or "-", _g(r.value, 4), asked,
+                     _cell(verdict)])
+    return ["## Manufactured solutions", "", "Problems with a chosen exact solution on boxes, solved by the in-house engine: "
+            "the rate at which the error falls with the element size, or the error of a field the elements hold exactly. "
+            "They are not targets and are not in the counts above.", "",
+            *_table(["Name", "What", "Element sizes [m]", "Relative errors", "Value", "Asked", "Verdict"], rows)]
 
 
 def _case_section(case: CaseReport, variants: list[str]) -> list[str]:
@@ -295,6 +314,7 @@ def markdown(report: VerificationReport) -> str:
     out += _not_run_lines(report)
     out += _unsolved_level_lines(report)
     out += _unconfirmed_lines(report)
+    out += _manufactured_lines(report)
     out += ["## Cases", "", "Each variant column reads pass/miss/not run at the finest level that variant solved. "
             "'Missed on coarser meshes' counts the targets some variant missed on a level below that one.", ""]
     out += _table(["Case", "Type", "Targets", *report.variants, "Worst miss", "Missed on coarser meshes"],

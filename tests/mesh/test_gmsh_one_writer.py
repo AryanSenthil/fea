@@ -6,7 +6,6 @@ with PermissionError, which ended one of two identical ``mesh.generate`` jobs wi
 
 from __future__ import annotations
 
-import importlib.util
 import subprocess
 import sys
 import threading
@@ -14,17 +13,12 @@ import time
 from pathlib import Path
 
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-
-from fea.core.errors import JobCancelled, MeshError  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.mesh import generate as gen  # noqa: E402
-from fea.mesh.generate import generate_mesh, one_writer  # noqa: E402
+from fea.core.errors import JobCancelled, MeshError
+from fea.core.study import MeshRecipe
+from fea.mesh import generate as gen
+from fea.mesh.generate import generate_mesh, one_writer
 
 SAFETY_TIMEOUT = 120.0  # so a lock that is never given back fails the test instead of hanging it
 

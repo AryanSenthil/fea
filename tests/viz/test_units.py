@@ -66,6 +66,19 @@ def test_numbers():
     assert units.format_number(1e-4) == "1.00e-04" and units.format_number(0.001234) == "0.00123" and units.format_number(1234567.0, 4) == "1.235e+06"
 
 
+def test_a_setup_picture_and_the_study_text_change_units_at_the_same_size():
+    """Lines of both stand in one legend: 0.5 N was '500 mN' in one and '0.5 N' in the other."""
+    from fea.studies.describe import UNIT_LADDERS
+
+    shared = ("length", "force", "pressure", "moment", "mass", "time", "frequency", "power", "heat_flux", "acceleration", "velocity", "temperature_delta")
+    for quantity in shared:
+        for size in (m * 10.0**e for e in range(-9, 10) for m in (1.01, 1.9, 2.1, 5.0, 9.9)):
+            there = next(symbol for bound, symbol, _ in UNIT_LADDERS[quantity] if size < bound)
+            assert units.display_unit(quantity, size).symbol == there, (quantity, size)
+    assert units.format_quantity(0.5, "force") == "0.500 N" and units.format_quantity(5e-6, "mass") == "5.00 mg" and units.format_quantity(1.5, "length") == "1500 mm"
+    assert units.format_value(0.5, "N") == "500 mN"  # a result still takes the unit that reads best
+
+
 def test_loads_no_numpy():
     code = (f"import sys; sys.path.insert(0, r'{SRC}'); import fea.viz.units as u, fea.viz.info, fea.viz.helper; u.format_value(1.0, 'Pa'); "
             "u.format_vector((1.0, 2.0), 'N'); print([m for m in ('numpy', 'vtkmodules') if m in sys.modules])")

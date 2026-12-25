@@ -1,7 +1,7 @@
 """The pre-run check names every senseless value the study contract lets through, before an engine sees it.
 
 Each case here reached an engine before the fix: as a raw or uncoded error, as a run that silently did something
-else, or as a wrong number. ``scratch/fix_preflight/REPORT.md`` lists what each engine did with it.
+else, or as a wrong number.
 """
 
 from __future__ import annotations

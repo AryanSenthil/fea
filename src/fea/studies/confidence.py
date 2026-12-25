@@ -62,7 +62,7 @@ QUANTITY_ORDER = ("stress", "displacement", "frequency", "higher_frequencies", "
 CHECK_PRIORITY = {
     "geometry_gate": 0, "geometry_healing": 1, "mesh_validity": 2, "solver_residual": 3, "nonlinear_converged": 4,
     "equilibrium": 5, "stress_peak": 6, "rigid_body_modes": 7, "eigen_residual": 8, "thermal_balance": 9,
-    "buckling_yield": 9, "buckling_mode_place": 9, "energy_balance": 10, "eigen_determinism": 11, "symmetry": 12, "mesh_quality": 13, "mesh_through_thickness": 14,
+    "buckling_yield": 9, "buckling_mode_place": 9, "stress_above_yield": 9, "energy_balance": 10, "eigen_determinism": 11, "symmetry": 12, "mesh_quality": 13, "mesh_through_thickness": 14,
     "nonlinear_iteration_limit": 15, "nonlinear_cutbacks": 16, "fidelity": 17, "evidence": 18,
 }
 #: The scope statement every card carries in ``ConfidenceCard.scope``: what no numerical band covers.
@@ -551,7 +551,9 @@ def attach(result: ResultSet, card: ConfidenceCard) -> ResultSet:
 
     The result's checks and assumptions are replaced: build the card from them first.
     ``result.summary["confidence"]`` holds the headline numbers only (JSON-safe); the card itself is
-    ``result.confidence``.
+    ``result.confidence``. ``fea.studies.run`` does not call this: a run keeps the checks that it made itself in
+    ``result.checks`` and sets ``result.confidence``, which is stored whole and which ``card_from_result`` and every command read.
+    This is for a caller that builds a card for a result of its own and wants the short summary with it.
     """
     result.confidence = card.model_copy(deep=True)
     result.checks = [c.model_copy() for c in card.checks]

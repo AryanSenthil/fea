@@ -15,7 +15,8 @@ from fea.core.mesh import GMSH_TO_VTK_TET10, TET_EDGES, Mesh
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.fem.elemgeom import tet_geometry, tri_geometry
 from fea.fem.shape import tet_rule_degree, tri_rule_degree
-from fea.mesh.generate import surface_measures, to_contract
+from fea.mesh import generate
+from fea.mesh.generate import surface_measures, to_contract, triangle_keys
 from fea.mesh.gmsh_worker import WorkerFailure, match_signatures
 
 MATCH = {"model_size": 100.0, "rel_tol": 1e-4, "bbox_rel_tol": 1e-2, "ambiguity_ratio": 0.1}
@@ -117,6 +118,37 @@ def test_to_contract_restores_order_handedness_and_parent_consistent_triangles()
     # outward normals: flat-triangle normals of the +x face point along +x
     _, n = mesh.tri_areas_normals(mesh.face_tris(BOX_FACES["x1"]))
     assert np.allclose(n, (1.0, 0.0, 0.0))
+
+
+def test_a_mesh_with_more_corner_nodes_than_fit_into_one_number_gives_the_same_arrays(monkeypatch):
+    """From 2.6 million corner nodes on, the triangles are matched another way; here a small mesh goes both ways."""
+    ref = box_mesh((3.0, 2.0, 2.0), (3, 2, 2))
+    args = (ref.nodes, _as_gmsh(ref), ref.tet_body, ref.tris[:, :3], ref.tri_face, {i: [i] for i in BOX_FACES.values()}, dict.fromkeys(BOX_FACES.values(), 1))
+    packed = to_contract(*args)
+    monkeypatch.setattr(generate, "PACKED_CORNERS", 1)
+    wide = to_contract(*args)
+    assert packed.keys() == wide.keys()
+    for name in packed:
+        assert np.array_equal(packed[name], wide[name]), name
+
+
+def test_triangle_keys_tell_triangles_apart_beyond_the_old_limit():
+    """With ten million corners the product of three numbers passes 2^64 and two triangles could get one key."""
+    n = 10_000_000
+    rng = np.random.default_rng(4)
+    some = rng.integers(n - 2_000, n, size=(4_000, 3))
+    some = some[(np.diff(np.sort(some, axis=1), axis=1) > 0).all(axis=1)]
+    turned = some[:, [2, 0, 1]]
+    a, b = triangle_keys(n, some, turned)
+    assert np.array_equal(a, b)  # the order of the corners does not matter
+    assert len(np.unique(a)) == len(np.unique(np.sort(some, axis=1), axis=0))
+    # a pair of triangles that the single number does not tell apart: n * n * c0 + n * c1 + c2 wraps around at 2^64
+    c0, rest = divmod(2**64, n * n)
+    twins = np.array([[0, 5, 6], [c0, 5 + (rest // n), 6 + rest % n]], dtype=np.int64)
+    assert (int(twins[1] @ [n * n, n, 1]) - int(twins[0] @ [n * n, n, 1])) % 2**64 == 0
+    assert (twins < n).all() and (np.diff(twins, axis=1) > 0).all()
+    (keys,) = triangle_keys(n, twins)
+    assert keys[0] != keys[1]
 
 
 def test_to_contract_emits_an_interface_triangle_once_per_side():

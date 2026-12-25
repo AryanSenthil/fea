@@ -9,7 +9,9 @@ cancel can kill the whole process tree. The worker:
 3. imports the module that registers the command, validates the arguments and runs the handler with
    a context whose ``progress`` goes to the catalog (rate-limited) and whose ``check_cancelled``
    raises soon after a cancel request;
-4. kills any process the command left behind, writes the result (through the command's output model, by
+4. in a GPU lane: asks NVML which card the job was on and says so in the job's events, as a warning when it was not
+   the lane's card (``_card_note``);
+5. kills any process the command left behind, writes the result (through the command's output model, by
    alias) or the error, and exits.
 
 Two things can stop it early: the word ``cancel``, ``interrupt`` or ``time_limit`` on stdin (sent by the scheduler),
@@ -418,6 +420,7 @@ class WorkerContext:
         self.lane = lane
         #: The memory cap this whole job runs under; None for none. A command that starts a program with a cap of its own stays below it.
         self.memory_limit_bytes = memory_limit_bytes
+        self.request_refused = False  # the command ended with an error about the request itself, which memory has no part in
         self._reporter = reporter
         self._cancel = cancel
 
@@ -482,7 +485,7 @@ def _execute(
     """Run the command; returns (state, result, error). Never raises."""
     import traceback
 
-    from fea.core.errors import FeaError, JobCancelled
+    from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError
     from fea.engine import limits
     from fea.engine.gpu_loss import lost_gpu_error
     from fea.engine.registry import error_json, result_json, validate_args
@@ -506,6 +509,7 @@ def _execute(
         if (lost := lost_gpu_error(exc)) is not None:
             return "failed", None, error_json(lost)
         log.error("the command failed: %s: %s", exc.code, exc.message)
+        ctx.request_refused = isinstance(exc, (InputError, NotSupportedError))
         return "failed", None, error_json(exc)
     except MemoryError:
         traceback.print_exc()
@@ -530,25 +534,63 @@ def _committed_bytes() -> int | None:
     return int(getattr(info, "peak_pagefile", 0) or info.rss)
 
 
-def _memory_refused(control: _Control, limit: int) -> int | None:
+def _memory_refused(control: _Control, limit: int, job_object: str | None) -> int | None:
     """What the job had taken when a process of it was refused memory at the job's cap; None when none was.
 
     The refused process is often a program the command started, so nothing in this process shows it. The scheduler holds
     the job object and says so; it is waited for only when the job's peak shows that a request went past the cap.
+    ``job_object``: its name, by which this process can ask for that peak.
     """
     if not control.memory_refused.is_set():
-        if sys.platform != "win32":
+        if sys.platform != "win32" or job_object is None:
             return None
         try:
-            from fea.engine.winjob import own_job_memory
+            from fea.engine.winjob import named_job_memory
 
-            seen = own_job_memory()
+            seen = named_job_memory(job_object)
         except Exception:  # noqa: BLE001 - only an addition to what the command reported
             log.debug("the memory of this job could not be read", exc_info=True)
             return None
-        if seen is None or seen[0] != limit or seen[1] <= limit or not control.memory_refused.wait(MEMORY_WORD_SECONDS):
+        if seen is None or seen[1] <= limit or not control.memory_refused.wait(MEMORY_WORD_SECONDS):
             return None
     return control.memory_used
+
+
+def _cuda_loaded() -> bool:
+    """Whether the CUDA driver is loaded in this process: without it the process has used no card."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    probe = ctypes.WinDLL("kernel32").GetModuleHandleW
+    probe.argtypes, probe.restype = [ctypes.c_wchar_p], ctypes.c_void_p
+    return bool(probe("nvcuda.dll"))
+
+
+def _card_note(card: int) -> str | None:
+    """What NVML says about the card this job was on; None when the job used none, or NVML does not list it.
+
+    The lane's card is told and not enforced (``lane_environment``), so a command that opens a card by itself can land on
+    another one, and take the memory of the job that runs there. Asked while this process still holds its CUDA state.
+    """
+    if not _cuda_loaded():
+        return None
+    try:
+        import psutil
+
+        from fea.engine.gpus import cards_in_use
+
+        used = cards_in_use([os.getpid(), *(p.pid for p in psutil.Process().children(recursive=True))])
+    except Exception:  # noqa: BLE001 - a remark about a job never fails it
+        log.debug("NVML could not say which card this job used", exc_info=True)
+        return None
+    if not used:
+        log.info("NVML lists no process of this job on a card")
+        return None
+    if used == [card]:
+        return f"NVML lists this job on GPU {card}, the card of its lane"
+    return (f"warning: this job was given GPU {card}, and NVML lists it on GPU {', '.join(map(str, used))}: "
+            "a card that is opened other than through fea.core.gpu is not held to the lane")
 
 
 def _interrupted_error(message: str) -> dict[str, Any]:
@@ -566,14 +608,18 @@ def run_job(
     notes: Sequence[str] = (),
     warm_up: GpuWarmUp | None = None,
     memory_limit_bytes: int | None = None,
+    memory_job: str | None = None,
     gpu_run: int | None = None,
+    card: int | None = None,
 ) -> int:
     """Run one job from the catalog of a workspace and record its outcome; returns the process exit code.
 
     ``warm_up``: a GPU solver warm-up that is already running; the command waits for it (see ``GpuWarmUp``).
     ``memory_limit_bytes``: the cap the scheduler put on the job, for messages and for programs the command starts.
+    ``memory_job``: the name of the Windows job object that holds this cap (``_memory_refused``).
     ``gpu_run``: 1 when the scheduler will run the job again should its card be lost (``EXIT_GPU_LOST`` asks for that,
     and the job stays ``running``), 2 in that second run; None when a loss ends the job.
+    ``card``: the card of the GPU lane, held against what NVML lists when the command has ended.
     """
     import faulthandler
 
@@ -631,6 +677,8 @@ def run_job(
     logging.getLogger("fea").removeHandler(forward)
     if warm_up is not None and not warm_up.done:  # the command never started: do not leave while a thread is in the driver
         warm_up.wait()
+    if card is not None and (error or {}).get("code") != GPU_LOST and (note := _card_note(card)):
+        reporter.add("log", None, note)
     from fea.engine.local import close_pooled_solvers
 
     close_pooled_solvers()  # the idle MUMPS and CHOLMOD processes of this job end in an orderly way, not by the kill below
@@ -643,9 +691,12 @@ def run_job(
     except Exception:  # noqa: BLE001
         log.exception("could not clean up child processes")
     if control is not None and memory_limit_bytes and state in ("succeeded", "failed"):
-        used = _memory_refused(control, memory_limit_bytes)  # for a job that succeeds the scheduler's event says it
+        used = _memory_refused(control, memory_limit_bytes, memory_job)  # for a job that succeeds the scheduler's event says it
         if used is not None and error is not None and error["code"] not in ("out_of_memory", "job_time_limit", GPU_LOST):
-            error = limits.refused_memory_error(memory_limit_bytes, used, error, lane=lane, log=str(log_path))
+            if ctx.request_refused:
+                error = limits.with_refused_memory(memory_limit_bytes, used, error)
+            else:
+                error = limits.refused_memory_error(memory_limit_bytes, used, error, lane=lane, log=str(log_path))
     if error is not None and error["code"] == GPU_LOST:
         if gpu_run == 1 and not cancel.is_set() and _ask_for_another_run(catalog, job_id, error, reporter):
             catalog.close()
@@ -689,6 +740,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-run", type=int, choices=(1, 2), default=None,
                         help="1: leave with exit code 72 when the card is lost, to be run once more; 2: that second run")
     parser.add_argument("--memory-limit", type=int, default=None, metavar="BYTES", help="the memory cap the job runs under (told, not set here)")
+    parser.add_argument("--memory-job", default=None, metavar="NAME", help="name of the Windows job object that holds this cap")
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
                         help="module that registers the command (repeatable)")
     parser.add_argument("--control-stdin", action="store_true", help="read 'cancel' and 'interrupt' from stdin; exit when it closes")
@@ -716,7 +768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run_job(
         args.workspace, args.job, lane=args.lane, modules=args.imports, control=control,
         capture=not args.no_capture, notes=notes, warm_up=warm_up,
-        memory_limit_bytes=args.memory_limit, gpu_run=args.gpu_run,
+        memory_limit_bytes=args.memory_limit, memory_job=args.memory_job, gpu_run=args.gpu_run, card=args.gpu if args.lane_kind == "gpu" else None,
     )
 
 

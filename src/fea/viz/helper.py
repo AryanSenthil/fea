@@ -17,7 +17,8 @@ What can go wrong, and what the caller gets (all ``ToolMissingError``, so a clie
 - ``render_helper_start``: it could not start. ``render_failed``: drawing itself failed, e.g. without an OpenGL driver.
 
 A cancel (``check_cancelled`` raises) also stops the helper, at once. Drawing uses OpenGL on the card that drives the
-display; the helper may not use CUDA at all (``FEA_GPU_DEVICE=none``), so it takes nothing from the compute card.
+display; the helper may not use CUDA at all (``FEA_GPU_DEVICE=none``). On a machine with one card that card also computes:
+``fea.viz.card`` then lowers the edge smoothing of a picture that would take too much of the memory left on it.
 
 This module imports neither VTK nor NumPy.
 """

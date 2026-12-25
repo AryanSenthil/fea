@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from PIL import Image
+from test_setup import BOX, drop, make_study, quarter_cylinder
 
-pytest.importorskip("vtkmodules")
-from test_setup import BOX, drop, make_study, quarter_cylinder  # noqa: E402
+from fea.core.study import StudySpec
+from fea.core.testing import box_mesh
+from fea.viz import faces, setup, units
 
-from fea.core.study import StudySpec  # noqa: E402
-from fea.core.testing import box_mesh  # noqa: E402
-from fea.viz import faces, setup, units  # noqa: E402
-
-Image = pytest.importorskip("PIL.Image")
 ISO = np.array([1.0, -1.0, 1.0]) / 3**0.5
 RED = np.array(faces._rgb(setup.COLORS["moment"]), dtype=int)
 

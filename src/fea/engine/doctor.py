@@ -214,6 +214,7 @@ class _Ctx:
     machine: dict[str, Any]  # machine.toml, or {}
     cards: list[dict[str, Any]] = field(default_factory=list)  # GPUs in PCI bus order, filled by the GPU area
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))  # as found: ``list_gpus`` changes it later
+    cpu_lane: bool = False  # this process is the worker of a CPU lane: its settings say "no card" whatever the machine has
 
     @property
     def root(self) -> Path:
@@ -858,7 +859,18 @@ def _cuda_runtime() -> tuple[str, str]:
 
 def _no_card_needed(ctx: _Ctx) -> bool:
     """GPU use is switched off (gpu_device "none", no card in gpu_lanes) and machine.toml does not expect a card or a driver."""
+    if ctx.cpu_lane and str(ctx.machine.get("gpu_device", "")).strip().lower() != "none":
+        return False  # the lane set gpu_device to "none", not the owner
     return ctx.settings.gpu_device is None and not ctx.settings.gpu_lanes and not ctx.expect.get("gpu_count") and not ctx.expect.get("driver")
+
+
+def _cannot_judge(ctx: _Ctx) -> bool:
+    """In a CPU lane, with nothing in machine.toml about cards: this process cannot tell whether one is missing."""
+    return ctx.cpu_lane and not _no_card_needed(ctx) and not ctx.expect.get("gpu_count") and not ctx.expect.get("driver")
+
+
+#: In a CPU lane the doctor cannot judge what is missing: the engine's own process knows the settings.
+_CPU_LANE_HINT = "this check ran as a job in a CPU lane, which uses no card; system.doctor says whether this machine is meant to have one"
 
 
 def _check_gpus(sink: _Sink, ctx: _Ctx) -> None:
@@ -868,6 +880,10 @@ def _check_gpus(sink: _Sink, ctx: _Ctx) -> None:
         sink.facts["gpu.count"] = 0
         if _no_card_needed(ctx):
             sink.add("gpu", "gpu.nvml", "info", f"no NVIDIA driver was found ({type(exc).__name__}: {exc}); GPU use is switched off, so none is needed")
+            return
+        if _cannot_judge(ctx):
+            sink.add("gpu", "gpu.nvml", "warn", f"no NVIDIA driver was found ({type(exc).__name__}: {exc})",
+                     expected="an NVIDIA driver with NVML, unless GPU use is switched off", hint=_CPU_LANE_HINT)
             return
         sink.add("gpu", "gpu.nvml", "fail", f"NVML could not be loaded: {type(exc).__name__}: {exc}",
                  expected="an NVIDIA driver with NVML",
@@ -886,7 +902,10 @@ def _check_gpus(sink: _Sink, ctx: _Ctx) -> None:
         "gpu.cuda_driver": cuda_text,
         "gpu.cuda_runtime": runtime,
     })
-    if not cards and _no_card_needed(ctx):
+    if not cards and _cannot_judge(ctx):
+        sink.add("gpu", "gpu.cards", "warn", "no NVIDIA GPU was found", value=0,
+                 expected="at least 1 NVIDIA GPU, unless GPU use is switched off", hint=_CPU_LANE_HINT)
+    elif not cards and _no_card_needed(ctx):
         sink.add("gpu", "gpu.cards", "info", "no NVIDIA GPU was found; GPU use is switched off, so none is needed", value=0)
     else:
         sink.add("gpu", "gpu.cards", "pass" if cards else "fail",
@@ -976,6 +995,9 @@ def _check_compute_device(sink: _Sink, ctx: _Ctx) -> None:
                  expected=str(raw),
                  hint="the settings did not take gpu_device from machine.toml; check the file parses and that "
                       "FEA_GPU_DEVICE is not set to something else")
+        return
+    if idx is None and ctx.cpu_lane:
+        sink.add("gpu", "gpu.compute_device", "info", "this job runs in a CPU lane, because the engine has no GPU lane: it uses no card", value="none")
         return
     if idx is None:
         sink.add("gpu", "gpu.compute_device", "info",
@@ -1798,6 +1820,8 @@ _ONE_ELEMENT_STRAIN, _ONE_ELEMENT_NU = 1e-3, 0.3
 def _deep_gpu_index(ctx: _Ctx) -> tuple[int | None, str]:
     """The compute device for deep checks, or None and the reason it cannot be used."""
     idx = ctx.settings.gpu_device
+    if idx is None and ctx.cpu_lane:
+        return None, "this job runs in a CPU lane, because the engine has no GPU lane"
     if idx is None:
         return None, "GPU use is switched off for this process (gpu_device is \"none\")"
     if not ctx.cards:
@@ -2021,13 +2045,15 @@ def _summary(sink: _Sink, seconds: float, deep: bool) -> str:
     return "; ".join(parts)
 
 
-def run_doctor(*, deep: bool = False, areas: Iterable[str] | None = None,
+def run_doctor(*, deep: bool = False, areas: Iterable[str] | None = None, cpu_lane: bool = False,
                progress: Callable[[float | None, str], None] | None = None,
                check_cancelled: Callable[[], None] | None = None) -> DoctorReport:
     """Check this machine against the plan and return the report. Reads only; never raises for a finding.
 
     ``deep`` adds short end-to-end runs (Warp, CuPy, cuDSS, MUMPS, CHOLMOD, both CalculiX builds), each in
     its own process with a timeout. ``areas`` limits the run to some of ``AREAS`` (all by default).
+    ``cpu_lane``: this process is the worker of a CPU lane, whose settings say "no card" whatever the machine has; the
+    GPU checks then say that in place of "switched off".
     """
     t0 = time.perf_counter()
     say = progress or (lambda fraction, message: None)
@@ -2043,7 +2069,8 @@ def run_doctor(*, deep: bool = False, areas: Iterable[str] | None = None,
     else:
         wanted.discard("deep")
     s = settings()
-    ctx = _Ctx(settings=s, tools_lock=_read_json(s.root / "tools.lock.json"), machine=_read_toml(s.root / "machine.toml"))
+    ctx = _Ctx(settings=s, tools_lock=_read_json(s.root / "tools.lock.json"), machine=_read_toml(s.root / "machine.toml"),
+               cpu_lane=cpu_lane)
     sink = _Sink()
     pool = ThreadPoolExecutor(max_workers=PARALLEL_PROBES, thread_name_prefix="fea-doctor")
     try:

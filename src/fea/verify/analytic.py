@@ -2793,7 +2793,9 @@ def hertz_cylinders(
         notes=(
             "approach formula after Johnson (1985) sec. 5.6, not confirmed by a second source: for ANSYS VM191 "
             "(R1 = 10 mm, R2 = 13 mm) it gives 0.3995 mm against the published target 0.4181 mm (4.4% apart; "
-            "the half-width agrees); do not use the approach as a pass criterion",
+            "the half-width agrees). The gap is one constant: with 2/3 - 2 ln 2 in place of -1 beside the logarithms the "
+            "same formula gives 0.4174 mm, 0.2% from the target. Which constant is right is not settled here; do not use "
+            "the approach as a pass criterion",
             *ratio_notes,
         ),
     )

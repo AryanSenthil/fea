@@ -149,7 +149,7 @@ class ReadLog(dict):
     values = items
 
 
-def test_ip_fields_only_on_request_and_untabulated_fields_are_listed(tmp_path):
+def test_ip_fields_only_on_request_and_left_out_fields_are_listed(tmp_path):
     mesh = box_mesh(divisions=(2, 1, 1))
     ne = mesh.n_tets
     rng = np.random.default_rng(5)
@@ -171,8 +171,7 @@ def test_ip_fields_only_on_request_and_untabulated_fields_are_listed(tmp_path):
     manifest = json.loads((tmp_path / "default" / "tables.json").read_text())
     assert manifest["include_ip"] is False and manifest["not_tabulated"] == rep["not_tabulated"]
     got = {(e["field"], e["location"]): e["steps"] for e in manifest["not_tabulated"]}
-    assert got == {("contact_pressure", "node"): [0], ("magnetic_field", "node"): [2], ("back_stress", "element"): [0],
-                   ("stress_ip", "element"): [1, 2], ("plastic_strain_ip", "element"): [1]}
+    assert got == {("back_stress", "element"): [0], ("stress_ip", "element"): [1, 2], ("plastic_strain_ip", "element"): [1]}
     assert all("include_ip" in e["reason"] for e in manifest["not_tabulated"] if e["location"] == "element")
     node = pq.read_table(tmp_path / "default" / "node_results.parquet")
     at = np.asarray(node["step"]) == 2
@@ -188,8 +187,38 @@ def test_ip_fields_only_on_request_and_untabulated_fields_are_listed(tmp_path):
     col = table["stress_ip3_zx"].to_numpy(zero_copy_only=False)
     np.testing.assert_array_equal(col[step == 2], result.steps[2].elem_fields["stress_ip"][:, 3, 5])
     manifest = json.loads((tmp_path / "ip" / "tables.json").read_text())
-    assert manifest["include_ip"] is True and [e["field"] for e in manifest["not_tabulated"]] == ["contact_pressure", "magnetic_field"]
+    assert manifest["include_ip"] is True and manifest["not_tabulated"] == []
     assert manifest["element_columns"]["stress_ip3_zx"]["unit"] == "Pa"
+
+
+def test_a_node_field_without_a_known_name_gets_columns_and_no_unit(tmp_path):
+    """Before, such a field was stored but in no table, so SQL could not reach it."""
+    mesh = box_mesh(divisions=(1, 1, 1))
+    n = mesh.n_nodes
+    rng = np.random.default_rng(3)
+    stored = {"contact_pressure": rng.normal(size=n), "magnetic_field": rng.normal(size=(n, 3)), "back.stress": rng.normal(size=(n, 6)),
+              "pair": rng.normal(size=(n, 2)), "zone": np.arange(n, dtype=np.int32)}
+    stored["contact_pressure"][4] = np.nan
+    left_out = {"huge": np.zeros((n, 37)), "magnetic": np.zeros(n), "magnetic.field_x": np.zeros(n)}
+    steps = [ResultStep(0, "static", 1.0, node_fields={**stored, **left_out}), ResultStep(1, "static", 2.0, node_fields={"temperature": np.full(n, 300.0)})]
+    rep = tables.write_tables(ResultSet(study={}, steps=steps, provenance=Provenance(backend="x")), mesh, tmp_path)
+    table = pq.read_table(tmp_path / "node_results.parquet")
+    columns = json.loads((tmp_path / "tables.json").read_text())["columns"]
+    expected = {"contact_pressure": stored["contact_pressure"], "zone": stored["zone"], "pair_0": stored["pair"][:, 0], "pair_1": stored["pair"][:, 1],
+                **{f"magnetic_field_{c}": stored["magnetic_field"][:, k] for k, c in enumerate("xyz")},
+                **{f"back_stress_{c}": stored["back.stress"][:, k] for k, c in enumerate(("xx", "yy", "zz", "xy", "yz", "zx"))}}
+    for name, values in expected.items():
+        got = table[name].slice(0, n).to_numpy(zero_copy_only=False)
+        np.testing.assert_array_equal(got, values, err_msg=name)
+        assert table[name].slice(n).null_count == n and columns[name]["unit"] is None, name  # NULL on the step without it
+    assert columns["back_stress_zx"]["field"] == "back.stress" and columns["back_stress_zx"]["component"] == "zx"
+    assert set(stored) <= set(rep["columns"]) and rep["nan_as_null"]  # the NaN is NULL, and counted
+    con = tables.open_tables(tmp_path)
+    assert con.execute("SELECT count(contact_pressure), max(zone) FROM node_results WHERE step = 0").fetchone() == (n - 1, n - 1)
+    con.close()
+    # what still has no column says why
+    why = {e["field"]: e["reason"] for e in rep["not_tabulated"]}
+    assert set(why) == {"huge", "magnetic.field_x"} and "37 components" in why["huge"] and "magnetic_field_x" in why["magnetic.field_x"]
 
 
 def test_only_ip_fields_means_no_element_table(tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -225,6 +226,32 @@ def test_a_library_the_project_uses_can_be_imported(module):
     assert out.returncode == 0, f"{module} does not import; install again with uv sync --locked\n{out.stderr[-2000:]}"
 
 
+#: The test folders in which a declared library is imported plainly, so that a missing one fails with its own message. The
+#: folders of the solvers and of the explicit and cooling engines still have skips for modules of the project, which conftest.py fails.
+PLAIN_IMPORTS = ("commands", "core", "engine", "geometry", "interfaces", "mesh", "results", "studies", "verify", "viz")
+
+
+def test_no_test_skips_for_a_declared_library():
+    files = [f for folder in PLAIN_IMPORTS for f in (TESTS / folder).glob("*.py")]
+    assert len(files) > 200
+    assert not [f"{f.parent.name}/{f.name}" for f in files if "importorskip(" in f.read_text(encoding="utf-8")]
+
+
+def test_a_complete_machine_is_asked_for_by_name(tmp_path):
+    """--complete stops where the tests of a missing part would skip and the run would look whole."""
+    there = tmp_path / "python.exe"
+    there.write_bytes(b"")
+    (tmp_path / "pynvml.py").write_text("def nvmlInit():\n    pass\ndef nvmlDeviceGetCount():\n    return CARDS\n".replace("CARDS", "1"), encoding="ascii")
+    ask = ("--complete", "--collect-only", "-q", "tests/core/test_seams.py")
+    whole = {"PYTHONPATH": str(tmp_path), "FEA_CCX_EXE": str(there), "FEA_ORACLE_ENV": str(tmp_path)}
+    done = run_pytest(*ask, **whole)
+    assert done.returncode == 0, done.stdout + done.stderr
+    lacking = run_pytest(*ask, **{**whole, "FEA_CCX_EXE": str(tmp_path / "ccx.exe"), "FEA_ORACLE_ENV": str(tmp_path / "none")})
+    assert lacking.returncode == 4 and "lacks CalculiX (setting ccx_multisolver), the reference solvers" in lacking.stderr, lacking.stderr
+    (tmp_path / "pynvml.py").write_text("def nvmlInit():\n    pass\ndef nvmlDeviceGetCount():\n    return 0\n", encoding="ascii")
+    assert "lacks an NVIDIA card" in run_pytest(*ask, **whole).stderr
+
+
 # ------------------------------------------------------------------------------------------- checks before a commit
 def test_the_checks_before_a_commit_download_nothing():
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
@@ -237,6 +264,20 @@ def test_the_checks_before_a_commit_download_nothing():
     assert folder.search("C:" + r"\Users\ann\part.step") and folder.search("c:" + "/Users/ann")
     assert folder.search("PATH=/c" + "/Users/ann/bin") and not folder.search("/api/Users/ann")
     assert not folder.search(r"<project folder>\part.step") and not folder.search(r"C:\Users\someone\part.step")
+    secret = re.compile(hooks["no-private-key"]["entry"])
+    assert secret.search("-----BEGIN " + "RSA PRIVATE KEY-----") and secret.search("token = ghp_" + "a1" * 18)
+    assert not secret.search("Authorization: Bearer <token>")
+
+
+def test_the_check_for_large_files_names_the_large_one(tmp_path):
+    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    hook = next(h for h in config["repos"][0]["hooks"] if h["id"] == "no-large-file")
+    code = shlex.split(hook["entry"])[2]
+    (tmp_path / "small.txt").write_bytes(b"x")
+    (tmp_path / "large.bin").write_bytes(bytes(2_100_000))
+    for names, said in ((["small.txt"], ""), (["small.txt", "large.bin"], "large.bin")):
+        out = subprocess.run([sys.executable, "-c", code, *names], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert (out.returncode, out.stderr.strip()) == (1 if said else 0, said)
 
 
 def test_the_user_folder_check_covers_the_lock_of_the_tools():

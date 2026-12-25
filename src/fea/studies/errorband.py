@@ -16,7 +16,7 @@ Methods, each named on the card:
   the fit. The index alone trusts the last refinement step, and understates the error when that step is
   small by accident (a peak that moves between nodes of different kinds; values that cross their limit);
   the fit alone trusts the formal order, and understates the error where a singularity elsewhere slows the
-  convergence. Measured on 2,494 series with exact answers (``scratch/integ_confidence/REPORT.md``): the
+  convergence. Measured on 2,494 series with exact answers (see "Where the counts come from"): the
   index alone held 98.5 percent and was up to 59 times too small; the larger of the two held every one.
   No band is given when the changes do not shrink as the mesh is refined, or swing wider: three values
   cannot tell a mesh that is still too coarse from a singularity, and the engine does not guess.
@@ -24,12 +24,17 @@ Methods, each named on the card:
   estimate, not a bound, widened by the lowest effectivity measured for that estimator.
   A natural frequency, a buckling factor and a steady temperature have their own forms of it (``mode_band``,
   ``temperature_band``), each with the conditions under which it held against known answers.
-* Quick runs: a band calibrated on how quick runs compared with accurate runs on similar parts. Without
-  calibration data the band is unknown; the engine does not invent one.
+* Quick runs: ``calibrated_band`` makes a band from how quick runs compared with accurate runs on similar parts, for a caller
+  that has such pairs. No run has them today: the card of a quick run rests on the error estimate or a mesh series, as any other.
 * Cross-code agreement on the same mesh: evidence about the solver only, never about mesh error.
 
 Every band is relative (0.05 = 5 percent) around the reported, finest-mesh value. No numerical band covers
 material data, loads, supports or geometry simplification; the card says so.
+
+Where the counts come from. The counts quoted here and in ``GateDefaults`` (2,494 mesh series, 74 pairs of meshes, 3,669 node
+series, the effectivity of the estimator) were made by the study that built these bands, on problems with exact answers. Its
+report was not kept in the repository; how often each kind of band held the truth is in
+``research/synthesis/build-status.md``. ``tests/studies/test_errorband.py`` holds the same rules against series with a known limit.
 """
 
 from __future__ import annotations
@@ -524,7 +529,7 @@ def estimator_bands(relative_error: float, *, effectivity: tuple[float, float] |
     widens the stress band.
 
     The default range, ``GateDefaults.estimator_effectivity`` = (0.73, 1.05), is what the recovery builder
-    measured for that estimator on TET10 box meshes (``scratch/fem_recovery/REPORT.md``): 0.96 to 1.05 on a
+    measured for that estimator on TET10 box meshes: 0.96 to 1.05 on a
     smooth manufactured solution (48 to 24,576 elements) and 0.73 to 0.79 at a sharp re-entrant corner (144
     to 9,216 elements, good to about 10 percent). The plain nodal average as the recovered stress measured
     0.51 to 0.73: it under-estimates the error by about half and must not be used with this band.
@@ -532,8 +537,7 @@ def estimator_bands(relative_error: float, *, effectivity: tuple[float, float] |
     is 0.90 to 0.98, still above the 0.73 the band divides by, so one constant serves both presets.
 
     What the bands hold was measured on mesh series with exact answers (a bar, a pressurised cylinder and a
-    plate with a hole on curved meshes, a smooth manufactured field; ``scratch/integ_confidence/REPORT.md``,
-    follow-up): the stress band held the peak stress and the displacement band the displacement on every
+    plate with a hole on curved meshes, a smooth manufactured field): the stress band held the peak stress and the displacement band the displacement on every
     mesh, at 4 and at 15 points. It is not a band for the stress at any point: where the stress is small
     its own relative error can be several times the band.
     """

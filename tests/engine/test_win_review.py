@@ -1,6 +1,5 @@
 """One test per finding of the independent review of ``winjob.py`` and ``affinity.py``
-(``scratch/codex/review-engine-win.md``). Each failed before its fix; the number in a test's name is the
-finding's number. Finding 2 is real and not fixed at its root: its test is marked as an expected failure.
+(its notes are not in the repository). Each failed before its fix; the number in a test's name is the finding's number.
 """
 
 from __future__ import annotations
@@ -112,19 +111,22 @@ def test_review_1_a_close_in_another_thread_cannot_send_a_call_to_another_job(mo
 ORPHAN = textwrap.dedent("""
     import os, sys
     sys.path.insert(0, sys.argv[1])
+    from fea.engine import affinity
     from fea.engine.winjob import JobObject, spawn_in_job
 
-    def engine_dies(self, proc, pid):  # after the child exists, before it is in the job
-        print(pid, flush=True)
+    k32 = affinity._kernel32()
+    create = k32.CreateProcessW
+
+    def engine_dies(*args):  # the first moment at which the child exists: it is suspended, and nobody has its handle yet
+        assert create(*args)
+        print(args[-1]._obj.dwProcessId, flush=True)
         os._exit(9)
 
-    JobObject._assign_handle = engine_dies
+    k32.CreateProcessW = engine_dies
     spawn_in_job([sys.executable, "-c", "import time; time.sleep(120)"], JobObject())
 """)
 
 
-@pytest.mark.xfail(strict=True, reason="review finding 2: real, not fixed. Joining the job at creation needs CreateProcessW "
-                   "with PROC_THREAD_ATTRIBUTE_JOB_LIST, which subprocess.Popen cannot pass")
 def test_review_2_an_engine_that_dies_while_spawning_leaves_no_suspended_child(tmp_path):
     out = tmp_path / "engine.out"  # a file, not a pipe: the child would inherit a pipe and hold it open
     with open(out, "w") as f:

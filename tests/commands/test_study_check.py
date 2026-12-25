@@ -108,6 +108,15 @@ def test_a_rule_that_picks_nothing_blocks_and_names_its_place(shop):
     assert seen.can_run == "no" and block.where == "loads[1]" and "flange" in block.text and not block.can_override
 
 
+def test_a_name_that_disagrees_with_its_own_rule_blocks_under_its_own_code(shop):
+    """'load' is the face at the tip; the rule beside it picks the face at the root. Said once, and not as a name that is missing."""
+    study_id = bar_study(shop, "Moved name")
+    faces = {"by": "name", "names": ["load"], "rule": {"by": "extreme", "direction": [-1, 0, 0]}}
+    ask(shop.ws, "study.update", study_id=study_id, add={"loads": [{"kind": "pressure", "faces": faces, "magnitude": "1 MPa"}]})
+    seen = ask(shop.ws, "study.check", study_id=study_id)
+    assert [b.code for b in seen.blocked_by] == ["face_name_rule"] and seen.blocked_by[0].where == "loads[1]"
+
+
 def test_a_missing_temperature_result_blocks_a_thermal_stress_study(shop):
     study_id = bar_study(shop, "Hot bar", kind="thermal_stress", temperature_from="res_0123456789")
     seen = ask(shop.ws, "study.check", study_id=study_id)

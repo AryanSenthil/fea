@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Check
 
-pytest.importorskip("OCP")
-
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Check  # noqa: E402
-
-from fea.geometry import importer  # noqa: E402
-from fea.geometry.fixtures import _occ as o  # noqa: E402
-from fea.geometry.fixtures import build, catalog, read_step  # noqa: E402
-from fea.geometry.fixtures.catalog import _resolve_params  # noqa: E402
+from fea.geometry import importer
+from fea.geometry.fixtures import _occ as o
+from fea.geometry.fixtures import build, catalog, read_step
+from fea.geometry.fixtures.catalog import _resolve_params
 
 BROKEN = [name for name, s in catalog().items() if s.kind == "broken"]
 

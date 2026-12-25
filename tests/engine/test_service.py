@@ -54,6 +54,18 @@ def test_service_is_an_engine(workspace):
     service.stop()  # stopping a service that never started is harmless
 
 
+def test_an_engine_that_lacks_commands_does_not_start_and_frees_the_workspace(workspace, monkeypatch):
+    def broken():
+        raise ImportError("no module of that name")
+
+    monkeypatch.setattr("fea.engine.registry.load_commands", broken)
+    service = _service(workspace, load_commands=True)
+    with pytest.raises(ImportError, match="no module of that name"):
+        service.start()
+    assert not service.started
+    _service(workspace).start().stop(0.2)  # the lock is free
+
+
 def test_what_the_local_engine_does_holds_for_the_service(engine):
     """The same steps as ``tests/core/test_seams.py::test_local_engine``, with a worker process per job."""
     start = time.perf_counter()
@@ -119,8 +131,13 @@ def test_submit_refuses_what_cannot_run(engine, workspace):
         with pytest.raises(ToolMissingError) as refused:
             cpu_only.submit("etest.gpu_env", {})
         assert "GPU lane" in str(refused.value)
+        job = cpu_only.wait(cpu_only.submit("etest.gpu_or_not", {}).id, timeout=60)  # this one can do without a card
+        assert job.state == "succeeded" and job.result["lane"].startswith("cpu"), job.error
+        assert job.result["gpu"] == "none"
     finally:
         cpu_only.stop()
+    job = engine.wait(engine.submit("etest.gpu_or_not", {}).id, timeout=60)  # and takes the GPU lane where there is one
+    assert job.state == "succeeded" and job.result == {"lane": "gpu-1", "gpu": "1"}, job.error
     with pytest.raises(InputError):
         EngineService(workspace, lanes=make_lanes(1, 1, pin=False), queued_on_restart="sometimes")
 
@@ -283,7 +300,6 @@ def test_the_lane_is_chosen_per_job_from_its_arguments(engine):
 @pytest.mark.gpu
 def test_gpu_code_in_a_gpu_lane_uses_the_lane_card_and_a_cpu_lane_gets_none(workspace):
     """The worker of a GPU lane uses the lane's card without being told again; a CPU-lane worker cannot load a GPU library."""
-    pytest.importorskip("cupy")
     import pynvml
 
     pynvml.nvmlInit()
@@ -368,7 +384,6 @@ def test_queued_jobs_can_be_interrupted_on_restart_instead(workspace):
 def test_an_engine_killed_hard_leaves_no_worker_and_its_jobs_are_interrupted(workspace, mode):
     """Kill the engine process itself (no stop()): workers and their children go, the next engine says ``interrupted``."""
     if mode == "job_object":
-        pytest.importorskip("fea.engine.winjob")
         if sys.platform != "win32":
             pytest.skip("job objects are Windows-only")
     host = subprocess.Popen(  # stdin is a pipe: if this test process dies (a timed-out run), the host sees it close and leaves
@@ -485,7 +500,6 @@ def test_start_cleans_partial_results_only_through_a_light_module(workspace, mon
 
 # ----------------------------------------------------------------------------- real commands
 def test_real_system_commands_run_through_the_service(workspace):
-    pytest.importorskip("fea.commands.system")
     with EngineService(workspace, lanes=make_lanes(2, 1, pin=False), cancel_grace_seconds=GRACE) as service:
         ping = service.call("system.ping", {})
         assert ping.pid == psutil.Process().pid  # a short command runs in the engine process

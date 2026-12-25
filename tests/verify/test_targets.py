@@ -5,14 +5,11 @@ from __future__ import annotations
 import math
 
 import pytest
+from test_impact_cases import EXPECTED as IMPACT
 
-pytest.importorskip("build123d")
-
-from test_impact_cases import EXPECTED as IMPACT  # noqa: E402
-
-from fea.core.errors import InputError  # noqa: E402
-from fea.verify import cases as api  # noqa: E402
-from fea.verify.cases import targets_io  # noqa: E402
+from fea.core.errors import InputError
+from fea.verify import cases as api
+from fea.verify.cases import targets_io
 
 CASES = api.all_cases()
 TARGETS = {f"{c.id}.{t.name}": t for c in CASES.values() for t in c.targets}
@@ -168,7 +165,7 @@ def test_closed_form_value(key):
 
 def test_older_closed_forms_agree_with_the_analytic_module():
     """The cases that evaluate their own formula against the shared closed-form library."""
-    analytic = pytest.importorskip("fea.verify.analytic")
+    from fea.verify import analytic
     E, nu = 210e9, 0.3
     kGA = 5 / 6 * E / 2.6 * 6e-4
     beam = analytic.cantilever_beam(1.0, E, 0.03 * 0.02**3 / 12, end_force=100.0, shear_stiffness=kGA)
@@ -188,7 +185,7 @@ def test_older_closed_forms_agree_with_the_analytic_module():
 
 
 def test_fv52_bending_targets_agree_with_thick_plate_theory():
-    analytic = pytest.importorskip("fea.verify.analytic")
+    from fea.verify import analytic
     ref = analytic.plate_frequencies_ss(10.0, 10.0, 1.0, 200e9, 0.3, 8000.0, n_modes=4, shear_coefficient=5 / 6)
     for i in range(1, 5):
         assert PUBLISHED[f"nafems_fv52.f{i}"] == pytest.approx(ref[f"f{i}"], rel=2e-3)

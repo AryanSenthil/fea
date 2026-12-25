@@ -2,12 +2,10 @@
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from fea.core.testing import box_mesh
 from fea.viz import render, style
-
-pytest.importorskip("vtkmodules")
-Image = pytest.importorskip("PIL.Image")
 
 SIZE = (640, 480)
 ALL_VIEWS = ("iso", "iso_back", "front", "back", "left", "right", "top", "bottom")

@@ -66,9 +66,13 @@ __all__ = [
 #: Up to this interior angle the rim of a sliding support is not singular (theory: a right angle; the
 #: margin allows for the mesh).
 SLIDING_SUPPORT_SAFE_ANGLE_DEG = 95.0
-#: Where a tangential load stops, the surface counts as smooth from this interior angle up. Measured growth of
-#: the peak per halving, over the load: 0.38 on a flat side, 0.18 where it turns away by 10 degrees, 0.11 at 15,
-#: 0.06 at 20 and 0.004 at 30 (``scratch/integ_confidence/REPORT.md``).
+#: Where a tangential load stops, the surface counts as smooth from this interior angle up. Theory: on a flat side the
+#: von Mises stress in plane strain grows by (2/pi) ln 2 sqrt(1 - nu + nu^2) = 0.39 of the load per unit area at each
+#: halving of the element size h (nu 0.3). Where the surface turns away, to an interior angle a, the growth fades as
+#: (h/s)^m, with s the size of the part and m > 0 the first root of sin((1 + m) a) = -(1 + m) sin(a) (Williams 1952).
+#: At h/s = 0.001 that leaves 0.17 for a turn of 10 degrees, 0.10 at 15, 0.05 at 20 and 0.01 at 30, so from about 20 degrees
+#: on the peak settles. Runs of the time the limit was set gave 0.18, 0.11, 0.06 and 0.004; their report was not kept, and
+#: ``tests/results/test_singular_smooth_limit.py`` works the numbers out again.
 SMOOTH_SURFACE_ANGLE_DEG = 160.0
 #: The tangential part of the step in the load across an edge, over the whole step, from which it is named: at
 #: a tenth the peak grows by less than 0.04 of the load per halving.

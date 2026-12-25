@@ -2,7 +2,7 @@
 
 <!-- Written by scripts/write_reference.py from the program itself. Do not edit: change the command and run the script. -->
 
-One registry of 65 commands is behind the command line, the HTTP API and the MCP server. The same name is written in
+One registry of 68 commands is behind the command line, the HTTP API and the MCP server. The same name is written in
 three ways, for example `study.run`:
 
 | Command line | HTTP | MCP tool |
@@ -56,7 +56,7 @@ An argument in **bold** must be given.
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
 | `mesh.delete` | Permanently delete one stored mesh with its pictures. | writes | **`mesh_id`** |
-| `mesh.generate` | Mesh a part and say first whether the mesh can be used: size, certified quality, match with the CAD part, joined bodies. | job, writes | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher`, `timeout`, `memory_limit_gb`, `reuse`, `owner_accepts_failed_geometry`, `accept_large_mesh` |
+| `mesh.generate` | Mesh a part and say first whether the mesh can be used: size, certified quality, match with the CAD part, joined bodies. | job, writes | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher`, `timeout`, `memory_limit_gb`, `measure_walls`, `reuse`, `owner_accepts_failed_geometry`, `accept_large_mesh` |
 | `mesh.info` | Everything about one stored mesh: verdict, size, quality, match with the CAD part, joined bodies, settings. | reads | **`mesh_id`** |
 | `mesh.list` | List the stored meshes, newest first, each with its verdict, size and mesher. | reads | `geometry_id`, `limit`, `offset` |
 | `mesh.plan` | Say what a mesh recipe would do for a part, without meshing: element sizes, every automatic choice, node count and time. | reads | **`geometry_id`**, `fidelity`, `size`, `min_size`, `elements_per_circle`, `wall_thickness`, `elements_through_thickness`, `refinements`, `point_sizes`, `curved`, `conformal_interfaces`, `deterministic`, `threads`, `extra`, `envelope`, `mesher` |
@@ -69,17 +69,20 @@ An argument in **bold** must be given.
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
 | `render.animation` | Animate a field over the time or load steps of a result: a GIF, an animated PNG and the single frames. | job, writes | **`result_id`**, **`field`**, `steps`, `max_frames`, `frame_ms`, `view`, `width`, `height`, `title`, `value_range`, `colormap`, `bands`, `deformation_scale`, `faces`, `bodies`, `show_edges` |
-| `render.field` | Picture of a field on the deformed part, with the range, the extremes and a description in words. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `view`, `direction`, `camera` |
+| `render.field` | Picture of a field on the deformed part, with the range, the extremes and a description in words. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `element_colours`, `view`, `direction`, `camera` |
 | `render.modes` | Animate mode or buckling shapes: a GIF, an animated PNG and the single frames for each. | job, writes | **`result_id`**, `steps`, `n_frames`, `view`, `width`, `height`, `colormap`, `bands` |
 | `render.vectors` | Picture of a vector field as arrows on the surface: reaction forces, heat flux, displacement, velocity or acceleration. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `view`, `max_arrows` |
-| `render.views` | One sheet with up to four views of a field, sharing one colour legend. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `views` |
+| `render.views` | One sheet with up to four views of a field, sharing one colour legend. | writes | **`result_id`**, `step`, `width`, `height`, `title`, `value_range`, `faces`, `bodies`, `colormap`, `bands`, **`field`**, `deformation_scale`, `clip`, `clip_origin`, `clip_normal`, `show_edges`, `element_colours`, `views` |
 
 ### results
 
 | Command | What it does | Kind | Arguments |
 | --- | --- | --- | --- |
+| `results.compare_cards` | What differs between the confidence cards of two results: checks, error bands, assumptions. | reads | **`result_id`**, **`other_id`** |
 | `results.confidence` | How far to trust a result: its confidence card with checks, error bands and assumptions. | reads | **`result_id`** |
 | `results.delete` | Permanently delete one stored result with its pictures, tables and exports. | writes | **`result_id`** |
+| `results.export_card` | The confidence card of a result as Markdown, JSON or plain text, to put into a report. | reads | **`result_id`**, `format` |
+| `results.export_series` | Write every step as a .vtu file with one .pvd index, which ParaView opens as a series. | job, writes | **`result_id`**, `steps` |
 | `results.export_vtu` | Write one step as a .vtu file for ParaView and other VTK tools. | writes | **`result_id`**, `step` |
 | `results.extreme` | The largest or smallest value of a field and where it is, with a singularity warning for stress. | reads | **`result_id`**, `step`, **`field`**, `kind`, `faces`, `bodies` |
 | `results.face` | Average, integral, heat flow or reaction force of a field over chosen faces. | reads | **`result_id`**, `step`, **`field`**, **`faces`**, `about` |
@@ -133,7 +136,7 @@ An argument in **bold** must be given.
 | --- | --- | --- | --- |
 | `verify.list` | List the benchmark cases and their targets (reference values and tolerances for one case). | reads | `study_type`, `tier`, `case` |
 | `verify.report` | Summary and file paths of the last verification run (or a named one); one case in detail on request. | reads | `run`, `case` |
-| `verify.run` | Run benchmark cases through the in-house solvers and CalculiX and compare every target with its reference. | job, writes | `cases`, `study_types`, `tiers`, `backends`, `levels`, `integration`, `max_nodes`, `threads`, `solve_timeout`, `device`, `name`, `reuse` |
+| `verify.run` | Run benchmark cases through the in-house solvers and CalculiX and compare every target with its reference. | job, writes | `cases`, `study_types`, `tiers`, `backends`, `levels`, `integration`, `max_nodes`, `threads`, `solve_timeout`, `device`, `name`, `manufactured`, `reuse` |
 
 ## Only on the command line
 

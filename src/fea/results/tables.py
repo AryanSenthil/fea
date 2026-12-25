@@ -12,6 +12,9 @@ Tables (one Parquet file each, zstd):
   unit), one row per record, in float64. It is recorded more often than the fields; join it to ``steps`` on ``steps.value = time``.
 * ``node_results``: step, node, then one column per scalar field, named as the field with ``.`` -> ``_``
   (``stress.von_mises`` -> ``stress_von_mises``). One row per node and step; NULL where a step lacks the field.
+  A stored node field that ``derive.FIELDS`` does not know comes after them under its own name: one column for a
+  scalar, else one per component (``_x``, ``_y``, ``_z`` for three, ``_xx`` .. ``_zx`` for six, else its position).
+  Its unit is null in ``tables.json``, because nobody stated one.
 * ``element_results`` (when a step has element fields to write): step, element, then the element fields: one column
   for a scalar (``stress_error``), one per component otherwise. One row per element and step; NULL where a step
   lacks the field. Integration-point fields are large, so they are written only with ``include_ip=True``:
@@ -19,8 +22,9 @@ Tables (one Parquet file each, zstd):
 
 ``tables.json`` next to them maps the columns to their field name, unit and label: ``columns`` for
 ``node_results``, the geometry tables and ``energy_history``, ``element_columns`` for ``element_results``. ``include_ip`` says whether
-integration-point fields were asked for, and ``not_tabulated`` lists every stored field that is in no table: those,
-and node fields that ``derive.FIELDS`` does not know. Read them with ``load_result``.
+integration-point fields were asked for, and ``not_tabulated`` lists every stored field that is in no table, with the
+reason: those, and an unknown node field with more than ``MAX_UNKNOWN_COMPONENTS`` components or with a column name that
+is taken. Read them with ``load_result``.
 
 NaN (no value at that node or element) is written as NULL in every float column of ``node_results`` and
 ``element_results``, so ``max``, ``sum`` and ``avg`` skip it; infinity stays infinity. ``nan_as_null`` in
@@ -49,7 +53,7 @@ import numpy as np
 from fea.core.errors import InputError, JobCancelled
 from fea.core.materials import Material
 from fea.core.mesh import Mesh
-from fea.core.results import FIELD_UNITS, ResultSet
+from fea.core.results import FIELD_UNITS, STRESS_COMPONENTS, ResultSet
 from fea.results import derive
 from fea.results.vtkhdf import COMPONENT_NAMES, json_safe, warn_non_finite
 
@@ -59,6 +63,8 @@ log = logging.getLogger(__name__)
 COMPRESSION = "zstd"
 #: Threads DuckDB may use (the machine is shared).
 DUCKDB_THREADS = 8
+#: Most components of a node field without an entry in ``derive.FIELDS`` that get a column each.
+MAX_UNKNOWN_COMPONENTS = 36
 _STEP_UNITS = {"static": "1", "increment": "1", "mode": "Hz", "buckling_mode": "1", "time": "s", "thermal": "1"}
 #: Written last, so its presence says that the tables are complete.
 MANIFEST = "tables.json"
@@ -81,8 +87,8 @@ def _scalar_node_fields(result: ResultSet, materials) -> list[str]:
     return sorted(names, key=order.index)
 
 
-class _ElemColumn(NamedTuple):
-    """One column of ``element_results``: ``index`` picks it out of the field's trailing axes."""
+class _Column(NamedTuple):
+    """One column of a stored field: ``index`` picks it out of the field's trailing axes."""
 
     column: str
     field: str
@@ -92,7 +98,7 @@ class _ElemColumn(NamedTuple):
     dtype: np.dtype
 
 
-def _element_columns(result: ResultSet, n_tets: int, include_ip: bool) -> tuple[list[_ElemColumn], list[str]]:
+def _element_columns(result: ResultSet, n_tets: int, include_ip: bool) -> tuple[list[_Column], list[str]]:
     """The columns of ``element_results`` and the integration-point fields left out, in order of first appearance.
 
     Shape and type come from the first step that has a field, because reading a field may cost a file read.
@@ -127,7 +133,7 @@ def _element_columns(result: ResultSet, n_tets: int, include_ip: bool) -> tuple[
                     component = f"ip{int(np.ravel_multi_index(index[:-1], trailing[:-1]))}_{component}"
                     column = column.removesuffix("_ip")
                 column = f"{column}_{component}"
-            out.append(_ElemColumn(column, name, index, trailing, component, dtype))
+            out.append(_Column(column, name, index, trailing, component, dtype))
     columns = ["step", "element", *(c.column for c in out)]
     twice = sorted({c for c in columns if columns.count(c) > 1})
     if twice:
@@ -136,28 +142,74 @@ def _element_columns(result: ResultSet, n_tets: int, include_ip: bool) -> tuple[
     return out, left_out
 
 
+def _unknown_node_columns(result: ResultSet, n_nodes: int, taken: list[str]) -> tuple[list[_Column], dict[str, str]]:
+    """Columns for the node fields that ``derive.FIELDS`` does not know, and those left out with the reason.
+
+    ``taken`` are the columns that ``node_results`` has already.
+    """
+    columns: list[_Column] = []
+    left_out: dict[str, str] = {}
+    used, seen = set(taken), set()
+    for st in result.steps:
+        for name in st.node_fields:
+            if name in derive.FIELDS or name in seen:
+                continue
+            seen.add(name)
+            a = np.asarray(st.node_fields[name])
+            _check_rows(name, a, (n_nodes, *a.shape[1:]), st.index, "node")
+            trailing = a.shape[1:]
+            size = int(np.prod(trailing, dtype=np.int64))
+            if size > MAX_UNKNOWN_COMPONENTS:
+                left_out[name] = f"it has {size} components, more than the {MAX_UNKNOWN_COMPONENTS} that get a column each"
+                continue
+            if a.dtype.kind not in "fiub":
+                left_out[name] = f"its type {a.dtype} is not a number"
+                continue
+            labels = {3: ("x", "y", "z"), 6: STRESS_COMPONENTS}.get(trailing[0]) if len(trailing) == 1 else None
+            new = []
+            for index in np.ndindex(*trailing):
+                component = (labels[index[0]] if labels else "_".join(map(str, index))) if index else None
+                new.append(_Column(column_name(name) + (f"_{component}" if component else ""), name, index, trailing, component, a.dtype))
+            if clash := sorted({c.column for c in new} & used):
+                left_out[name] = f"another field has the column {clash[0]}"
+                continue
+            used.update(c.column for c in new)
+            columns += new
+    return columns, left_out
+
+
 def _is_ip_field(name: str) -> bool:
     return name in derive.FIELDS and derive.FIELDS[name].shape in ("ip_tensor", "ip_scalar")
 
 
-def _check_rows(name: str, a: np.ndarray, expected: tuple[int, ...], step: int) -> None:
+def _check_rows(name: str, a: np.ndarray, expected: tuple[int, ...], step: int, place: str = "element") -> None:
     if a.shape != expected:
-        raise InputError(f"element field {name!r} has shape {a.shape} in step {step}; expected {expected}",
-                         code="field_shape", hint="one row per tetrahedron, and one shape across steps")
+        raise InputError(f"{place} field {name!r} has shape {a.shape} in step {step}; expected {expected}",
+                         code="field_shape", hint=f"one row per {'node' if place == 'node' else 'tetrahedron'}, and one shape across steps")
 
 
-def _not_tabulated(result: ResultSet, ip_fields: list[str]) -> list[dict[str, Any]]:
-    """Every stored field that no table holds, with the steps that have it and why it was left out."""
-    unknown = dict.fromkeys(n for s in result.steps for n in s.node_fields if n not in derive.FIELDS)
-    return [
-        {"field": name, "location": location, "reason": reason,
-         "steps": [int(s.index) for s in result.steps if name in getattr(s, attr)]}
-        for names, location, attr, reason in (
-            (unknown, "node", "node_fields", "not a field name fea.results knows"),
-            (ip_fields, "element", "elem_fields", "integration-point values are written only with include_ip=True"),
-        )
-        for name in names
-    ]
+def _stored_part(a: Any, c: _Column, rows: int, step: int, place: str, target: Any) -> np.ndarray:
+    """The values of one column on one step as the Arrow type ``target``, after checking that the field kept its shape and type."""
+    v = np.asarray(a)
+    _check_rows(c.field, v, (rows, *c.shape), step, place)
+    if v.dtype.kind == "f" and c.dtype.kind != "f":
+        raise InputError(f"{place} field {c.field!r} is {c.dtype} in one step and {v.dtype} in step {step}",
+                         code="field_dtype", hint="a field keeps one type across steps")
+    return np.ascontiguousarray(v[(slice(None), *c.index)]).astype(target.to_pandas_dtype())
+
+
+def _column_record(c: _Column) -> dict[str, Any]:
+    """What ``tables.json`` says about the column of a stored field."""
+    return {"field": c.field, "component": c.component, "unit": FIELD_UNITS.get(c.field),
+            "label": _field_label(c.field) + (f", {c.component}" if c.component else "")}
+
+
+def _not_tabulated(result: ResultSet, nodal: Mapping[str, str], ip_fields: list[str]) -> list[dict[str, Any]]:
+    """Every stored field that no table holds, with the steps that have it and why it was left out (``nodal``: field -> reason)."""
+    ip = dict.fromkeys(ip_fields, "integration-point values are written only with include_ip=True")
+    return [{"field": name, "location": location, "reason": reason, "steps": [int(s.index) for s in result.steps if name in getattr(s, attr)]}
+            for reasons, location, attr in ((nodal, "node", "node_fields"), (ip, "element", "elem_fields"))
+            for name, reason in reasons.items()]
 
 
 class _NanAsNull:
@@ -219,7 +271,8 @@ def write_tables(result: ResultSet, mesh: Mesh, directory: str | Path, *,
     energy = energy_history(result)
     names = _scalar_node_fields(result, materials)
     n, ne, n_steps = mesh.n_nodes, mesh.n_tets, len(result.steps)
-    work = _Progress(4 * n + 12 * ne + n_steps * n * (2 + len(names)) + (n_steps * ne * (2 + len(elem_columns)) if elem_columns else 0),
+    unknown, nodal_left_out = _unknown_node_columns(result, n, ["step", "node", *(column_name(x) for x in names)])
+    work = _Progress(4 * n + 12 * ne + n_steps * n * (2 + len(names) + len(unknown)) + (n_steps * ne * (2 + len(elem_columns)) if elem_columns else 0),
                      progress, cancel)
     work.next("writing the mesh tables")  # a cancel that is already there leaves the directory as it is
     out.mkdir(parents=True, exist_ok=True)
@@ -228,17 +281,16 @@ def write_tables(result: ResultSet, mesh: Mesh, directory: str | Path, *,
         _write_mesh_tables(result, mesh, out, work)
         _write_energy_history(energy, out, work)
         nulls = _NanAsNull()
-        _write_node_results(result, mesh, out, names, materials, float32, nulls, work)
+        _write_node_results(result, mesh, out, names, unknown, materials, float32, nulls, work)
         _write_element_results(result, mesh, out, elem_columns, float32, nulls, work)
         work.next("finishing the tables")
-        not_tabulated = _not_tabulated(result, ip_left_out)
+        not_tabulated = _not_tabulated(result, nodal_left_out, ip_left_out)
         columns = {column_name(x): {"field": x, "unit": derive.FIELDS[x].unit, "label": derive.FIELDS[x].label} for x in names}
+        columns.update({c.column: _column_record(c) for c in unknown})
         columns.update({"x": {"unit": "m"}, "y": {"unit": "m"}, "z": {"unit": "m"}, "area": {"unit": "m^2"}})
         for key in energy:
             columns.setdefault(column_name(key), {"unit": energy_history_unit(key)})
-        element_columns = {c.column: {"field": c.field, "component": c.component, "unit": FIELD_UNITS.get(c.field),
-                                      "label": _field_label(c.field) + (f", {c.component}" if c.component else "")}
-                           for c in elem_columns}
+        element_columns = {c.column: _column_record(c) for c in elem_columns}
         manifest = {"format": "fea-tables", "version": 2, "n_nodes": n, "n_elements": ne,
                     "steps": idx_steps, "columns": columns, "element_columns": element_columns, "float32": float32,
                     "include_ip": include_ip, "not_tabulated": not_tabulated, "nan_as_null": nulls.record(),
@@ -251,7 +303,7 @@ def write_tables(result: ResultSet, mesh: Mesh, directory: str | Path, *,
         progress(1.0, "tables written")
     files = {p.name: p.stat().st_size for p in sorted(out.glob("*.parquet"))}
     return {"directory": str(out), "files": files, "total_bytes": int(sum(files.values())), "rows": n * n_steps,
-            "columns": names, "not_tabulated": not_tabulated, "nan_as_null": nulls.record(),
+            "columns": [*names, *dict.fromkeys(c.field for c in unknown)], "not_tabulated": not_tabulated, "nan_as_null": nulls.record(),
             "seconds": time.perf_counter() - t0}
 
 
@@ -342,15 +394,17 @@ def _write_energy_history(energy: Mapping[str, np.ndarray], out: Path, work: _Pr
     pq.write_table(pa.table({column_name(k): pa.array(a, from_pandas=True) for k, a in energy.items()}), path, compression=COMPRESSION)
 
 
-def _write_node_results(result: ResultSet, mesh: Mesh, out: Path, names: list[str], materials: Mapping[int, Material] | None,
-                        float32: bool, nulls: _NanAsNull, work: _Progress) -> None:
+def _write_node_results(result: ResultSet, mesh: Mesh, out: Path, names: list[str], unknown: list[_Column],
+                        materials: Mapping[int, Material] | None, float32: bool, nulls: _NanAsNull, work: _Progress) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     n = mesh.n_nodes
     ftype = pa.float32() if float32 else pa.float64()
     fdt = np.float32 if float32 else np.float64
-    schema = pa.schema([("step", pa.int32()), ("node", pa.int32())] + [(column_name(x), ftype) for x in names])
+    types = [ftype if c.dtype.kind == "f" else pa.from_numpy_dtype(c.dtype) for c in unknown]
+    schema = pa.schema([("step", pa.int32()), ("node", pa.int32())] + [(column_name(x), ftype) for x in names]
+                       + [(c.column, t) for c, t in zip(unknown, types, strict=True)])
     with pq.ParquetWriter(out / "node_results.parquet", schema, compression=COMPRESSION) as w:
         for pos, st in enumerate(result.steps):
             work.next(f"writing the node results of step {pos + 1} of {len(result.steps)}")
@@ -362,11 +416,17 @@ def _write_node_results(result: ResultSet, mesh: Mesh, out: Path, names: list[st
                     cols[column_name(x)] = nulls.column(np.asarray(vals[x], dtype=fdt), "node_results", column_name(x), x, st.index)
                 else:
                     cols[column_name(x)] = pa.nulls(n, type=ftype)
+            for c, t in zip(unknown, types, strict=True):
+                if c.field in st.node_fields:
+                    part = _stored_part(st.node_fields[c.field], c, n, st.index, "node", t)
+                    cols[c.column] = nulls.column(part, "node_results", c.column, c.field, st.index)
+                else:
+                    cols[c.column] = pa.nulls(n, type=t)
             w.write_table(pa.table(cols, schema=schema))
-            work.add(n * (2 + len(names)))
+            work.add(n * (2 + len(names) + len(unknown)))
 
 
-def _write_element_results(result: ResultSet, mesh: Mesh, out: Path, columns: list[_ElemColumn], float32: bool,
+def _write_element_results(result: ResultSet, mesh: Mesh, out: Path, columns: list[_Column], float32: bool,
                            nulls: _NanAsNull, work: _Progress) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -388,12 +448,7 @@ def _write_element_results(result: ResultSet, mesh: Mesh, out: Path, columns: li
                 if c.field not in st.elem_fields:
                     cols[c.column] = pa.nulls(ne, type=t)
                     continue
-                v = np.asarray(st.elem_fields[c.field])
-                _check_rows(c.field, v, (ne, *c.shape), st.index)
-                if v.dtype.kind == "f" and c.dtype.kind != "f":
-                    raise InputError(f"element field {c.field!r} is {c.dtype} in one step and {v.dtype} in step {st.index}",
-                                     code="field_dtype", hint="a field keeps one type across steps")
-                part = np.ascontiguousarray(v[(slice(None), *c.index)]).astype(t.to_pandas_dtype())
+                part = _stored_part(st.elem_fields[c.field], c, ne, st.index, "element", t)
                 cols[c.column] = nulls.column(part, "element_results", c.column, c.field, st.index)
             w.write_table(pa.table(cols, schema=schema))
             work.add(ne * (2 + len(columns)))

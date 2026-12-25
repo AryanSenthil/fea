@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 from stored_results import FORCE, FREQUENCIES, S0, SIGMA, T0, T1, E, H, L, W, checked, transient_result
 
 import fea.commands.render as render
@@ -21,13 +22,12 @@ from fea.engine.registry import LocalContext, call, get_command
 from fea.interfaces.mcp import IMAGE_EMBED_MAX_BYTES
 from fea.results import derive, store
 
-Image = pytest.importorskip("PIL.Image")
 SMALL = {"width": 640, "height": 480}
 NAMES = ("render.field", "render.views", "render.vectors", "render.modes")
 
 
 def test_registered_with_flags_and_valid_schemas():
-    jsonschema = pytest.importorskip("jsonschema")
+    import jsonschema
     for name in NAMES:
         spec = get_command(name)
         assert spec.summary.endswith(".") and len(spec.summary) < 120 and spec.description

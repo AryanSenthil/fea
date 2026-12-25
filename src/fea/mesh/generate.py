@@ -46,7 +46,7 @@ from fea.core.study import MeshRecipe
 from fea.core.workspace import Workspace, content_id, file_sha256, new_id
 from fea.fem.shape import tet10_grad
 from fea.mesh.gmsh_worker import PROTOCOL_PREFIX, STAGE_FRACTION, WORKER_VERSION
-from fea.mesh.recipes import GMSH_POINT_SIZE, ResolvedRecipe, resolve_recipe
+from fea.mesh.recipes import GMSH_POINT_SIZE, ResolvedPointSize, ResolvedRecipe, resolve_recipe
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +91,8 @@ _PERCENT = re.compile(r"\[\s*(\d+)%\]")
 _STAGES = list(STAGE_FRACTION)
 #: Swapping corners 1 and 2 of a TET10 in the contract's order (makes a left-handed element right-handed).
 _FLIP_TET10 = np.array([0, 2, 1, 3, 6, 5, 4, 7, 9, 8], dtype=np.int64)
+#: Below this many corner nodes the three corners of a triangle fit into one 64-bit number (the cube root of 2^64 is 2.64 million).
+PACKED_CORNERS = 2_600_000
 
 _HINTS = {
     "geometry_mismatch": "the cached .brep and the geometry model disagree; import the geometry again",
@@ -162,14 +164,19 @@ def _point_size_job(resolved: ResolvedRecipe, s: float) -> dict[str, Any]:
 
 def point_size_report(mesh: Mesh, resolved: ResolvedRecipe) -> list[dict[str, Any]]:
     """What became of each point size: corner-to-corner edges with their middle in the sphere, against the size asked for (m)."""
-    if not resolved.point_sizes:
+    return measure_point_sizes(mesh, resolved.point_sizes)
+
+
+def measure_point_sizes(mesh: Mesh, point_sizes: list[ResolvedPointSize]) -> list[dict[str, Any]]:
+    """``point_size_report`` from the point sizes alone, for a mesh of either mesher."""
+    if not point_sizes:
         return []
     corners = mesh.tets[:, :4]
     pairs = np.unique(np.sort(np.concatenate([corners[:, list(p)] for p in combinations(range(4), 2)]), axis=1), axis=0)
     a, b = mesh.nodes[pairs[:, 0]], mesh.nodes[pairs[:, 1]]
     length, middle = np.linalg.norm(b - a, axis=1), 0.5 * (a + b)
     out = []
-    for index, p in enumerate(resolved.point_sizes):
+    for index, p in enumerate(point_sizes):
         inside = length[np.linalg.norm(middle - p.point, axis=1) <= p.radius]
         mean = float(inside.mean()) if inside.size else None
         reached = mean is not None and mean <= POINT_SIZE_REACHED * p.size
@@ -401,6 +408,20 @@ def _follow_worker(job_path: Path, threads: int, held: ExitStack, *, timeout: fl
 
 
 # ------------------------------------------------------ raw arrays -> Mesh
+def triangle_keys(n_corner: int, *triangles: np.ndarray) -> list[np.ndarray]:
+    """One 64-bit number for every triangle of each array (..., 3): equal exactly where the three corners are the same nodes.
+
+    The corners are numbered from 0 to ``n_corner - 1``, in any order. From ``PACKED_CORNERS`` on, the first two corners are
+    replaced by the rank of their pair among all pairs that occur, which takes more memory and has no limit in practice."""
+    base = np.uint64(n_corner)
+    ordered = [np.sort(t, axis=-1).astype(np.uint64).reshape(-1, 3) for t in triangles]
+    leading = [c[:, 0] * base + c[:, 1] for c in ordered]
+    if n_corner >= PACKED_CORNERS:
+        _, rank = np.unique(np.concatenate(leading), return_inverse=True)
+        leading = np.split(rank.reshape(-1).astype(np.uint64), np.cumsum([len(p) for p in leading])[:-1])
+    return [p * base + c[:, 2] for p, c in zip(leading, ordered, strict=True)]
+
+
 def to_contract(
     nodes: np.ndarray,
     gmsh_tets: np.ndarray,
@@ -436,26 +457,19 @@ def to_contract(
             code="invalid_elements", hint=_HINTS["invalid_elements"], details={"elements": bad[:50].tolist()},
         )
 
+    if nodes.shape[0] > np.iinfo(np.int32).max:
+        raise NotSupportedError(f"the mesh has {nodes.shape[0]:,} nodes; more than {np.iinfo(np.int32).max:,} cannot be numbered in a mesh file", code="mesh_too_large",
+                                hint="give a larger element size, and refine only the faces that matter")
     # Key every tetrahedron face by its sorted corner nodes, numbered among the corner nodes only.
     corner_ids = np.unique(tets[:, :4])
     n_corner = int(corner_ids.shape[0])
-    if n_corner >= 2_600_000:
-        raise NotSupportedError(f"the mesh has {n_corner:,} corner nodes; more than 2.6 million (about 20 million nodes in all) cannot be stored", code="mesh_too_large",
-                                hint="give a larger element size, and refine only the faces that matter")
     compact = np.full(nodes.shape[0], -1, dtype=np.int64)
     compact[corner_ids] = np.arange(n_corner)
-
-    def keys(corners: np.ndarray) -> np.ndarray:
-        c = np.sort(compact[corners], axis=-1).astype(np.uint64)
-        base = np.uint64(n_corner)
-        return (c[..., 0] * base + c[..., 1]) * base + c[..., 2]
-
-    tet_keys = keys(tets[:, TET_FACES[:, :3]]).reshape(-1)  # face 4 * tet + local
-    order = np.argsort(tet_keys, kind="stable")
-    sorted_keys = tet_keys[order]
     if (compact[tri_corners] < 0).any():
         raise MeshError("a surface triangle uses a node that is not a tetrahedron corner", code="face_mismatch")
-    tri_keys = keys(tri_corners)
+    tet_keys, tri_keys = triangle_keys(n_corner, compact[tets[:, TET_FACES[:, :3]]], compact[tri_corners])  # face 4 * tet + local
+    order = np.argsort(tet_keys, kind="stable")
+    sorted_keys = tet_keys[order]
     lo = np.searchsorted(sorted_keys, tri_keys, side="left")
     count = np.searchsorted(sorted_keys, tri_keys, side="right") - lo
     if (count == 0).any() or (count > 2).any():

@@ -8,19 +8,15 @@ import textwrap
 from types import SimpleNamespace
 
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-pytest.importorskip("pytetwild")
-
-import test_gmsh_parts as parts  # noqa: E402
-
-import fea.commands._meshmake as make  # noqa: E402
-from fea.core.errors import JobCancelled, MeshError  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.core.workspace import Workspace  # noqa: E402
-from fea.engine.registry import LocalContext  # noqa: E402
-from fea.mesh import tetwild, tetwild_worker  # noqa: E402
-from fea.mesh.recipes import resolve_recipe  # noqa: E402
+import fea.commands._meshmake as make
+from fea.core.errors import JobCancelled, MeshError
+from fea.core.study import MeshRecipe
+from fea.core.workspace import Workspace
+from fea.engine.registry import LocalContext
+from fea.mesh import tetwild, tetwild_worker
+from fea.mesh.recipes import resolve_recipe
 
 RECIPE = MeshRecipe(size=0.012, elements_per_circle=0, curved=False)
 CRASH = "ctypes.windll.kernel32.TerminateProcess(ctypes.c_void_p(-1), 0xC0000005)"

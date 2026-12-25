@@ -7,20 +7,17 @@ import re
 import tempfile
 
 import pytest
+import test_importer_parts as parts
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+from OCP.TopoDS import TopoDS_Shape
+from pydantic import ValidationError
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-from OCP.BRepCheck import BRepCheck_Analyzer  # noqa: E402
-from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID  # noqa: E402
-from OCP.TopoDS import TopoDS_Shape  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
-
-from fea.core.errors import InputError  # noqa: E402
-from fea.core.geometry import GateCheck, GateReport  # noqa: E402
-from fea.geometry import gate, importer  # noqa: E402
-from fea.geometry.gate import GateOptions, run_gate  # noqa: E402
-from fea.geometry.heal import HealOptions, heal_shape  # noqa: E402
+from fea.core.errors import InputError
+from fea.core.geometry import GateCheck, GateReport
+from fea.geometry import gate, importer
+from fea.geometry.gate import GateOptions, run_gate
+from fea.geometry.heal import HealOptions, heal_shape
 
 MM = 1e-3
 INLINE = GateOptions(isolation="inline")
@@ -348,3 +345,14 @@ def test_whole_catalogue(tmp_path):
             assert report.passed, f"{name}: {gate.summarize(report)}"
             assert all(not_passed[code] == "warn" for code in wanted), f"{name}: {not_passed}"
     assert len(seen) >= 21
+
+
+def test_the_default_limits_are_the_ones_the_owner_was_told():
+    """The values of research/synthesis/working-assumptions.md, section on the CAD import; a change here has to be told there."""
+    o = GateOptions()
+    assert (o.min_size_m, o.max_size_m, o.expected_unit_scale_to_m) == (1e-3, 50.0, 1e-3)
+    assert (o.tiny_edge_rel, o.sliver_face_rel, o.tolerance_fail_rel) == (1e-5, 1e-5, 1e-3)  # these fail
+    assert (o.small_edge_rel, o.narrow_face_rel, o.tolerance_warn_rel, o.tolerance_warn_abs_m) == (1e-3, 1e-3, 1e-5, 1e-6)  # these warn
+    assert (o.face_area_mismatch_rel, o.overlap_volume_rel, o.min_volume_rel, o.loose_faces_severity) == (0.3, 1e-6, 1e-12, "fail")
+    assert (o.self_intersection_time_limit_s, o.overlap_time_limit_s, o.worker_start_time_limit_s) == (60.0, 60.0, 120.0)
+    assert o.unchecked_severity == "warn"

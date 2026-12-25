@@ -23,9 +23,10 @@ Verdict = Literal["pass", "miss", "not_run", "unconfirmed"]
 #: did not start it (mesh over the node budget, mesh failed, an extension that cannot be applied).
 RunStatus = Literal["ran", "partial", "refused", "failed", "skipped"]
 MeshStatus = Literal["meshed", "failed", "over_budget"]
-#: Codes of a run that was not started because something is broken, not because an engine does not support it.
+#: Codes of a run that was not started, or left nothing to read, because something is broken and not because an engine does
+#: not support it.
 BROKEN_CODES = ("runner_missing", "mesh_failed", "geometry_failed", "case_setup_failed", "extension_not_confirmed",
-                "material_missing")
+                "material_missing", "ccx_no_result")
 
 
 def num(value: Any) -> float | None:
@@ -147,6 +148,22 @@ class ParityRecord(_Record):
     targets: dict[str, float | None] = Field(default_factory=dict)  # target -> relative difference of the two values
     worst_target: float | None = None
     note: str | None = None
+
+
+class ManufacturedRecord(_Record):
+    """One number of a manufactured solution (``fea.verify.harness_manufactured``): how fast the error of the in-house
+    engine falls with the element size, or the error itself of a field the elements hold exactly."""
+
+    name: str
+    quantity: str  # plain words: what is measured
+    verdict: Literal["pass", "miss", "not_run"]
+    sizes: list[float] = Field(default_factory=list)  # characteristic element size per mesh, m, coarse to fine
+    errors: list[float | None] = Field(default_factory=list)  # relative error per mesh; None = not finite
+    value: float | None = None  # the observed order, or the largest relative error
+    expected: float = 0.0  # the design order, or 0 for an exact field
+    limit: float | None = None  # allowed deviation of ``value`` from ``expected``
+    reason: str | None = None  # why there is no value
+    seconds: float | None = None  # of the whole problem, which may have several records
 
 
 class Counts(_Record):
@@ -286,6 +303,9 @@ class VerificationReport(_Record):
     environment: dict[str, Any] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
     cases: list[CaseReport] = Field(default_factory=list)
+    #: Manufactured solutions of the in-house engine, when the run was asked for them. They are not targets: the counts
+    #: of the summary leave them out. Empty = not asked for, which says nothing about them.
+    manufactured: list[ManufacturedRecord] = Field(default_factory=list)
     summary: Summary = Field(default_factory=Summary)
     paths: dict[str, str] = Field(default_factory=dict)  # the two report files, relative to the report's folder
 
@@ -321,6 +341,11 @@ def count(results: list[TargetResult]) -> Counts:
         else:
             c.not_run += 1
     return c
+
+
+def nothing_read(report: VerificationReport) -> bool:
+    """Whether no variant has a value for any target that counts: such a run has no miss, and it is no pass."""
+    return not any(c.passed or c.missed for c in report.summary.per_variant.values())
 
 
 def _miss(case: CaseReport, r: TargetResult) -> Miss:

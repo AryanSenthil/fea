@@ -2,8 +2,7 @@
 what the engine is told before it queues a run.
 
 Same rules as ``test_pipeline_cases.py``: every step is a command with JSON arguments, the long ones as jobs. The closed
-forms and the measured differences are stated at each comparison. ``scratch/integ_commands_study/e2e_cases.py`` runs all
-study types through the engine service and an MCP client, with times.
+forms and the measured differences are stated at each comparison.
 """
 
 from __future__ import annotations

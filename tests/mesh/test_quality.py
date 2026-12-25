@@ -141,7 +141,7 @@ def test_tangential_mid_node_move_flags_exactly_at_the_quarter_point():
 
 
 # A curved, valid element (mid-node offsets in units of the edge length 1) and a direction to move
-# mid-node 8 along. Found by a random search (scratch/mesh_quality/sweep3.py) for the case where
+# mid-node 8 along. Found by a random search (its script was not kept) for the case where
 # the minimum of det J is inside the element, far from any node, so the bound has a real margin.
 CURVED_OFFSETS = np.array([
     [-0.011818, 0.125048, -0.002691], [-0.102028, 0.071207, -0.189839], [-0.18771, -0.006568, 0.092574],
@@ -354,7 +354,7 @@ def test_curvature_deviation_is_offset_over_chord():
 
 
 def test_measures_agree_with_vtk_on_straight_elements():
-    vtk = pytest.importorskip("vtkmodules.vtkFiltersVerdict")
+    from vtkmodules import vtkFiltersVerdict as vtk
     m = box_mesh((1.0, 2.0, 0.5), (3, 4, 2))
     rng = np.random.default_rng(3)
     m.nodes[:] += 0.03 * rng.standard_normal(m.nodes.shape)  # distort, then straighten the mid-edge nodes
@@ -405,7 +405,6 @@ def test_measures_agree_with_vtk_on_straight_elements():
 
 
 def test_vtk_tet10_scaled_jacobian_samples_nodes_and_never_undercuts_the_bound():
-    pytest.importorskip("vtkmodules.vtkFiltersVerdict")
     m = curved_box(amp=0.12)
     m.nodes[m.tets[:, 4:].ravel()] += 0.02 * np.random.default_rng(5).standard_normal((m.tets[:, 4:].size, 3))
     v = q.verdict_scaled_jacobian(m)

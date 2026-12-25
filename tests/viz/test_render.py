@@ -2,13 +2,11 @@
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from fea.core.errors import InputError
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.viz import render, style, units
-
-pytest.importorskip("vtkmodules")
-Image = pytest.importorskip("PIL.Image")
 
 L = 1.0
 SIZE = (640, 480)
@@ -68,7 +66,7 @@ def _lightness(rgb: np.ndarray) -> np.ndarray:
 
 
 def test_colormaps_are_baked_correctly_and_ordered():
-    mpl = pytest.importorskip("matplotlib")
+    import matplotlib as mpl
     for name in style.COLORMAP_KIND:
         ref = mpl.colormaps[name](np.linspace(0, 1, 256))[:, :3]
         np.testing.assert_allclose(style.colormap_rgb(name), ref, atol=0.5 / 255 + 1e-9)
@@ -307,8 +305,7 @@ def _step(mesh, kind="static"):
 
 
 def test_field_name_gives_unit_and_label(bar, tmp_path):
-    derive = pytest.importorskip("fea.results.derive")
-    query = pytest.importorskip("fea.results.query")
+    from fea.results import derive, query
     vm = derive.field(_step(bar), "stress.von_mises")
     a = render.render_field(bar, vm, tmp_path / "a.png", title="Bar", field="stress.von_mises", step_kind="static", size=SIZE)
     b = render.render_field(bar, vm, tmp_path / "b.png", title="Bar", unit="Pa", label="Von Mises stress", size=SIZE)
@@ -323,7 +320,6 @@ def test_field_name_gives_unit_and_label(bar, tmp_path):
 
 
 def test_field_name_rules():
-    pytest.importorskip("fea.results.derive")
 
     def resolve(field, *, unit=None, label=None, kind=None):
         return render._resolve_unit_label(unit, label, field, kind, "Title")
@@ -348,8 +344,8 @@ def test_field_name_rules():
 
 
 def test_every_named_field_has_a_known_display_unit():
-    derive = pytest.importorskip("fea.results.derive")
     from fea.core.results import FIELD_UNITS
+    from fea.results import derive
 
     for name in {*derive.FIELDS, *FIELD_UNITS}:
         unit, label = render._resolve_unit_label(None, None, name, None, "Title")

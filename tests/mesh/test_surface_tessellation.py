@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from test_surface_shapes import MM, SHAPES, box, model_from_shape, tube
 
-pytest.importorskip("OCP")
-
-from test_surface_shapes import MM, SHAPES, box, model_from_shape, tube  # noqa: E402
-
-from fea.core.errors import GeometryError  # noqa: E402
-from fea.mesh.surface import (  # noqa: E402
+from fea.core.errors import GeometryError
+from fea.mesh.surface import (
     SurfaceLocator,
     Tessellation,
     closest_point_on_triangles,

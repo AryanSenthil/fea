@@ -13,10 +13,10 @@ wins) and accounting adds up the chain. ``spawn_in_job`` relies on this for lane
 A ``JobObject`` may be used from several threads: every call into Windows holds the object's lock, so a
 ``close`` in one thread cannot hand the handle's number to another job while a call is on its way.
 
-Known gap: ``spawn_in_job`` creates the child suspended and puts it in the job as a second step. If the
-calling process dies between the two, the child is left suspended and outside the job. A caller that is
-itself inside a kill-on-close job (every worker of the engine) is not affected: its children are in that
-job from the moment they exist.
+``spawn_in_job`` names the job in the call that creates the process, so the child is in the job from the moment it
+exists: if the calling process dies at any point of the start, the job closes and Windows kills the child, suspended
+or not. ``subprocess.Popen`` cannot pass a job, so ``_JobPopen`` makes that one call itself and leaves the pipes, the
+waiting and the reading to ``Popen``.
 """
 
 from __future__ import annotations
@@ -26,13 +26,15 @@ import logging
 import os
 import struct
 import subprocess
+import sys
 import threading
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import IO, Any
 
-from fea.core.errors import FeaError, InputError
+from fea.core.errors import FeaError, InputError, NotSupportedError
 from fea.engine.affinity import (
     ERROR_ACCESS_DENIED,
     ERROR_INSUFFICIENT_BUFFER,
@@ -55,7 +57,7 @@ from fea.engine.affinity import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["JobObject", "ProcessExitedError", "own_job_memory", "spawn_in_job"]
+__all__ = ["JobObject", "ProcessExitedError", "named_job_memory", "spawn_in_job"]
 
 #: How long ``terminate`` waits for the processes to be gone (suggested default).
 TERMINATE_WAIT_S = 5.0
@@ -66,14 +68,22 @@ SPAWN_CLEANUP_WAIT_S = 5.0
 
 CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+STARTF_USESTDHANDLES = 0x00000100
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
 ERROR_ALREADY_EXISTS = 183
 ERROR_MORE_DATA = 234
+#: What ``spawn_in_job`` hands on to ``subprocess.Popen`` beside its own arguments; anything else is refused by name.
+SPAWN_OPTIONS = frozenset({"bufsize", "encoding", "errors", "executable", "pipesize", "text", "universal_newlines"})
 
 _INFO_PROCESS_ID_LIST = 3
 _INFO_COMPLETION_PORT = 7
 _INFO_ACCOUNTING = 8
 _INFO_EXTENDED_LIMIT = 9
 
+JOB_OBJECT_QUERY = 0x0004
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
@@ -142,6 +152,30 @@ class _BASIC_AND_IO_ACCOUNTING(ctypes.Structure):
 
 class _ASSOCIATE_PORT(ctypes.Structure):
     _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", ctypes.c_void_p)]
+
+
+class _STARTUPINFO(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("lpReserved", ctypes.c_void_p),
+        ("lpDesktop", ctypes.c_void_p),
+        ("lpTitle", ctypes.c_void_p),
+        *((n, ctypes.c_uint32) for n in ("dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars", "dwYCountChars", "dwFillAttribute", "dwFlags")),
+        ("wShowWindow", ctypes.c_uint16),
+        ("cbReserved2", ctypes.c_uint16),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", ctypes.c_void_p),
+        ("hStdOutput", ctypes.c_void_p),
+        ("hStdError", ctypes.c_void_p),
+    ]
+
+
+class _STARTUPINFOEX(ctypes.Structure):
+    _fields_ = [("StartupInfo", _STARTUPINFO), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", ctypes.c_void_p), ("hThread", ctypes.c_void_p), ("dwProcessId", ctypes.c_uint32), ("dwThreadId", ctypes.c_uint32)]
 
 
 def _close_handles(*handles: int | None) -> None:
@@ -405,16 +439,25 @@ class JobObject:
         }
 
 
-def own_job_memory() -> tuple[int, int] | None:
-    """The memory cap of the innermost job this process runs in, and the job's peak (bytes); None without a job or a cap.
+def named_job_memory(name: str) -> tuple[int, int] | None:
+    """The memory cap of the job with this name and the job's peak (bytes); None without such a job or without a cap.
 
+    Asked by name because a process cannot ask for the job it means: Windows answers for the innermost one, and the
+    ``python.exe`` of a virtual environment puts the interpreter into a job of its own.
     Windows counts a request into the peak before it refuses it, so a peak above the cap says that a request was refused:
     by this job, or by a smaller job inside it. Only the messages of this job (``stats``) tell the two apart.
     """
     _require_windows()
-    info = _EXTENDED_LIMIT_INFO()
-    if not _kernel32().QueryInformationJobObject(None, _INFO_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info), None):
+    k32 = _kernel32()
+    handle = k32.OpenJobObjectW(JOB_OBJECT_QUERY, False, name)
+    if not handle:
         return None
+    try:  # held for a moment only: a job that kills on close lives as long as any handle to it is open
+        info = _EXTENDED_LIMIT_INFO()
+        if not k32.QueryInformationJobObject(handle, _INFO_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+    finally:
+        _close(handle)
     if not info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY:
         return None
     return int(info.JobMemoryLimit), int(info.PeakJobMemoryUsed)
@@ -428,6 +471,124 @@ def _lane_env(env: Mapping[str, str] | None, lane: Lane | None) -> dict[str, str
         if env is None or key not in env:  # the lane wins over inherited values, not over explicit ones
             merged[key] = value
     return merged
+
+
+def _wide(text: str) -> Any:
+    """A buffer with the text as Windows takes it: UTF-16, ended by a zero. The text may hold zeros of its own."""
+    return ctypes.create_string_buffer(text.encode("utf-16-le", "surrogatepass") + b"\0")  # and the buffer's own zero
+
+
+def _no_zero(text: str) -> str:
+    """The text; one with a zero in it is refused, as ``subprocess`` does: Windows would stop reading there."""
+    if "\0" in text:
+        raise ValueError("embedded null character")
+    return text
+
+
+def _environment_block(env: Mapping[str, str]) -> Any:
+    """The environment as ``CreateProcessW`` takes it, by the rules of ``subprocess``: sorted without regard to case, and
+    of names that differ only in case the last one counts."""
+    rows: dict[str, tuple[str, str]] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("environment can only contain strings")
+        if "=" in key[1:]:  # Windows itself has names such as "=C:"
+            raise ValueError("illegal environment variable name")
+        rows[key.upper()] = (_no_zero(key), _no_zero(value))
+    return _wide("".join(f"{key}={value}\0" for _, (key, value) in sorted(rows.items())) or "\0")
+
+
+@contextmanager
+def _attribute_list(attributes: Sequence[tuple[int, Sequence[int]]]) -> Iterator[Any]:
+    """A process attribute list that carries arrays of handles: ``(attribute, handles)`` each."""
+    k32 = _kernel32()
+    size = ctypes.c_size_t(0)
+    k32.InitializeProcThreadAttributeList(None, len(attributes), 0, ctypes.byref(size))  # refuses, and says how much it needs
+    room = ctypes.create_string_buffer(size.value)
+    if not k32.InitializeProcThreadAttributeList(room, len(attributes), 0, ctypes.byref(size)):
+        raise _win_error("InitializeProcThreadAttributeList", err_code="spawn_failed")
+    try:
+        arrays = [(what, (ctypes.c_void_p * len(handles))(*handles)) for what, handles in attributes]  # Windows keeps pointers to these
+        for what, array in arrays:
+            if not k32.UpdateProcThreadAttribute(room, 0, what, array, ctypes.sizeof(array), None, None):
+                raise _win_error(f"UpdateProcThreadAttribute({what:#x})", err_code="spawn_failed")
+        yield room
+    finally:
+        k32.DeleteProcThreadAttributeList(room)
+
+
+def _create_process(job: int, program: str | None, line: str, flags: int, block: Any, folder: str | None,
+                    standard: Sequence[int], inherited: Sequence[int]) -> tuple[_PROCESS_INFORMATION, int]:
+    """Create a process in a job: what Windows says about it, and 0 or the error it gave.
+
+    ``standard``: its stdin, stdout and stderr, or nothing. ``inherited``: the only handles it gets from this process."""
+    info, made = _STARTUPINFOEX(), _PROCESS_INFORMATION()
+    info.StartupInfo.cb = ctypes.sizeof(info)
+    if standard:
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = standard
+    attributes = [(PROC_THREAD_ATTRIBUTE_JOB_LIST, [job])]
+    if inherited:
+        attributes.append((PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited))
+    with _attribute_list(attributes) as room:
+        info.lpAttributeList = ctypes.addressof(room)
+        ok = _kernel32().CreateProcessW(program, _wide(line), None, None, bool(inherited),
+                                        flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, block, folder,
+                                        ctypes.byref(info), ctypes.byref(made))
+        return made, 0 if ok else ctypes.get_last_error()
+
+
+def _refuses_processes(job: int) -> bool:
+    """Whether a job takes no process from here. "Access denied" can also be about the program, so one that surely may be
+    started is tried: Windows' own cmd.exe, in the job, suspended, and ended before it runs an instruction."""
+    shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    made, code = _create_process(job, shell, "cmd.exe", CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, None, None, (), ())
+    if not code:
+        _kernel32().TerminateProcess(made.hProcess, 1)
+        _kernel32().WaitForSingleObject(made.hProcess, 5000)  # so that the job does not list it any more
+        _close(made.hThread)
+        _close(made.hProcess)
+    return code == ERROR_ACCESS_DENIED
+
+
+class _JobPopen(subprocess.Popen):
+    """A ``Popen`` whose process is in a job from the moment it exists.
+
+    Only the step that creates the process is replaced (``_execute_child``, the method ``Popen`` has for it on each
+    platform). What it does follows the original: the same command line, environment, folder, flags and standard handles.
+    """
+
+    def __init__(self, args: Sequence[str] | str, job: JobObject, **options: Any):
+        self._job = job
+        super().__init__(args, **options)
+
+    def _execute_child(self, args: Any, executable: Any, preexec_fn: Any, close_fds: bool, pass_fds: Any, cwd: Any, env: Any,
+                       startupinfo: Any, creationflags: int, shell: bool, p2cread: Any, p2cwrite: Any, c2pread: Any, c2pwrite: Any,
+                       errread: Any, errwrite: Any, *_posix_only: Any) -> None:
+        try:
+            line = _no_zero(args if isinstance(args, str) else subprocess.list2cmdline([args] if isinstance(args, (bytes, os.PathLike)) else args))
+            program = None if executable is None else _no_zero(os.fsdecode(executable))
+            folder = None if cwd is None else _no_zero(os.fsdecode(cwd))
+            block = None if env is None else _environment_block(env)
+            sys.audit("subprocess.Popen", program, line, folder, env)
+            standard: tuple[int, ...] = ()
+            if -1 not in (p2cread, c2pwrite, errwrite):
+                standard = (int(p2cread), int(c2pwrite), int(errwrite))
+            # each handle once, without old console handles, which Windows refuses in such a list
+            made, code = self._job._native(lambda job: _create_process(
+                job, program, line, creationflags, block, folder, standard, self._filter_handle_list(standard)))
+        finally:  # the child has its own copies; while this process kept these, a pipe would not end with the child
+            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+        if code == ERROR_ACCESS_DENIED and self._job._native(_refuses_processes):
+            raise FeaError("a new process cannot join this job (access denied)", code="job_assign_failed", details={"winerror": code},
+                           hint="a job that holds processes from outside the jobs of this process takes none from here; use a new job")
+        if code:
+            # the OSError Popen would raise, in its words: FileNotFoundError, PermissionError, ...
+            raise OSError(None, ctypes.FormatError(code).rstrip(" .\r\n"), None, code)
+        self._child_created = True
+        self._handle = subprocess.Handle(made.hProcess)
+        self.pid = made.dwProcessId
+        _close(made.hThread)
 
 
 def spawn_in_job(
@@ -445,15 +606,22 @@ def spawn_in_job(
 ) -> subprocess.Popen:
     """Start a process inside the job (and on the lane) before it runs a single instruction.
 
-    The child is created suspended, put in the job, pinned to the lane, then resumed, so nothing it
-    starts can escape. With a lane, ``OMP_NUM_THREADS``, ``MKL_NUM_THREADS`` and
-    ``OPENBLAS_NUM_THREADS`` are set to the lane's thread count unless ``env`` sets them.
+    The child is created in the job and suspended, pinned to the lane, then resumed, so nothing it starts can escape and
+    a caller that dies on the way leaves no process (with a job that kills on close). It inherits its three standard
+    handles and no other. ``popen_kwargs`` are the options of ``Popen`` in ``SPAWN_OPTIONS``; another one is refused.
+    With a lane, ``OMP_NUM_THREADS``, ``MKL_NUM_THREADS`` and ``OPENBLAS_NUM_THREADS`` are set to the lane's thread
+    count unless ``env`` sets them.
     The child gets its own process group (Ctrl+C in the engine's console does not reach it).
     """
     _require_windows()
+    unknown = sorted(popen_kwargs.keys() - SPAWN_OPTIONS)
+    if unknown:
+        raise NotSupportedError(f"spawn_in_job does not take {', '.join(unknown)}", code="spawn_option_not_supported",
+                                hint=f"options it hands on to Popen: {', '.join(sorted(SPAWN_OPTIONS))}")
     flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | creationflags
-    proc = subprocess.Popen(
+    proc = _JobPopen(
         args,
+        job,
         env=_lane_env(env, lane),
         cwd=cwd,
         stdin=stdin,
@@ -464,7 +632,7 @@ def spawn_in_job(
     )
     handle = int(proc._handle)  # type: ignore[attr-defined]  # Popen keeps the full-access process handle
     try:
-        job._assign_handle(handle, proc.pid)
+        job._assign_handle(handle, proc.pid)  # it is in the job already: nothing may run before Windows confirms that
         if lane is not None:
             apply_lane(proc.pid, lane)
         status = _ntdll().NtResumeProcess(handle)

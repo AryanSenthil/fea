@@ -889,7 +889,7 @@ _OWN_WORDS = ("unresolved_selector", "model_not_given")
 INPUT_REFUSED = ("input_not_supported", "ccx_input_not_supported")
 #: Preflight findings about a rule that picks nothing. Where this module settled the rule itself, it has said so already
 #: ('selection_error', 'rule_problems'), with the faces that do exist.
-_SELECTION_CHECKS = ("empty_selection", "unknown_face", "unknown_body")
+_SELECTION_CHECKS = ("empty_selection", "unknown_face", "unknown_body", "face_name_changed", "face_name_rule")
 MESH_CHECKS_AT_RUN = ("The checks that need the mesh itself run at the start of study.run and block it like the ones here: mesh density on loaded and "
                       "supported faces, elements through thin walls, sharp corners under load, and whether every face of the study has mesh triangles.")
 
@@ -1050,7 +1050,7 @@ def assess(ws: Any, study_id: str, mesh_id: str | None) -> Assessment:
         out.found = tried("the rules of the study", lambda: _settle(spec if out.mesh is None else _with_mesh_recipe(spec, out.mesh), model, load_cad=False))
         if out.found is not None:
             for p in out.found.problems:
-                out.blocked.append(_block("selection_error", f"{p.path}: {p.message}", p.hint or "geometry.faces lists the faces; geometry.highlight shows what a rule picks", p.path))
+                out.blocked.append(_block(p.code, f"{p.path}: {p.message}", p.hint or "geometry.faces lists the faces; geometry.highlight shows what a rule picks", p.path))
             if out.found.waiting:
                 out.not_checked.append(f"The rule at {listed(out.found.waiting, 8)} can only be settled on the CAD shape; study.run does that, and refuses the run "
                                        "when it picks nothing. geometry.highlight shows now what it picks.")

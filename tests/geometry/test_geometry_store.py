@@ -7,18 +7,15 @@ import shutil
 import time
 
 import pytest
+import test_importer_parts as parts
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID  # noqa: E402
-
-from fea.core.errors import GateFailure, InputError, NotFoundError  # noqa: E402
-from fea.core.geometry import GeometryModel  # noqa: E402
-from fea.core.workspace import Workspace, file_sha256  # noqa: E402
-from fea.geometry import importer, store  # noqa: E402
-from fea.geometry.gate import GateOptions, area_of, items  # noqa: E402
-from fea.geometry.heal import HealOptions  # noqa: E402
+from fea.core.errors import GateFailure, InputError, NotFoundError
+from fea.core.geometry import GeometryModel
+from fea.core.workspace import Workspace, file_sha256
+from fea.geometry import importer, store
+from fea.geometry.gate import GateOptions, area_of, items
+from fea.geometry.heal import HealOptions
 
 INLINE = GateOptions(isolation="inline")
 BOX_BBOX_M = (0.0, 0.0, 0.0, 0.1, 0.05, 0.02)

@@ -15,6 +15,8 @@ The rules that keep the report honest:
   preset and the thread count, and the device when the caller forces one, and says so in the report;
 * a stored result stands for a solve only when everything it was made with is unchanged
   (``fea.verify.harness_reuse``); otherwise the case is solved again and the report says why;
+* manufactured solutions (``fea.verify.harness_manufactured``), when asked for, stand beside the targets and are not
+  counted among them; a run that read no target says so in its first note;
 * the report holds no path of the machine it was made on (``fea.verify.harness_report.portable``);
 * the runners are called directly. They do not run the study preflight, so setups it would flag by design
   (free-free bodies, loads on supported faces) are solved as the case defines them.
@@ -53,6 +55,7 @@ from fea.verify.harness_model import (
     CaseReport,
     ConvergenceRecord,
     Counts,
+    ManufacturedRecord,
     MeshRecord,
     Miss,
     ParityRecord,
@@ -61,6 +64,7 @@ from fea.verify.harness_model import (
     TargetInfo,
     TargetResult,
     VerificationReport,
+    nothing_read,
     num,
     summarize,
 )
@@ -897,7 +901,8 @@ def _settings(opts: _Options) -> dict[str, Any]:
 
 
 def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: float, notes: list[str], *,
-              reused: Sequence[str] = (), complete: bool = True) -> VerificationReport:
+              reused: Sequence[str] = (), complete: bool = True,
+              manufactured: Sequence[ManufacturedRecord] = ()) -> VerificationReport:
     from fea.fem.shape import INTEGRATION_RULES
 
     variants = [v.name for v in opts.variants()]
@@ -906,7 +911,7 @@ def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: fl
         for key, value in c.versions.items():
             versions.setdefault(key, value)
     finished = datetime.now(UTC)
-    return VerificationReport(
+    report = VerificationReport(
         date=datetime.now().strftime("%Y-%m-%d"), started=started.isoformat(timespec="seconds"),
         finished=finished.isoformat(timespec="seconds"), seconds=time.perf_counter() - t0,
         backends=list(opts.backends), variants=variants, integration=list(opts.integration),
@@ -924,8 +929,11 @@ def _assemble(cases: list[CaseReport], opts: _Options, started: datetime, t0: fl
             *([PARITY_FLOOR_NOTE] if "ccx" in opts.backends and "inhouse" in opts.backends else []),
             *notes,
         ],
-        cases=cases, summary=summarize(cases, variants, list(LEVELS)),
+        cases=cases, manufactured=list(manufactured), summary=summarize(cases, variants, list(LEVELS)),
     )
+    if cases and nothing_read(report):
+        report.notes.insert(0, "No target was read, so no case was checked: 'Not run' says why.")
+    return report
 
 
 def _made_with(case: Any, opts: _Options, source: str) -> dict[str, str]:
@@ -955,6 +963,7 @@ def run_all(
     cancel: Any = None,
     write: bool = True,
     reuse: bool = False,
+    manufactured: bool = False,
 ) -> VerificationReport:
     """Run benchmark cases (default all) and return the report; with ``write`` also ``report.json`` and ``report.md``.
 
@@ -965,13 +974,18 @@ def run_all(
     written to ``<workdir>/cases/<id>.json``. ``reuse`` reads those back instead of solving the case again, but only
     a case whose definition, targets, settings, code, packages, CalculiX and machine are those of this run and in
     which nothing failed, from the geometry to the solves (one that used up the same time limit is not repeated); any other is solved again. The
-    notes of the report say which was done and why.
+    notes of the report say which was done and why. ``manufactured`` also solves the manufactured solutions
+    (``fea.verify.harness_manufactured``) with the in-house engine, before the first case and always anew; they take
+    seconds and stand in the report beside the targets, not among them.
     """
     from fea.verify.harness_report import portable, write_reports
 
     opts = _options(workdir=workdir, backends=backends, levels=levels, integration=integration, threads=threads,
                     max_nodes=max_nodes, timeout=timeout, runners=dict(runners or {}), keep_files=keep_files,
                     device=device, progress=None, cancel=cancel)
+    if manufactured and "inhouse" not in opts.backends:
+        raise InputError("the manufactured solutions are solved by the in-house engine, which this run leaves out",
+                         code="manufactured_needs_inhouse", hint="add 'inhouse' to the backends, or leave them out")
     chosen = select_cases(cases, study_types=study_types, tiers=tiers)
     source = source_state()
     # geometry and meshes of other code are not taken from the folder either
@@ -984,7 +998,19 @@ def run_all(
     notes: list[str] = []
     reused: list[str] = []
     cancelled: JobCancelled | None = None
-    for i, case in enumerate(chosen):
+    solved: list[ManufacturedRecord] = []
+    if manufactured:
+        from fea.verify.harness_manufactured import run_manufactured
+
+        if progress is not None:
+            progress(0.0, "manufactured solutions")
+        try:
+            solved = run_manufactured(threads=opts.threads, device=device, check=lambda: _check_cancel(cancel))
+        except JobCancelled as exc:
+            cancelled = exc
+            notes.append(f"the run was cancelled before its first case; the manufactured solutions and {len(chosen)} case(s) "
+                         "are missing from this report")
+    for i, case in enumerate(chosen if cancelled is None else ()):
         if progress is not None:
             progress(i / max(1, len(chosen)), f"case {i + 1} of {len(chosen)}: {case.id}")
         stored = case_dir / f"{case.id}.json"
@@ -1019,8 +1045,10 @@ def run_all(
             stored.write_text(report.model_dump_json(indent=1), encoding="utf-8")
             if i + 1 < len(chosen):
                 so_far = [*notes, f"{len(done)} of {len(chosen)} case(s) were done when this was written"]
-                write_reports(_assemble(done, opts, started, t0, so_far, reused=reused, complete=False), opts.workdir)
-    report = portable(_assemble(done, opts, started, t0, notes, reused=reused, complete=cancelled is None), opts.workdir)
+                write_reports(_assemble(done, opts, started, t0, so_far, reused=reused, complete=False, manufactured=solved),
+                              opts.workdir)
+    report = portable(_assemble(done, opts, started, t0, notes, reused=reused, complete=cancelled is None,
+                                manufactured=solved), opts.workdir)
     if write:
         report.paths = write_reports(report, opts.workdir)
     if progress is not None and cancelled is None:

@@ -5,15 +5,12 @@ from __future__ import annotations
 import json
 
 import pytest
+import test_importer_parts as parts
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-
-from fea.core.errors import GateFailure  # noqa: E402
-from fea.geometry import heal, store  # noqa: E402
-from fea.geometry.gate import GateOptions  # noqa: E402
-from fea.geometry.heal import HealOptions, heal_shape_detailed, volume_changed  # noqa: E402
+from fea.core.errors import GateFailure
+from fea.geometry import heal, store
+from fea.geometry.gate import GateOptions
+from fea.geometry.heal import HealOptions, heal_shape_detailed, volume_changed
 
 INLINE = GateOptions(isolation="inline")
 APPROVED = HealOptions(approved_beyond_tolerance=True)

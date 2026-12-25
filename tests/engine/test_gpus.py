@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,6 +60,17 @@ def test_machine_a_has_two_a6000_and_display_on_bus_01():
     assert found[0].pci_bus_id == "00000000:01:00.0" and found[1].pci_bus_id == "00000000:23:00.0"
     assert all(g.compute_capability == (8, 6) and g.memory_total_bytes > 47 * 2**30 for g in found)
     assert [g.index for g in gpus.compute_gpus()] == [1]
+
+
+@pytest.mark.gpu
+def test_a_machine_with_one_card_that_drives_the_display_computes_on_it():
+    """The other kind of machine this engine runs on; the test above skips there."""
+    found = gpus.list_gpus()
+    if len(found) != 1 or not found[0].drives_display:
+        pytest.skip("not a machine with one card that also drives the display")
+    assert [g.index for g in gpus.compute_gpus()] == [0] == [g.index for g in gpus.compute_gpus(include_display=True)]
+    if gpus.tdr_delay() is not None and found[0].driver_model == "WDDM":
+        assert found[0].kernel_timeout is not False  # long kernels can be stopped by Windows, and the engine says so
 
 
 @pytest.mark.gpu
@@ -116,9 +128,45 @@ def test_compute_gpus_on_other_machines(monkeypatch, displays, chosen, every):
     assert [g.index for g in gpus.compute_gpus(include_display=True)] == every
 
 
+def _stand_in_nvml(monkeypatch, cards):
+    """NVML with other cards: ``cards`` in NVML's order, each ``(PCI bus, display active, monitor connected, pids that compute)``."""
+    import pynvml
+
+    def ask(value):
+        if value is None:
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+        return value
+
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: len(cards))
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda i: cards[i])
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetPciInfo",
+                        lambda card: SimpleNamespace(domain=0, bus=card[0], device=0, busId=f"00000000:{card[0]:02X}:00.0"))
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetDisplayActive", lambda card: ask(card[1]))
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetDisplayMode", lambda card: ask(card[2]))
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetComputeRunningProcesses",
+                        lambda card: [SimpleNamespace(pid=pid, usedGpuMemory=None) for pid in ask(card[3])])
+
+
+def test_the_cards_of_some_processes_come_in_pci_order(monkeypatch):
+    _stand_in_nvml(monkeypatch, [(0x41, 0, 0, [7]), (0x01, 1, 1, [8, 9]), (0x23, 0, 0, None)])
+    assert gpus.cards_in_use([7]) == [2] and gpus.cards_in_use([9, 1]) == [0] and gpus.cards_in_use([7, 8]) == [0, 2]
+    assert gpus.cards_in_use([5]) == [] == gpus.cards_in_use([])
+
+
+def test_the_lanes_fall_back_to_the_same_numbers_and_the_same_display_rule(monkeypatch):
+    """The scheduler's own reading of NVML, used when this module fails, gave NVML's numbers and missed a connected monitor."""
+    from fea.engine import scheduler
+
+    _stand_in_nvml(monkeypatch, [(0x41, 0, 0, []), (0x01, 0, 1, []), (0x23, None, None, [])])
+    assert scheduler._nvml_cards() == [(0, True), (1, False), (2, False)]
+    monkeypatch.setattr(gpus, "compute_gpus", lambda: 1 / 0)
+    assert scheduler._compute_gpu_indices() == [1, 2]
+
+
 @pytest.mark.gpu
 def test_gpu_processes_sees_a_worker_on_its_card():
-    pytest.importorskip("cupy")
     target = gpus.compute_gpus()[0].index
     code = (
         "from fea.core.config import apply_runtime_env\n"

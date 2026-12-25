@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
+import dataclasses
 
+import measure_node_counts
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-
-import fea.mesh.generate as generate  # noqa: E402
-from fea.commands._meshio import ESTIMATE_RANGE  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.mesh.recipes import GMSH_POINT_SIZE, expected_nodes, resolve_recipe  # noqa: E402
-from fea.mesh.size_check import SIZE_REACHED, size_missed  # noqa: E402
+import fea.mesh.generate as generate
+from fea.commands._meshio import ESTIMATE_RANGE
+from fea.core.study import MeshRecipe
+from fea.mesh.recipes import GMSH_POINT_SIZE, expected_nodes, resolve_recipe
+from fea.mesh.size_check import SIZE_REACHED, size_missed
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +68,17 @@ def test_the_expected_nodes_agree_with_the_mesh_from_a_fiftieth_of_the_part_to_t
         recipe = sized(share * whole)
         ratio = expected_nodes(model, resolve_recipe(model, recipe)) / generate.generate_mesh(model, recipe).n_nodes
         assert ESTIMATE_RANGE[0] < ratio < ESTIMATE_RANGE[1], (name, share, ratio)
+
+
+def test_the_script_that_measures_the_node_counts_reads_real_meshes(solids):
+    """Its numbers are what a correction of the constants would be based on."""
+    counts = [measure_node_counts.count(solids["cube"], share) for share in (0.06, 0.08, 0.5)]
+    assert [c.nodes for c in counts] == sorted((c.nodes for c in counts), reverse=True)
+    assert all(ESTIMATE_RANGE[0] < c.ratio < ESTIMATE_RANGE[1] for c in counts)
+    assert measure_node_counts.count(solids["cube"], 0.06, most=100) is None
+    # made of the two terms with known factors, the fit gives the factors back; the coarse mesh is left out
+    known = [dataclasses.replace(c, nodes=7.0 * c.volume / c.size**3 + 3.0 * c.area / c.size**2) for c in counts[:2]]
+    assert measure_node_counts.fit([*known, counts[2]]) == pytest.approx((7.0, 3.0))
 
 
 # ------------------------------------------------------------------------------------------------ what is said

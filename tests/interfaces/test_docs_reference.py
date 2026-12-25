@@ -45,6 +45,11 @@ def test_the_command_reference_is_what_the_program_prints():
     assert done.returncode == 0, done.stderr
 
 
+def test_the_list_of_licences_holds_every_package_of_the_lock_files():
+    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "write_notices.py"), "--check"], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+
+
 def test_the_settings_reference_names_every_variable_the_code_reads_and_no_other(settings_doc):
     used = {name for file in (ROOT / "src").rglob("*.py") for name in VARIABLE.findall(file.read_text(encoding="utf-8"))}
     listed = {name for key, cells in rows(settings_doc).items() for name in VARIABLE.findall(" ".join([key, cells[0]]))}

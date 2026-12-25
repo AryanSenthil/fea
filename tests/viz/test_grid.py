@@ -8,8 +8,6 @@ from fea.core.mesh import VTK_QUADRATIC_TETRA, Mesh
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.viz import grid
 
-pv = pytest.importorskip("pyvista")
-
 SIZE = (2.0, 1.0, 0.5)
 
 

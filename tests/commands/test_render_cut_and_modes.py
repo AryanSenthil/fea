@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from stored_results import L, checked, modal_result
 
 import fea.commands.render as render
@@ -19,7 +20,6 @@ from fea.results.loads import main_load
 from fea.results.store import result_info, save_result
 from fea.viz.render import VIEWS
 
-Image = pytest.importorskip("PIL.Image")
 SMALL = {"width": 640, "height": 480}
 
 

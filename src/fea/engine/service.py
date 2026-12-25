@@ -25,7 +25,6 @@ from __future__ import annotations
 import atexit
 import logging
 import os
-import shutil
 import sys
 import threading
 import time
@@ -43,6 +42,7 @@ from fea.engine.api import JobEvent, JobRecord, JobState, check_idempotency_key
 from fea.engine.limits import check_memory_limit, check_time_limit, machine_time_limit
 from fea.engine.local import IDLE_SOLVERS, close_pooled_solvers, gpu_turn, lost_gpu_named
 from fea.engine.registry import CommandSpec, LocalContext, check_output, get_command, validate_args
+from fea.engine.removal import delete_tree
 from fea.engine.scheduler import CANCEL_GRACE_SECONDS, STOP_GRACE_SECONDS, LaneSpec, Scheduler, default_lanes
 from fea.engine.store import Catalog
 
@@ -63,6 +63,8 @@ HEAVY_PACKAGES = frozenset({"warp", "cupy", "vtk", "vtkmodules", "pyvista", "OCP
 RUN_LEFTOVER_PATTERNS: tuple[str, ...] = ("tetwild-*",)
 #: What ``job.remove`` calls the folder of a removed job until it is deleted; one that could not be deleted then goes at the next start.
 REMOVED_JOB_FOLDERS = ".job_*.deleting"
+#: What a leftover is called while it is deleted; one that could not be deleted completely is tried again at the next start.
+REMOVING_PREFIX = ".removing-"
 #: Short commands (``call``) run on threads whose names start with this. Code that must know whether it is
 #: inside the engine service asks for it (the render helper does).
 CALL_THREAD_PREFIX = "fea-call"
@@ -232,12 +234,9 @@ class EngineService:
         self._lock.acquire()
         try:
             if self._load_commands:
-                try:
-                    from fea.engine.registry import load_commands
+                from fea.engine.registry import load_commands
 
-                    load_commands()
-                except Exception:  # noqa: BLE001 - one broken command module must not keep the engine down
-                    log.exception("not every command module could be imported")
+                load_commands()  # one that does not import ends the start: an engine that lacks commands would look like a whole one
                 heavy = heavy_loaded()
                 if heavy:
                     log.warning(
@@ -347,7 +346,8 @@ class EngineService:
 
     def _clean_run_leftovers(self) -> int:
         """Remove folders a crashed tool left in ``<workspace>/runs`` (``RUN_LEFTOVER_PATTERNS``) and
-        those of removed jobs that could not be deleted (``REMOVED_JOB_FOLDERS``); how many.
+        those of removed jobs that could not be deleted (``REMOVED_JOB_FOLDERS``); how many. A link among them is
+        removed itself. One that cannot be removed is logged and never keeps the engine down.
 
         The mesher fTetWild works in ``runs/tetwild-<id>`` and removes it itself; when the engine is killed, the
         worker dies with it and the folder stays. A folder that is in use (a process in this workspace that is
@@ -356,18 +356,28 @@ class EngineService:
         removed = 0
         runs = self.workspace.root / "runs"
         try:
-            folders = [p for pattern in (*RUN_LEFTOVER_PATTERNS, REMOVED_JOB_FOLDERS) for p in runs.glob(pattern) if p.is_dir()]
+            folders = [p for pattern in (f"{REMOVING_PREFIX}*", *RUN_LEFTOVER_PATTERNS, REMOVED_JOB_FOLDERS)
+                       for p in runs.glob(pattern) if p.is_dir() or p.is_junction()]  # a junction to nowhere is no folder
         except OSError:
             return 0
         for folder in folders:
-            trash = folder.with_name(f".removing-{folder.name}")
+            trash = folder
+            if not folder.name.startswith(REMOVING_PREFIX):
+                trash = folder.with_name(f"{REMOVING_PREFIX}{folder.name}")
+                try:
+                    folder.rename(trash)  # fails while a process has the folder as its working directory or a file open in it
+                except OSError as exc:
+                    log.info("left %s alone: it is in use (%s)", folder, exc)
+                    continue
             try:
-                folder.rename(trash)  # fails while a process has the folder as its working directory or a file open in it
-            except OSError as exc:
-                log.info("left %s alone: it is in use (%s)", folder, exc)
+                gone = delete_tree(trash)
+            except Exception:  # noqa: BLE001 - housekeeping must not keep the engine down
+                log.exception("removing %s failed", trash)
                 continue
-            shutil.rmtree(trash, ignore_errors=True)
-            removed += 1
+            if gone:
+                removed += 1
+            else:
+                log.warning("could not remove all of %s", trash)
         if removed:
             log.info("removed %d leftover folder(s) from %s", removed, runs)
         return removed
@@ -429,7 +439,8 @@ class EngineService:
     ) -> JobRecord:
         """Queue a command as a durable job. The same ``idempotency_key`` returns the job it was first used for.
 
-        The job is routed by its arguments: to a GPU lane when ``spec.needs_gpu(args)``, else to a CPU lane.
+        The job is routed by its arguments: to a GPU lane when ``spec.needs_gpu(args)``, else to a CPU lane. A command that
+        can also do without a card (``spec.gpu_optional``) takes a CPU lane when this engine has no GPU lane.
         It takes every lane when ``spec.needs_exclusive(args)``; ``exclusive=True`` or ``False`` overrides that
         for this job (see ``fea.engine.scheduler`` for what an exclusive job gets and when it starts).
         ``time_limit_s`` and ``memory_limit_gb`` are this job's own limits (``fea.engine.limits``): None leaves the
@@ -442,7 +453,10 @@ class EngineService:
         model = validate_args(spec, args)
         time_limit, memory_limit = check_time_limit(time_limit_s), check_memory_limit(memory_limit_gb)
         lane_kind = "gpu" if spec.needs_gpu(model) else "cpu"
-        if not any(lane.kind == lane_kind for lane in self.lanes):
+        kinds = {lane.kind for lane in self.lanes}
+        if lane_kind == "gpu" and spec.gpu_optional and "gpu" not in kinds:
+            lane_kind = "cpu"
+        if lane_kind not in kinds:
             raise ToolMissingError(
                 f"this job of '{spec.name}' needs a {lane_kind.upper()} lane and this engine has none",
                 hint="start the engine with such a lane (see fea.engine.scheduler.default_lanes)",

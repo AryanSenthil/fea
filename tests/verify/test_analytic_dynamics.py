@@ -423,6 +423,10 @@ def test_hertz_cylinders_ansys_vm191():
     # The approach formula (Johnson's, between cylinder axes) gives 0.3995 mm: 4.4% below VM191's 0.4181 mm,
     # whose reference measures the approach differently. Recorded here so a change is noticed; flagged.
     assert ref["approach"] == pytest.approx(0.4181e-3, rel=0.05)
+    # The whole gap is one constant: 2/3 - 2 ln 2 in place of -1 beside the logarithms meets the published number.
+    share = 3200e3 / math.pi * ((1 - 0.25**2) / 30000e6 + (1 - 0.3**2) / 29120e6)
+    assert ref["approach"] == pytest.approx(0.39953e-3, rel=1e-4)
+    assert ref["approach"] + share * (1 + 2 / 3 - 2 * math.log(2)) == pytest.approx(0.4181e-3, rel=3e-3)
 
 
 # ----------------------------------------------------------------------------- waves and time step

@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("OCP")
-
-from fea.core.errors import SelectionError  # noqa: E402
-from fea.core.geometry import (  # noqa: E402
+from fea.core.errors import SelectionError
+from fea.core.geometry import (
     FacesByCylinder,
     FacesByExtreme,
     FacesByName,
     GateReport,
     GeometryModel,
 )
-from fea.geometry import importer, inspect, select  # noqa: E402
-from fea.geometry.fixtures import build, catalog, variants  # noqa: E402
+from fea.geometry import importer, inspect, select
+from fea.geometry.fixtures import build, catalog, variants
 
 
 def _model(fixture) -> GeometryModel:

@@ -8,17 +8,14 @@ import math
 from pathlib import Path
 
 import pytest
+import test_inspect_parts as parts
+from OCP.BRep import BRep_Builder
+from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
+from OCP.BRepTools import BRepTools
+from OCP.TopoDS import TopoDS_Shape
 
-pytest.importorskip("OCP")
-
-import test_inspect_parts as parts  # noqa: E402
-from OCP.BRep import BRep_Builder  # noqa: E402
-from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert  # noqa: E402
-from OCP.BRepTools import BRepTools  # noqa: E402
-from OCP.TopoDS import TopoDS_Shape  # noqa: E402
-
-from fea.core.errors import GeometryError, InputError  # noqa: E402
-from fea.geometry import inspect as gi  # noqa: E402
+from fea.core.errors import GeometryError, InputError
+from fea.geometry import inspect as gi
 
 MM = parts.MM
 REL = 1e-9  # relative tolerance against closed form

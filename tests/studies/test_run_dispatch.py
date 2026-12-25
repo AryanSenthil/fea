@@ -483,7 +483,6 @@ def test_the_reason_of_a_backend_that_runs_a_study_is_a_sentence_about_the_engin
 def test_an_explicit_engine_passed_over_for_a_following_pressure_alone_names_the_setting(monkeypatch, mesh):
     """With large deformation a pressure follows the surface, which the explicit engine does not do; nonlinear.pressure = 'dead'
     is the one setting that lets it run, and the automatic choice keeps only the reason of an engine it passed over."""
-    pytest.importorskip("fea.explicit.study")
     Stand(monkeypatch, explicit_supported=run_module._join("explicit_supported"))  # the real adapter's verdict
     pushed = explicit("dynamic", loads=[PressureLoad(faces=faces("x1"), magnitude=1.0e6)])
     cell = supported(pushed, mesh, MATERIALS)["dynamic"]["inhouse"]
@@ -824,7 +823,6 @@ def test_auto_on_the_cpu_keeps_its_worker_too(mesh):
 
 # --------------------------------------------------------------------------------- the adapters as they are
 def test_the_real_nonlinear_adapter_runs_through_run_study(mesh):
-    pytest.importorskip("fea.nonlinear.study")
     linear = run_study(mesh, minimal("static"), MATERIALS, confidence=False)
     result = run_study(mesh, minimal("nonlinear_static"), MATERIALS, confidence=False)
     assert result.provenance.backend.startswith("inhouse") and result.study["type"] == "nonlinear_static"
@@ -835,7 +833,6 @@ def test_the_real_nonlinear_adapter_runs_through_run_study(mesh):
 
 @pytest.mark.gpu
 def test_the_real_explicit_adapter_runs_through_run_study(mesh):
-    pytest.importorskip("fea.explicit.study")
     for kind in ("dynamic", "quasi_static"):
         result = run_study(mesh, explicit(kind), MATERIALS, confidence=False)
         assert result.provenance.backend.startswith("inhouse") and result.study["type"] == kind
@@ -850,7 +847,6 @@ def test_the_real_explicit_adapter_says_why_not(mesh):
     share no nodes needs a tie between separate meshes, which the engine does not have. The study alone cannot
     tell (the answer needs the mesh), so the cell is "yes" without one.
     """
-    pytest.importorskip("fea.explicit.study")
     study = explicit("dynamic", contacts=[contact("bonded", "x0", "x1")])
     assert supported(study)["dynamic"]["inhouse"].status == "yes"
     cell = supported(study, mesh, MATERIALS)["dynamic"]["inhouse"]
@@ -937,7 +933,6 @@ def test_card_gets_the_error_estimate_of_the_run(monkeypatch, mesh):
 
 def test_mesh_verdict_reaches_the_real_card(mesh):
     """With the stored mesh report the card carries the mesh verdict; without it the card says it had none."""
-    pytest.importorskip("fea.studies.evidence")
     plain = run_study(mesh, minimal("static"), MATERIALS, backend="inhouse")
     refused = run_study(mesh, minimal("static"), MATERIALS, backend="inhouse", mesh_report={"usable": "no"})
     assert isinstance(refused.confidence, ConfidenceCard) and isinstance(plain.confidence, ConfidenceCard)
@@ -946,7 +941,6 @@ def test_mesh_verdict_reaches_the_real_card(mesh):
 
 @pytest.mark.parametrize("kind", INHOUSE_LINEAR)
 def test_the_real_card_is_built_on_every_in_house_result(mesh, kind):
-    pytest.importorskip("fea.studies.evidence")
     result = run_study(mesh, minimal(kind), MATERIALS, backend="inhouse")
     card = result.confidence
     assert isinstance(card, ConfidenceCard) and card.status in ("pass", "warn", "fail") and card.checks
@@ -1023,7 +1017,6 @@ def test_run_that_stops_at_a_limit_load_keeps_its_partial_result_with_a_card():
     The nonlinear adapter raises ``ConvergenceError`` with ``partial``; ``run_study`` re-raises the same error
     with the partial result finished: a failed ``run_completed`` check that names the load factor, and the card.
     """
-    pytest.importorskip("fea.nonlinear.study")
     from fea.core.materials import Material
     from fea.core.study import Frictionless, NonlinearOptions
 
@@ -1059,7 +1052,6 @@ def test_explicit_run_that_stops_early_keeps_its_partial_result_with_a_card(mesh
     The adapter writes the ``run_completed`` check itself (with the time reached); the runner adds the card and
     raises the adapter's own error.
     """
-    pytest.importorskip("fea.explicit.study")
     study = minimal("dynamic", transient=TransientOptions(duration=2.0e-4, scheme="explicit", output_interval=2.0e-5),
                     solver=SolverOptions(extra={"explicit_energy_balance_limit": 1.0e-12}))
     with pytest.raises(SolverError) as caught:

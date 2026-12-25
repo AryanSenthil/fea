@@ -113,7 +113,6 @@ def test_a_mesh_from_the_store_shows_the_unknown_options_of_this_call_only(shop)
 
 def test_ftetwild_is_the_fallback_mesher_only_where_it_stepped_in(shop):
     """'The fallback mesher fTetWild moved the surface ...' on a mesh that was asked for with --mesher tetwild."""
-    pytest.importorskip("pytetwild")
     made = go(shop.ws, "mesh.generate", geometry_id=shop.bar, fidelity="custom", size="5 mm", mesher="tetwild")
     assert made.usable == "ask_owner" and "fallback" not in made.verdict.lower()
     moved, = [point for point in made.ask_owner if "moved the surface" in point]

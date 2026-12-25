@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -445,6 +445,7 @@ class RuleProblem:
     path: str
     message: str
     hint: str = ""
+    code: str = "selection_error"  # of the refusal: "face_name_rule" and "face_name_changed" tell a name that moved from one that is not there
 
 
 @dataclass
@@ -485,7 +486,7 @@ def resolve(spec: StudySpec, model: GeometryModel, *, load_cad: bool = False) ->
                 if exc.code == NEEDS_SHAPE_CODE:
                     out.waiting.append(where)
                 else:
-                    out.problems.append(RuleProblem(where, exc.message, exc.hint or ""))
+                    out.problems.append(RuleProblem(where, exc.message, exc.hint or "", exc.code))
         return item.model_copy(update=update) if update else item
 
     lists: dict[str, list[Any]] = {name: [] for name in (*ITEM_LISTS, "refinements")}
@@ -544,7 +545,7 @@ def _settle_main() -> None:
     given = json.loads(sys.stdin.buffer.read())
     found = resolve(StudySpec.model_validate(given["study"]), GeometryModel.model_validate(given["model"]), load_cad=True)
     answer = {"study": found.study.model_dump(mode="json"), "waiting": found.waiting,
-              "problems": [{"path": p.path, "message": p.message, "hint": p.hint} for p in found.problems]}
+              "problems": [asdict(p) for p in found.problems]}
     print(f"\n{_SETTLE_MARK}{json.dumps(answer)}", flush=True)
 
 
@@ -562,7 +563,7 @@ def require_resolved(found: Resolution) -> StudySpec:
         lines = [f"{p.path}: {p.message}" for p in found.problems]
         raise SelectionError(clip(f"{counted(len(lines), 'rule')} of the study cannot be settled on the geometry: " + "; ".join(lines), 1500),
                              code="selection_error", hint=found.problems[0].hint or "geometry.faces lists the faces; geometry.highlight shows what a rule picks",
-                             details={"problems": [{"path": p.path, "message": p.message, "hint": p.hint} for p in found.problems]})
+                             details={"problems": [asdict(p) for p in found.problems]})
     if found.waiting or not is_resolved(found.study):
         left = found.waiting or unsettled_rules(found.study) or ["a part of the study that this version does not settle"]
         raise SelectionError(f"these rules of the study were not settled: {listed(left)}", code="study_not_resolved",

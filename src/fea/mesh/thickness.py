@@ -67,6 +67,7 @@ import numpy as np
 
 from fea.core.errors import InputError, MeshError
 from fea.core.gpu import build_once, cuda_available, device_name, warp
+from fea.mesh.walls import FEWEST_ELEMENTS, SUGGESTED_DIVISIONS, SUGGESTED_ELEMENTS
 
 log = logging.getLogger(__name__)
 
@@ -94,9 +95,9 @@ SPHERE_MIN_SEPARATION_DEG = 120.0  #: smaller contact angles mark an edge ball (
 SPHERE_MAX_ITER = 64  #: shrinking-ball iterations per sample
 SPHERE_EPS_REL = 1e-6  #: surface closer than radius minus this (x bbox diagonal) is inside the ball
 SPHERE_REFINE_ITER = 16  #: float64 tangency iterations on the final contact triangle
-ELEMENTS_THROUGH_THICKNESS = {"quick": 2.0, "accurate": 3.0}  #: elements through the thinnest wall
-SIZE_CAP_DIAGONAL_DIVISOR = {"quick": 20.0, "accurate": 30.0}  #: size never above bbox diagonal / this
-THIN_WALL_MIN_ELEMENTS = 2.0  #: thin_region_report flags walls with fewer elements than this through them
+ELEMENTS_THROUGH_THICKNESS = SUGGESTED_ELEMENTS  #: elements through the thinnest wall
+SIZE_CAP_DIAGONAL_DIVISOR = SUGGESTED_DIVISIONS  #: size never above bbox diagonal / this
+THIN_WALL_MIN_ELEMENTS = float(FEWEST_ELEMENTS)  #: thin_region_report flags walls with fewer elements than this through them
 SUMMARY_PERCENTILES = (1.0, 5.0, 50.0, 95.0)  #: area-weighted percentiles in summaries
 AUTO_NUMPY_MAX_PAIRS = 4_000_000  #: device=None uses NumPy up to this many ray-triangle pairs
 NUMPY_MAX_PAIRS = 2_000_000_000  #: refuse brute force beyond this many ray-triangle pairs

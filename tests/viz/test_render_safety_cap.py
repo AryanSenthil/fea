@@ -7,9 +7,6 @@ from fea.core.testing import box_mesh
 from fea.results.derive import SAFETY_FACTOR_CAP
 from fea.viz import render
 
-pytest.importorskip("vtkmodules")
-pytest.importorskip("PIL.Image")
-
 SIZE = (640, 480)
 
 

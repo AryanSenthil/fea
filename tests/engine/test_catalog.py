@@ -207,7 +207,7 @@ def test_artifacts(catalog, workspace):
 
 def test_numpy_values_are_stored_as_numbers_not_as_text(catalog, workspace):
     """A count that reached the catalog as a NumPy integer came back as the text "42"."""
-    np = pytest.importorskip("numpy")
+    import numpy as np
     values = {"count": np.int64(42), "ratio": np.float32(0.5), "ids": np.arange(3), "ok": np.bool_(True),
               "where": workspace.root, "pair": (1, 2), "nested": [{"n": np.uint8(7)}]}
     plain = {"count": 42, "ratio": 0.5, "ids": [0, 1, 2], "ok": True, "where": str(workspace.root), "pair": [1, 2], "nested": [{"n": 7}]}

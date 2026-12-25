@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import pytest
+import test_importer_parts as parts
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+from pydantic import ValidationError
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut  # noqa: E402
-from OCP.BRepCheck import BRepCheck_Analyzer  # noqa: E402
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere  # noqa: E402
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt  # noqa: E402
-from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
-
-from fea.core.geometry import HealingRecord  # noqa: E402
-from fea.geometry import heal, importer  # noqa: E402
-from fea.geometry.gate import GateOptions, area_of, items, run_gate, volume_of  # noqa: E402
-from fea.geometry.heal import HealOptions, heal_shape, heal_shape_detailed  # noqa: E402
+from fea.core.geometry import HealingRecord
+from fea.geometry import heal, importer
+from fea.geometry.gate import GateOptions, area_of, items, run_gate, volume_of
+from fea.geometry.heal import HealOptions, heal_shape, heal_shape_detailed
 
 MM = 1e-3
 INLINE = GateOptions(isolation="inline")

@@ -4,6 +4,7 @@ start and a stop clean up. Worker processes are real; the GPU lanes here are slo
 """
 
 import asyncio
+import os
 import re
 import subprocess
 import sys
@@ -417,6 +418,7 @@ def test_leftover_mesher_folders_are_removed_at_start(workspace):
     for folder in (stale, in_use, kept):
         (folder / "sub").mkdir(parents=True)
         (folder / "sub" / "mesh.msh").write_bytes(b"x" * 1000)
+    os.chmod(stale / "sub" / "mesh.msh", 0o444)  # a read-only file kept such a folder for ever
     (runs / "tetwild-notes.txt").write_text("a file, not a folder")
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=in_use)  # a process working there
     try:
@@ -434,6 +436,48 @@ def test_leftover_mesher_folders_are_removed_at_start(workspace):
         holder.wait(30)
     with _service(workspace) as again:  # nobody holds it now
         assert again.started and not in_use.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a junction is a Windows link")
+def test_a_leftover_that_is_a_link_goes_and_what_it_points_to_stays(workspace, tmp_path):
+    """Such a link stopped the start of the engine, and stayed for good under its new name."""
+    runs, outside = workspace.root / "runs", tmp_path / "precious"
+    runs.mkdir(parents=True, exist_ok=True)
+    outside.mkdir()
+    (outside / "keep.txt").write_text("k", encoding="ascii")
+    os.chmod(outside / "keep.txt", 0o444)
+    (tmp_path / "gone").mkdir()
+    for name, target in ((".job_a.0123abcd.deleting", outside), ("tetwild-0123456789ab", outside), (".removing-tetwild-1", outside),
+                         ("tetwild-to-nowhere", tmp_path / "gone")):
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(runs / name), str(target)], check=True, capture_output=True)
+    (tmp_path / "gone").rmdir()
+    (runs / ".removing-tetwild-2" / "sub").mkdir(parents=True)  # what an earlier start could not delete
+    try:
+        with _service(workspace) as service:
+            assert service.started and list(runs.iterdir()) == []
+        assert (outside / "keep.txt").read_text(encoding="ascii") == "k" and not os.access(outside / "keep.txt", os.W_OK)
+    finally:
+        os.chmod(outside / "keep.txt", 0o644)
+
+
+def test_a_leftover_that_cannot_be_removed_does_not_keep_the_engine_down(workspace, monkeypatch, caplog):
+    first, second = (workspace.root / "runs" / name for name in ("tetwild-1", "tetwild-2"))
+    for folder in (first, second):
+        folder.mkdir(parents=True)
+    real, seen = service_module.delete_tree, []
+
+    def breaks_once(folder):
+        seen.append(folder)
+        if len(seen) == 1:
+            raise TypeError("something nobody thought of")
+        return real(folder)
+
+    monkeypatch.setattr(service_module, "delete_tree", breaks_once)
+    with _service(workspace) as service:
+        assert service.started and len(seen) == 2 and len(list((workspace.root / "runs").iterdir())) == 1
+    assert any("removing" in r.getMessage() and r.exc_info for r in caplog.records)
+    with _service(workspace):
+        assert list((workspace.root / "runs").iterdir()) == []
 
 
 def test_stop_closes_the_render_helper_if_one_was_loaded(workspace, monkeypatch):
@@ -461,7 +505,7 @@ def test_stop_closes_the_render_helper_if_one_was_loaded(workspace, monkeypatch)
 def test_the_call_thread_prefix_is_public(engine):
     assert service_module.CALL_THREAD_PREFIX == "fea-call" == service_module._CALL_THREAD_PREFIX
     assert engine.call("etest.echo", {}).thread.startswith(service_module.CALL_THREAD_PREFIX)
-    helper = pytest.importorskip("fea.viz.helper")
+    from fea.viz import helper
     assert helper.SERVICE_THREAD_PREFIX == service_module.CALL_THREAD_PREFIX  # the render helper looks for this name
 
 
@@ -779,7 +823,6 @@ def test_only_gpu_lane_workers_are_asked_to_warm_up(workspace, monkeypatch):
 @pytest.mark.gpu
 def test_a_gpu_lane_worker_can_warm_the_gpu_solver_up_before_its_command(workspace):
     """Real card, real solver: a job that solves with cuDSS at once, with the warm-up and without it; times printed."""
-    pytest.importorskip("fea.solvers.gpu")
     from fea.core.config import settings
 
     card = settings().gpu_device

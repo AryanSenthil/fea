@@ -90,6 +90,7 @@ from fea.studies.gates import (
     HEALING_APPROVED_CODE,
     HIGHER_BUCKLING_FACTORS,
     HIGHER_FREQUENCIES,
+    LINEAR_YIELD,
     MESH_QUALITY,
     MESH_SERIES,
     MESH_THICKNESS,
@@ -109,6 +110,7 @@ from fea.studies.gates import (
     equilibrium_gate,
     geometry_gates,
     healing_assumptions,
+    linear_yield_gate,
     mesh_gates,
     mesh_verdict_caveat,
     mesh_verdict_gate,
@@ -134,7 +136,8 @@ OTHER_MESH_CHECKS = ("mesh.jacobian_ratio_min", "mesh.jacobian_ratio_max", "mesh
 #: The measured count of elements through a wall is rounded to this many decimals, so an exact 2 does not read 1.999999.
 THICKNESS_DECIMALS = 3
 #: Element integrals are taken over blocks of this many elements on this many threads (numpy releases the GIL).
-#: Measured on a 3990X at 211,200 elements: 0.29 s, against 0.83 s in one piece; more threads gain nothing.
+#: Measured on a 64-core desktop at 211,200 elements: 0.27 s, against 0.44 s in one piece; 8 threads save another tenth and 16 lose
+#: it again. The energy is the same number whatever the blocks, so a processor of another kind costs time only.
 ENERGY_BLOCK, ENERGY_THREADS = 16_384, 4
 #: Name of the cooling runner's check of the temperature range its film coefficients leave open.
 FILM_RANGE = "film_uncertainty"
@@ -556,6 +559,22 @@ class BucklingYieldEvidence:
 
 
 @dataclass(frozen=True, kw_only=True)
+class LinearYieldEvidence:
+    """Where the stress of an elastic study is past the yield strength of the material. Made only when it is."""
+
+    peak: float  # Pa, the largest von Mises stress of the body that is furthest past its yield strength
+    strength: float  # Pa, of that body
+    where: str = ""  # its place, as words that follow the stress
+    spreads: bool = False  # more than ``yield_volume_share`` of that body's volume is past it
+    others: tuple[str, ...] = ()  # further bodies that pass theirs, in words
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def checks(self, defaults: GateDefaults | None = None) -> list[Check]:
+        check = linear_yield_gate(self.peak, self.strength, where=self.where, spreads=self.spreads, others=self.others, defaults=defaults)
+        return [] if check is None else [_with(check, {"peak": self.peak, "yield_strength": self.strength, **self.details})]
+
+
+@dataclass(frozen=True, kw_only=True)
 class BucklingPlaceEvidence:
     """Which buckling modes are a wrinkle at a support edge or a sharp edge."""
 
@@ -691,6 +710,7 @@ class Evidence:
     temperature_error: TemperatureErrorEvidence | None = None  # results with a temperature field of their own
     buckling_yield: BucklingYieldEvidence | None = None  # buckling results
     buckling_place: BucklingPlaceEvidence | None = None  # buckling results
+    linear_yield: LinearYieldEvidence | None = None  # an elastic study whose stress is above yield
     notes: tuple[Check, ...] = ()  # what the study rests on without saying it (``setup_notes``)
     geometry: GateReport | None = None
     geometry_reason: str = ""  # why there is no geometry report; empty when there is one
@@ -732,7 +752,7 @@ class Evidence:
             out += geometry_gates(self.geometry, self.healing, defaults=defaults)
         if self.peak_stress is not None:
             out += self.peak_stress.checks(self.fidelity, defaults)
-        for record in (self.symmetry, self.buckling_yield, self.buckling_place):
+        for record in (self.linear_yield, self.symmetry, self.buckling_yield, self.buckling_place):
             if record is not None:
                 out += record.checks(defaults)
         return [*out, *self.notes]
@@ -1631,6 +1651,45 @@ def buckling_yield_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int
                                  peak=float(row["peak"]), strength=float(strength), where=where, no_strength=lacking, details=details)
 
 
+def linear_yield_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep | None, *,
+                          defaults: GateDefaults | None = None) -> LinearYieldEvidence | None:
+    """The bodies of an elastic study whose largest von Mises stress is above their yield strength; None when there is none.
+
+    Elastic are the static and thermal stress studies, and a nonlinear one with its plasticity switched off. The stress is the
+    nodal one of the step, body by body (``von_mises_by_body``). A stress that is not finite, or not there, is a matter of the
+    peak-stress check, and a material without a yield strength has nothing to compare with.
+    """
+    from fea.results import singular as rule
+    from fea.results.derive import von_mises
+    from fea.studies.preflight import material_yield
+
+    elastic = study.type in (StudyType.STATIC, StudyType.THERMAL_STRESS) or (
+        study.type in (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC) and not study.nonlinear.plasticity)
+    strengths = {int(b): s for b in mesh.body_ids() if (m := materials.get(int(b))) is not None and (s := material_yield(m)) is not None}
+    if not elastic or step is None or step.kind not in STATIC_STEPS or not strengths:
+        return None
+    try:
+        stress = _node_field(mesh, step, "stress", 6)
+    except FeaError:
+        return None  # the peak-stress check says so
+    if stress is None or not np.isfinite(stress).all() or not float(von_mises(stress).max(initial=0.0)) > min(strengths.values()):
+        return None
+    rows = [row for row in von_mises_by_body(mesh, stress, defaults=defaults) if row["body"] in strengths and row["peak"] is not None]
+    past = sorted((r for r in rows if r["peak"] > strengths[r["body"]]), key=lambda r: strengths[r["body"]] / r["peak"])
+    if not past:
+        return None
+    first, several = past[0], len(mesh.body_ids()) > 1
+    strength, details = strengths[first["body"]], {"von_mises_by_body": past}
+    where = f" of body {first['body']} ({materials[first['body']].name})" if several else f" of {materials[first['body']].name}"
+    where += " at (" + ", ".join(f"{1e3 * float(c):.4g}" for c in first["point"]) + ") mm"
+    reasons = rule.singular_reasons(mesh, int(first["node"]), study, sliding_safe_angle_deg=_d(defaults).sliding_support_safe_angle_deg)
+    if reasons:
+        where += f" (the {reasons[0]['name']}, where it grows as the mesh is refined)"
+        details["peak_singular"] = reasons[0]["code"]
+    return LinearYieldEvidence(peak=float(first["peak"]), strength=float(strength), where=where, spreads=first["exceeded"] > strength,
+                               others=tuple(f"body {r['body']} ({r['peak'] / strengths[r['body']]:.3g} times)" for r in past[1:]), details=details)
+
+
 def buckling_place_evidence(mesh: Mesh, study: StudySpec, result: ResultSet, *,
                             defaults: GateDefaults | None = None) -> BucklingPlaceEvidence:
     """Which buckling modes sit at a support edge or a sharp inside edge and move next to nothing else.
@@ -1855,6 +1914,15 @@ class SeriesEvidence:
             parts.append("Not compared: " + "; ".join(self.left_out) + ".")
         return [Check(name=MESH_SERIES, status="info", kind="note", message=" ".join(parts),
                       details=_plain({"meshes": self.meshes, "values": self.values, "modes": self.modes, "compared": sorted(self.values)}))]
+
+
+def same_but_for_mesh(first: Any, second: Any) -> bool:
+    """Whether two results' studies are one study on one part, their name, words, mesh and way of solving aside.
+
+    Only then does the number of one say anything about the error of the other. A study that names no geometry never is:
+    its faces could be those of another part.
+    """
+    return bool((first or {}).get("geometry_id")) and _series_study(first) == _series_study(second)
 
 
 def _series_study(study: Any) -> dict[str, Any]:
@@ -2141,6 +2209,7 @@ def collect_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mater
                         if study.type == StudyType.BUCKLING and BUCKLING_YIELD not in left_out else None),
         buckling_place=(buckling_place_evidence(mesh, study, result, defaults=defaults)
                         if study.type == StudyType.BUCKLING and BUCKLING_PLACE not in left_out else None),
+        linear_yield=linear_yield_evidence(mesh, study, materials, static, defaults=defaults) if LINEAR_YIELD not in left_out else None,
         notes=tuple(setup_notes(mesh, study, materials)),
         geometry=report if GEOMETRY not in left_out else None,
         geometry_reason="" if report is not None or GEOMETRY in left_out else "no geometry check report came with the run",
@@ -2345,7 +2414,7 @@ def card_for_result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materi
     "usable, but ..." (a part that passed its geometry check only against looser limits). Pass ``evidence`` to reuse a
     ``collect_evidence`` result. ``earlier`` holds results of the same study on coarser meshes of the same part: with them the
     card has the band of the mesh series (``series_evidence``), and a note says which meshes were compared. The card is
-    returned, not attached: use ``fea.studies.confidence.attach``.
+    returned and the result is left as it is: ``fea.studies.run`` sets it as ``result.confidence``.
     """
     d = defaults
     ev = evidence if evidence is not None else collect_evidence(

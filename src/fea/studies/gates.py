@@ -5,8 +5,9 @@ and import no other engine (``fea.studies.evidence`` computes those numbers from
 result). A gate grades a measure ``x`` against a pass limit and a fail limit: ``x <= pass`` passes,
 ``x <= fail`` warns, anything larger (or not a number) fails.
 
-Every limit and default lives in one model, ``GateDefaults``. The values are suggestions the owner
-reviews (build plan section 7; review-07 section 3.4), not settled rules.
+Every limit and default lives in one model, ``GateDefaults``. The values are working
+values: ``research/synthesis/working-assumptions.md`` lists them, and each stands until the owner changes it. The counts
+quoted beside them are explained in ``fea.studies.errorband`` ("Where the counts come from").
 
 A gate that was not run produces no check at all; ``fidelity_gate`` then lists it as not done.
 
@@ -32,7 +33,7 @@ from fea.core.results import Assumption, Check, Status
 __all__ = [
     "CHECK_ALIASES", "DEFAULTS", "FIDELITIES", "GateDefaults", "IncrementRecord", "MeshQualitySummary",
     "buckling_place_gate", "buckling_yield_gate", "canonical_checks", "check_title", "eigen_gates", "energy_gate", "equilibrium_gate", "fidelity_gate", "geometry_gates", "healing_assumptions",
-    "mesh_gates", "mesh_verdict_caveat", "mesh_verdict_gate", "nodal_resultant", "nonlinear_gates", "residual_gate", "stress_peak_gate",
+    "linear_yield_gate", "mesh_gates", "mesh_verdict_caveat", "mesh_verdict_gate", "nodal_resultant", "nonlinear_gates", "residual_gate", "stress_peak_gate",
     "symmetry_gate", "thermal_balance_gate",
 ]
 
@@ -63,6 +64,8 @@ FINITE_VALUES = "finite_values"
 MESH_VERDICT = "mesh_verdict"
 #: Buckling: the lowest factor against the factor at which the material first yields.
 BUCKLING_YIELD = "buckling_yield"
+#: An elastic study whose stress passes the yield strength of a material; it is made only then.
+LINEAR_YIELD = "stress_above_yield"
 #: Buckling: modes that are a wrinkle at a support edge or a sharp edge.
 BUCKLING_PLACE = "buckling_mode_place"
 GEOMETRY = "geometry_gate"
@@ -97,6 +100,7 @@ CHECK_TITLES: dict[str, str] = {
     MESH_VERDICT: "Mesh verdict",
     BUCKLING_YIELD: "Buckling against yielding",
     BUCKLING_PLACE: "Place of the buckling modes",
+    LINEAR_YIELD: "Stress against yielding",
     GEOMETRY: "Geometry check",
     HEALING: "Geometry healing",
     STRESS_PEAK: "Peak stress",
@@ -183,7 +187,7 @@ HIGHER_FREQUENCIES, HIGHER_BUCKLING_FACTORS = "higher_frequencies", "higher_buck
 
 
 class GateDefaults(BaseModel):
-    """Every limit and default the gates, error bands and card use. All are suggestions for the owner."""
+    """Every limit and default the gates, error bands and card use. All are working values, which the owner can change."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -297,13 +301,13 @@ class GateDefaults(BaseModel):
     #: Order a two-mesh band assumes (never above the element's formal order). Two meshes cannot show the order.
     #: At the formal order the band held 81 percent of 74 measured summary series and 94 percent of 3,669 node
     #: series, and was up to 112 times too small; at order 1 it held 97 and 99 percent. No two-mesh rule holds
-    #: every series: two meshes can agree by accident (scratch/integ_confidence/REPORT.md, follow-up 1).
+    #: every series: two meshes can agree by accident.
     two_mesh_order: float = 1.0
     #: No band is stated below this (relative): a result is never more exact than the arithmetic behind it.
     round_off_band: float = 1e-9
     #: Factor on the distance to the fitted converged value in the least-squares band of a mesh series (Eca and
     #: Hoekstra 2014 use 1.25 for a good fit and 3 otherwise). 3 held every one of 2,494 measured series; 2
-    #: missed one and 1.25 missed four (scratch/integ_confidence/REPORT.md, follow-up 1).
+    #: missed one and 1.25 missed four.
     least_squares_safety: float = 3.0
     #: Formal convergence order of TET10 for smooth solutions, per quantity (E for buckling). Heat flux is a
     #: gradient like stress.
@@ -332,7 +336,7 @@ class GateDefaults(BaseModel):
     #: must not feed this band.
     estimator_effectivity: tuple[float, float] = (0.73, 1.05)
     estimator_max_reliable: float = 0.3  # above this relative error the mesh is too coarse to trust the estimate
-    # ---- frequency, buckling factor and temperature from one mesh (scratch/integ_confidence/REPORT.md, follow-up)
+    # ---- frequency, buckling factor and temperature from one mesh
     #: Band of the lowest natural frequency or buckling factor over its estimated error. The relative error of an
     #: eigenvalue is the square of the relative energy-norm error of its mode (half of that for a frequency),
     #: estimated by Zienkiewicz-Zhu on the stress of the mode shape. With two elements or more through the
@@ -1315,6 +1319,27 @@ def buckling_yield_gate(factor: float | None, first_yield: float | None, volume_
     return Check(name=BUCKLING_YIELD, status="warn", value=_num(first_yield), limit=float(factor), message=text + also)
 
 
+def linear_yield_gate(peak: float, strength: float, *, where: str = "", spreads: bool = False, others: Sequence[str] = (),
+                      defaults: GateDefaults | None = None) -> Check | None:
+    """A warning when the largest von Mises stress of an elastic study is above the yield strength; None when it is not.
+
+    ``peak`` and ``strength`` in Pa, ``where`` the place as words that follow the stress. ``spreads``: more than
+    ``yield_volume_share`` of the volume of the body is past the yield strength, not one spot. ``others`` names further bodies that
+    pass theirs.
+    """
+    if not peak > strength:
+        return None
+    share = f"{100 * _d(defaults).yield_volume_share:g} percent of its volume"
+    also = f" Also past their yield strength: {', '.join(others)}." if others else ""
+    return Check(name=LINEAR_YIELD, status="warn", value=_num(peak / strength), limit=1.0,
+                 message=f"The largest von Mises stress{where}, {_stress_text(peak)}, is {peak / strength:.3g} times the yield strength "
+                         f"({_stress_text(strength)}), and this study takes the material as elastic at any stress. The real part yields there: its "
+                         "stress stays near the yield strength and it gives way more than this result says. "
+                         + (f"More than {share} is past the yield strength, so the displacements are too small as well."
+                            if spreads else f"Less than {share} is past it: one spot, or a thin layer.")
+                         + f"{also} A nonlinear static study with plasticity shows what the part does.")
+
+
 def buckling_place_gate(wrinkles: Sequence[Mapping[str, Any]], lowest: str | None = None) -> Check:
     """Buckling modes that are a wrinkle at a support edge or a sharp edge, named with their numbers.
 
@@ -1415,8 +1440,8 @@ def fidelity_gate(fidelity: str, *, study_type: str | None = None, checks: Itera
     elif mesh:
         parts.append("The element size is the owner's own; the band is whatever the evidence shows.")
     elif fidelity == "quick":
-        parts.append("Quick fidelity trades accuracy for speed; its error band comes from calibration against "
-                     "accurate runs when that data exists.")
+        parts.append("Quick fidelity trades accuracy for speed; its error bands come from the same evidence as those of any other "
+                     "mesh, and are judged by wider targets.")
     else:
         parts.append("Custom fidelity uses the owner's own mesh settings; the band is whatever the evidence shows.")
     details = {"gates_run": done + extra, "not_run": {n: reasons.get(n, "") for n in skipped},

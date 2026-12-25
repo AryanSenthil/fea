@@ -264,3 +264,43 @@ def test_kill_tree_takes_grandchildren():
     assert proc.pid in killed and grandchild in killed
     assert wait_until(lambda: not alive(grandchild) and proc.poll() is not None, 5)
     assert kill_tree(proc.pid) == []  # nothing left
+
+
+# ---------------------------------------------------------------------------- the card a job was on
+@pytest.mark.parametrize(("used", "said"), [
+    ([1], "NVML lists this job on GPU 1, the card of its lane"), ([0], "warning: this job was given GPU 1, and NVML lists it on GPU 0"),
+    ([0, 1], "warning: this job was given GPU 1, and NVML lists it on GPU 0, 1"), ([], None), (None, None)])
+def test_a_job_says_which_card_it_was_on(monkeypatch, used, said):
+    from fea.engine import gpus
+
+    asked = []
+
+    def cards_in_use(pids):
+        asked.append(set(pids))
+        if used is None:
+            raise RuntimeError("NVML has no answer")  # never the fault of the job
+        return used
+
+    monkeypatch.setattr(gpus, "cards_in_use", cards_in_use)
+    monkeypatch.setattr(worker, "_cuda_loaded", lambda: False)
+    assert worker._card_note(1) is None and asked == []  # a job that used no card asks nothing
+    monkeypatch.setattr(worker, "_cuda_loaded", lambda: True)
+    note = worker._card_note(1)
+    assert (note or "").startswith(said or "") and bool(note) is bool(said) and os.getpid() in asked[0]
+
+
+@pytest.mark.gpu
+def test_a_real_job_on_the_card_is_found_on_the_card_of_its_lane(workspace):
+    from fea.core.config import settings
+    from fea.engine.scheduler import make_lanes
+    from fea.engine.service import EngineService
+
+    card = settings().gpu_device
+    if card is None:
+        pytest.skip("GPU use is switched off on this machine")
+    with EngineService(workspace, lanes=make_lanes(1, 1, gpus=[card], pin=False), load_commands=False, gpu_warm_up=False) as service:
+        done = service.wait(service.submit("etest.gpu_solve", {"side": 60}).id, timeout=300)
+        plain = service.wait(service.submit("etest.gpu_env", {}).id, timeout=60)
+        assert done.state == plain.state == "succeeded", done.error or plain.error
+        assert f"NVML lists this job on GPU {card}, the card of its lane" in [e.message for e in service.events(done.id)]
+        assert not [e for e in service.events(plain.id) if "NVML" in e.message]  # it never opened the card

@@ -42,7 +42,7 @@ def shop(tmp_path_factory):
 
 # ------------------------------------------------------------------------------------------ registry
 def test_registered_with_flags_and_valid_schemas():
-    jsonschema = pytest.importorskip("jsonschema")
+    import jsonschema
     for name in EVERY:
         spec = get_command(name)
         assert spec.summary.endswith(".") and len(spec.summary) < 140 and spec.description, name
@@ -86,7 +86,6 @@ def test_the_arguments_are_those_of_a_study_recipe():
 @pytest.mark.parametrize(("args", "word"), [({"fidelity": "custom"}, "size"), ({"elements_per_circle": 2}, "elements_per_circle"), ({"size": 0}, "size"),
                                             ({"size": "2 kg"}, "size"), ({"element_size": 1}, "element_size"),
                                             ({"wall_thickness": 0.01, "extra": {"wall_thickness": 0.02}}, "wall_thickness"),
-                                            ({"mesher": "tetwild", "point_sizes": [{"point": [0, 0, 0], "size": 0.001}]}, "point_sizes"),
                                             ({"point_sizes": [{"point": [9, 0, 0], "size": 0.001}]}, "point size"), ({"envelope": "0 mm"}, "envelope")])
 def test_wrong_arguments_are_named(shop, args, word):
     with pytest.raises(InputError) as e:

@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-import importlib.util
-
 import numpy as np
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-
-from fea.core.errors import MeshError  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.mesh.generate import generate_mesh  # noqa: E402
+from fea.core.errors import MeshError
+from fea.core.study import MeshRecipe
+from fea.mesh.generate import generate_mesh
 
 MM = parts.MM
 SIZE = 0.004

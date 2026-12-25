@@ -29,8 +29,6 @@ from fea.interfaces.client import EngineClient, connect, discover, discovery_pat
 @pytest.fixture(scope="module", params=["mini", "real"])
 def served(request, tmp_path_factory):
     """(base URL, engine) for the mini Starlette app and for the real ``fea.interfaces.http`` app."""
-    if request.param == "real":
-        pytest.importorskip("fea.interfaces.http")
     engine = LocalEngine(Workspace(tmp_path_factory.mktemp(f"ws_{request.param}")), max_workers=4)
     app = mini_app(engine) if request.param == "mini" else real_app(engine)
     with running(app) as url:
@@ -214,7 +212,6 @@ def test_discover_and_connect(served, tmp_path, monkeypatch):
 
 
 def test_discovery_of_a_dead_process_is_ignored(served, tmp_path, monkeypatch):
-    pytest.importorskip("fea.interfaces.auth")
     monkeypatch.setenv("FEA_STATE_DIR", str(tmp_path))
     (tmp_path / "engine.json").write_text(json.dumps({"url": served[0], "pid": 4_000_000, "process_create_time": 1.0}), encoding="utf-8")
     assert discover() is None

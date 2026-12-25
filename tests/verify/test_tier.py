@@ -52,6 +52,7 @@ def test_the_exit_code_of_a_report():
     assert code(status="refused", code="not_supported") == 0  # an engine that says it cannot is no fault
     assert code(status="skipped", code="mesh_over_budget") == 0
     assert code(status="refused", code="runner_missing") == code(status="skipped", code="mesh_failed") == 3
+    assert code(status="skipped", code="ccx_no_result") == 3  # CalculiX was started and left nothing
     assert code(complete=False) == 3
     assert set(tier.MEANING) == {0, 1, 3, 4, 5}
 
@@ -71,6 +72,36 @@ def test_a_run_that_read_no_target_is_no_pass():
     nothing.cases.append(report().cases[0])  # beside a case that was read it is told, and does not count
     said = tier.judge_report(nothing)
     assert said["exit_code"] == 0 and said["cases_without_a_value"] == ["demo"] and said["targets_read"] == 1
+
+
+def test_a_value_against_an_unconfirmed_reference_is_no_target_that_was_read():
+    shown = report()
+    shown.cases[0].results = [r.model_copy(update={"verdict": "unconfirmed"}) for r in shown.cases[0].results]
+    said = tier.judge_report(shown)
+    assert said["exit_code"] == 3 and (said["targets_read"], said["targets_not_run"], said["cases_without_a_value"]) == (0, 0, [])
+    shown.cases.append(report().cases[0])
+    said = tier.judge_report(shown)
+    assert said["exit_code"] == 0 and said["targets_read"] == 1
+
+
+def test_a_target_that_a_solve_left_without_a_value_is_not_checked():
+    """A run that stopped early, or a field that is not in the result: the solve that counts has no number for the target."""
+    whole = report()
+    case = whole.cases[0]
+    case.targets.append(case.targets[0].model_copy(update={"name": "b"}))
+    case.results += [r.model_copy(update={"target": "b", "value": None, "error": None, "verdict": "not_run",
+                                          "reason": "the run stopped before its end"}) for r in case.results if r.level == "medium"]
+    for status in ("partial", "ran"):
+        case.runs[1].status = status
+        said = tier.judge_report(whole)
+        assert said["exit_code"] == 3 and said["not_checked"] == ["demo.b [ccx, medium]: the run stopped before its end"]
+        assert (said["targets_read"], said["targets_not_run"]) == (1, 1)
+    assert tier.judge_report(whole, [whole])["exit_code"] == 0  # accepted in an earlier report
+    case.results[-1].level = "coarse"  # on a level that does not count it is shown in the report only
+    assert tier.judge_report(whole)["exit_code"] == 0
+    case.runs[1].status, case.results[-1].level = "partial", "medium"
+    case.results[-1] = case.results[-1].model_copy(update={"value": 100.0, "error": 0.0, "verdict": "pass", "reason": None})
+    assert tier.judge_report(whole)["exit_code"] == 0  # a limit load is read from a run that stops
 
 
 def test_a_known_miss_is_listed_and_a_new_or_larger_one_counts():

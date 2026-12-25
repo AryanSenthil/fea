@@ -8,18 +8,13 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("build123d")
-pytest.importorskip("OCP")
-registry = pytest.importorskip("fea.verify.cases.registry")
-select = pytest.importorskip("fea.geometry.select")
-importer = pytest.importorskip("fea.geometry.importer")
-inspect = pytest.importorskip("fea.geometry.inspect")
-
-from fea.core.geometry import GateReport, GeometryModel  # noqa: E402
-from fea.core.study import resolve_study  # noqa: E402
-from fea.studies.assumptions import collect_assumptions  # noqa: E402
-from fea.studies.describe import study_text  # noqa: E402
-from fea.studies.preflight import blocking, check_study  # noqa: E402
+from fea.core.geometry import GateReport, GeometryModel
+from fea.core.study import resolve_study
+from fea.geometry import importer, inspect, select
+from fea.studies.assumptions import collect_assumptions
+from fea.studies.describe import study_text
+from fea.studies.preflight import blocking, check_study
+from fea.verify.cases import registry
 
 #: Case id -> the one check that blocks the study without its extension.
 INCOMPLETE = {

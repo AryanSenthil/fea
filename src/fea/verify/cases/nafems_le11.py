@@ -157,7 +157,7 @@ def case() -> BenchmarkCase:
         extensions=[TemperatureField(expression="sqrt(x**2 + y**2) + z", unit="degC")],
         traps=[
             "The temperature is given in degC with coordinates in metres, and the stress-free state is 0 degC. "
-            "StudySpec cannot carry a temperature field, so it is in ``extensions``.",
+            "r + z is not linear in x, y and z, so the study's ``LinearTemperature`` cannot state it: it is in ``extensions``.",
             "Published ten-node tetrahedral results on this case are 6 to 12 % off (-91.97 and -98.68 MPa on the Altair "
             "page), so a coarse mesh can fail the 10 % band without a solver error.",
             "The FeenoX example uses heights about 7 mm larger than this profile; the target is the same, the geometry "

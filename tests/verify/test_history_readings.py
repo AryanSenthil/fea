@@ -191,7 +191,6 @@ def test_a_request_that_makes_no_sense_is_refused(bad):
 @pytest.mark.gpu
 def test_readings_agree_with_the_engine_and_with_the_body_mean(tmp_path):
     """The bar on the wall: what is read from the history against the engine's own headline numbers."""
-    pytest.importorskip("build123d")
     from fea.core.study import resolve_study
     from fea.core.workspace import Workspace
     from fea.explicit.study import run_explicit_study

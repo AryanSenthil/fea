@@ -77,6 +77,8 @@ Versions, addresses and hashes are in `tools.lock.json`. Load the folders that u
 - [docs/getting-started.md](docs/getting-started.md): start the engine, run a study with Claude, read the verdicts
 - [docs/commands.md](docs/commands.md): every command, HTTP request and MCP tool
 - [docs/settings.md](docs/settings.md): every key of `machine.toml` and every `FEA_` variable
+- [docs/third-party.md](docs/third-party.md): the programs and packages of others, with their licences
+- `.\.venv\Scripts\python.exe -m fea.studies.inputs` prints which solver takes which study input, and why not
 - `research/synthesis/build-status.md`: what is built and how it was checked
 
 ## Working on the code
@@ -98,15 +100,18 @@ powershell -ExecutionPolicy Bypass -File scripts\test.ps1 -Card          # new m
 powershell -ExecutionPolicy Bypass -File scripts\test.ps1 -T0            # the checks for every commit, without the card
 powershell -ExecutionPolicy Bypass -File scripts\test.ps1 tests\mesh     # one folder
 powershell -ExecutionPolicy Bypass -File scripts\test.ps1                # the whole suite: several minutes, uses the card
+powershell -ExecutionPolicy Bypass -File scripts\test.ps1 -Complete      # the same; stops if the card or a solver is missing
 ```
 
 The style check, and the checks before each commit and push (`.pre-commit-config.yaml`). The second line needs prek or
 pre-commit, which do not come with the project:
 
 ```powershell
-.\.venv\Scripts\python.exe -m ruff check src tests --no-cache
+.\.venv\Scripts\python.exe -m ruff check src tests scripts --no-cache
 prek install --hook-type pre-commit --hook-type pre-push
 ```
 
 After a change to a command, run `.\.venv\Scripts\python.exe scripts\write_reference.py`; a test fails while
 `docs/commands.md` differs from the program. A new setting needs a line in `docs/settings.md`; a test checks that too.
+After a change to a lock file, run `scripts\write_notices.py` in the same way. After an upgrade of Gmsh or fTetWild, run
+`tests\mesh\write_golden_meshes.py`, which says how.

@@ -748,6 +748,26 @@ def is_resolved(study: StudySpec) -> bool:
 
 
 # ------------------------------------------------------ inputs an engine must use or refuse
+#: Every name that ``added_inputs`` can give, with what it is. ``fea.studies.inputs`` shows which engine takes which.
+ADDED_INPUTS: dict[str, str] = {
+    "loads.moment": "a moment on faces",
+    "loads.temperature_linear": "a temperature that changes linearly through the part",
+    "loads.temperature_result": "temperatures from a stored result",
+    "supports.edge_displacement": "a support on the edges between faces",
+    "thermal.view_factor": "a view factor below 1 on a radiating face",
+    "initial_velocity": "a start velocity",
+    "rigid_walls": "rigid walls",
+    "general_contact": "contact between everything",
+    "nonlinear.residual_tolerance": "the force tolerance of an increment",
+    "nonlinear.correction_tolerance": "the displacement tolerance of an increment",
+    "nonlinear.max_iterations": "the most iterations of an increment",
+    "nonlinear.arc_length": "the arc-length method, which follows a part past its largest load",
+    "nonlinear.load_stiffness": "what a pressure that follows the surface adds to the stiffness",
+    "nonlinear.pressure": "whether a pressure follows the deformed surface",
+    "environment.critical_reynolds": "where the flow along a flat face turns turbulent",
+}
+
+
 def added_inputs(study: StudySpec) -> dict[str, str]:
     """The inputs this study uses that an engine written before them would not know: ``{name: plain words}``.
 

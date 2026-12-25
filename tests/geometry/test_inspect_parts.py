@@ -9,19 +9,15 @@ import itertools
 import math
 from pathlib import Path
 
-import pytest
-
-pytest.importorskip("OCP")
-
-from OCP.BRep import BRep_Builder  # noqa: E402
-from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface  # noqa: E402
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut  # noqa: E402
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeVertex  # noqa: E402
-from OCP.BRepClass import BRepClass_FaceClassifier  # noqa: E402
-from OCP.BRepClass3d import BRepClass3d_SolidClassifier  # noqa: E402
-from OCP.BRepExtrema import BRepExtrema_DistShapeShape  # noqa: E402
-from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet  # noqa: E402
-from OCP.BRepPrimAPI import (  # noqa: E402
+from OCP.BRep import BRep_Builder
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeVertex
+from OCP.BRepClass import BRepClass_FaceClassifier
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeBox,
     BRepPrimAPI_MakeCone,
     BRepPrimAPI_MakeCylinder,
@@ -29,14 +25,14 @@ from OCP.BRepPrimAPI import (  # noqa: E402
     BRepPrimAPI_MakeSphere,
     BRepPrimAPI_MakeTorus,
 )
-from OCP.BRepTools import BRepTools  # noqa: E402
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Pnt2d, gp_Vec  # noqa: E402
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_IN, TopAbs_OUT  # noqa: E402
-from OCP.TopExp import TopExp_Explorer  # noqa: E402
-from OCP.TopoDS import TopoDS, TopoDS_Compound  # noqa: E402
+from OCP.BRepTools import BRepTools
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Pnt2d, gp_Vec
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_IN, TopAbs_OUT
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS, TopoDS_Compound
 
-from fea.core.geometry import GateReport, GeometryModel  # noqa: E402
-from fea.geometry.inspect import describe_shape, shape_bbox  # noqa: E402
+from fea.core.geometry import GateReport, GeometryModel
+from fea.geometry.inspect import describe_shape, shape_bbox
 
 MM = 1e-3
 _ids = itertools.count(1)

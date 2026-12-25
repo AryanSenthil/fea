@@ -6,13 +6,10 @@ import logging
 import math
 
 import pytest
+import test_inspect_parts as parts
 
-pytest.importorskip("OCP")
-
-import test_inspect_parts as parts  # noqa: E402
-
-from fea.core.errors import SelectionError  # noqa: E402
-from fea.core.geometry import (  # noqa: E402
+from fea.core.errors import SelectionError
+from fea.core.geometry import (
     BodiesAll,
     BodiesById,
     BodiesByName,
@@ -24,7 +21,7 @@ from fea.core.geometry import (  # noqa: E402
     FacesInBox,
     FacesNearest,
 )
-from fea.core.study import (  # noqa: E402
+from fea.core.study import (
     Contact,
     Fixed,
     Frictionless,
@@ -37,7 +34,7 @@ from fea.core.study import (  # noqa: E402
     is_resolved,
     resolve_study,
 )
-from fea.geometry import select as gs  # noqa: E402
+from fea.geometry import select as gs
 
 MM = parts.MM
 T = parts.PLATE["T"]

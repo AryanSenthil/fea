@@ -5,20 +5,17 @@ from __future__ import annotations
 import math
 
 import pytest
+import test_importer_parts as parts
+from OCP.Bnd import Bnd_Box
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.Interface import Interface_Static
+from OCP.STEPCAFControl import STEPCAFControl_Controller
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-from OCP.Bnd import Bnd_Box  # noqa: E402
-from OCP.BRepBndLib import BRepBndLib  # noqa: E402
-from OCP.BRepCheck import BRepCheck_Analyzer  # noqa: E402
-from OCP.Interface import Interface_Static  # noqa: E402
-from OCP.STEPCAFControl import STEPCAFControl_Controller  # noqa: E402
-from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID  # noqa: E402
-
-from fea.core.errors import GeometryError, NotFoundError  # noqa: E402
-from fea.geometry import importer  # noqa: E402
-from fea.geometry.gate import area_of, items, volume_of  # noqa: E402
+from fea.core.errors import GeometryError, NotFoundError
+from fea.geometry import importer
+from fea.geometry.gate import area_of, items, volume_of
 
 BOX = (100.0, 50.0, 20.0)  # mm
 

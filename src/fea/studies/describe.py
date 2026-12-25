@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from fea.core.errors import InputError
+from fea.core.errors import InputError, SelectionError
 from fea.core.geometry import FaceInfo, GeometryModel
 from fea.core.materials import Material, get_material
 from fea.core.mesh import Mesh
@@ -335,22 +335,33 @@ class StudyFacts:
 
     # ------------------------------------------------------------------ selectors
     def face_ids(self, selector) -> list[int] | None:
-        """Face ids of a selector, or None when it is not ``by: id`` and cannot be read without the geometry engine."""
+        """Face ids of a selector, or None when it is not ``by: id`` and cannot be read without the geometry engine.
+
+        A name goes through the rules of ``fea.geometry.select``, as it does before a run. One that these refuse gives None, and
+        ``names_refused`` says why: a name that is not there or that several bodies carry, a name that a repair at the import
+        changed, or one whose rule picks other faces.
+        """
         by = getattr(selector, "by", None)
         if by == "id":
             return sorted({int(i) for i in selector.ids})
-        if by == "name" and self.geometry is not None:
-            if getattr(selector, "rule", None) is not None:  # the names count only while the rule beside them picks the same faces
-                from fea.core.errors import SelectionError
-                from fea.geometry.select import resolve_faces
+        return self._named_faces(selector)[0] if by == "name" and self.geometry is not None else None
 
-                try:
-                    return resolve_faces(self.geometry, selector, load_shape=False)
-                except SelectionError:
-                    return None
-            names = set(selector.names)
-            return sorted(f.id for f in self.geometry.faces if f.name in names)
-        return None
+    def names_refused(self, selector) -> SelectionError | None:
+        """Why a selection of faces by name stands for no faces of this geometry; None when it does, or when nobody can tell yet."""
+        from fea.geometry.select import NEEDS_SHAPE_CODE
+
+        if getattr(selector, "by", None) != "name" or self.geometry is None:
+            return None
+        refused = self._named_faces(selector)[1]
+        return None if refused is None or refused.code == NEEDS_SHAPE_CODE else refused
+
+    def _named_faces(self, selector) -> tuple[list[int] | None, SelectionError | None]:
+        from fea.geometry.select import resolve_faces
+
+        try:
+            return resolve_faces(self.geometry, selector, load_shape=False), None
+        except SelectionError as exc:
+            return None, exc
 
     def body_ids(self, selector) -> list[int] | None:
         """Body ids of a selector, or None when they cannot be listed."""
@@ -939,7 +950,7 @@ def describe_study(
 ) -> dict[str, Any]:
     """A faithful restatement of the study: per-item text and SI values, and the sentences of ``study_text``.
 
-    ``backend`` and ``device`` are what a run would really use ("inhouse" or "ccx"; "cpu", "gpu" or "cuda:1"), where
+    ``backend`` and ``device`` are what a run would really use ("inhouse" or "ccx"; "cpu", "gpu" or "cuda:0"), where
     the caller knows it; without them the solver sentence says what the settings mean on each.
     """
     facts = StudyFacts(study, mesh=mesh, geometry=geometry, materials=materials)
@@ -1166,7 +1177,7 @@ def engine_of(backend: str | None) -> str | None:
 
 
 def device_text(device: str | None) -> str:
-    """The device of a run in words: "the CPU", "the GPU (cuda:1)"."""
+    """The device of a run in words: "the CPU", "the GPU (cuda:0)"."""
     if device in (None, "cpu"):
         return "the CPU"
     return "the GPU" if device == "gpu" else f"the GPU ({device})"

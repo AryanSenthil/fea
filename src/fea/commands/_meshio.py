@@ -44,6 +44,7 @@ from fea.core.errors import FeaError, MeshError, NotFoundError
 from fea.core.geometry import GeometryModel
 from fea.core.workspace import Workspace
 from fea.mesh.quality import QualityThresholds
+from fea.mesh.walls import FEWEST_ELEMENTS, SUGGESTED_ELEMENTS
 
 if TYPE_CHECKING:
     import numpy as np
@@ -63,18 +64,18 @@ TETS_PER_NODE = 0.66
 #: with them (133), at sizes from 0.0025 to 1 times the part; the meshes ``fea.mesh.recipes.TRIS_PER_AREA`` was fitted to and 88 others.
 ESTIMATE_RANGE, ESTIMATE_RANGE_FINE = (0.3, 2.5, 0.7, 1.4), (0.35, 2.4, 0.4, 1.7)
 #: Time of ``mesh.generate`` as ``start + per_million * nodes / 1e6`` in seconds: Gmsh as a job of the engine service, worker start and storing
-#: included (ten meshes, 6,800 to 879,000 nodes); fTetWild from seven runs.
+#: included (ten meshes, 6,800 to 879,000 nodes); fTetWild from seven runs. Measured on the first workstation, not on this machine.
 GMSH_SECONDS, TETWILD_SECONDS = (2.2, 10.0), (10.0, 400.0)
 #: ``mesh.generate`` refuses a mesh that is expected to have more nodes than this, unless the caller accepts it. Twenty million
 #: nodes are 60 million unknowns: their stiffness matrix alone (about 80 entries in each row, 12 bytes each) takes 58 GB, more
-#: than the 48 GB of the graphics card and nearly half of the 128 GB of this machine, before anything is solved. It is also
-#: where a mesh stops being storable (2.6 million corner nodes, ``fea.mesh.generate``). The largest meshes solved so far have one
-#: to two million nodes, so the limit stops slips such as '1 um', not ambition.
+#: than the 48 GB of the largest graphics card this was used with, before anything is solved. That is worked out, not measured.
+#: Such a mesh can be stored. The largest meshes solved so far have one to two million nodes, so the limit stops slips such as
+#: '1 um', not ambition.
 MAX_NODES = 20_000_000
-#: Elements through a wall that the thickness module suggests; repeated here because that module is too heavy for a short command.
-WALL_ELEMENTS = {"quick": 2, "accurate": 3}
+#: Elements through a wall that the thickness module suggests, from the table that it reads too.
+WALL_ELEMENTS = SUGGESTED_ELEMENTS
 #: Fewest elements through a wall that bend it sensibly; what a size that was given alone is held against.
-FEWEST_THROUGH_WALL = 2
+FEWEST_THROUGH_WALL = FEWEST_ELEMENTS
 #: A measured wall thinner than this share of the wall the recipe used is one that the average over the body did not see.
 WALL_NOT_SEEN = 0.75
 #: Stored meshes that mesh.plan looks through for a measured wall of the same part, newest first.

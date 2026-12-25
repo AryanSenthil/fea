@@ -27,13 +27,14 @@ import numpy as np
 
 from fea.core.errors import InputError
 from fea.core.mesh import Mesh
-from fea.viz import style
+from fea.viz import card, style
 from fea.viz.grid import (
     SurfaceArrays,
     cad_edge_segments,
     element_edge_segments,
     linear_tets,
     point_normals,
+    select_tris,
     selected_nodes,
     surface_arrays,
 )
@@ -78,6 +79,8 @@ SEEN_DEPTH_RADII = 5.0
 SEEN_MIN_PROBES = 3  # fewer places on the circle that show the surface at the point: a sliver thinner than half a pixel
 #: Smallest marker ring radius in pixels, so markers stay visible in small pictures.
 MIN_MARKER_RADIUS_PX = 6
+#: Written in a picture of an element field that is not smoothed to the nodes.
+ELEMENT_NOTE = "One colour per element: the values are those of the elements, not averaged at the nodes."
 #: Fields whose dimensionless unit is a length ratio: drawn in µm/m or % instead of as a bare number.
 STRAIN_FIELDS = ("strain", "plastic_strain")
 #: Step kinds whose displacement is a shape without a physical amplitude.
@@ -219,7 +222,11 @@ class _Canvas:
         rw = rc.vtkRenderWindow()
         rw.SetOffScreenRendering(1)
         rw.SetSize(self.w, self.h)
-        rw.SetMultiSamples(style.MULTISAMPLES)
+        samples = card.samples_that_fit(self.w, self.h, style.MULTISAMPLES, card.free_bytes())
+        rw.SetMultiSamples(samples)
+        self.notes: list[str] = []
+        if samples < style.MULTISAMPLES:
+            self.notes.append("The graphics card is nearly full, so the edges in this picture are drawn less smoothly.")
         rw.SetDPI(72)
         rw.SetNumberOfLayers(3)
         rw.SetAlphaBitPlanes(0)
@@ -394,7 +401,7 @@ class _Field:
     cmap: str
     bands: int | None
     colors: np.ndarray  # table entries (bands or 256, 3)
-    imax: int  # node of the maximum (over the judged nodes)
+    imax: int  # place of the maximum (over the judged places): a node, or an element or side as ``_Places`` numbers them
     imin: int
     notes: list[str] = field(default_factory=list)
     ceiling: float | None = None  # values from here up are a limit and not a value (the cap of a safety factor)
@@ -674,6 +681,39 @@ def _hidden_by(p: np.ndarray, camera: Camera, tri_pts: np.ndarray, size: float, 
 
 
 @dataclass
+class _Values:
+    """The field of one picture and the places its range and extremes are judged on.
+
+    A node field has one value per node. A field per element drawn with one colour each has a value for every place an
+    extreme can be marked at: the ids after the nodes are the elements (their middle), and those after them the triangles
+    of ``mesh.tris`` (the middle of an element's side on the surface). A node has no value then.
+    """
+
+    values: np.ndarray
+    judged: np.ndarray  # ids, sides on the drawn surface first
+    per_element: np.ndarray | None = None  # (n_tets,) the field itself, when each element has one colour
+
+    def owner(self, mesh: Mesh, place: int) -> dict[str, int | None]:
+        """The node or the element behind an id."""
+        if place < mesh.n_nodes:
+            return {"node": place}
+        k = place - mesh.n_nodes
+        return {"node": None, "element": k if k < mesh.n_tets else int(mesh.tri_tet[k - mesh.n_tets])}
+
+
+def _picture_values(mesh: Mesh, values, per_element: bool, *, faces, bodies) -> _Values:
+    if not per_element:
+        return _Values(_check_values(mesh, values), selected_nodes(mesh, faces=faces, bodies=bodies))
+    v = np.asarray(values, dtype=np.float64)
+    if v.shape != (mesh.n_tets,):
+        raise InputError(f"expected an element field of shape {(mesh.n_tets,)}, got {v.shape}", code="bad_field_shape")
+    sides = select_tris(mesh, faces=faces, bodies=bodies)
+    inside = np.zeros(0, dtype=np.int64) if faces is not None else np.arange(mesh.n_tets) if bodies is None else mesh.body_tets(bodies)
+    return _Values(np.r_[np.full(mesh.n_nodes, np.nan), v, v[mesh.tri_tet]],
+                   np.r_[mesh.n_nodes + mesh.n_tets + sides, mesh.n_nodes + inside], per_element=v)
+
+
+@dataclass
 class _Scene:
     """Geometry of one picture, shared by all its views."""
 
@@ -690,14 +730,37 @@ class _Scene:
     cut_scalars: np.ndarray | None = None
     cut_edges: np.ndarray | None = None  # (k, 2, 3) segments along the cut outline
     clip_note: str = ""
+    per_element: bool = False  # one colour per element: extremes are at the places that ``_Values`` numbers after the nodes
+    cut_places: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)  # element -> middle of its section and its displacement
 
-    def drawn(self, node_ids: np.ndarray) -> np.ndarray:
-        x = self.mesh.nodes[node_ids]
-        return x if self.disp is None else x + self.disp[node_ids]
+    def place(self, ids: np.ndarray) -> np.ndarray:
+        """Undeformed positions of nodes, or of the elements and sides that ``_Values`` numbers after them."""
+        return self._at(ids, self.mesh.nodes, 0)
+
+    def drawn(self, ids: np.ndarray) -> np.ndarray:
+        x = self.place(ids)
+        return x if self.disp is None else x + self._at(ids, self.disp, 1)
+
+    def _at(self, ids: np.ndarray, nodal: np.ndarray, which: int) -> np.ndarray:
+        ids = np.asarray(ids)
+        if not self.per_element:
+            return nodal[ids]
+        n, ne = self.mesh.n_nodes, self.mesh.n_tets
+        out = np.empty((len(ids), 3))
+        for i, k in enumerate(ids.tolist()):
+            if k < n:
+                out[i] = nodal[k]
+            elif k >= n + ne:  # the middle of the four flat triangles that a side is drawn with
+                out[i] = nodal[self.mesh.tris[k - n - ne, 3:]].mean(axis=0)
+            else:
+                out[i] = self.cut_places[k - n][which] if k - n in self.cut_places else nodal[self.mesh.tets[k - n, :4]].mean(axis=0)
+        return out
 
     @cached_property
     def surface_nodes(self) -> np.ndarray:
-        """Sorted mesh nodes on the drawn outer surface (before any cut)."""
+        """Sorted mesh nodes on the drawn outer surface (before any cut), or the places on it when each element has one colour."""
+        if self.per_element:
+            return self.mesh.n_nodes + self.mesh.n_tets + np.sort(self.surf.tri_index)
         return np.unique(self.surf.node_id)
 
     @property
@@ -755,8 +818,8 @@ def _clip_note(origin: np.ndarray, normal: np.ndarray) -> str:
     return f"Cut by a plane through the model; the side the normal ({n}) points to is removed."
 
 
-def _clip_scene(scene: _Scene, values_display: np.ndarray | None, plane: tuple[np.ndarray, np.ndarray]) -> None:
-    """Cut the surface and the volume in the undeformed shape, then deform what is left."""
+def _clip_scene(scene: _Scene, values_display: np.ndarray | None, plane: tuple[np.ndarray, np.ndarray], point_node: np.ndarray) -> None:
+    """Cut the surface and the volume in the undeformed shape, then deform what is left. ``point_node``: the node behind each drawn point."""
     _, dm, fc, _, ns = _vtk()
     origin, normal = plane
     mesh = scene.mesh
@@ -769,18 +832,17 @@ def _clip_scene(scene: _Scene, values_display: np.ndarray | None, plane: tuple[n
         pts = ns.vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64) if poly.GetNumberOfPoints() else np.zeros((0, 3))
         pd = poly.GetPointData()
         d = ns.vtk_to_numpy(pd.GetArray("disp")) if poly.GetNumberOfPoints() else np.zeros((0, 3))
-        val = ns.vtk_to_numpy(pd.GetArray("values")).astype(np.float64) if values_display is not None and poly.GetNumberOfPoints() else None
+        val = ns.vtk_to_numpy(pd.GetArray("values")).astype(np.float64) if pd.HasArray("values") and poly.GetNumberOfPoints() else None
         nrm = pd.GetArray("normals")
         nrm = ns.vtk_to_numpy(nrm).astype(np.float64) if nrm is not None and poly.GetNumberOfPoints() else None
         return pts + d, _triangles_of(poly), val, nrm
 
     # 1) the outer surface, clipped (keeps the side where the plane function is negative)
-    surf = scene.surf
-    poly = _polydata(surf.points, triangles=surf.triangles)
-    _attach(poly, "disp", disp[surf.node_id])
+    poly = _polydata(mesh.nodes[point_node], triangles=scene.triangles)
+    _attach(poly, "disp", disp[point_node])
     _attach(poly, "normals", scene.normals)  # of the drawn (deformed) surface
     if values_display is not None:
-        _attach(poly, "values", values_display[surf.node_id])
+        _attach(poly, "values", scene.scalars)
     clipper = fc.vtkClipPolyData()
     clipper.SetLocator(dm.vtkNonMergingPointLocator())  # keeps the points split per CAD face
     clipper.SetInputData(poly)
@@ -802,29 +864,49 @@ def _clip_scene(scene: _Scene, values_display: np.ndarray | None, plane: tuple[n
         from vtkmodules.vtkCommonDataModel import VTK_TETRA
 
         sub = linear_tets(mesh, straddle)
-        used, local = np.unique(sub, return_inverse=True)
-        grid = dm.vtkUnstructuredGrid()
-        from vtkmodules.vtkCommonCore import vtkPoints
 
-        p = vtkPoints()
-        p.SetData(ns.numpy_to_vtk(np.ascontiguousarray(mesh.nodes[used]), deep=True))
-        grid.SetPoints(p)
-        grid.SetCells(VTK_TETRA, _cells(local.reshape(-1, 4)))
-        _attach(grid, "disp", disp[used])
-        if values_display is not None:
-            _attach(grid, "values", values_display[used])
-        cutter = fc.vtkCutter()
-        cutter.SetInputData(grid)
-        cutter.SetCutFunction(vplane)
-        cutter.GenerateTrianglesOn()
-        cutter.Update()
-        cpts, ctris, cvals, _ = warp_and_values(cutter.GetOutput())
+        def section(used: np.ndarray, local: np.ndarray, values: np.ndarray | None, apart: bool):
+            from vtkmodules.vtkCommonCore import vtkPoints
+
+            grid = dm.vtkUnstructuredGrid()
+            p = vtkPoints()
+            p.SetData(ns.numpy_to_vtk(np.ascontiguousarray(mesh.nodes[used]), deep=True))
+            grid.SetPoints(p)
+            grid.SetCells(VTK_TETRA, _cells(local.reshape(-1, 4)))
+            _attach(grid, "disp", disp[used])
+            if values is not None:
+                _attach(grid, "values", values)
+            cutter = fc.vtkCutter()
+            if apart:
+                cutter.SetLocator(dm.vtkNonMergingPointLocator())
+            cutter.SetInputData(grid)
+            cutter.SetCutFunction(vplane)
+            cutter.GenerateTrianglesOn()
+            cutter.Update()
+            return cutter.GetOutput()
+
+        used, local = np.unique(sub, return_inverse=True)
+        nodal = None if values_display is None or scene.per_element else values_display[used]
+        cpts, ctris, cvals, _ = warp_and_values(section(used, local, nodal, False))
         scene.cut_points, scene.cut_triangles, scene.cut_scalars = cpts, ctris, cvals
         if len(ctris):
             pair = np.sort(ctris[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
             uniq, counts = np.unique(pair, axis=0, return_counts=True)
             rim = uniq[counts == 1]
             scene.cut_edges = np.stack([cpts[rim[:, 0]], cpts[rim[:, 1]]], axis=1)
+        if scene.per_element and len(ctris):  # again with the elements kept apart, so that no point takes the colour of a neighbour
+            place = np.repeat(np.arange(len(straddle), dtype=np.float64), sub.size // len(straddle))
+            poly = section(sub.ravel(), np.arange(sub.size), place, True)
+            flat = ns.vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64)
+            moved = ns.vtk_to_numpy(poly.GetPointData().GetArray("disp"))
+            row = np.rint(ns.vtk_to_numpy(poly.GetPointData().GetArray("values"))).astype(np.int64)
+            scene.cut_points, scene.cut_triangles, scene.cut_scalars = flat + moved, _triangles_of(poly), values_display[straddle[row]]
+            corners = scene.cut_triangles.ravel()
+            count = np.bincount(row[corners], minlength=len(straddle))
+            behind = 1e-9 * float(np.ptp(mesh.nodes, axis=0).max()) * normal  # a hair inside what is kept, so that it is not "cut away"
+            middle, shift = (np.column_stack([np.bincount(row[corners], weights=a[corners, k], minlength=len(straddle)) for k in range(3)])
+                             / np.maximum(count, 1)[:, None] for a in (flat, moved))
+            scene.cut_places = {int(straddle[i]): (middle[i] - behind, shift[i]) for i in np.flatnonzero(count)}
     scene.clip_plane = plane
     scene.clip_note = _clip_note(origin, normal)
 
@@ -855,15 +937,23 @@ def _attach(data, name: str, values: np.ndarray) -> None:
     data.GetPointData().AddArray(arr)
 
 
-def _build_scene(mesh: Mesh, *, faces, bodies, disp: np.ndarray | None, values_display: np.ndarray | None, clip) -> _Scene:
+def _build_scene(mesh: Mesh, *, faces, bodies, disp: np.ndarray | None, values_display: np.ndarray | None, clip, per_element: bool = False) -> _Scene:
+    """``values_display`` holds one value per node, or with ``per_element`` one per element, which then has one colour."""
     surf = surface_arrays(mesh, faces=faces, bodies=bodies)
     pts = surf.points if disp is None else surf.points + disp[surf.node_id]
-    scalars = None if values_display is None else values_display[surf.node_id]
-    scene = _Scene(mesh=mesh, surf=surf, disp=disp, points=pts, triangles=surf.triangles, scalars=scalars,
-                   normals=point_normals(pts, surf.triangles))
+    normals = point_normals(pts, surf.triangles)
+    node, triangles = surf.node_id, surf.triangles
+    if per_element:  # every triangle gets points of its own, so that its colour ends at its edge
+        corners = triangles.ravel()
+        pts, normals, node = pts[corners], normals[corners], node[corners]
+        triangles = np.arange(corners.size).reshape(-1, 3)
+        scalars = np.repeat(values_display[mesh.tri_tet[surf.tri_index]], corners.size // len(surf.tri_index))
+    else:
+        scalars = None if values_display is None else values_display[node]
+    scene = _Scene(mesh=mesh, surf=surf, disp=disp, points=pts, triangles=triangles, scalars=scalars, normals=normals, per_element=per_element)
     plane = _parse_clip(mesh, clip)
     if plane is not None:
-        _clip_scene(scene, values_display, plane)
+        _clip_scene(scene, values_display, plane, node)
     return scene
 
 
@@ -1041,7 +1131,7 @@ def _overlap(a, b, gap: float) -> bool:
 def _where(scene: _Scene, camera: Camera | None, node: int, tri_xyz: np.ndarray, size: float, surface_nodes: np.ndarray, pixel: float) -> str:
     """Whether a view shows a node, and if not, why: it is on the far side (or on a face seen edge-on), inside the
     part, behind the cut face, or in the part that the cut removed."""
-    if scene.clip_plane is not None and float((scene.mesh.nodes[node] - scene.clip_plane[0]) @ scene.clip_plane[1]) > 0:
+    if scene.clip_plane is not None and float((scene.place(np.array([node]))[0] - scene.clip_plane[0]) @ scene.clip_plane[1]) > 0:
         return "cut away"
     if camera is None:
         return "visible"
@@ -1178,7 +1268,7 @@ def _field_header(fld: _Field, values: np.ndarray, judged: np.ndarray, scene: _S
         note = ""
         if scene.clip_plane is not None:
             origin, normal = scene.clip_plane
-            if np.all((scene.mesh.nodes[cands] - origin) @ normal > 0):
+            if np.all((scene.place(cands) - origin) @ normal > 0):
                 note = " (in the removed part)"
         elif not np.isin(cands, surface_nodes).any():
             note = " (inside the part)"
@@ -1245,6 +1335,7 @@ def render_field(
     size: tuple[int, int] = (1280, 960),
     faces=None,
     bodies=None,
+    per_element: bool = False,
 ) -> RenderInfo:
     """Draw a scalar node field (SI, ``unit``) on the outer surface and write a PNG to ``path``.
 
@@ -1258,16 +1349,21 @@ def render_field(
     the field inside. The legend spans the data range over the shown nodes unless ``value_range`` is set.
     ``colormap`` is a name from ``style.COLORMAPS`` (default: by the sign of the field) and ``bands`` the number of equal
     colour steps, None for a continuous scale. The map ``safety_factor`` brings its own range and bands.
+    With ``per_element`` the values are one per element and each element is drawn in one colour, unsmoothed; an extreme then
+    names its ``element`` and is marked at the middle of the element's side on the surface, or of its section in a cut.
     """
     t0 = time.perf_counter()
     timings: dict[str, float] = {}
     w, h = _check_size(size)
-    v = _check_values(mesh, values)
+    picked = _picture_values(mesh, values, per_element, faces=faces, bodies=bodies)
+    v, judged = picked.values, picked.judged
     unit, label = _resolve_unit_label(unit, label, field, step_kind, title)
-    judged = selected_nodes(mesh, faces=faces, bodies=bodies)
     fld = _prepare_field(v, judged, unit=unit, label=label, value_range=value_range, colormap=colormap, bands=bands, ceiling=_ceiling(field))
+    if per_element:
+        fld.notes.append(ELEMENT_NOTE)
     disp, scale, deform_note = _deformation(mesh, displacement, deformation_scale, step_kind)
-    scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=fld.unit.to_display(v), clip=clip)
+    scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=fld.unit.to_display(picked.per_element if per_element else v), clip=clip,
+                         per_element=per_element)
     timings["scene"] = time.perf_counter() - t0
 
     canvas = _Canvas(w, h)
@@ -1287,8 +1383,8 @@ def render_field(
             marks = _extreme_marks(fld, v, judged, scene, camera, viewport)
             _mark_extremes(canvas, scene, camera, viewport, area, marks, _scene_centre_px(scene, camera, viewport), triad)
             for kind, node, text, where in marks:
-                extremes.append(Extreme(kind=kind, value=float(v[node]), text=f"{kind} {text}", node=node,
-                                        position=tuple(float(c) for c in mesh.nodes[node]), where=where))
+                extremes.append(Extreme(kind=kind, value=float(v[node]), text=f"{kind} {text}", **picked.owner(mesh, node),
+                                        position=tuple(float(c) for c in scene.place(np.array([node]))[0]), where=where))
         timings["setup"] = time.perf_counter() - t0 - timings["scene"]
         image = canvas.image()
         timings["render"] = time.perf_counter() - t0 - timings["scene"] - timings["setup"]
@@ -1304,7 +1400,7 @@ def render_field(
         colormap=fld.cmap, bands=fld.bands, deformation_scale=scale, deformation_note=deform_note, cameras=[camera],
         views=[_view_info(camera, viewport, h)],
         extremes=extremes, n_triangles=scene.n_triangles, seconds=time.perf_counter() - t0, timings=timings,
-        notes=fld.notes,
+        notes=[*fld.notes, *canvas.notes],
     )
 
 
@@ -1357,10 +1453,11 @@ def render_views(
     size: tuple[int, int] = (1280, 960),
     faces=None,
     bodies=None,
+    per_element: bool = False,
 ) -> RenderInfo:
     """Several views of one field on one sheet (2 x 2 for four views) with one shared legend.
 
-    ``unit``, ``label``, ``field``, ``step_kind`` and ``subtitle`` work as in ``render_field``.
+    ``unit``, ``label``, ``field``, ``step_kind``, ``per_element`` and ``subtitle`` work as in ``render_field``.
     Each panel marks the max and min; with tied extremes it marks a tied node visible in that panel.
     ``RenderInfo.extremes`` reports each extreme once, as visible if any panel shows it.
     """
@@ -1369,12 +1466,15 @@ def render_views(
     views = list(views)
     if not 1 <= len(views) <= 4:
         raise InputError("render_views takes one to four views")
-    v = _check_values(mesh, values)
+    picked = _picture_values(mesh, values, per_element, faces=faces, bodies=bodies)
+    v, judged = picked.values, picked.judged
     unit, label = _resolve_unit_label(unit, label, field, step_kind, title)
-    judged = selected_nodes(mesh, faces=faces, bodies=bodies)
     fld = _prepare_field(v, judged, unit=unit, label=label, value_range=value_range, colormap=colormap, bands=bands, ceiling=_ceiling(field))
+    if per_element:
+        fld.notes.append(ELEMENT_NOTE)
     disp, scale, deform_note = _deformation(mesh, displacement, deformation_scale, step_kind)
-    scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=fld.unit.to_display(v), clip=clip)
+    scene = _build_scene(mesh, faces=faces, bodies=bodies, disp=disp, values_display=fld.unit.to_display(picked.per_element if per_element else v), clip=clip,
+                         per_element=per_element)
     canvas = _Canvas(w, h)
     cameras: list[Camera] = []
     shown: list[ViewInfo] = []
@@ -1420,15 +1520,15 @@ def render_views(
     for kind, value in (("max", fld.data_hi), ("min", fld.data_lo)):
         if found[kind]:
             node, where = next((f for f in found[kind] if f[1] == "visible"), found[kind][0])
-            extremes.append(Extreme(kind=kind, value=float(value), text=f"{kind} {fld.fmt(value)}", node=node,
-                                    position=tuple(float(x) for x in mesh.nodes[node]), where=where))
+            extremes.append(Extreme(kind=kind, value=float(value), text=f"{kind} {fld.fmt(value)}", **picked.owner(mesh, node),
+                                    position=tuple(float(x) for x in scene.place(np.array([node]))[0]), where=where))
     path = Path(path)
     _write_png(image, path)
     return RenderInfo(
         path=str(path), kind="views", width=w, height=h, title=title, subtitle=subtitle, unit=unit, display_unit=fld.unit.symbol,
         value_range=(fld.lo, fld.hi), data_range=(fld.data_lo, fld.data_hi), display_range=fld.display_range,
         colormap=fld.cmap, bands=fld.bands, deformation_scale=scale, deformation_note=deform_note, cameras=cameras, views=shown,
-        extremes=extremes, n_triangles=scene.n_triangles, seconds=time.perf_counter() - t0, notes=fld.notes,
+        extremes=extremes, n_triangles=scene.n_triangles, seconds=time.perf_counter() - t0, notes=[*fld.notes, *canvas.notes],
     )
 
 
@@ -1569,7 +1669,7 @@ def render_mode_frames(
 
     gif_path, apng_path = _write_animations(directory, "mode", images, Image.fromarray, gif=gif, apng=apng, duration=frame_ms, step=step)
     return FramesInfo(frames=paths, gif=str(gif_path) if gif_path else None, apng=str(apng_path) if apng_path else None,
-                      width=w, height=h, deformation_scale=float(amp), camera=camera, seconds=time.perf_counter() - t0)
+                      width=w, height=h, deformation_scale=float(amp), camera=camera, seconds=time.perf_counter() - t0, notes=canvas.notes)
 
 
 def _open_frame(path: str):
@@ -1708,7 +1808,7 @@ def render_step_frames(
         canvas.close()
     duration = [frame_ms] * (n - 1) + [max(frame_ms, LAST_FRAME_MS)]
     gif_path, apng_path = _write_animations(directory, "steps", paths, _open_frame, gif=gif, apng=apng, duration=duration, step=step)
-    notes = list(fld.notes)
+    notes = [*fld.notes, *canvas.notes]
     if undefined:
         notes.append(f"In {undefined} of {n} frames the field has no defined value at some nodes; they are drawn grey and left out of the range.")
     return FramesInfo(
@@ -1884,5 +1984,5 @@ def render_vectors(
         value_range=(fld.lo, fld.hi), data_range=(float(data.min()), float(data.max())), display_range=fld.display_range,
         colormap=fld.cmap, bands=fld.bands, deformation_scale=None, cameras=[camera],
         views=[_view_info(camera, viewport, h)], extremes=extremes,
-        n_triangles=int(len(surf.triangles)), seconds=time.perf_counter() - t0, notes=fld.notes,
+        n_triangles=int(len(surf.triangles)), seconds=time.perf_counter() - t0, notes=[*fld.notes, *canvas.notes],
     )

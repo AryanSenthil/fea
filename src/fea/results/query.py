@@ -1205,7 +1205,7 @@ class _MomentBalance:
                 "scale": scale,
                 "note": ("moments about 'about', the centre of the undeformed part's bounding box, with the lever arms on the "
                          f"{'deformed' if self.deformed else 'undeformed'} node positions; applied = the study's loads times the step's load "
-                         "factor, moment loads included; contact is not counted; imbalance = residual over 'scale', the largest of the "
+                         "factor, moment loads included; contact between bodies acts on both of them and is not added; imbalance = residual over 'scale', the largest of the "
                          "applied moment, the reaction moment and the net force times the diagonal of that box")}
 
 
@@ -1219,7 +1219,7 @@ def _balance(applied: np.ndarray, reaction: Sequence[float], *, carried: float =
     return {"applied": applied.tolist(), "reaction": r.tolist(), "residual": resid.tolist(), "unit": "N",
             "imbalance": float(np.linalg.norm(resid) / scale) if scale > NET_FORCE_FLOOR * carried else None,
             "note": ("applied = the study's loads times the step's load factor" + (", pressures on the deformed faces" if follower else "")
-                     + "; contact and springs are not counted")}
+                     + "; contact between bodies acts on both of them, so it cancels in the sum and is not added")}
 
 
 def _heat_balance(mesh: Mesh, study: Mapping[str, Any], step: ResultStep, backend: str) -> tuple[dict[str, Any] | None, str | None]:

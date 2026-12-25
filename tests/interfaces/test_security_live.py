@@ -58,7 +58,6 @@ def serving(folder: Path, **kwargs):
 @pytest.fixture(scope="module")
 def live(tmp_path_factory, http_commands):
     """The server as it ships: MCP mounted, one trusted browser origin."""
-    pytest.importorskip("fea.interfaces.mcp")
     with serving(tmp_path_factory.mktemp("live"), mcp="auto", allowed_origins=[ORIGIN]) as s:
         yield s
 
@@ -250,8 +249,9 @@ def test_mcp_is_served_only_behind_the_token(live):
 
 
 def test_mcp_cannot_be_mounted_or_served_without_the_token_check(http_commands, tmp_path):
-    fastapi = pytest.importorskip("fastapi")
-    fastmcp = pytest.importorskip("fastmcp")
+    import fastapi
+    import fastmcp
+
     bare = fastapi.FastAPI()
     with pytest.raises(RuntimeError, match="token check"):
         iserver.mount_mcp(bare, fastmcp.FastMCP("toy"))
@@ -306,7 +306,6 @@ def test_an_odd_last_event_id_is_ignored(live, value):
 
 
 def test_the_token_is_in_no_log_line_url_or_answer(tmp_path, http_commands, caplog):
-    pytest.importorskip("fea.interfaces.mcp")
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 

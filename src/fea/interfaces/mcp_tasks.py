@@ -75,7 +75,7 @@ __all__ = [
 #: to review. Claude Code clamps whatever is sent to 250..30,000 ms and uses 2,000 when none is sent.
 TASK_POLL_INTERVAL_MS = 1000
 #: How long a task stays readable after it was created, in milliseconds. None means "no limit":
-#: a task is an engine job, and jobs are kept in the workspace catalog until the owner removes them.
+#: a task is an engine job, and jobs are kept in the workspace catalog until ``job.remove`` deletes them. After that the task is not found.
 TASK_TTL_MS: int | None = None
 
 #: Job state -> task status (see the table in the module docstring).
@@ -218,7 +218,7 @@ class EngineTasks(ServerExtension):
 
     async def _handle_update(self, ctx: ServerRequestContext[Any, Any], params: UpdateTaskParams) -> dict[str, Any]:
         self._check_request(ctx, params.task_id)
-        await self._job(params.task_id)  # an unknown task is an error; answers nobody asked for are ignored
+        await self._job(params.task_id)  # an unknown task is an error; no job asks for input, and the extension wants unknown answers ignored
         return {}
 
     async def _handle_cancel(self, ctx: ServerRequestContext[Any, Any], params: TaskParams) -> dict[str, Any]:

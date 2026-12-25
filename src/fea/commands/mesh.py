@@ -98,7 +98,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------ named constants (the owner may change them)
-#: Time limit of ``mesh.generate`` when none is given, s. Three million nodes take about 40 s, so an hour means it hangs.
+#: Time limit of ``mesh.generate`` when none is given, s. Three million nodes took about 40 s on the first workstation, so an hour means it hangs.
 DEFAULT_TIMEOUT = 3600.0
 #: Above this estimate ``mesh.plan`` points out that the solve will be long.
 MANY_NODES = 2_000_000
@@ -110,7 +110,7 @@ THICKNESS_SAMPLES, SAMPLES_PER_TRIANGLE = 100_000, (1, 4, 9, 16, 25, 36, 49, 64,
 #: Rows in the answer of ``mesh.thickness``, and the share of missing measurements that is worth a note.
 THIN_FACES, THIN_WALLS, THIN_BODIES, MISSING_NOTE = 10, 8, 20, 0.02
 #: A wall with fewer elements than this through it is listed as thin for the element size.
-FEW_ELEMENTS = 2.0
+FEW_ELEMENTS = float(FEWEST_THROUGH_WALL)
 #: This many of the listed poor elements beside one face make a hint to refine that face.
 CLUSTER = 3
 PICTURE_SIZE, MIN_PIXELS, MAX_PIXELS = (1280, 960), 480, 4096
@@ -164,7 +164,7 @@ class RecipeArgs(GeometryArgs):
         "Elements wanted through the thinnest wall. A number given here makes the elements as small as that takes, up to about 3 million nodes when the wall is only "
         "estimated; the finished mesh is measured and the answer says how many were reached. Default: 3 (1 for quick), without that effort."))
     refinements: list[Refinement] = Field(default_factory=list, max_length=MAX_REFINEMENTS, description="Smaller elements on chosen faces, such as holes and fillets where the stress peaks.")
-    point_sizes: list[PointRefinement] = Field(default_factory=list, max_length=MAX_REFINEMENTS, description="Smaller elements around points, where no whole face needs them. Gmsh only.")
+    point_sizes: list[PointRefinement] = Field(default_factory=list, max_length=MAX_REFINEMENTS, description="Smaller elements around points, where no whole face needs them. The answer says when they were not reached.")
     curved: bool = Field(True, description="Elements follow curved faces. False: straight-sided elements, less exact on round shapes but never folded.")
     conformal_interfaces: bool = Field(True, description="Bodies that touch share nodes, as if bonded. False: separate bodies, for contact or a gap.")
     deterministic: bool = Field(True, description="The same input gives exactly the same mesh. False: faster above about a million nodes, not repeatable.")
@@ -182,8 +182,6 @@ class RecipeArgs(GeometryArgs):
             raise ValueError("elements_per_circle must be 0 (off) or at least 3")
         if self.wall_thickness is not None and "wall_thickness" in self.extra:
             raise ValueError("give wall_thickness once: as an argument, not in 'extra'")
-        if self.mesher == "tetwild" and self.point_sizes:
-            raise ValueError("fTetWild cannot make smaller elements around a point: use mesher 'gmsh', or 'refinements' on the faces near the point_sizes")
         return self
 
     def recipe(self) -> MeshRecipe:
@@ -352,7 +350,7 @@ def _about_the_walls(model: GeometryModel, resolved: ResolvedRecipe, asked: int 
     average = "the average over each body (2 x volume / surface), so a thin rib on a thick part is not seen"
     if wall is not None:
         if estimated:
-            out.append(f"The wall thickness is a rough estimate: {average}. mesh.thickness measures the walls; give the result as wall_thickness.")
+            out.append(f"The wall thickness is a rough estimate: {average}. mesh.thickness measures the walls; give the result as wall_thickness, or mesh.generate measure_walls=true.")
         suggested = WALL_ELEMENTS.get(resolved.fidelity, FEWEST_THROUGH_WALL)
     else:
         wall, estimated, suggested = estimate_wall_thickness(model), True, FEWEST_THROUGH_WALL
@@ -385,13 +383,22 @@ class GenerateArgs(RecipeArgs):
     timeout: Time = Field(DEFAULT_TIMEOUT, gt=0, description="Stop after this time: s, or text such as '5 min'. It covers the fallback too. Default 1 hour.")
     memory_limit_gb: float | None = Field(None, gt=0, description=(
         "Stop the mesher when it needs more memory than this, GB. Default: no limit of its own; the limit of the job counts all the same."))
+    measure_walls: bool = Field(False, description=(
+        "Measure the walls first, as mesh.thickness does (a few seconds), and take the thinnest one as wall_thickness. For parts with a thin rib or wall on a thick body: "
+        "without it the recipe takes the average over each body, which does not see the rib. It can take many more nodes."))
     reuse: bool = Field(True, description="Return a stored mesh made with exactly the same settings. False: make it again.")
     owner_accepts_failed_geometry: bool = Field(False, description=(
         "Mesh a part that failed its geometry check. True only when the owner has seen why it failed and said yes. Never set it on your own judgement. "
         "The mesh and every answer about it say so."))
     accept_large_mesh: bool = Field(False, description=(
         f"Mesh although more than {MAX_NODES:,} nodes are expected. The estimate can be too high (see mesh.plan); a mesh that really has more than about that many "
-        "cannot be stored or solved on this machine, and making it can take all memory. Give a larger size instead whenever that will do."))
+        "cannot be solved on this machine, and making it can take all memory. Give a larger size instead whenever that will do."))
+
+    @model_validator(mode="after")
+    def _one_wall(self):
+        if self.measure_walls and (self.wall_thickness is not None or self.extra.get("wall_thickness") is not None):
+            raise ValueError("give either wall_thickness or measure_walls=true, not both")
+        return self
 
 
 class GenerateOutput(MeshSummary):
@@ -419,8 +426,11 @@ def generate(ctx: Context, args: GenerateArgs) -> GenerateOutput:
     recipe = args.recipe()
     for r in args.refinements:
         pick_faces(m, r.faces, load_cad=True)  # a rule that picks nothing is refused here, in the words of the commands
+    thin, thin_notes = _thinnest_wall(ctx, m) if args.measure_walls else (None, [])
+    if thin is not None:
+        recipe = recipe.model_copy(update={"extra": {**recipe.extra, "wall_thickness": thin.thickness}})
     resolved = resolve_recipe(m, recipe)
-    _check_size(ctx, m, resolved, args)
+    _check_size(ctx, m, resolved, args, thin)
     ctx.check_cancelled()
     ctx.progress(0.01, f"meshing with elements of {length_text(resolved.size)}")
 
@@ -455,6 +465,7 @@ def generate(ctx: Context, args: GenerateArgs) -> GenerateOutput:
     about = summary(ctx.workspace, stored)
     if bad := mesh.meta.get("replaced_unreadable"):
         about["notes"].append(f"this mesh was stored before, but its file could not be read, so it was made again: {clip(bad, 500)}")
+    about["notes"] += thin_notes
     about["notes"] += [clip(p["message"], 500) for p in mesh.meta.get("point_sizes") or [] if "message" in p]
     ctx.progress(1.0, f"{DONE_WORDS[about['usable']]}: {mesh.n_nodes:,} nodes")
     # the options that were not known are those of this call: a mesh from the store holds the ones of the call that made it
@@ -481,7 +492,21 @@ def _check_gate(model: GeometryModel, owner_accepts: bool) -> bool:
     raise GateFailure(f"geometry {model.name!r} did not pass the geometry check")  # not reached: require_gate raises
 
 
-def _check_size(ctx: Context, model: GeometryModel, resolved: ResolvedRecipe, args: GenerateArgs) -> None:
+def _thinnest_wall(ctx: Context, model: GeometryModel) -> tuple[ThinSpot, list[str]]:
+    """The thinnest wall of the part, measured now, and what to say about it with the mesh."""
+    _, maps, open_bodies = _measure_bodies(ctx, model, "ray", (0.0, 0.01))
+    measured = [(b, t) for b, t in maps if t.valid.any()]
+    if not measured:
+        raise MeshError(f"no wall of {model.name!r} could be measured: its surface is open or turned inside out", code="no_thickness",
+                        hint="leave measure_walls out, or give wall_thickness; geometry.gate says what is wrong with the part")
+    spot = _thinnest(measured)
+    notes = [f"The walls were measured first: the thinnest is {spot.text}, behind face {spot.face} at {place_text([v or 0.0 for v in spot.position])}. The recipe took that wall."]
+    if open_bodies:
+        notes.append(_open_note(open_bodies))
+    return spot, notes
+
+
+def _check_size(ctx: Context, model: GeometryModel, resolved: ResolvedRecipe, args: GenerateArgs, thin: ThinSpot | None = None) -> None:
     """Refuse a mesh that this machine could not solve before the mesher fills the memory with it; a stored one is returned all the same."""
     expected = estimate(model, resolved, FTETWILD if args.mesher == "tetwild" else GMSH).nodes + _nodes_at_points(resolved)
     large = too_many_nodes(model, resolved, expected)
@@ -490,8 +515,10 @@ def _check_size(ctx: Context, model: GeometryModel, resolved: ResolvedRecipe, ar
     if args.accept_large_mesh:
         log.warning("meshing geometry %s with about %s nodes: accepted by the caller", model.id, f"{expected:,}")
         return
+    wall = "" if thin is None else (f"The size follows from the thinnest wall that was measured, {thin.text} behind face {thin.face}: where that is only a sharp edge "
+                                    "or a taper, leave measure_walls out. Or ")
     raise InputError(large[0], code="mesh_too_large", details={"expected_nodes": expected, "limit": MAX_NODES, "size_m": digits(resolved.size)},
-                     hint=f"{large[1]}. To mesh it all the same: accept_large_mesh=true")
+                     hint=f"{wall}{large[1]}. To mesh it all the same: accept_large_mesh=true")
 
 
 # ---------------------------------------------------------------------------------------------- list
@@ -745,6 +772,43 @@ class ThicknessOutput(BaseModel):
     notes: list[str]
 
 
+def _measure_bodies(ctx: Context, model: GeometryModel, method: str, span: tuple[float, float]) -> tuple[Any, list[tuple[int, Any]], list[int]]:
+    """The part's triangles, the thickness map of every body, and the bodies whose surface is open; progress runs over ``span``."""
+    from fea.mesh.surface import tessellate_model
+    from fea.mesh.thickness import thickness_map
+
+    start, end = span
+    ctx.progress(start, "loading the CAD shape")
+    surface = tessellate_model(model)
+    if not surface.n_triangles:
+        raise MeshError(f"geometry '{model.id}' has no surface to measure", code="empty_surface", hint="geometry.gate says what is wrong with it")
+    per = next((k for k in SAMPLES_PER_TRIANGLE if k * surface.n_triangles >= THICKNESS_SAMPLES), SAMPLES_PER_TRIANGLE[-1])
+    maps, open_bodies = [], []
+    # one body at a time, so that a touching neighbour does not count as more wall
+    bodies = [b.id for b in model.bodies] or [0]
+    for k, body in enumerate(bodies):
+        ctx.check_cancelled()
+        ctx.progress(start + (end - start) * (0.1 + 0.9 * k / len(bodies)), f"measuring body {body}" if body else "measuring the surface")
+        rows = surface.body_triangles(body)[0] if body else slice(None)
+        triangles = surface.body_surface(body) if body else surface.triangles
+        t = thickness_map(surface.vertices, triangles, face_ids=surface.tri_face[rows], samples_per_triangle=per, method=method)
+        maps.append((body, t))
+        if not t.info["closed"]:
+            open_bodies.append(body)
+    ctx.check_cancelled()
+    return surface, maps, open_bodies
+
+
+def _thinnest(measured: list[tuple[int, Any]]) -> ThinSpot:
+    body, t = min(measured, key=lambda bt: bt[1].min_thickness)
+    r = t.thinnest()
+    return ThinSpot(thickness=digits(r["thickness_m"]) or 0.0, text=length_text(r["thickness_m"]), position=metres(r["point_m"]), opposite=metres(r["opposite_m"]), face=r["face_id"], body=body)
+
+
+def _open_note(open_bodies: list[int]) -> str:
+    return f"the surface of body {ranges(open_bodies, 200)} is not closed, so a wall there can be measured wrongly or not at all"
+
+
 @command("mesh.thickness", summary="Measure the wall thickness of a part everywhere and suggest an element size from it. A suggestion, never a rule.",
          input=ThicknessArgs, output=ThicknessOutput, long_running=True, tags=("mesh",))
 def thickness(ctx: Context, args: ThicknessArgs) -> ThicknessOutput:
@@ -752,35 +816,12 @@ def thickness(ctx: Context, args: ThicknessArgs) -> ThicknessOutput:
     a thin wall is usually well described with 2 to 3 of these elements through it, but the owner chooses."""
     from fea.core.study import MeshRecipe
     from fea.mesh.recipes import resolve_recipe
-    from fea.mesh.surface import tessellate_model
-    from fea.mesh.thickness import (
-        ELEMENTS_THROUGH_THICKNESS,
-        suggest_element_size,
-        thickness_map,
-        thin_region_report,
-    )
+    from fea.mesh.thickness import ELEMENTS_THROUGH_THICKNESS, suggest_element_size, thin_region_report
 
     began = time.perf_counter()
     geometry = open_geometry(ctx.workspace, args.geometry_id)
     m = geometry.model
-    ctx.progress(0.0, "loading the CAD shape")
-    surface = tessellate_model(m)
-    if not surface.n_triangles:
-        raise MeshError(f"geometry '{m.id}' has no surface to measure", code="empty_surface", hint="geometry.gate says what is wrong with it")
-    per = next((k for k in SAMPLES_PER_TRIANGLE if k * surface.n_triangles >= THICKNESS_SAMPLES), SAMPLES_PER_TRIANGLE[-1])
-    maps, open_bodies = [], []
-    # one body at a time, so that a touching neighbour does not count as more wall
-    bodies = [b.id for b in m.bodies] or [0]
-    for k, body in enumerate(bodies):
-        ctx.check_cancelled()
-        ctx.progress(0.1 + 0.8 * k / len(bodies), f"measuring body {body}" if body else "measuring the surface")
-        rows = surface.body_triangles(body)[0] if body else slice(None)
-        triangles = surface.body_surface(body) if body else surface.triangles
-        t = thickness_map(surface.vertices, triangles, face_ids=surface.tri_face[rows], samples_per_triangle=per, method=args.method)
-        maps.append((body, t))
-        if not t.info["closed"]:
-            open_bodies.append(body)
-    ctx.check_cancelled()
+    surface, maps, open_bodies = _measure_bodies(ctx, m, args.method, (0.0, 0.9))
     ctx.progress(0.92, "summing up")
     measured = [(b, t) for b, t in maps if t.valid.any()]
     values, weights = _joined(measured)
@@ -791,16 +832,14 @@ def thickness(ctx: Context, args: ThicknessArgs) -> ThicknessOutput:
     notes = [f"measured on flat triangles that follow the CAD surface; on round walls the value is up to about {100 * _chord_error(surface):.1g} % low or high"] if any(
         f.surface_type != "plane" for f in m.faces) else []
     if open_bodies:
-        notes.append(f"the surface of body {ranges(open_bodies, 200)} is not closed, so a wall there can be measured wrongly or not at all")
+        notes.append(_open_note(open_bodies))
     if n_missing > MISSING_NOTE * n_points:
         notes.append(f"nothing could be measured at {100 * n_missing / n_points:.2g} % of the places")
     notes += part_notes(geometry)
 
     spot, suggestions = None, []
     if measured:
-        body, t = min(measured, key=lambda bt: bt[1].min_thickness)
-        r = t.thinnest()
-        spot = ThinSpot(thickness=digits(r["thickness_m"]) or 0.0, text=length_text(r["thickness_m"]), position=metres(r["point_m"]), opposite=metres(r["opposite_m"]), face=r["face_id"], body=body)
+        spot = _thinnest(measured)
         for fidelity in ("accurate", "quick"):
             n = int(ELEMENTS_THROUGH_THICKNESS[fidelity])
             h = min(suggest_element_size(x, elements_through_thickness=n, fidelity=fidelity) for _, x in measured)

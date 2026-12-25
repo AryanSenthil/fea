@@ -118,7 +118,8 @@ class DoctorArgs(_Input):
 def _doctor(ctx: Context, args: DoctorArgs, deep: bool) -> DoctorReport:
     """An empty list of areas limits nothing, in both commands: system.doctor ran no check with it and said 'pass', while
     system.doctor_deep ran its deep checks. A run that made no check at all is refused: nothing was found to be in order."""
-    report = run_doctor(deep=deep, areas=args.areas or None, progress=ctx.progress, check_cancelled=ctx.check_cancelled)
+    in_cpu_lane = {"cpu_lane": True} if str(getattr(ctx, "lane", None) or "").startswith("cpu") else {}
+    report = run_doctor(deep=deep, areas=args.areas or None, progress=ctx.progress, check_cancelled=ctx.check_cancelled, **in_cpu_lane)
     if not report.checks:
         raise InputError(f"no check was run: the areas given ({', '.join(args.areas or [])}) hold no check of this run", code="no_checks",
                          hint=f"areas: {', '.join(a for a in AREAS if a != 'deep')}; the checks of 'deep' run with deep=true or as system.doctor_deep")
@@ -137,10 +138,11 @@ def doctor(ctx: Context, args: DoctorArgs) -> DoctorReport:
 
 @command("system.doctor_deep",
          summary="The machine check plus short GPU, solver and CalculiX runs, as a job with progress.",
-         input=DoctorArgs, output=DoctorReport, long_running=True, gpu=True, tags=("system",))
+         input=DoctorArgs, output=DoctorReport, long_running=True, gpu=True, gpu_optional=True, tags=("system",))
 def doctor_deep(ctx: Context, args: DoctorArgs) -> DoctorReport:
     """Same report as system.doctor with deep=true, run as a job: each end-to-end check runs in its own process
-    with a timeout, so a hang or crash in one library is reported as a failed check."""
+    with a timeout, so a hang or crash in one library is reported as a failed check. In an engine without a GPU lane
+    it runs in a CPU lane: the checks of the CPU solvers run and those on the card are left out."""
     return _doctor(ctx, args, True)
 
 

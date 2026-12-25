@@ -405,7 +405,6 @@ def test_coarse_loaded_face():
 
 @pytest.mark.parametrize("layers", [1, 2, 3])
 def test_elements_through_the_wall_are_measured(layers):
-    pytest.importorskip("fea.mesh.thickness")
     m = box_mesh((0.06, 0.06, 0.004), (15 * layers, 15 * layers, layers))  # a 4 mm plate, 1 to 3 cubes thick
     checks = check_study(bar_study(), mesh=m)
     found = [c for c in checks if c.name == "elements_through_thickness"]
@@ -422,7 +421,6 @@ def test_elements_through_the_wall_are_measured(layers):
 
 
 def test_walls_of_two_joined_bodies_are_measured_one_by_one():
-    pytest.importorskip("fea.mesh.thickness")
     m = box_mesh((0.06, 0.06, 0.012), (15, 15, 3))  # three 4 mm layers of cells
     z = m.nodes[m.tets[:, :4]].mean(axis=1)[:, 2]
     m.tet_body = np.where(z > 0.008, 2, 1).astype(np.int32)  # body 2 is the top layer: one element thick
@@ -431,7 +429,6 @@ def test_walls_of_two_joined_bodies_are_measured_one_by_one():
 
 
 def test_mesh_quality_gate_is_passed_on():
-    pytest.importorskip("fea.mesh.quality")
     good = named(check_study(bar_study(), mesh=bar_mesh()), "mesh.jacobian")[0]
     assert good.status == "pass"
     m = bar_mesh()
@@ -463,7 +460,6 @@ def l_mesh() -> Mesh:
 
 
 def test_sharp_inside_corner_on_and_off_the_load_path():
-    pytest.importorskip("fea.fem.error")
     m = l_mesh()
     # held at the top of one arm, loaded at the end of the other: the load turns the corner
     s = bar_study(supports=[Fixed(faces=F(6))], loads=[ForceLoad(faces=F(2), vector=(0, 0, -10))])
@@ -505,7 +501,7 @@ def test_explicit_dynamic_step_count():
     speed = np.sqrt(al.youngs_modulus * (1 - al.poisson_ratio) / (al.density * (1 + al.poisson_ratio) * (1 - 2 * al.poisson_ratio)))
     assert c.value == pytest.approx(100.0 / (0.177 * height / speed), rel=1e-9)
     # the same step the CalculiX path expects
-    ccx = pytest.importorskip("fea.ccx.steps_nonlinear")
+    from fea.ccx import steps_nonlinear as ccx
     assert c.value == pytest.approx(100.0 / ccx.explicit_increment_estimate(m, {1: al}), rel=1e-9)
     slow = s.model_copy(update={"transient": TransientOptions(duration=0.001, scheme="explicit")})
     assert not [c for c in check_study(slow, mesh=m) if c.name == "explicit_step_count"]

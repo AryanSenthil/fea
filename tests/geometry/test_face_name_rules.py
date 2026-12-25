@@ -5,16 +5,13 @@ from __future__ import annotations
 import json
 
 import pytest
+import test_importer_parts as parts
 
-pytest.importorskip("OCP")
-
-import test_importer_parts as parts  # noqa: E402
-
-from fea.core.errors import InputError, SelectionError  # noqa: E402
-from fea.core.geometry import FacesByExtreme, FacesById, FacesByName  # noqa: E402
-from fea.geometry import heal, select, store  # noqa: E402
-from fea.geometry.gate import GateOptions  # noqa: E402
-from fea.geometry.heal import HealOptions  # noqa: E402
+from fea.core.errors import InputError, SelectionError
+from fea.core.geometry import FacesByExtreme, FacesById, FacesByName
+from fea.geometry import heal, select, store
+from fea.geometry.gate import GateOptions
+from fea.geometry.heal import HealOptions
 
 INLINE = GateOptions(isolation="inline")
 TOP = {"by": "extreme", "direction": [0, 0, 1]}

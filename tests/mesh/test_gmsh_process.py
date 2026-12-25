@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import subprocess
 import sys
@@ -14,19 +13,14 @@ from pathlib import Path
 import numpy as np
 import psutil
 import pytest
+import test_gmsh_parts as parts
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-
-from fea.core.errors import JobCancelled, MeshError  # noqa: E402
-from fea.core.mesh import Mesh  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.mesh import generate as gen  # noqa: E402
-from fea.mesh.generate import generate_mesh  # noqa: E402
-from fea.mesh.recipes import resolve_recipe  # noqa: E402
+from fea.core.errors import JobCancelled, MeshError
+from fea.core.mesh import Mesh
+from fea.core.study import MeshRecipe
+from fea.mesh import generate as gen
+from fea.mesh.generate import generate_mesh
+from fea.mesh.recipes import resolve_recipe
 
 SMALL = {"size": 0.003}  # about 10 thousand tetrahedra on the plate
 # About 1.9 million tetrahedra on the plate: more than 10 s of work, so the worker is surely busy when it is stopped.

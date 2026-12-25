@@ -89,7 +89,7 @@ def test_the_example_of_a_plastic_curve_is_one_the_material_takes():
 
 
 def test_the_numbers_of_the_fidelity_text_are_the_meshers():
-    recipes = pytest.importorskip("fea.mesh.recipes")
+    from fea.mesh import recipes
     quick, accurate = recipes.FIDELITY_DEFAULTS["quick"], recipes.FIDELITY_DEFAULTS["accurate"]
     assert (quick.bbox_divisions, quick.elements_per_circle) == (25, 8)
     assert (accurate.bbox_divisions, accurate.elements_per_circle, accurate.elements_through_thickness) == (60, 16, 3)

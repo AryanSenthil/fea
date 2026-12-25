@@ -27,7 +27,6 @@ EVERY_YES = {"owner_accepts_failed_geometry": True, "owner_accepts_mesh": True, 
 def site(tmp_path_factory):
     """A workspace of this module's own: the bar with its Gmsh mesh, a second mesh of it by the fallback mesher (which
     always asks for the owner), and a part of two bodies imported as one, which fails the geometry check."""
-    pytest.importorskip("pytetwild")
     from fea.geometry.fixtures import build
 
     folder = tmp_path_factory.mktemp("refusals")

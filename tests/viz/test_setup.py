@@ -6,15 +6,13 @@ import math
 
 import numpy as np
 import pytest
+from PIL import Image
 
-pytest.importorskip("vtkmodules")
-from PIL import Image  # noqa: E402
-
-from fea.core.errors import InputError  # noqa: E402
-from fea.core.mesh import Mesh  # noqa: E402
-from fea.core.study import StudySpec, resolve_study  # noqa: E402
-from fea.core.testing import box_mesh  # noqa: E402
-from fea.viz import faces, setup  # noqa: E402
+from fea.core.errors import InputError
+from fea.core.mesh import Mesh
+from fea.core.study import StudySpec, resolve_study
+from fea.core.testing import box_mesh
+from fea.viz import faces, setup
 
 BOX = ((0.2, 0.1, 0.05), (8, 4, 2))
 

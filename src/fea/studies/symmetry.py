@@ -65,8 +65,9 @@ MIN_FOUND = 0.5
 #: A temperature field that spans less than this share of its highest value (K) is one temperature: nothing to compare.
 FLAT_TEMPERATURE = 1e-6
 #: A displacement below this share of what the stresses can give (highest stress component over Young's modulus,
-#: times the part's diagonal) is rounding error: nothing to compare. Real ones are about that size or larger.
-FLAT_DISPLACEMENT = 1e-9
+#: times the part's diagonal) is error of the mesh: nothing to compare. Measured on parts held on every face: where the
+#: answer is zero, 1e-16 on flat sides and 3e-8 to 4e-5 on curved ones (the most on two elements); under gravity 0.01 or more.
+FLAT_DISPLACEMENT = 1e-4
 #: Above this number of elements the search for the mirrored points costs more than the check is worth.
 MAX_ELEMENTS = 2_000_000
 #: Digits to which two numbers of a study (a force, a film coefficient) must agree.
@@ -246,8 +247,8 @@ def symmetry_planes(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materi
 
 
 # ----------------------------------------------------------------------------- the answer
-def _rounding_error(mesh: Mesh, materials: Mapping[int, Material], step: ResultStep, used: np.ndarray) -> float:
-    """The largest displacement (m) that is still nothing but rounding error, from the stresses of the same step."""
+def _mesh_error(mesh: Mesh, materials: Mapping[int, Material], step: ResultStep, used: np.ndarray) -> float:
+    """The largest displacement (m) that is still nothing but error of the mesh, from the stresses of the same step."""
     stress = step.node_fields.get("stress")
     if stress is None:
         return 0.0
@@ -284,8 +285,9 @@ def symmetry_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mate
         scale = float(np.ptp(values[used])) if name == "temperature" else float(size.max())
         if name == "temperature" and scale <= FLAT_TEMPERATURE * float(size.max()):
             return SymmetryEvidence()
-        if name == "displacement" and scale <= _rounding_error(mesh, materials, step, used):
-            return SymmetryEvidence(reason="the setup is symmetric, and the displacement is zero to rounding error: there are no two sides to compare")
+        if name == "displacement" and scale <= _mesh_error(mesh, materials, step, used):
+            return SymmetryEvidence(reason="the setup is symmetric, and the displacement is zero to within the error of the mesh: "
+                                            "there are no two sides to compare")
         step_by = max(1, math.ceil(len(used) / SAMPLE_NODES))
         nodes = np.unique(np.append(used[::step_by], used[int(np.argmax(size))]))
         locator = PointLocator(mesh)

@@ -43,7 +43,6 @@ def plate_study(shop, name: str, **more) -> str:
 
 def test_a_fallback_mesh_and_a_study_without_mesh_settings_say_nothing_of_curved(shop):
     """It said "mesh.curved = False given in the study and not used (the mesh of this run was made with True)"."""
-    pytest.importorskip("pytetwild")
     wild = ask(shop.ws, "mesh.generate", geometry_id=shop.bar, fidelity="custom", size="4 mm", mesher="tetwild").mesh_id
     study_id = bar_study(shop, "No mesh settings, fallback mesh")
     seen = ask(shop.ws, "study.check", study_id=study_id, mesh_id=wild, detail="assumptions")

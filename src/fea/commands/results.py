@@ -466,7 +466,7 @@ def fields(ctx: Context, args: FieldsArgs) -> FieldsOutput:
     unread = sorted(set([*bare.node_fields, *bare.elem_fields]) - {r.name for r in rows})
     notes = list(res.material_notes)
     if unread:
-        notes.append(f"stored but without a name here, so only in the field file and results.export_vtu: {', '.join(unread)}")
+        notes.append(f"stored but without a name here, so only in the field file, results.export_vtu and, without a unit, the tables of results.tables: {', '.join(unread)}")
     return FieldsOutput(result_id=res.result_id, step=res.step_ref(pos), fields=rows, notes=notes)
 
 
@@ -1023,29 +1023,103 @@ class VtuOutput(BaseModel):
     notes: list[str]
 
 
-@command("results.export_vtu", summary="Write one step as a .vtu file for ParaView and other VTK tools.",
-         input=StepArgs, output=VtuOutput, read_only=False, destructive=False, idempotent=True, tags=("results",))
-def export_vtu(ctx: Context, args: StepArgs) -> VtuOutput:
-    """Holds the mesh, the body ids and the stored fields of the step in SI units; derived fields such as von Mises are
-    not in it. ParaView also opens the result's own fields.vtkhdf directly, with every step."""
-    from fea.core.results import FIELD_UNITS
+def _write_vtu(ctx: Context, res: OpenResult, pos: int) -> Path:
+    """Write a step into the folder of exports. VTK does it, so in the engine service this runs in the render helper, like a picture."""
     from fea.viz.helper import run_picture
 
-    res = open_result(ctx.workspace, args.result_id)
-    pos = res.pick_step(args.step)
     folder = ctx.workspace.result_dir(res.result_id) / EXPORTS_DIR
     folder.mkdir(exist_ok=True)
     name = f"step_{pos:03d}.vtu"
-    try:  # VTK writes the file, so in the engine service this runs in the render helper, like a picture
-        path = run_picture("export_vtu", ctx.workspace.root, res.result_id, pos, folder / name, timeout=EXPORT_TIMEOUT_S, check_cancelled=ctx.check_cancelled)
+    try:
+        return Path(run_picture("export_vtu", ctx.workspace.root, res.result_id, pos, folder / name, timeout=EXPORT_TIMEOUT_S, check_cancelled=ctx.check_cancelled))
     except FeaError:
         for left in folder.glob(f".{name}.*"):  # half a file, when the helper was stopped while writing
             left.unlink(missing_ok=True)
         raise
+
+
+@command("results.export_vtu", summary="Write one step as a .vtu file for ParaView and other VTK tools.",
+         input=StepArgs, output=VtuOutput, read_only=False, destructive=False, idempotent=True, tags=("results",))
+def export_vtu(ctx: Context, args: StepArgs) -> VtuOutput:
+    """Holds the mesh, the body ids and the stored fields of the step in SI units; derived fields such as von Mises are
+    not in it. ParaView also opens the result's own fields.vtkhdf directly, with every step; results.export_series writes
+    every step as .vtu files."""
+    from fea.core.results import FIELD_UNITS
+
+    res = open_result(ctx.workspace, args.result_id)
+    pos = res.pick_step(args.step)
+    path = _write_vtu(ctx, res, pos)
     bare = res.bare_step(pos)
     notes = ["mode shapes have no physical amplitude"] if res.step_ref(pos).kind in ("mode", "buckling_mode") else []
-    return VtuOutput(result_id=res.result_id, step=res.step_ref(pos), path=str(path), size_bytes=Path(path).stat().st_size,
+    return VtuOutput(result_id=res.result_id, step=res.step_ref(pos), path=str(path), size_bytes=path.stat().st_size,
                      arrays={n: FIELD_UNITS.get(n, "unknown") for n in [*bare.node_fields, *bare.elem_fields]}, notes=notes)
+
+
+# ------------------------------------------------------------------------------------- export_series
+
+
+class SeriesArgs(ResultArgs):
+    steps: list[int] | None = Field(None, min_length=1, description=(
+        "Step numbers to write, as in results.info; they are written in their stored order. Default: every step."))
+
+
+class SeriesOutput(BaseModel):
+    result_id: str
+    path: str = Field(description="The .pvd index, inside the workspace. Open this one in ParaView: it lists the files of all steps.")
+    files: list[str] = Field(description="The .vtu files beside it, one per step.")
+    steps: list[int] = Field(description="The step of each file.")
+    times: list[float] = Field(description="What ParaView's time shows for each file.")
+    time_meaning: str = Field(description="What those numbers are: the time in s, the load factor, or the step number.")
+    total_bytes: int
+    notes: list[str]
+
+
+#: Step kinds whose value can stand as ParaView's time, and what it is.
+_SERIES_TIME = {"time": "time in s", "increment": "load factor"}
+
+
+def _series_times(refs: list[StepRef]) -> tuple[list[float], str]:
+    """The time of each step for the index: its own value where the steps follow each other, else the step number."""
+    kinds, values = {r.kind for r in refs}, [r.value for r in refs]
+    if len(kinds) == 1 and (meaning := _SERIES_TIME.get(refs[0].kind)) and None not in values:
+        if all(b > a for a, b in zip(values, values[1:], strict=False)):
+            return [float(v) for v in values], meaning
+    return [float(r.step) for r in refs], "step number"
+
+
+@command("results.export_series", summary="Write every step as a .vtu file with one .pvd index, which ParaView opens as a series.",
+         input=SeriesArgs, output=SeriesOutput, long_running=True, read_only=False, destructive=False, idempotent=True, tags=("results",))
+def export_series(ctx: Context, args: SeriesArgs) -> SeriesOutput:
+    """For tools that cannot read the result's own fields.vtkhdf, which holds every step already. The files hold
+    what results.export_vtu writes: the stored fields in SI units, no derived ones. A cancelled job leaves no new file."""
+    from fea.results.store import write_pvd
+
+    res = open_result(ctx.workspace, args.result_id)
+    chosen = sorted({res.pick_step(k) for k in args.steps}) if args.steps is not None else list(range(res.n_steps))
+    if not chosen:
+        res.pick_step(None)  # says that there is no step
+    folder = ctx.workspace.result_dir(res.result_id) / EXPORTS_DIR
+    before = set(folder.glob("*.vtu"))
+    files: list[Path] = []
+    try:
+        for i, pos in enumerate(chosen):
+            ctx.check_cancelled()
+            ctx.progress(i / len(chosen), f"writing step {pos}, {i + 1} of {len(chosen)}")
+            files.append(_write_vtu(ctx, res, pos))
+        ctx.check_cancelled()
+    except FeaError:
+        for new in set(files) - before:
+            new.unlink(missing_ok=True)
+        raise
+    refs = [res.step_ref(k) for k in chosen]
+    times, meaning = _series_times(refs)
+    index = write_pvd(folder / "steps.pvd", [(t, f.name) for t, f in zip(times, files, strict=True)])  # last, so it never names a missing file
+    ctx.progress(1.0, "series written")
+    notes = [f"ParaView's time is the {meaning}"]
+    if any(r.kind in ("mode", "buckling_mode") for r in refs):
+        notes.append("mode shapes have no physical amplitude")
+    return SeriesOutput(result_id=res.result_id, path=str(index), files=[str(f) for f in files], steps=chosen, times=times, time_meaning=meaning,
+                        total_bytes=index.stat().st_size + sum(f.stat().st_size for f in files), notes=notes)
 
 
 # --------------------------------------------------------------------------------------------- tables

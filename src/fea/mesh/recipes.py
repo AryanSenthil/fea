@@ -36,6 +36,7 @@ from fea.core.errors import InputError
 from fea.core.geometry import FaceInfo, GeometryModel
 from fea.core.study import MeshRecipe
 from fea.core.units import to_si
+from fea.mesh.walls import RECIPE_DIVISIONS, RECIPE_ELEMENTS
 
 #: Threads one meshing process uses unless the recipe says otherwise (2D meshing flattens past 8).
 DEFAULT_THREADS = 8
@@ -55,10 +56,11 @@ TETS_PER_CUBE = 4.2
 #: TET10 nodes per tetrahedron on the same meshes (1.43 at 660k tetrahedra, 1.50 at 138k).
 NODES_PER_TET = 1.45
 #: Nodes of a mesh of volume V and surface A at one element size h well below the walls: ``A3 V/h^3 + A2 A/h^2``. Fitted to 84
-#: Gmsh meshes of nine catalogue parts (scratch/integ_commands_mesh/fit2.py). ``ASKED_WALL_NODES`` is counted with these.
+#: Gmsh meshes of nine catalogue parts; that script is not kept. ``tests/mesh/measure_node_counts.py`` measures them again.
+#: ``ASKED_WALL_NODES`` is counted with these.
 NODES_PER_VOLUME, NODES_PER_AREA = 5.9, 4.2
 #: Nodes from the faces of the part, for any size up to that of the whole part (``expected_nodes``). Fitted to 629 Gmsh meshes of
-#: 58 parts with sizes from 0.0025 to 1 times the diagonal (scratch/second_fix/mesh-size/fit4.py). A face of area A has at
+#: 58 parts with sizes from 0.0025 to 1 times the diagonal; the same script checks the estimate. A face of area A has at
 #: least ``TRIS_PER_AREA A/h^2`` triangles, and an edge of length L about ``L/h + EDGE_ROUNDING`` elements, never less than one.
 TRIS_PER_AREA, EDGE_ROUNDING = 2.5, 0.6
 #: A wall of one element has 3 nodes per surface triangle; behind many elements this share of them is left to the surface.
@@ -66,9 +68,9 @@ THICK_SURFACE_SHARE = 0.35
 #: Behind a face with smaller elements the size grows back by about this much per unit of depth.
 FINE_FACE_GRADING = 0.13
 #: A number of elements through the wall that was asked for (with the wall itself only estimated) makes the elements smaller
-#: until the mesh is expected to have this many nodes. Three million is the largest mesh that was made and timed here (40 s),
-#: and what the accurate level itself makes of a thin-walled box; a 1 mm wall in a 100 mm box with two elements takes 1.3
-#: million. To go further, give the size or the measured wall thickness.
+#: until the mesh is expected to have this many nodes. Three million is the largest mesh that was made and timed (40 s, on the first
+#: workstation), and what the accurate level itself makes of a thin-walled box; a 1 mm wall in a 100 mm box with two elements
+#: takes 1.3 million. To go further, give the size or the measured wall thickness.
 ASKED_WALL_NODES = 3_000_000
 #: Outside the sphere of a point size the element size grows by this much per unit distance, so that neighbouring
 #: elements differ by about 30 percent.
@@ -102,11 +104,11 @@ class FidelityDefaults:
 #: The dial. Suggested values, for the owner to review.
 FIDELITY_DEFAULTS: dict[str, FidelityDefaults] = {
     "quick": FidelityDefaults(
-        bbox_divisions=25.0, max_bbox_divisions=100.0, elements_through_thickness=1, elements_per_circle=8,
+        bbox_divisions=RECIPE_DIVISIONS["quick"], max_bbox_divisions=100.0, elements_through_thickness=RECIPE_ELEMENTS["quick"], elements_per_circle=8,
         min_size_ratio=0.25, optimize_netgen=False, high_order_optimize=0,
     ),
     "accurate": FidelityDefaults(
-        bbox_divisions=60.0, max_bbox_divisions=300.0, elements_through_thickness=3, elements_per_circle=16,
+        bbox_divisions=RECIPE_DIVISIONS["accurate"], max_bbox_divisions=300.0, elements_through_thickness=RECIPE_ELEMENTS["accurate"], elements_per_circle=16,
         min_size_ratio=0.1, optimize_netgen=False, high_order_optimize=0,
     ),
 }
@@ -275,7 +277,7 @@ def _positive(name: str, value: float) -> float:
     return float(value)
 
 
-def _point_sizes(recipe: MeshRecipe, size: float, box: Any, notes: list[str]) -> list[ResolvedPointSize]:
+def resolve_point_sizes(recipe: MeshRecipe, size: float, box: Any, notes: list[str]) -> list[ResolvedPointSize]:
     """The recipe's point sizes in concrete numbers; one that cannot refine anything is said to change nothing."""
     out = []
     for index, item in enumerate(recipe.point_sizes):
@@ -385,7 +387,7 @@ def resolve_recipe(model: GeometryModel, recipe: MeshRecipe | None = None) -> Re
         ResolvedRefinement(face_ids=_face_ids(model, r.faces), size=_positive("refinement size", r.size))
         for r in recipe.refinements
     ]
-    point_sizes = _point_sizes(recipe, size, box, notes)
+    point_sizes = resolve_point_sizes(recipe, size, box, notes)
     if recipe.envelope is not None:
         notes.append(f"envelope {recipe.envelope:.4g} m is for the fTetWild mesher only; Gmsh puts its nodes on the CAD surface itself")
     if recipe.min_size is not None:

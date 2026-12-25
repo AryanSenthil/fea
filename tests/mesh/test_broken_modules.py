@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from fea.core.geometry import FacesByPlane
-from fea.geometry import select
+from fea.geometry import gate, select
 from fea.mesh import generate, recipes
 
 
@@ -35,3 +35,12 @@ def test_a_face_rule_of_a_refinement_needs_the_selection(monkeypatch):
     _broken(monkeypatch, "fea.geometry.select")
     with pytest.raises(ImportError, match="fea.geometry.select"):
         recipes._face_ids(SimpleNamespace(faces=[]), FacesByPlane(normal=(0.0, 0.0, 1.0)))
+
+
+def test_the_geometry_check_needs_the_triangulation(monkeypatch):
+    """The part passed with a warning that its surfaces could not be triangulated."""
+    from test_gmsh_parts import box_shape
+
+    _broken(monkeypatch, "fea.mesh.surface")
+    with pytest.raises(ImportError, match="fea.mesh.surface"):
+        gate.run_gate(box_shape(), 1e-3, options=gate.GateOptions(isolation="inline"))

@@ -5,6 +5,10 @@ SI unit (``"Pa"``, ``"m"``: results) or by its quantity (``"length"``, ``"pressu
 quantities are written exactly like their SI unit. Lengths and times in a setup are the exception: they stay in mm and
 ms further down, as on a drawing (0.15 mm), where a result switches to the unit that reads best (150 µm).
 
+A set-up picture takes some of its lines from ``fea.studies.describe``, which has a table of its own. So that one legend
+follows one rule, a quantity here changes its unit at the same size as there (``tests/viz/test_units.py`` holds the two
+together). Three things still differ: areas and volumes, the unit of an exact zero, and the digits (3 here, up to 4 there).
+
 Only the standard library is imported at module level.
 """
 
@@ -100,22 +104,27 @@ _LADDERS: dict[str, _Ladder] = {
     "strain": _from_one("µm/m", ("µm/m", 1e6), ("%", 100.0)),
     "": _from_one("", ("", 1.0)),
     # by quantity, where the text differs from that of the SI unit
-    "length": _Ladder((("µm", 1e6, 0.0), ("mm", 1e3, 1e-6), ("m", 1.0, 1.0)), "m"),
+    "length": _Ladder((("µm", 1e6, 0.0), ("mm", 1e3, 1e-5), ("m", 1.0, 2.0)), "m"),
     "area": _Ladder((("mm²", 1e6, 0.0), ("m²", 1.0, 0.1)), "m²"),
     "volume": _Ladder((("mm³", 1e9, 0.0), ("cm³", 1e6, 1e-6), ("m³", 1.0, 0.1)), "m³"),
     "pressure": _from_one("Pa", *_PRESSURE),
     "stress": _from_one("Pa", *_PRESSURE),
     "acceleration": _from_one("m/s²", ("m/s²", 1.0)),  # gravity
-    "mass": _from_one("kg", ("g", 1e3), ("kg", 1.0), ("t", 1e-3)),
+    "force": _Ladder((("mN", 1e3, 0.0), ("N", 1.0, 0.1), ("kN", 1e-3, 1e3), ("MN", 1e-6, 1e6)), "N"),
+    "moment": _from_one("N·m", ("N·mm", 1e3), ("N·m", 1.0), ("kN·m", 1e-3), ("MN·m", 1e-6)),
+    "velocity": _Ladder((("mm/s", 1e3, 0.0), ("m/s", 1.0, 0.1)), "m/s"),
+    "frequency": _Ladder((("Hz", 1.0, 0.0), ("kHz", 1e-3, 1e4)), "Hz"),
+    "heat_flux": _Ladder((("W/m²", 1.0, 0.0), ("kW/m²", 1e-3, 1e4), ("MW/m²", 1e-6, 1e7)), "W/m²"),
+    "mass": _Ladder((("mg", 1e6, 0.0), ("g", 1e3, 1e-3), ("kg", 1.0, 1.0), ("t", 1e-3, 1e3)), "kg"),
     "film_coefficient": _from_one("W/(m²·K)", ("W/(m²·K)", 1.0)),
-    "time": _Ladder((("µs", 1e6, 0.0), ("ms", 1e3, 1e-6), ("s", 1.0, 1.0)), "s"),
+    "time": _Ladder((("µs", 1e6, 0.0), ("ms", 1e3, 1e-3), ("s", 1.0, 1.0), ("h", 1.0 / 3600.0, 1e4)), "s"),
 }
 #: Quantities written like their SI unit.
 _QUANTITIES = {
-    "force": "N", "moment": "N*m", "power": "W", "heat_flux": "W/m^2", "frequency": "Hz", "temperature": "K", "temperature_delta": "K_delta",
-    "dimensionless": "",
+    "power": "W", "temperature": "K", "temperature_delta": "K_delta", "dimensionless": "",
 }
-_OWN_LADDER = ("length", "area", "volume", "pressure", "stress", "acceleration", "mass", "film_coefficient", "time")
+_OWN_LADDER = ("length", "area", "volume", "force", "moment", "pressure", "stress", "velocity", "acceleration", "mass", "heat_flux",
+               "film_coefficient", "frequency", "time")
 _ALIASES = {
     "pa": "Pa", "N.m": "N*m", "N·m": "N*m", "Nm": "N*m", "W/m2": "W/m^2", "W/m²": "W/m^2", "W/m3": "W/m^3",
     "W/m³": "W/m^3", "J/m3": "J/m^3", "J/m³": "J/m^3", "m/s2": "m/s^2", "m/s²": "m/s^2", "delta_K": "K_delta", "dK": "K_delta", "ΔK": "K_delta", "1": "", "-": "", "m/m": "strain",
@@ -169,7 +178,7 @@ def format_vector(values: Any, si_unit: str) -> str:
 def format_quantity(value: float, quantity: str) -> str:
     """An SI value of a named quantity, e.g. ``1500.0, "force"`` -> ``"1.50 kN"``. An unknown quantity is an error.
 
-    Quantities: length, area, volume, force, moment, pressure, stress, acceleration, mass, power, heat_flux, film_coefficient,
+    Quantities: length, area, volume, force, moment, pressure, stress, velocity, acceleration, mass, power, heat_flux, film_coefficient,
     temperature (kelvin in, degrees Celsius out), temperature_delta, time, frequency, dimensionless.
     """
     if quantity not in _QUANTITIES and quantity not in _OWN_LADDER:

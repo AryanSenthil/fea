@@ -18,7 +18,6 @@ from fea.mesh.recipes import ResolvedRecipe
 @pytest.fixture(scope="module")
 def shop(tmp_path_factory):
     """A cube of 10 mm, a block of 60 x 30 x 6 mm and the 1 mm tube."""
-    pytest.importorskip("OCP")
     parts, folder = _module("geometry", "test_importer_parts"), tmp_path_factory.mktemp("size_asked")
     ws, ids = Workspace(folder / "ws").ensure(), {}
     shapes = {"cube": parts.box(10.0, 10.0, 10.0), "block": parts.box(60.0, 30.0, 6.0), "tube": _module("mesh", "test_gmsh_parts").tube_shape(29.0)}

@@ -14,13 +14,13 @@ from mesh_shop import chars, go
 import fea.commands._meshio as meshio
 import fea.commands.mesh  # noqa: F401 - registers the commands
 from fea.core.errors import InputError
+from fea.core.mesh import Mesh
 from fea.core.workspace import Workspace
 from fea.engine.registry import get_command
 
 
 def _parts():
     """The part builders of the geometry tests."""
-    pytest.importorskip("OCP")
     name = "geometry_part_builders"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "geometry" / "test_importer_parts.py")
@@ -137,6 +137,51 @@ def test_a_thin_rib_that_the_average_does_not_see_is_found_on_the_mesh(shop):
     # what was measured is known to the next plan of the same part
     after = go(ws, "mesh.plan", geometry_id=ids["ribbed"], fidelity="quick")
     assert any(f"Measured on {made.mesh_id}: a wall of 0.8 mm" in n for n in after.notes)
+
+
+def test_the_walls_can_be_measured_first_and_the_recipe_then_sees_the_rib(shop):
+    ws, ids = shop
+    args = {"geometry_id": ids["ribbed"], "fidelity": "quick", "elements_through_thickness": 2}
+    average, made = go(ws, "mesh.generate", **args), go(ws, "mesh.generate", measure_walls=True, **args)
+    assert average.settings.wall_thickness_from == "estimated" and average.settings.wall_thickness > 4e-3
+    assert made.settings.wall_thickness == pytest.approx(0.8e-3, rel=1e-3) and made.settings.wall_thickness_from == "given"
+    assert made.settings.size == pytest.approx(0.4e-3, rel=1e-3) and made.through_wall.reached >= 2 > average.through_wall.reached
+    (note,) = [n for n in made.notes if n.startswith("The walls were measured first")]
+    assert "the thinnest is 0.8 mm, behind face" in note and "measured first" not in " ".join(average.notes)
+    # the recipe it answers with carries the wall, so a study or another call gets the same mesh without measuring
+    assert made.recipe["extra"]["wall_thickness"] == pytest.approx(0.8e-3, rel=1e-3)
+    again = go(ws, "mesh.generate", wall_thickness=made.recipe["extra"]["wall_thickness"], **args)
+    assert again.reused and again.mesh_id == made.mesh_id
+
+
+def test_measured_walls_that_ask_for_too_much_or_are_given_twice_are_refused(shop, monkeypatch):
+    ws, ids = shop
+    with pytest.raises(InputError) as e:
+        go(ws, "mesh.generate", geometry_id=ids["ribbed"], measure_walls=True, wall_thickness="1 mm")
+    assert "not both" in f"{e.value.message} {e.value.details}"
+    monkeypatch.setattr(meshio, "MAX_NODES", 100)
+    with pytest.raises(InputError) as e:
+        go(ws, "mesh.generate", geometry_id=ids["ribbed"], fidelity="quick", measure_walls=True)
+    assert e.value.code == "mesh_too_large" and "thinnest wall that was measured, 0.8 mm behind face" in e.value.hint
+
+
+def test_the_second_mesher_makes_smaller_elements_around_a_point_too(shop):
+    """Every run of fTetWild differs. In 120 meshes the mean edge in the sphere was 1.10 to 1.51 times the size asked for (median 1.24,
+    standard deviation 0.07), and 4 of them were above 1.4: the limit of 1.4 is for the mean of five meshes, each of which reaches the size."""
+    ws, ids = shop
+    point = [{"point": ["30 mm", "15 mm", "3 mm"], "size": "1 mm", "radius": "3 mm"}]
+    args = {"geometry_id": ids["block"], "fidelity": "custom", "size": "5 mm", "mesher": "tetwild", "threads": 4}
+    edges = []
+    for _ in range(5):
+        made = go(ws, "mesh.generate", point_sizes=point, reuse=False, **args)
+        (told,) = Mesh.load(ws.mesh_dir(made.mesh_id) / "mesh.h5").meta["point_sizes"]
+        assert made.mesher == "ftetwild" and not made.reused and told["reached"] and told["n_edges"] > 100
+        assert not any("point size" in n for n in made.notes)
+        edges.append(told["mean_edge"])
+    assert len(set(edges)) > 1 and sum(edges) / len(edges) < 1.4e-3, edges  # five meshes, not one read five times
+    outside = go(ws, "mesh.generate", point_sizes=[{"point": ["30 mm", "15 mm", "3 mm"], "size": "0.4 mm"}], **args)  # one small element
+    (told,) = Mesh.load(ws.mesh_dir(outside.mesh_id) / "mesh.h5").meta["point_sizes"]
+    assert told["reached"] or any("point size 0" in n for n in outside.notes)  # reached, or said
 
 
 def test_a_size_given_alone_says_that_no_wall_was_looked_at(shop):

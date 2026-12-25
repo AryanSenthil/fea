@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from fea.core.errors import InputError
 from fea.core.testing import box_mesh
 from fea.viz import render, style
-
-pytest.importorskip("vtkmodules")
-Image = pytest.importorskip("PIL.Image")
 
 SIZE = (400, 300)
 N = 5

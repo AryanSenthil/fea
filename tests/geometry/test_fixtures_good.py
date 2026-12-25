@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("OCP")
-
-from fea.geometry.fixtures import FixtureFile, build, catalog, read_step  # noqa: E402
-from fea.geometry.fixtures import _occ as o  # noqa: E402
-from fea.geometry.fixtures.catalog import _resolve_params  # noqa: E402
+from fea.geometry.fixtures import FixtureFile, build, catalog, read_step
+from fea.geometry.fixtures import _occ as o
+from fea.geometry.fixtures.catalog import _resolve_params
 
 VOLUME_RTOL = 1e-9  # closed form vs OCCT's integral, relative
 AREA_RTOL = 1e-9  # named-face area after the round trip, relative

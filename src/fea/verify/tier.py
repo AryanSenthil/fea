@@ -16,9 +16,13 @@ Exit codes, for a scheduler:
 * 0: every target that was read is inside its band, and every solve that was started finished;
 * 1: a target missed its band;
 * 2: the command line is wrong;
-* 3: no miss, but a solve, a mesh or a case failed, or no target at all was read, so something was not checked;
+* 3: no miss, but a solve, a mesh or a case failed, a solve ended without the value of a target, or no target at all
+  was read, so something was not checked;
 * 4: the run itself broke, or another run of the tier is still going in the folder to resume;
 * 5: the tier was ended at its time limit.
+
+Without ``--cases`` a run with the in-house engine also solves the manufactured solutions
+(``fea.verify.harness_manufactured``, seconds); a rate or an error outside its limit counts as a miss.
 
 A solve that an engine refuses because it does not support it, and a mesh above the node budget, are in the report
 and do not change the exit code while other targets are read; ``outcome.json`` counts the targets that were read and
@@ -34,14 +38,14 @@ import logging
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import psutil
 
-from fea.verify.harness_model import BROKEN_CODES, CaseReport, VerificationReport, headline_results
+from fea.verify.harness_model import BROKEN_CODES, VerificationReport, count, headline_results
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +53,8 @@ EXIT_PASSED, EXIT_MISSED, EXIT_USAGE, EXIT_UNCHECKED, EXIT_BROKEN, EXIT_TIME = 0
 MEANING = {
     EXIT_PASSED: "every target that was read is inside its band and every solve that was started finished",
     EXIT_MISSED: "a target missed its band",
-    EXIT_UNCHECKED: "no target missed, but a solve, a mesh or a case failed, or no target was read, so something was not checked",
+    EXIT_UNCHECKED: "no target missed, but a solve, a mesh or a case failed, or a target or all of them could not be read, so "
+                    "something was not checked",
     EXIT_BROKEN: "the run itself broke; run.log says how",
     EXIT_TIME: "the tier was ended at its time limit; the report holds the cases that were done",
 }
@@ -73,13 +78,21 @@ def _misses(report: VerificationReport, levels: Sequence[str]) -> dict[str, floa
                 if r.verdict == "miss":
                     out[f"{case.id}.{r.target} [{variant}, {r.level}]"] = (
                         abs(r.error) / r.fail_band if r.error is not None and r.fail_band else None)
+    for m in report.manufactured:
+        if m.verdict == "miss":
+            out[f"manufactured.{m.name}"] = None if m.value is None or not m.limit else abs(m.value - m.expected) / m.limit
     return out
 
 
-def _failures(cases: Iterable[CaseReport]) -> dict[str, str]:
-    """Every solve that did not finish although the engine was to do it, with the reason."""
-    out = {}
-    for case in cases:
+def _failures(report: VerificationReport, levels: Sequence[str]) -> dict[str, str]:
+    """Every solve that did not finish although the engine was to do it, and every target that the solve which counts for
+    it left without a value (a run that stopped before the state the target reads, a field that is not there)."""
+    out = {f"manufactured.{m.name}": m.reason or "not run" for m in report.manufactured if m.verdict == "not_run"}
+    for case in report.cases:
+        for variant in case.variants():
+            level, results = headline_results(case, variant, list(levels))
+            if level is not None:
+                out |= {f"{case.id}.{r.target} [{variant}, {level}]": r.reason or "no value" for r in results if r.verdict == "not_run"}
         for r in case.runs:
             if r.status == "failed" or r.code in BROKEN_CODES:
                 out[f"{case.id} [{r.variant}, {r.level}]"] = r.reason or r.status
@@ -87,14 +100,15 @@ def _failures(cases: Iterable[CaseReport]) -> dict[str, str]:
 
 
 def _read(report: VerificationReport, levels: Sequence[str]) -> tuple[int, int, list[str]]:
-    """Targets with and without a value at the level that counts, over every variant, and the cases without any value."""
+    """Targets with and without a value at the level that counts, over every variant, and the cases without any value. A
+    target whose reference is not confirmed judges nothing and is in neither number, as in the summary of the report."""
     read = not_run = 0
     empty = []
     for case in report.cases:
         results = [r for v in case.variants() for r in headline_results(case, v, list(levels))[1]]
-        values = sum(r.value is not None or r.verdict == "miss" for r in results)  # a value that is not finite is a miss
-        read, not_run = read + values, not_run + len(results) - values
-        if not values:
+        counted = count(results)
+        read, not_run = read + counted.passed + counted.missed, not_run + counted.not_run
+        if all(r.value is None and r.verdict != "miss" for r in results):  # a value that is not finite is a miss
             empty.append(case.id)
     return read, not_run, empty
 
@@ -107,7 +121,7 @@ def judge_report(report: VerificationReport, known: Sequence[VerificationReport]
     failed_before: set[str] = set()
     for old in known:
         before |= _misses(old, LEVELS)
-        failed_before |= set(_failures(old.cases))
+        failed_before |= set(_failures(old, LEVELS))
     misses, known_lines = [], []
     for name, size in _misses(report, LEVELS).items():
         text = f"{name}: " + ("no finite value" if size is None else f"{size:.3g} x the band")
@@ -115,7 +129,7 @@ def judge_report(report: VerificationReport, known: Sequence[VerificationReport]
         accepted = old is not None and size is not None and size <= KNOWN_MISS_GROWTH * old
         (known_lines if accepted else misses).append(text)
     unchecked = []
-    for name, why in _failures(report.cases).items():
+    for name, why in _failures(report, LEVELS).items():
         (known_lines if name in failed_before else unchecked).append(f"{name}: {why}")
     if not report.complete:
         unchecked.append("the run did not reach its last case")
@@ -124,7 +138,8 @@ def judge_report(report: VerificationReport, known: Sequence[VerificationReport]
         unchecked.append("no target of any case was read; report.md says why")
     code = EXIT_MISSED if misses else EXIT_UNCHECKED if unchecked else EXIT_PASSED
     return {"exit_code": code, "misses": misses, "not_checked": unchecked, "known": known_lines,
-            "targets_read": read, "targets_not_run": not_run, "cases_without_a_value": empty}
+            "targets_read": read, "targets_not_run": not_run, "cases_without_a_value": empty,
+            "manufactured_read": sum(m.verdict != "not_run" for m in report.manufactured)}
 
 
 # ----------------------------------------------------------------------------------------- the folder
@@ -178,8 +193,10 @@ def _solve(args: argparse.Namespace) -> int:
     cases = [c.id for c in cases_for_tier(args.tier)]
     if args.cases:
         cases = [c for c in cases if c in args.cases]
+    manufactured = args.manufactured if args.manufactured is not None else not args.cases and "inhouse" in args.backends
     run_all(cases, workdir=args.folder, backends=args.backends, levels=args.levels, threads=args.threads,
             max_nodes=args.max_nodes or DEFAULT_MAX_NODES, timeout=args.solve_timeout, device=args.device, reuse=args.resume,
+            manufactured=manufactured,
             progress=lambda fraction, text: print(f"{100 * fraction:3.0f} % {text}", flush=True))
     return EXIT_PASSED
 
@@ -219,7 +236,7 @@ def run_tier(args: argparse.Namespace, command: Sequence[str]) -> tuple[Path | N
         outcome = judge_report(report, known)
     except (OSError, ValueError):
         report, outcome = None, {"misses": [], "not_checked": ["no report was written"], "known": [],
-                           "targets_read": 0, "targets_not_run": 0, "cases_without_a_value": []}
+                           "targets_read": 0, "targets_not_run": 0, "cases_without_a_value": [], "manufactured_read": 0}
     if not in_time:
         outcome["exit_code"] = EXIT_TIME
     elif code != 0 or report is None:
@@ -228,7 +245,7 @@ def run_tier(args: argparse.Namespace, command: Sequence[str]) -> tuple[Path | N
                "started": started.isoformat(timespec="seconds"), "seconds": round(time.perf_counter() - t0, 1),
                "cases_done": len(report.cases) if report else 0, "targets_read": outcome["targets_read"],
                "targets_not_run": outcome["targets_not_run"], "cases_without_a_value": outcome["cases_without_a_value"],
-               "misses": outcome["misses"],
+               "manufactured_read": outcome["manufactured_read"], "misses": outcome["misses"],
                "not_checked": outcome["not_checked"], "known": outcome["known"]}
     (folder / OUTCOME_NAME).write_text(json.dumps(outcome, indent=1), encoding="utf-8")
     if report is not None:  # verify.report shows this run as the last one
@@ -266,6 +283,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-nodes", type=_count, help="a mesh with more nodes is not solved; default 300000")
     p.add_argument("--threads", type=_count, help="threads per solve; default the machine setting")
     p.add_argument("--device", choices=("cpu", "gpu"), help="force the in-house solvers onto it; default as each case asks")
+    p.add_argument("--manufactured", action=argparse.BooleanOptionalAction,
+                   help="solve the manufactured solutions too; default yes with the in-house engine, no with --cases")
     p.add_argument("--folder", type=Path, help=argparse.SUPPRESS)  # set for the inner process
     return p
 
@@ -282,6 +301,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     outside = sorted(set(args.cases or ()) - {c.id for c in cases_for_tier(args.tier)})
     if outside:
         p.error(f"tier {args.tier} has no case {', '.join(outside)}")
+    if args.manufactured and "inhouse" not in args.backends:
+        p.error("--manufactured needs the in-house engine in --backends")
     missing = [str(k) for k in args.known if not k.is_file()]
     if missing:
         p.error(f"no report at {', '.join(missing)}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from fea.core.geometry import BodyInfo, FaceInfo, GateReport, GeometryModel
 from fea.core.mesh import TET_EDGES, Mesh, boundary_tris
 
 #: Face ids of ``box_mesh``: the six planes of the box.
@@ -74,3 +75,21 @@ def box_mesh(
     )
     mesh.validate()
     return mesh
+
+
+def box_geometry(size: tuple[float, float, float], names: dict[int, str] | None = None) -> GeometryModel:
+    """A stand-in geometry of the box that ``box_mesh`` meshes: the same face ids, no CAD file. ``names`` gives faces a name."""
+    rows, volume = [], float(np.prod(size))
+    for axis in range(3):
+        for side in range(2):
+            low, high, normal = [0.0] * 3, list(size), [0.0] * 3
+            low[axis] = high[axis] = side * size[axis]
+            normal[axis] = 2.0 * side - 1.0
+            face = 2 * axis + side + 1
+            rows.append(FaceInfo(id=face, body=1, name=(names or {}).get(face), surface_type="plane", area=volume / size[axis],
+                                 centroid=tuple((a + b) / 2 for a, b in zip(low, high, strict=True)), bbox=(*low, *high),
+                                 normal=tuple(normal), n_edges=4))
+    bbox = (0.0, 0.0, 0.0, *size)
+    body = BodyInfo(id=1, volume=volume, centroid=tuple(s / 2 for s in size), bbox=bbox, face_ids=[f.id for f in rows])
+    return GeometryModel(id="box", name="box", source_path="", source_sha256="", length_unit="m", unit_scale_to_m=1.0, bodies=[body], faces=rows,
+                         gate=GateReport(passed=True, checks=[]), brep_path="", bbox=bbox)

@@ -1,6 +1,6 @@
 """The pre-run check on values that ran to a wrong number with every check green, and on what it costs.
 
-Measured on both engines with a steel bar of 200 x 20 x 20 mm (``scratch/fix_preflight/REPORT.md``): heat drawn out
+Measured on both engines with a steel bar of 200 x 20 x 20 mm: heat drawn out
 of a part gave -2702 K, 5 kW typed for 5 W gave 300,298 K, a plastic strain in percent gave 97 times the
 displacement, and CalculiX kept only the last of two temperature changes of one body.
 """
@@ -193,7 +193,7 @@ def test_items_that_differ_are_not_repeats():
 
 def test_two_temperature_changes_of_one_body_are_named_with_their_sum():
     warm = [TemperatureChange(delta=50), TemperatureChange(bodies=BodiesById(ids=[1]), delta=30)]
-    # both backends add them up (CalculiX kept the last one until 2026-12-23: scratch/fix_preflight/probe_overlap_now.txt)
+    # both backends add them up (CalculiX kept the last one until 2026-12-23)
     for study in (bar(loads=warm), bar(loads=warm, solver=SolverOptions(backend="ccx")), bar(loads=warm, type="nonlinear_static")):
         c = one(study, "temperature_change_overlap")
         assert c.status == "warn" and "loads[0] and loads[1]" in c.message and "body 1" in c.message

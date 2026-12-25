@@ -22,6 +22,7 @@ from test_mcp_support import run
 
 from fea.core.errors import FeaError
 from fea.engine.registry import REGISTRY, CommandSpec, ImageOutput, command, command_schemas
+from fea.interfaces import http as ihttp
 from fea.interfaces import mcp as imcp
 
 WINDOWS = sys.platform == "win32"
@@ -472,7 +473,6 @@ def test_a_folder_swapped_for_a_link_after_the_check_is_not_read(shot, engine, m
 
     The old code checked the path and then read it by name: it sent the 3 by 2 picture from outside.
     """
-    ihttp = pytest.importorskip("fea.interfaces.http")
     server, outside = shot
     root = engine.workspace.root
     folder = root / "renders"
@@ -656,9 +656,8 @@ def test_a_handshake_era_client_gets_the_same_tools_without_tasks(server):
 
 def expected_fingerprints() -> dict[str, str]:
     """The same hash, computed here from the pydantic models alone."""
-    http = pytest.importorskip("fea.interfaces.http")
     return {
-        spec.name: http.schema_hash(
+        spec.name: ihttp.schema_hash(
             spec.input_model.model_json_schema(mode="validation"),
             spec.output_model.model_json_schema(mode="serialization") if spec.output_model else None,
         )
@@ -667,10 +666,9 @@ def expected_fingerprints() -> dict[str, str]:
 
 
 def test_fingerprints_equal_those_of_the_registry(server):
-    http = pytest.importorskip("fea.interfaces.http")
     prints = imcp.tool_fingerprint(server)
     assert list(prints) == sorted(support.NAMES)
-    assert prints == http.registry_fingerprint(support.NAMES)
+    assert prints == ihttp.registry_fingerprint(support.NAMES)
     assert prints == expected_fingerprints()
     assert len(set(prints.values())) == len({(s.input_model, s.output_model) for s in support.SPECS})
 

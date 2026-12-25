@@ -29,6 +29,25 @@ def _has_gpu() -> bool:
         return False
 
 
+def missing_parts() -> list[str]:
+    """What this machine lacks of the parts whose tests skip without them: a card, CalculiX, the reference solvers."""
+    s = settings()
+    wanted = (("an NVIDIA card that NVML lists", _has_gpu()),
+              ("CalculiX (setting ccx_multisolver)", s.ccx_multisolver.is_file()),
+              ("the reference solvers (setting oracle_env)", s.oracle_python.is_file()))
+    return [name for name, there in wanted if not there]
+
+
+def pytest_addoption(parser):
+    parser.addoption("--complete", action="store_true", help=(
+        "stop before the first test when this machine has no NVIDIA card, no CalculiX or no reference solvers; without it their tests skip"))
+
+
+def pytest_configure(config):
+    if config.getoption("--complete") and (missing := missing_parts()):
+        raise pytest.UsageError(f"--complete: this machine lacks {', '.join(missing)}; `fea doctor` says more")
+
+
 def _is_own(module) -> bool:
     return isinstance(module, str) and (module == "fea" or module.startswith("fea."))
 

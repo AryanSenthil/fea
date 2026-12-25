@@ -12,7 +12,7 @@ import time
 
 from pydantic import BaseModel, Field
 
-from fea.core.errors import InputError, SolverError
+from fea.core.errors import InputError, NotSupportedError, SolverError
 from fea.engine.registry import command
 
 
@@ -141,6 +141,26 @@ def _hungry_program(ctx, args):
     return {"child_code": code}
 
 
+class RefusedIn(BaseModel):
+    then: str = "solver"  # how the command fails afterwards
+
+
+@command("etest.refused_itself", summary="Be refused memory in the worker itself, then fail at once with another error", input=RefusedIn,
+         long_running=True)
+def _refused_itself(ctx, args):
+    try:
+        bytearray(900 << 20)
+    except MemoryError:
+        if args.then == "input":
+            raise InputError("there is no face 99", code="unknown_face", details={"face": 99}) from None
+        if args.then == "unsupported":
+            raise NotSupportedError("this element is not built", code="element_not_supported") from None
+        if args.then == "unexpected":
+            raise ValueError("a bug") from None
+        raise SolverError("the solver could not go on", code="solver_failed") from None
+    return {}
+
+
 class CUDARuntimeError(RuntimeError):
     """A stand-in with the name and the ``status`` of CuPy's error; no card is touched."""
 
@@ -210,6 +230,16 @@ def _env(ctx, args):
 @command("etest.gpu_env", summary="Report the environment of a GPU lane", input=Empty, gpu=True, long_running=True)
 def _gpu_env(ctx, args):
     return _environment(ctx)
+
+
+class LaneOut(BaseModel):
+    lane: str
+    gpu: str
+
+
+@command("etest.gpu_or_not", summary="Say which lane it got", input=Empty, output=LaneOut, gpu=True, gpu_optional=True, long_running=True)
+def _gpu_or_not(ctx, args):
+    return LaneOut(lane=ctx.lane, gpu=os.environ.get("FEA_GPU_DEVICE", ""))
 
 
 @command("etest.gpu_probe", summary="Ask which card GPU code in this worker uses", input=Empty, gpu=True, long_running=True)

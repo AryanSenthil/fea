@@ -40,8 +40,9 @@ class Extreme(BaseModel):
     kind: Literal["max", "min"]
     value: float  # SI
     text: str  # as written in the picture
-    node: int
-    position: tuple[float, float, float]  # undeformed, m
+    node: int | None  # None in a picture with one colour per element
+    element: int | None = None  # the element, in such a picture
+    position: tuple[float, float, float]  # undeformed, m; for an element the middle of its drawn side, or of the element
     where: Literal["visible", "far side", "inside", "behind the cut", "cut away"]
 
 

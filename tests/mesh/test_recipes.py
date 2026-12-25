@@ -139,7 +139,6 @@ def test_refinements_resolve_to_face_ids_and_lower_the_minimum_size():
 
 
 def test_refinement_selectors_go_through_the_geometry_engine():
-    pytest.importorskip("fea.geometry.select")
     recipe = MeshRecipe(size=0.01, refinements=[LocalSize(faces=FacesByPlane(normal=(0, 0, 1)), size=0.002)])
     r = resolve_recipe(CUBE, recipe)
     assert r.refinements[0].face_ids == [6]  # the +z face of the hand-written block
@@ -255,3 +254,20 @@ def test_the_size_for_a_number_of_nodes_is_the_inverse_of_the_estimate():
     for model in (CUBE, PLATE, SHEET):
         for nodes in (1e4, 3e6, 2e7, 6e13):
             assert uniform_nodes(model, size_for_nodes(model, nodes)) == pytest.approx(nodes, rel=1e-9)
+
+
+def test_every_module_reads_the_numbers_through_a_wall_from_one_table():
+    """They were kept in five places. The two rows differ at the quick level, which is the owner's choice to make in one place."""
+    from fea.commands import _meshio
+    from fea.commands import mesh as command
+    from fea.mesh import thickness, walls
+
+    for name in ("quick", "accurate"):
+        assert FIDELITY_DEFAULTS[name].elements_through_thickness == walls.RECIPE_ELEMENTS[name]
+        assert FIDELITY_DEFAULTS[name].bbox_divisions == walls.RECIPE_DIVISIONS[name]
+    assert _meshio.WALL_ELEMENTS is thickness.ELEMENTS_THROUGH_THICKNESS is walls.SUGGESTED_ELEMENTS
+    assert thickness.SIZE_CAP_DIAGONAL_DIVISOR is walls.SUGGESTED_DIVISIONS
+    assert _meshio.FEWEST_THROUGH_WALL == command.FEW_ELEMENTS == thickness.THIN_WALL_MIN_ELEMENTS == walls.FEWEST_ELEMENTS
+    # today's values: another recipe row changes the ids of stored meshes
+    assert walls.RECIPE_ELEMENTS == {"quick": 1, "accurate": 3} and walls.SUGGESTED_ELEMENTS == {"quick": 2, "accurate": 3}
+    assert walls.RECIPE_DIVISIONS == {"quick": 25.0, "accurate": 60.0} and walls.SUGGESTED_DIVISIONS == {"quick": 20.0, "accurate": 30.0}

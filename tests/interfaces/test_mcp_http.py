@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import fastmcp_tasks
 import pytest
 import test_mcp_support as support
 from fastmcp import Client
@@ -25,6 +26,7 @@ from starlette.middleware import Middleware
 from starlette.routing import Route
 from test_mcp_support import run
 
+from fea.interfaces import auth
 from fea.interfaces import mcp as imcp
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,8 +123,6 @@ def test_an_answer_with_large_pictures_reaches_a_default_client_that_waited_for_
 
 
 def test_tasks_work_over_http(engine):
-    fastmcp_tasks = pytest.importorskip("fastmcp_tasks")
-
     async def main(url: str):
         async with Client(url) as client:
             task = await fastmcp_tasks.call_tool_task(client, "mcptest_sleep", {"seconds": 0.8, "steps": 4})
@@ -143,7 +143,6 @@ def test_tasks_work_over_http(engine):
 
 def test_mounted_at_mcp_behind_the_engine_token(engine):
     """The mount the docstring of ``http_app`` describes: an exact route, the parent runs the lifespan and checks the token."""
-    auth = pytest.importorskip("fea.interfaces.auth")
     token = secrets.token_urlsafe(32)  # made up for this test; no real token is ever written down
     mcp_app = imcp.http_app(engine, commands=support.SPECS, host_origin_protection=False)
 
@@ -298,7 +297,6 @@ def test_stdio_stdout_carries_only_protocol_frames_while_a_command_prints(tmp_pa
 
 def test_stdio_stdout_stays_clean_while_real_commands_run(tmp_path):
     """The engine's own commands (they import the numeric and GPU libraries) must not leak onto standard output."""
-    pytest.importorskip("fea.commands.system")
     child = StdioChild(tmp_path / "ws", registry="real")
     try:
         child.handshake()
@@ -324,7 +322,6 @@ def test_stdio_stdout_stays_clean_while_real_commands_run(tmp_path):
 
 def test_a_task_on_the_wire_has_the_fields_the_specification_names(tmp_path):
     """Raw 2026-07-28 frames (no handshake; every request carries its own envelope), read exactly as sent."""
-    pytest.importorskip("fea.commands.system")
     envelope = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "raw-test", "version": "0"},

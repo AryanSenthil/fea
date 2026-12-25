@@ -6,16 +6,13 @@ import math
 import threading
 
 import pytest
+import test_inspect_parts as parts
+import test_inspect_review as review
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
 
-pytest.importorskip("OCP")
-
-import test_inspect_parts as parts  # noqa: E402
-import test_inspect_review as review  # noqa: E402
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform  # noqa: E402
-from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf  # noqa: E402
-
-from fea.core.errors import SelectionError  # noqa: E402
-from fea.core.geometry import (  # noqa: E402
+from fea.core.errors import SelectionError
+from fea.core.geometry import (
     FacesByCylinder,
     FacesByExtreme,
     FacesById,
@@ -23,7 +20,7 @@ from fea.core.geometry import (  # noqa: E402
     FacesByPlane,
     FacesNearest,
 )
-from fea.geometry import select as gs  # noqa: E402
+from fea.geometry import select as gs
 
 MM = parts.MM
 

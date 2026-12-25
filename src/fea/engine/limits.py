@@ -23,7 +23,8 @@ from typing import Any
 from fea.core.errors import InputError
 
 __all__ = ["TIME_LIMIT_ENV", "TIME_LIMIT_KEY", "check_memory_limit", "check_time_limit", "effective", "machine_time_limit",
-           "memory_error", "refused_memory_error", "refused_memory_text", "time_error", "time_text"]
+           "memory_error", "refused_memory_error", "refused_memory_text", "time_error", "time_text",
+           "with_refused_memory"]
 
 #: The variable and the key in machine.toml that give every job of this machine a time limit, in seconds.
 TIME_LIMIT_ENV = "FEA_JOB_TIME_LIMIT_S"
@@ -130,6 +131,14 @@ def memory_error(limit: int | None, used: int | None, **details: Any) -> dict[st
 def refused_memory_text(limit: int, used: int) -> str:
     """What happened when a process of a job asked for more than the job's memory limit leaves."""
     return f"the job reached its memory limit of {limit / GB:.2f} GB: a process of it asked for more and was refused (the job had taken {used / GB:.2f} GB)"
+
+
+def with_refused_memory(limit: int, used: int, error: dict[str, Any]) -> dict[str, Any]:
+    """The command's own error, unchanged but for a detail that says that a process of the job was refused memory.
+
+    For an error that no lack of memory brings about: a wrong request stays one, whatever happened before."""
+    refused = {"memory_limit_bytes": limit, "memory_used_bytes": used, "message": refused_memory_text(limit, used)}
+    return {**error, "details": {**(error.get("details") or {}), "memory_refused": refused}}
 
 
 def refused_memory_error(limit: int, used: int, error: dict[str, Any], **details: Any) -> dict[str, Any]:

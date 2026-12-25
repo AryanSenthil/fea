@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import fastmcp_tasks
 import pytest
 import test_mcp_support as support
 from fastmcp import Client
@@ -13,10 +14,8 @@ from test_mcp_support import run
 
 from fea.engine.local import LocalEngine
 from fea.engine.registry import REGISTRY, command_schemas, load_commands
+from fea.interfaces import http
 from fea.interfaces import mcp as imcp
-
-pytest.importorskip("fea.commands.system")
-fastmcp_tasks = pytest.importorskip("fastmcp_tasks")
 
 SHORT = ("system_commands", "system_doctor", "system_ping", "system_settings", "system_version")
 JOBS = ("system_doctor_deep", "system_sleep")
@@ -38,8 +37,6 @@ def server(engine):
 
 
 def test_the_real_commands_are_tools_with_the_registry_schemas(server):
-    http = pytest.importorskip("fea.interfaces.http")
-
     async def main():
         async with Client(server) as client:
             return {tool.name: tool for tool in await client.list_tools()}

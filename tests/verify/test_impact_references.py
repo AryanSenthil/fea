@@ -853,7 +853,7 @@ def test_taylor_bar_copper_rod_and_the_other_estimates():
     assert ref["taylor_formula_yield"] == pytest.approx(simple, rel=1e-6)
     assert ref["taylor_formula_ratio"] == pytest.approx(simple / Y, rel=1e-6)
     assert 0.85 < simple / Y < 0.87
-    # measured against this project's explicit engine (scratch/fix_verify/check_taylor_engine.txt): perfectly
+    # measured against this project's explicit engine (the record of the run was not kept): perfectly
     # plastic 20.954 mm (3 x 30 elements) and 20.938 mm (4 x 40), with 100 MPa hardening 21.540 mm
     assert 0.007 < 1 - ref["final_length"] / 20.938e-3 < 0.008 and 0.007 < 1 - ref["final_length"] / 20.954e-3 < 0.0085
     assert 1 - ref["final_length"] / 21.540e-3 == pytest.approx(0.035, abs=0.001)

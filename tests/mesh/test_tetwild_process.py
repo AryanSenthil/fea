@@ -14,8 +14,6 @@ import numpy as np
 import psutil
 import pytest
 
-pytest.importorskip("pytetwild")
-
 from fea.core.errors import InputError, JobCancelled, MeshError, SelectionError, ToolMissingError
 from fea.core.mesh import Mesh
 from fea.core.study import MeshRecipe
@@ -92,7 +90,7 @@ def test_the_caller_does_not_load_the_binary():
         sys.path.insert(0, {str(Path(__file__).parent)!r})
         from test_tetwild_process import QUICK, cube
         for name in [n for n in sys.modules if n.split(".")[0] in ("pytetwild", "pyvista", "vtkmodules")]:
-            del sys.modules[name]  # importorskip above loaded them
+            del sys.modules[name]  # a test library may have loaded them
         from fea.mesh.tetwild import generate_mesh_tetwild
         generate_mesh_tetwild(cube(), QUICK)
         print("LOADED", [n for n in ("pytetwild", "pyvista", "vtkmodules", "OCP", "gmsh") if n in sys.modules])

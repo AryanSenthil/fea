@@ -6,16 +6,13 @@ import math
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
-pytest.importorskip("build123d")
-
-from pydantic import ValidationError  # noqa: E402
-
-from fea.core.errors import NotFoundError  # noqa: E402
-from fea.core.study import StudySpec, StudyType  # noqa: E402
-from fea.verify import cases as api  # noqa: E402
-from fea.verify.cases import base  # noqa: E402
-from fea.verify.cases.registry import CASE_MODULES  # noqa: E402
+from fea.core.errors import NotFoundError
+from fea.core.study import StudySpec, StudyType
+from fea.verify import cases as api
+from fea.verify.cases import base
+from fea.verify.cases.registry import CASE_MODULES
 
 CASES = api.all_cases()
 #: Assignment: static, modal, buckling, thermal and thermal stress, nonlinear, impact.

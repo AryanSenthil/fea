@@ -6,14 +6,12 @@ import itertools
 
 import numpy as np
 import pytest
+from PIL import Image
 
-pytest.importorskip("vtkmodules")
-from PIL import Image  # noqa: E402
-
-from fea.core.errors import InputError  # noqa: E402
-from fea.core.mesh import Mesh  # noqa: E402
-from fea.core.testing import box_mesh  # noqa: E402
-from fea.viz import faces  # noqa: E402
+from fea.core.errors import InputError
+from fea.core.mesh import Mesh
+from fea.core.testing import box_mesh
+from fea.viz import faces
 
 BOX = ((0.2, 0.1, 0.05), (8, 4, 2))
 
@@ -251,10 +249,9 @@ def test_highlight_numbers_the_other_faces_in_grey(tmp_path):
 @pytest.fixture(scope="module")
 def bracket(tmp_path_factory):
     """The l_bracket test part: its written facts and its CAD surface, read back from the STEP file."""
-    pytest.importorskip("OCP")
-    fixtures = pytest.importorskip("fea.geometry.fixtures")
-    importer = pytest.importorskip("fea.geometry.importer")
-    surface = pytest.importorskip("fea.mesh.surface")
+    from fea.geometry import fixtures, importer
+    from fea.mesh import surface
+
     part = fixtures.build("l_bracket", tmp_path_factory.mktemp("bracket"))
     step = importer.read_step(part.step_path)
     return part, step, surface.tessellate(step.shape, step.unit_scale_to_m)

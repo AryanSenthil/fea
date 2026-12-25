@@ -30,10 +30,14 @@ repos:
         entry: '([A-Za-z]:[\\/]+|(?<!\w)/[a-z]/)Users[\\/]+(?!someone\b)\w'
         files: ^((src|tests|docs|scripts|research|verify|oracle)/|README\.md$|pyproject\.toml$|tools\.lock\.json$)
       - id: no-private-key
-        name: no private key
+        name: no private key and no access token
         language: pygrep
-        entry: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+        entry: '-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(gh[pousr]_[A-Za-z0-9]{36}|github_pat_\w{60}|AKIA[0-9A-Z]{16}|sk-ant-[\w-]{20})'
         types: [text]
+      - id: no-large-file
+        name: no file above 2 MB
+        language: system
+        entry: .venv/Scripts/python.exe -c "import os, sys; big = [f for f in sys.argv[1:] if os.path.getsize(f) > 2e6]; sys.exit(', '.join(big) or None)"
       - id: smoke
         name: smoke set (under two minutes)
         language: system

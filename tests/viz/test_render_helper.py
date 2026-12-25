@@ -16,8 +16,6 @@ import numpy as np
 import psutil
 import pytest
 
-pytest.importorskip("vtkmodules")
-pytest.importorskip("PIL")
 if sys.platform != "win32":
     pytest.skip("the helper sits in a Windows job object", allow_module_level=True)
 

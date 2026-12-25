@@ -226,7 +226,7 @@ def test_no_steps(tmp_path, mesh):
     path = write_vtkhdf(tmp_path / "f.vtkhdf", mesh, [])
     arrays, got = read_vtkhdf(path)
     assert got == [] and arrays["nodes"].shape == (mesh.n_nodes, 3)
-    vtk = pytest.importorskip("vtkmodules.vtkIOHDF")
+    import vtkmodules.vtkIOHDF as vtk
     r = vtk.vtkHDFReader()
     r.SetFileName(str(path))
     r.Update()
@@ -377,7 +377,7 @@ def test_vtk_cell_volumes_positive_and_node_order(tmp_path, mesh):
 
 
 def test_pyvista_opens_file(tmp_path, mesh, steps):
-    pv = pytest.importorskip("pyvista")
+    import pyvista as pv
     path = write_vtkhdf(tmp_path / "f.vtkhdf", mesh, steps)
     grid = pv.read(path)
     assert grid.n_points == mesh.n_nodes and grid.n_cells == mesh.n_tets

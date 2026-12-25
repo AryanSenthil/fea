@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 from stored_results import L, checked, thermal_result, transient_result
 
 import fea.commands.render as render
@@ -16,7 +17,6 @@ from fea.engine.local import LocalEngine
 from fea.engine.registry import LocalContext, call, get_command
 from fea.results.store import save_result
 
-Image = pytest.importorskip("PIL.Image")
 SMALL = {"width": 320, "height": 240}
 TIMES = (0.0, 1.0, 2.0, 3.0, 6.0, 7.0)  # s, with a gap
 

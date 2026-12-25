@@ -36,6 +36,7 @@ from fea.core.study import (
     STRUCTURAL_TYPES,
     THERMAL_TYPES,
     Displacement,
+    EdgeDisplacement,
     ForceLoad,
     Frictionless,
     Gravity,
@@ -146,6 +147,9 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
     # supports
     E("rigid_supports", "support", "Supports are perfectly rigid: fixed faces do not move at all, which stiffens the "
       "model and concentrates stress along the edges of the supported faces.", STRUCT, when="has_supports"),
+    E("edge_supports", "support", "The part is held along edges only. A solid held that way is softer than plate and beam theory says: "
+      "in a benchmark of a thick plate held along its bottom edges the fourth frequency came out 9 % low, and within 0.5 % once "
+      "the side faces were held.", STRUCT, when="held_by_edges"),
     E("frictionless_bilateral", "support", "Frictionless supports hold in both directions: the face slides freely in "
       "its plane but cannot lift off.", STRUCT, when="has_frictionless"),
     E("prescribed_exact", "support", "Prescribed displacements are imposed exactly at every node of their faces.",
@@ -159,6 +163,10 @@ ENGINE_ASSUMPTIONS: tuple[EngineAssumption, ...] = (
       when="has_bonded_contact"),
     E("penalty_contact", "contact", "Sliding contact uses a penalty method: a small penetration is allowed, and "
       "friction follows Coulomb's law with a constant coefficient.", NONLINEAR, when="has_sliding_contact"),
+    # it does not name the option of the time step: given_options leaves out the owner's row for a key that another row names
+    E("loose_rebound", "contact", "The bounce of one loose part is not a firm number: in tests of a rattling part the rebound speed scattered "
+      "by up to 24 % at the default time step (0.9 of the largest stable one), and by 3.3 % at half of it (0.45), which a study can ask for. Do not read one single bounce.",
+      frozenset({_S.DYNAMIC}), when="loose_parts_touch"),
     E("perfect_thermal_contact", "contact", "Touching bodies conduct heat perfectly: no contact resistance.",
       THERMAL, when="multi_body"),
     # mesh
@@ -429,6 +437,7 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         has_supports=bool(study.supports),
         has_frictionless=any(isinstance(s, Frictionless) for s in study.supports),
         has_displacement=any(isinstance(s, Displacement) for s in study.supports),
+        held_by_edges=bool(study.supports) and all(isinstance(s, EdgeDisplacement) for s in study.supports),
         has_bonded_contact=any(c.kind == "bonded" for c in study.contacts),
         has_sliding_contact=any(c.kind != "bonded" for c in study.contacts),
         cooling_environment=env is not None,
@@ -442,6 +451,8 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         envelope_mesh=bool(meta.get("envelope_m")),  # a mesher that may move the surface within an envelope
         straight_mesh=meta.get("curved") is False,
         explicit=t in (_S.QUASI_STATIC, _S.DYNAMIC) and study.transient is not None and study.transient.scheme == "explicit",
+        loose_parts_touch=(t == _S.DYNAMIC and study.transient is not None and study.transient.scheme == "explicit" and _can_touch(study)
+                           and (multi or not study.supports) and not _small_explicit_step(study)),
         in_time=t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient),
         dead_pressure="dead" in (study.nonlinear.pressure, study.solver.extra.get("nl_pressure"), study.solver.extra.get("explicit_pressure")),
         first_increment_given=t == _S.QUASI_STATIC and study.transient is not None
@@ -823,6 +834,12 @@ def _why_on_cpu(study: StudySpec, provenance: Provenance, name: str) -> str:
             return "; the notes of the run say why"
         return (f": a system of at most {small} unknowns" if small else ": so small a system") + " is solved there (solver.extra['small_system_dofs'] = 0 sends it to the GPU)"
     return "; the notes of the run say why" if notes else ""
+
+
+def _small_explicit_step(study: StudySpec) -> bool:
+    """The study asks for half the default share of the stable time step or less, at which the rebound of loose parts settled."""
+    share = study.solver.extra.get("explicit_dt_safety")
+    return isinstance(share, (int, float)) and share <= 0.45
 
 
 def _can_touch(study: StudySpec) -> bool:

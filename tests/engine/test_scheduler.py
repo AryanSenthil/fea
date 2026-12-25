@@ -64,7 +64,6 @@ def rig(tmp_path_factory):
 def mode(request, monkeypatch):
     """Run a test with the Windows helpers and again without them (the psutil fallback)."""
     if request.param == "job_object":
-        pytest.importorskip("fea.engine.winjob")
         if sys.platform != "win32":
             pytest.skip("job objects are Windows-only")
     else:
@@ -170,12 +169,12 @@ def test_lanes_of_this_machine():
     assert {lane.memory_limit_bytes for lane in lanes} == {sched.memory_cap_bytes(settings().lane_memory_gb)}
     print(f"\nlanes on this machine: {[lane.to_dict() for lane in lanes]}")
     if sys.platform == "win32":
-        affinity = pytest.importorskip("fea.engine.affinity")
+        from fea.engine import affinity
         plan = affinity.default_lane_plan()
         assert [(lane.name, lane.threads) for lane in cpu] == [(p.name, p.threads) for p in plan]
         assert all(lane.affinity is not None for lane in cpu)
         if settings().gpu_lanes is None and not settings().gpu_device_set:  # else the owner chose the card (test_gpu_choice)
-            gpus = pytest.importorskip("fea.engine.gpus")
+            from fea.engine import gpus
             assert [lane.gpu for lane in lanes if lane.kind == "gpu"] == [g.index for g in gpus.compute_gpus()]
 
 

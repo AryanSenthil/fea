@@ -1,35 +1,31 @@
 """Smaller elements around a point, the fTetWild envelope, and the promise that other recipes keep their meshes.
 
 ``golden_meshes.json`` holds the ids and array hashes that the code gave before point sizes and the envelope existed
-(written by ``scratch/contract_growth/mesh_golden.py``).
+(``write_golden_meshes.py`` beside this file writes it, and says when to run it).
 """
 
 from __future__ import annotations
 
-import hashlib
-import importlib.metadata
-import importlib.util
 import json
-from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import test_gmsh_parts as parts
+import write_golden_meshes as golden
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
+from fea.core.errors import InputError
+from fea.core.study import MeshRecipe
+from fea.mesh.generate import POINT_SIZE_REACHED, generate_mesh, mesh_id_for, point_size_report
+from fea.mesh.recipes import POINT_SIZE_GRADING, resolve_recipe
+from fea.mesh.surface import tessellate_model
+from fea.mesh.tetwild import (
+    SIZING_GRID_POINTS,
+    _sizing_field,
+    agreed_envelope,
+    generate_mesh_tetwild,
+)
 
-import test_gmsh_parts as parts  # noqa: E402
-
-import fea.commands._meshmake as make  # noqa: E402
-from fea.core.errors import InputError, NotSupportedError  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.mesh.generate import POINT_SIZE_REACHED, generate_mesh, mesh_id_for, point_size_report  # noqa: E402
-from fea.mesh.recipes import resolve_recipe  # noqa: E402
-from fea.mesh.tetwild import agreed_envelope, generate_mesh_tetwild  # noqa: E402
-
-GOLDEN = json.loads(Path(__file__).with_name("golden_meshes.json").read_text(encoding="utf-8"))
+GOLDEN = json.loads(golden.FILE.read_text(encoding="utf-8"))
 MM = parts.MM
 FAR = 0.005  # m, the size away from the point
 #: The sphere against the same sphere of a part meshed at the fine size throughout: measured within 4.6 percent.
@@ -42,55 +38,38 @@ def at(point_mm, size, radius=None):
     return {"point": [c * MM for c in point_mm], "size": size * MM, "radius": None if radius is None else radius * MM}
 
 
-def arrays_hash(mesh) -> str:
-    h = hashlib.sha256()
-    for name in ("nodes", "tets", "tet_body", "tris", "tri_face", "tri_tet", "tri_local"):
-        a = getattr(mesh, name)
-        h.update(f"{name}{a.dtype.str}{a.shape}".encode())
-        h.update(a.tobytes())
-    return h.hexdigest()
-
-
 # ------------------------------------------------------------------------------------ recipes without the new fields
-@pytest.mark.skipif(importlib.metadata.version("gmsh") != GOLDEN["gmsh"], reason="the stored meshes are of another Gmsh version")
+def test_the_stored_meshes_are_of_the_installed_meshers():
+    """An upgrade of a mesher fails here until ``write_golden_meshes.py --write`` was run; the two checks below used to be skipped."""
+    assert {name: GOLDEN[name] for name in golden.MESHERS} == golden.versions()
+    assert set(GOLDEN["meshes"]) == set(golden.RECIPES) and set(GOLDEN["tetwild"]) == set(golden.TETWILD_ENVELOPES)
+
+
 @pytest.mark.parametrize("name", list(GOLDEN["meshes"]))
 def test_a_recipe_without_the_new_fields_gives_the_mesh_it_gave_before(name):
-    old = GOLDEN["meshes"][name]
-    model, recipe = parts.model(old["part"]), MeshRecipe.model_validate(old["recipe"])
-    resolved = resolve_recipe(model, recipe)
-    assert mesh_id_for(model, resolved) == old["mesh_id"]
-    assert hashlib.sha256(json.dumps(resolved.model_dump(mode="json"), sort_keys=True).encode()).hexdigest() == old["resolved"]
-    mesh = generate_mesh(model, recipe)
-    assert arrays_hash(mesh) == old["arrays"] and "point_sizes" not in mesh.meta
+    assert golden.gmsh_entry(name) == GOLDEN["meshes"][name]
 
 
-def tetwild_id(monkeypatch, recipe: MeshRecipe, envelope: float | None) -> str:
-    """The id the fTetWild path gives, read before it meshes."""
-    class Stop(Exception):
-        pass
-
-    seen, real = [], make.content_id
-
-    def spy(prefix, inputs):
-        seen.append(real(prefix, inputs))
-        raise Stop
-
-    monkeypatch.setattr(make, "content_id", spy)
-    model = parts.model("tube")
-    with pytest.raises(Stop):
-        make.run_tetwild(SimpleNamespace(), model, recipe, resolve_recipe(model, recipe), envelope=envelope, timeout=None, reuse=True, start=0.0)
-    monkeypatch.undo()
-    return seen[0]
-
-
-@pytest.mark.skipif(importlib.metadata.version("pytetwild") != GOLDEN["pytetwild"], reason="the stored ids are of another fTetWild version")
-def test_ids_of_the_fallback_mesher(monkeypatch):
+def test_ids_of_the_fallback_mesher():
     plain = MeshRecipe(size=FAR)
-    assert tetwild_id(monkeypatch, plain, None) == GOLDEN["tetwild"]["default"]
-    assert tetwild_id(monkeypatch, plain, 2e-5) == GOLDEN["tetwild"]["envelope"]
+    assert golden.tetwild_id(plain, None) == GOLDEN["tetwild"]["default"]
+    assert golden.tetwild_id(plain, 2e-5) == GOLDEN["tetwild"]["envelope"]
     # in the recipe it is the same request as with the argument, and another one than without
-    assert tetwild_id(monkeypatch, MeshRecipe(size=FAR, envelope=2e-5), None) == GOLDEN["tetwild"]["envelope"] != GOLDEN["tetwild"]["default"]
-    assert tetwild_id(monkeypatch, MeshRecipe(size=FAR, envelope=3e-5), None) not in GOLDEN["tetwild"].values()
+    assert golden.tetwild_id(MeshRecipe(size=FAR, envelope=2e-5), None) == GOLDEN["tetwild"]["envelope"] != GOLDEN["tetwild"]["default"]
+    assert golden.tetwild_id(MeshRecipe(size=FAR, envelope=3e-5), None) not in GOLDEN["tetwild"].values()
+
+
+def test_the_stored_meshes_are_written_again_only_for_other_meshers(tmp_path, monkeypatch, capsys):
+    file, changed = tmp_path / "golden.json", json.loads(json.dumps(GOLDEN))
+    changed["meshes"]["tube_sized"]["arrays"] = "0"
+    file.write_text(json.dumps(GOLDEN), encoding="utf-8")
+    monkeypatch.setattr(golden, "golden", lambda: changed)
+    assert golden.main(["--write"], file) == 1 and json.loads(file.read_text(encoding="utf-8")) == GOLDEN
+    assert "meshes/tube_sized differs" in capsys.readouterr().out
+    changed["gmsh"] = "9.9.9"
+    assert golden.main([], file) == 1 and json.loads(file.read_text(encoding="utf-8")) == GOLDEN
+    assert golden.main(["--write"], file) == 0 and json.loads(file.read_text(encoding="utf-8")) == changed
+    assert golden.main([], file) == 0
 
 
 def test_either_field_changes_the_mesh_id():
@@ -168,15 +147,57 @@ def test_the_envelope_is_given_once():
         generate_mesh_tetwild(parts.model("tube"), recipe, envelope=3e-5)
 
 
-def test_ftetwild_refuses_point_sizes_and_gmsh_says_it_has_no_envelope():
+@pytest.mark.parametrize("where", ["outside", "wall"])
+def test_ftetwild_makes_smaller_elements_around_a_point(where):
+    """Every run differs. Four runs at each place: the mean edge in the sphere was 1.05 to 1.10 times the size asked for, far away 3.2 to
+    3.4 times it. Without the point the edges in the sphere are about 3 times that size, so a point that is ignored fails here."""
+    model, size, radius = parts.model("tube"), 1.5, 4.5
+    mesh = generate_mesh_tetwild(model, MeshRecipe(size=0.006, point_sizes=[at(ON_TUBE[where], size, radius)], threads=4))
+    mesh.validate()
+    corners = mesh.tets[:, :4]
+    pairs = np.unique(np.sort(np.concatenate([corners[:, [i, j]] for i in range(4) for j in range(i + 1, 4)]), axis=1), axis=0)
+    a, b = mesh.nodes[pairs[:, 0]], mesh.nodes[pairs[:, 1]]
+    length, away = np.linalg.norm(a - b, axis=1), np.linalg.norm(0.5 * (a + b) - np.multiply(ON_TUBE[where], MM), axis=1)
+    inside, outside = length[away <= radius * MM], length[away > 0.02]
+    print(f"[measured] {where}: {inside.mean() / MM:.2f} mm in the sphere ({inside.size} edges), {outside.mean() / MM:.2f} mm far from it")
+    assert inside.size > 200 and inside.mean() < 1.3 * size * MM and outside.mean() > 2.5 * inside.mean()
+    (told,) = mesh.meta["point_sizes"]
+    assert told["reached"] and told["n_edges"] == inside.size and told["mean_edge"] == pytest.approx(inside.mean())
+    assert mesh.meta["sizing_field"] is True
+
+
+def test_ftetwild_says_which_points_did_nothing():
     model = parts.model("tube")
-    with pytest.raises(NotSupportedError, match="around a point") as caught:
-        generate_mesh_tetwild(model, MeshRecipe(size=FAR, point_sizes=[at((30, 0, 20), 1)]))
-    assert caught.value.code == "input_not_supported"
+    with pytest.raises(InputError) as caught:
+        generate_mesh_tetwild(model, MeshRecipe(size=FAR, point_sizes=[at((60, 0, 20), 1, 5)]))
+    assert caught.value.code == "point_size_outside"
+    # in the bore, and one that is no smaller than the rest: neither can refine, and the second needs no sizing field
+    mesh = generate_mesh_tetwild(model, MeshRecipe(size=0.01, point_sizes=[at((0, 0, 20), 2, 3), at((30, 0, 20), 12)], threads=4))
+    empty, coarse = mesh.meta["point_sizes"]
+    assert empty["n_edges"] == 0 and not empty["reached"] and "outside the material" in empty["message"]
+    assert coarse["index"] == 1 and coarse["size"] == pytest.approx(0.012)
+
+
+def test_the_sizing_field_does_not_miss_a_sphere_smaller_than_its_cells():
+    tess = tessellate_model(parts.model("box"))
+    point, size, radius = [0.0412, 0.0277, 0.0051], 2e-4, 3e-4
+    grid, tets, values = _sizing_field(tess, [], 0.01, [(point, size, radius)])
+    x = grid[tets]
+    assert (np.einsum("ij,ij->i", np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0]), x[:, 3] - x[:, 0]) > 0).all()
+    away = np.linalg.norm(grid - point, axis=1)
+    assert (away < radius).sum() >= 8 and values[away <= radius] == pytest.approx(size)
+    assert values == pytest.approx(np.minimum(0.01, size + POINT_SIZE_GRADING * np.maximum(away - radius, 0.0)))
+    assert _sizing_field(tess, [], 0.01, []) is None
+    # many spheres: the grid stays within its limit
+    many = [([0.001 * i, 0.0006 * i, 0.0001 * i], size, radius) for i in range(1, 60)]
+    assert len(_sizing_field(tess, [], 0.01, many)[0]) <= SIZING_GRID_POINTS
+
+
+def test_gmsh_says_it_has_no_envelope():
+    model = parts.model("tube")
     assert any("fTetWild mesher only" in n for n in resolve_recipe(model, MeshRecipe(envelope=1e-5)).notes)
 
 
 def test_ftetwild_uses_the_envelope_of_the_recipe():
-    pytest.importorskip("pytetwild")
     mesh = generate_mesh_tetwild(parts.model("box"), MeshRecipe(size=0.02, envelope=3e-4))
     assert mesh.meta["envelope_m"] == pytest.approx(3e-4)

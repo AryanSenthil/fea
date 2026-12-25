@@ -29,7 +29,7 @@ SPEED = 227.0  # m/s towards the wall (-z)
 DURATION = 80e-6  # s, as in the explicit engine's own Taylor test
 OUTPUTS = 40
 MODEL_FRACTION = 0.25
-#: Measured with this project's explicit engine for this rod without hardening (scratch/fix_verify/check_taylor_engine.txt).
+#: Measured with this project's explicit engine for this rod without hardening; the record of that run was not kept.
 ENGINE_FINAL_LENGTH = (20.954e-3, 20.938e-3)  # m, 3 x 30 and 4 x 40 elements
 SOURCE = Citation(document="Taylor, G. I. (1948) 'The use of flat-ended projectiles for determining dynamic yield stress I: "
                   "theoretical considerations', Proc. R. Soc. Lond. A 194:289-299", access="paid")

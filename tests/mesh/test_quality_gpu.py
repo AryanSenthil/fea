@@ -22,7 +22,6 @@ def _curved_with_bad_elements():
 
 @pytest.mark.parametrize("subdivide", [0, 1, 2])
 def test_gpu_matches_cpu_to_1e_12(subdivide):
-    pytest.importorskip("warp")
     m = _curved_with_bad_elements()
     c = q.raw_measures(m, subdivide=subdivide, backend="cpu", threads=1)
     g = q.raw_measures(m, subdivide=subdivide, backend="gpu")
@@ -32,7 +31,6 @@ def test_gpu_matches_cpu_to_1e_12(subdivide):
 
 
 def test_gpu_report_and_gate_match_cpu():
-    pytest.importorskip("warp")
     m = _curved_with_bad_elements()
     ec, eg = q.element_measures(m, backend="cpu"), q.element_measures(m, backend="gpu")
     assert np.array_equal(ec["jacobian_state"], eg["jacobian_state"])
@@ -46,7 +44,6 @@ def test_gpu_report_and_gate_match_cpu():
 
 
 def test_gpu_handles_empty_and_straight_meshes():
-    pytest.importorskip("warp")
     m = box_mesh((1.0, 1.0, 1.0), (3, 3, 3))
     rmin, rmax = q.jacobian_bounds(m, backend="gpu")
     assert np.abs(rmin - 1).max() < 1e-12 and np.abs(rmax - 1).max() < 1e-12

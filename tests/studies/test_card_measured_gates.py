@@ -127,7 +127,7 @@ def test_heat_and_a_setup_without_symmetry():
 
 
 @pytest.mark.parametrize("backend", ["inhouse", "ccx"])
-def test_a_displacement_that_is_only_rounding_error_is_not_judged(backend):
+def test_a_displacement_that_is_zero_is_not_judged(backend):
     """A block heated between six sliding walls does not move; its stress is E alpha dT / (1 - 2 nu) in every direction."""
     spec = study(supports=[Frictionless(faces=F(*BOX_FACES))], loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=50.0)])
     mesh, result = solve(spec, (8, 5, 3), (0.1, 0.06, 0.04), backend=backend)
@@ -136,7 +136,24 @@ def test_a_displacement_that_is_only_rounding_error_is_not_judged(backend):
     assert np.allclose(step.node_fields["stress"][np.unique(mesh.tets), :3], -pressure, rtol=1e-4)
     assert result.summary["max_displacement"] < 1e-15 and len(symmetry_planes(mesh, spec, MATERIALS)) == 3
     assert check(result.confidence, "symmetry") is None and result.confidence.status != "fail"
-    assert "zero to rounding error" in check(result.confidence, "fidelity").details["not_run"]["symmetry"]
+    assert "zero to within the error of the mesh" in check(result.confidence, "fidelity").details["not_run"]["symmetry"]
+
+
+@pytest.mark.parametrize("divisions", [(1, 2, 1), (3, 6, 2)])
+def test_the_mesh_error_of_a_curved_part_that_cannot_move_is_not_judged(divisions):
+    """A quarter ring held on every face and heated evenly: the exact displacement is zero, that of curved elements is not."""
+    box = box_mesh((1.0, 1.0, 0.2), divisions)
+    r, t = 0.6 + 0.4 * box.nodes[:, 0], 0.5 * np.pi * box.nodes[:, 1]
+    ring = dataclasses.replace(box, nodes=np.column_stack([r * np.cos(t), r * np.sin(t), box.nodes[:, 2]]))
+    held = [Fixed(faces=F(*BOX_FACES))]
+    heated = study(supports=held, loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=50.0)])
+    result = run_study(ring, heated, MATERIALS, backend="inhouse")
+    assert [axis for axis, _ in symmetry_planes(ring, heated, MATERIALS)] == [2] and result.summary["max_displacement"] > 1e-12
+    assert check(result.confidence, "symmetry") is None
+    assert "zero to within the error of the mesh" in check(result.confidence, "fidelity").details["not_run"]["symmetry"]
+    # the same part pressed on its ends moves for real, however little: that is judged
+    pressed = study(supports=[Fixed(faces=F("x0", "x1", "y0", "y1"))], loads=[PressureLoad(faces=F("z0", "z1"), magnitude=1e-3)])
+    assert check(run_study(ring, pressed, MATERIALS, backend="inhouse").confidence, "symmetry") is not None
 
 
 @pytest.mark.parametrize("newton", [1e-6, 1e6])

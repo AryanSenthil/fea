@@ -53,7 +53,11 @@ To see whether the mesh is fine enough, run the coarse mesh **first**, then the 
 
 The finer result is compared with the coarser one by itself; its error band then says `2-mesh convergence study`.
 `fea study mesh-series <study>` does it in one job, coarse to fine. `fea study run <study> --compare-solvers` runs both
-solvers and says where they differ.
+solvers and says where they differ. `fea results compare-cards <result> <other>` says what differs between the verdicts of
+two runs, and `fea results export-card <result>` prints one as Markdown for a report.
+
+For a part with a thin rib or wall, ask to **measure the walls first** (`fea mesh generate <part> --measure-walls`): without
+it the element size follows the average wall, which does not see the rib.
 
 ## Pictures and face names
 
@@ -62,6 +66,8 @@ solvers and says where they differ.
 - A face name in a STEP file can sit on another face after a design change. `--face-rules` of `fea geometry import`, or
   a `rule` beside a name in the study, says by geometry where the name must be; the part or the study stops when it is not.
 - Only STEP files are read, not IGES.
+- `--element-colours flat` of `fea render field` and `fea render views` gives each element its own colour, not smoothed.
+- `fea results export-series <result>` writes every step for ParaView: open its `steps.pvd`.
 
 ## What the verdicts mean
 
@@ -76,6 +82,9 @@ peak stress fails its check. Deflection and reactions usually hold. Read the str
 An error band such as `stress within about 15 percent` covers the calculation only. No band and no verdict covers wrong
 loads, supports or material data: read the list of assumptions for those. A setting that the run did not use
 is named in the answer.
+
+`Stress against yielding` warns that an elastic study went past the yield strength: the real part gives way there, so run a
+nonlinear static study. A temperature without a unit is read as kelvin; the check before a run says so.
 
 ## Choose the graphics card
 
@@ -111,7 +120,8 @@ A study that is still running is cut off and marked `interrupted`. Finished resu
 `--job-time-limit 3600` (seconds) and `--job-memory-limit 64` (GB) on a command that runs as a job stop that job when it
 passes the limit. `fea job limit` does it for a job that is there already, and `job_time_limit_s` in `machine.toml` for
 every job. When a program that the job started is refused memory and the job can do without it, the job goes on, and its
-events say that the limit was reached. `fea job remove` deletes the records and logs of finished jobs for good; studies, meshes and results stay.
+events say that the limit was reached. A job that fails after that ends with `out_of_memory`, unless its error is about the
+request itself (a wrong input, something not supported): that error stays and mentions the refusal. `fea job remove` deletes the records and logs of finished jobs for good; studies, meshes and results stay.
 
 ## Where results are kept
 
@@ -146,7 +156,8 @@ inside that field: name, default and meaning. Where an option takes JSON, write 
 `--local`, right after `fea.exe`, runs that one command in the window itself, without the engine: for a look while the
 engine is stopped or busy. It works in the same workspace; a study started this way ends when the window closes.
 
-`verify` runs cases with known answers through the built-in solvers and CalculiX and says which targets were missed.
+`verify` runs cases with known answers through the built-in solvers and CalculiX and says which targets were missed. A run
+by tier also checks how fast the error of the built-in solvers falls on finer meshes (`--no-manufactured` leaves that out).
 Tier T0 is the ten quick cases (minutes, on the graphics card). All 32 on three meshes take about an hour with the
 built-in solvers alone (`--backends "['inhouse']"`) and several hours with CalculiX too, most of it for its contact
 cases. `--device` chooses the card or the CPU, and `--name <name> --reuse` goes on with an
@@ -162,6 +173,7 @@ earlier run of that name. `verify list` gives an estimate for each tier, from ru
 | "running scripts is disabled on this system" | Run `powershell -ExecutionPolicy Bypass -File scripts\start-engine.ps1`. It allows this one start only. |
 | "Not found:" and a path that ends in `fea.exe` | The project is not set up yet: see [README.md](../README.md). |
 | "the engine did not start" and another reason | The line below it, `hint:`, names the setting to correct. |
+| "commands of this build cannot be loaded" | The packages are incomplete: run `uv sync --locked` in the project folder. |
 | Claude lost the tools after you restarted the engine | Open a new session. |
 
 The engine is protected by a token that it makes itself and keeps in the folder `.fea` of your Windows user profile.

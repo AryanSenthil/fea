@@ -100,6 +100,19 @@ def test_machine_a_facts(report):
         assert report.check(name).status == "pass", report.check(name)
 
 
+def test_the_facts_of_a_machine_with_one_card_that_drives_the_display(report):
+    """The other kind of machine; the test above skips there. Nothing here is particular to one computer."""
+    f = report.facts
+    if f.get("gpu.count") != 1 or f.get("gpu.display") != [0]:
+        pytest.skip("not a machine with one card that also drives the display")
+    if settings().gpu_device != 0:
+        pytest.skip("the settings of this machine choose no card")
+    device = report.check("gpu.compute_device")
+    assert device.value == 0 and device.status == "warn" and device.hint  # it works, and Windows may stop a long kernel
+    assert f["gpu.compute.drives_display"] is True and len(f["gpu.names"]) == 1 and f["gpu.driver"]
+    assert sum(f["machine.processor_groups"]) >= f["machine.physical_cores"] > 0
+
+
 def test_missing_calculix_is_a_fail_with_a_hint(monkeypatch, tmp_path, fresh_settings):
     monkeypatch.setenv("FEA_CCX_EXE", str(tmp_path / "nowhere" / "ccx.exe"))
     monkeypatch.setenv("FEA_ORACLE_ENV", str(tmp_path / "no-oracle"))
@@ -303,7 +316,7 @@ def test_machine_toml_gpu_device_zero_is_honoured(monkeypatch, tmp_path):
     assert "ignores" not in (chk.hint or "")
 
 
-def _gpu_check(monkeypatch, found, *, machine=None, **setting) -> DoctorCheck:
+def _gpu_check(monkeypatch, found, *, machine=None, cpu_lane=False, **setting) -> DoctorCheck:
     """The first GPU check for these settings; ``found`` is what NVML answers, or the error it raises."""
     def cards():
         if isinstance(found, Exception):
@@ -313,7 +326,7 @@ def _gpu_check(monkeypatch, found, *, machine=None, **setting) -> DoctorCheck:
     monkeypatch.setattr(doctor, "_nvml_cards", cards)
     sink = doctor._Sink()
     chosen = SimpleNamespace(**{"gpu_device": None, "gpu_lanes": None, **setting})
-    doctor._check_gpus(sink, doctor._Ctx(settings=chosen, tools_lock={}, machine=machine or {}))
+    doctor._check_gpus(sink, doctor._Ctx(settings=chosen, tools_lock={}, machine=machine or {}, cpu_lane=cpu_lane))
     return sink.checks[0]
 
 
@@ -326,6 +339,28 @@ def test_a_machine_that_uses_no_gpu_needs_no_driver_and_no_card(monkeypatch, fou
     for asked in ({"gpu_device": 0}, {"gpu_lanes": (0,)}, {"machine": {"doctor": {"gpu_count": 1}}}, {"machine": {"doctor": {"driver": "610.10"}}}):
         check = _gpu_check(monkeypatch, found, **asked)
         assert (check.name, check.status) == (name, "fail") and check.hint, asked
+
+
+@pytest.mark.parametrize(("found", "name"), [(OSError("no driver"), "gpu.nvml"), ([], "gpu.cards")])
+def test_a_cpu_lane_does_not_judge_a_missing_card(monkeypatch, found, name):
+    """The worker of a CPU lane has gpu_device "none" whatever the machine is set to: "switched off" would be a guess."""
+    check = _gpu_check(monkeypatch, found, cpu_lane=True)
+    assert (check.name, check.status) == (name, "warn") and "CPU lane" in check.hint and "switched off" not in check.message
+    check = _gpu_check(monkeypatch, found, cpu_lane=True, machine={"gpu_device": "none"})
+    assert (check.name, check.status) == (name, "info")  # the owner's own word in machine.toml
+    check = _gpu_check(monkeypatch, found, cpu_lane=True, machine={"doctor": {"gpu_count": 1, "driver": "610.10"}})
+    assert (check.name, check.status) == (name, "fail")  # what machine.toml expects is missing
+
+
+def test_a_cpu_lane_says_why_no_card_is_used(monkeypatch, fresh_settings):
+    monkeypatch.setenv("FEA_GPU_DEVICE", "none")
+    monkeypatch.setenv("FEA_GPU_LANES", "none")
+    settings.cache_clear()
+    ctx = doctor._Ctx(settings=settings(), tools_lock={}, machine={}, cards=[{"index": 0}])
+    assert doctor._deep_gpu_index(ctx)[0] is None and "switched off" in doctor._deep_gpu_index(ctx)[1]
+    ctx.cpu_lane = True
+    index, why = doctor._deep_gpu_index(ctx)
+    assert index is None and "CPU lane" in why and "switched off" not in why
 
 
 def test_the_lock_of_the_tools_names_no_folder_of_a_machine():

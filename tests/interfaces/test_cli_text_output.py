@@ -12,6 +12,7 @@ import pytest
 import test_cli_cmds  # noqa: F401 - registers the test commands
 
 import fea.cli
+import fea.commands.study_cards  # noqa: F401 - registers results.export_card
 from fea.cli import main
 from fea.commands.results import ConfidenceOutput
 from fea.engine.registry import REGISTRY
@@ -134,6 +135,14 @@ def test_the_confidence_report_is_printed_once_and_whole(capsys):
     assert text.count(LONG) == 1 and text.startswith("Status: WARN.") and "fea mesh info says more" in text
     icli.emit_output(icli.Globals(output="json"), REGISTRY["results.confidence"], out.model_dump(mode="json"))
     assert json.loads(capsys.readouterr().out) == out.model_dump(mode="json")  # JSON still has everything
+
+
+@pytest.mark.parametrize("text", ["# Card\n\n| Check | Message |\n|---|---|\n| mesh | mesh.info says more, " + LONG + " |", json.dumps({"note": "mesh.info " + LONG})])
+def test_an_exported_card_is_printed_as_it_is(capsys, monkeypatch, text):
+    """It goes into a file: a line break in a Markdown table or in JSON would spoil it."""
+    monkeypatch.setattr(icli, "text_width", lambda: 60)
+    icli.emit_output(icli.Globals(output="text"), REGISTRY["results.export_card"], {"result_id": "res_1", "format": "markdown", "status": "pass", "text": text})
+    assert capsys.readouterr().out == text + "\n"
 
 
 def test_other_outputs_with_a_text_field_keep_their_other_fields(capsys):

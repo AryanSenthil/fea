@@ -25,7 +25,6 @@ engine = shared.engine
 http_commands = shared.http_commands
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 #: Seconds a started engine process gets to write its discovery file.
 START_TIMEOUT_S = 90.0
 
@@ -61,7 +60,8 @@ def test_refuses_when_another_engine_is_running(engine, tmp_path):
 
 
 def _toy_mcp():
-    fastmcp = pytest.importorskip("fastmcp")
+    import fastmcp
+
     mcp = fastmcp.FastMCP("toy")
 
     @mcp.tool
@@ -125,7 +125,7 @@ def _start_engine(tmp_path: Path, *extra: str, state_name: str = "state") -> tup
     log = open(tmp_path / ("engine.log" if state_name == "state" else f"{state_name}.log"), "wb")  # noqa: SIM115 - closed by the caller via the process
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     proc = subprocess.Popen(
-        [str(PYTHON), "-m", "fea.interfaces.server", "--port", "0", "--state-dir", str(state),
+        [sys.executable, "-m", "fea.interfaces.server", "--port", "0", "--state-dir", str(state),
          "--workspace", str(tmp_path / "ws"), "--log-level", "info", *extra],
         cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=flags,
     )
@@ -216,7 +216,6 @@ def test_port_in_use_is_reported(tmp_path):
 
 def test_real_mcp_tools_match_http_schemas(tmp_path):
     """Cross-interface conformance: every MCP tool's schemas hash equal to the registry and to /openapi.json."""
-    pytest.importorskip("fea.interfaces.mcp")
     import asyncio
 
     from fastmcp import Client
@@ -281,7 +280,6 @@ def test_real_mcp_tools_match_http_schemas(tmp_path):
 
 def test_real_engine_service_end_to_end(tmp_path):
     """The default engine (durable jobs in worker processes) with the real ``system.*`` commands, MCP mounted."""
-    pytest.importorskip("fea.engine.service")
     proc, state = _start_engine(tmp_path)
     try:
         info = _check_running_engine(proc, state, tmp_path, engine_name="EngineService")

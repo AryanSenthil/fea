@@ -16,7 +16,8 @@ like a cancelled one (told first, killed after the grace period) and ends ``fail
 
 At its memory limit Windows refuses the job more memory. The process that asked may be a program the command started, and
 the worker then lives on. So the scheduler tells the worker, and the job's events, what the job object reported
-(``_tell_refused``); a command that fails after that ends ``out_of_memory`` with its own error in the details.
+(``_tell_refused``); a command that fails after that ends ``out_of_memory`` with its own error in the details, unless its
+error says that the request itself was wrong or is not supported: that one stays, with the refusal in its details.
 
 A lost card: when Windows resets the graphics card under a job (``fea.engine.gpu_loss``), the CUDA state of that worker
 is dead for good. The worker leaves with ``EXIT_GPU_LOST`` and the job is run once more, in the same lane, by a new
@@ -53,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -176,21 +178,29 @@ def memory_cap_bytes(lane_memory_gb: float | None) -> int | None:
 
 
 def _nvml_cards() -> list[tuple[int, bool]]:
-    """(index in PCI order, has an active display) for every NVIDIA card, straight from NVML; empty without one."""
+    """(index, drives a display) for every NVIDIA card, straight from NVML; empty without one.
+
+    As ``fea.engine.gpus.list_gpus`` has it: the index is the place in PCI bus order, which is CUDA's number for the card
+    and need not be NVML's, and a card with a monitor connected counts as one that drives a display.
+    """
     try:
         import pynvml
+
+        def yes(ask: Any, handle: Any) -> bool:
+            try:
+                return bool(ask(handle))
+            except pynvml.NVMLError:
+                return False
 
         pynvml.nvmlInit()
         try:
             cards = []
             for i in range(pynvml.nvmlDeviceGetCount()):
                 handle = pynvml.nvmlDeviceGetHandleByIndex(i)
-                try:
-                    display = bool(pynvml.nvmlDeviceGetDisplayActive(handle))
-                except pynvml.NVMLError:
-                    display = False
-                cards.append((i, display))
-            return cards
+                pci = pynvml.nvmlDeviceGetPciInfo(handle)
+                display = yes(pynvml.nvmlDeviceGetDisplayActive, handle) or yes(pynvml.nvmlDeviceGetDisplayMode, handle)
+                cards.append(((pci.domain, pci.bus, pci.device), display))
+            return [(index, display) for index, (_, display) in enumerate(sorted(cards))]
         finally:
             pynvml.nvmlShutdown()
     except Exception:  # noqa: BLE001 - no NVIDIA driver, no card
@@ -330,6 +340,7 @@ class _Worker:
     began: float = 0.0  # monotonic time the job's first worker was started; the time limit counts from here
     run: int = 1  # 2: the job is run again after its card was lost
     memory_limit_bytes: int | None = None  # the cap this worker runs under
+    memory_job: str | None = None  # the name of the job object that holds the cap
     time_limit: float | None = None  # the limit it was stopped at (seconds), with the time it had taken
     time_used: float = 0.0
     stop_reason: str | None = None  # "cancel", "interrupt", "memory" or "time"
@@ -672,8 +683,9 @@ class Scheduler:
             if lane.kind == "gpu" and self.gpu_warm_up:
                 cmd.append("--gpu-warm-up")
             cmd += ["--gpu-run", str(run)]
+        memory_job = f"fea-job-{uuid.uuid4().hex}" if cap else None  # the worker asks the job object of this name what it saw
         if cap:
-            cmd += ["--memory-limit", str(cap)]
+            cmd += ["--memory-limit", str(cap), "--memory-job", memory_job]
         module = self._handler_module(job.command)
         if module:
             cmd += ["--import", module]
@@ -699,7 +711,7 @@ class Scheduler:
             log_file.close()
             raise
         w = _Worker(job.id, lane, proc, log_path, log_file, created=time.time(), command=job.command, began=began, run=run,
-                    memory_limit_bytes=cap)
+                    memory_limit_bytes=cap, memory_job=memory_job)
         self._workers[job.id] = w
         notes: list[str] = []
         try:
@@ -733,7 +745,8 @@ class Scheduler:
             reason = "fea.engine.winjob is not available"
         if JobObject is not None:
             try:
-                job_object = JobObject(memory_limit_bytes=cap)
+                name = next((w.memory_job for w in self._workers.values() if w.proc.pid == pid), None)
+                job_object = JobObject(name, memory_limit_bytes=cap)
                 job_object.assign(pid)
                 notes.append(f"job object (kill on close, {cap_text})")
             except Exception as exc:  # noqa: BLE001 - run the job anyway, in fallback mode

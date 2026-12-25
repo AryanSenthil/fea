@@ -6,11 +6,13 @@ import asyncio
 import base64
 import time
 
+import fastmcp_tasks  # what gives every ``fastmcp.Client`` in the process the tasks extension
 import mcp_types
 import pytest
 import test_mcp_support as support
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp_tasks import client_models as models
 from mcp import Client as McpClient
 from mcp.shared.exceptions import MCPError
 from test_mcp_support import run
@@ -18,10 +20,6 @@ from test_mcp_support import run
 from fea.engine.api import JobRecord
 from fea.interfaces import mcp as imcp
 from fea.interfaces import mcp_tasks
-
-# Importing this package is what gives every ``fastmcp.Client`` in the process the tasks extension.
-fastmcp_tasks = pytest.importorskip("fastmcp_tasks")
-models = pytest.importorskip("fastmcp_tasks.client_models")
 
 
 @pytest.fixture

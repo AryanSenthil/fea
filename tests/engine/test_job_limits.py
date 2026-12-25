@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
+import uuid
 
 import pytest
 from test_scheduler import GB, GRACE, Rig, _mode_note, mode  # noqa: F401 - mode is a fixture
@@ -202,6 +204,45 @@ def test_a_smaller_limit_inside_the_job_is_not_taken_for_that_of_the_job(one_lan
 def test_another_failure_under_a_limit_keeps_its_own_error(one_lane):
     rig = one_lane()
     assert rig.wait(_submit(rig, "etest.bad_input", memory_limit_bytes=CAP)).error["code"] == "invalid_input"
+
+
+@needs_job_objects
+@pytest.mark.parametrize(("then", "code"), [("solver", "solver_failed"), ("unexpected", "internal_error")])
+def test_a_worker_refused_memory_names_the_limit_however_soon_it_fails(one_lane, monkeypatch, then, code):
+    """The command fails in the moment after the refusal, before the scheduler has looked: the worker waits for its word."""
+    from fea.engine import scheduler
+
+    monkeypatch.setattr(scheduler, "TICK_SECONDS", 0.5)  # the word comes late for certain
+    rig = one_lane()
+    job = rig.wait(_submit(rig, "etest.refused_itself", {"then": then}, memory_limit_bytes=CAP))
+    assert job.error["code"] == "out_of_memory" and job.error["details"]["command_error"]["code"] == code
+    assert sum("reached its memory limit" in e.message for e in job.events) == 1
+
+
+@needs_job_objects
+@pytest.mark.parametrize(("then", "code"), [("input", "unknown_face"), ("unsupported", "element_not_supported")])
+def test_a_wrong_request_stays_one_after_a_refusal(one_lane, then, code):
+    rig = one_lane()
+    job = rig.wait(_submit(rig, "etest.refused_itself", {"then": then}, memory_limit_bytes=CAP))
+    assert job.state == "failed" and job.error["code"] == code and "memory" not in job.error["message"] and "hint" not in job.error
+    refused = job.error["details"]["memory_refused"]
+    assert refused["memory_limit_bytes"] == CAP and 0 < refused["memory_used_bytes"] <= CAP and "was refused" in refused["message"]
+    assert then != "input" or job.error["details"]["face"] == 99
+
+
+@needs_job_objects
+def test_the_memory_of_a_job_is_read_by_its_name():
+    from fea.engine.winjob import JobObject, named_job_memory, spawn_in_job
+
+    name = f"fea-test-{uuid.uuid4().hex}"
+    assert named_job_memory(name) is None
+    with JobObject(name, memory_limit_bytes=CAP) as job:
+        spawn_in_job([sys.executable, "-c", "b = bytearray(900 << 20)"], job, stderr=subprocess.DEVNULL).wait(60)
+        limit, peak = named_job_memory(name)
+        assert limit == CAP and peak > CAP
+    assert named_job_memory(name) is None  # the look left no handle that would keep the job
+    with JobObject(name):
+        assert named_job_memory(name) is None  # no cap
 
 
 def test_a_job_can_do_without_the_cap_of_its_lane(one_lane):

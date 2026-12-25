@@ -8,16 +8,13 @@ tolerance of 180 degrees picked all faces of the part. Both went into a study wi
 from __future__ import annotations
 
 import pytest
+import test_inspect_parts as parts
+from pydantic import TypeAdapter, ValidationError
 
-pytest.importorskip("OCP")
-
-import test_inspect_parts as parts  # noqa: E402
-from pydantic import TypeAdapter, ValidationError  # noqa: E402
-
-from fea.core.errors import SelectionError  # noqa: E402
-from fea.core.geometry import FacesByCylinder, FacesByExtreme, FacesByPlane, FaceSelector  # noqa: E402
-from fea.core.study import Load  # noqa: E402
-from fea.geometry import select as gs  # noqa: E402
+from fea.core.errors import SelectionError
+from fea.core.geometry import FacesByCylinder, FacesByExtreme, FacesByPlane, FaceSelector
+from fea.core.study import Load
+from fea.geometry import select as gs
 
 MM = parts.MM
 UP = (0, 0, 1)

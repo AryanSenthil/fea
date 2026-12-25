@@ -96,6 +96,8 @@ BUILTINS: dict[str, frozenset[str]] = {
 ENV_MCP_URL = "CLAUDE_CODE_MCP_SERVER_URL"
 #: Commands whose output holds a finished report of all its other fields: text output prints that field only.
 WHOLE_REPORTS = {"results.confidence": "text"}
+#: The same for a text made to be kept in a file: it is printed as it is, without line breaks or command names of this program.
+EXPORTED_TEXTS = {"results.export_card": "text"}
 JSON_METAVAR = "JSON|@FILE|-"
 
 ROOT_HELP = (
@@ -352,12 +354,15 @@ def output_text(spec: Any, data: Any) -> str | None:
     """The command's own plain-text report of its output, or None when it has none (``render_text`` is used then).
 
     An output model with a ``text()`` method (the doctor's report) prints that; a ``ConfidenceCard`` prints
-    ``fea.studies.confidence.card_text``; a command in ``WHOLE_REPORTS`` prints the report in its output. ``data`` is the
-    JSON form, so this works in process, over HTTP and for job results.
+    ``fea.studies.confidence.card_text``; a command in ``WHOLE_REPORTS`` prints the report in its output, and one in
+    ``EXPORTED_TEXTS`` prints its text unchanged. ``data`` is the JSON form, so this works in process, over HTTP and for job results.
     """
     model = spec.output_model
     if model is None or not isinstance(data, dict):
         return None
+    exported = data.get(EXPORTED_TEXTS.get(spec.name, ""))
+    if isinstance(exported, str) and exported:
+        return exported
     report = data.get(WHOLE_REPORTS.get(spec.name, ""))
     if isinstance(report, str) and report:
         return wrap_report(cli_words(report, _command_names()), text_width())
@@ -1354,10 +1359,10 @@ def serve_mcp_stdio(workspace: str | None, *, local: bool = False) -> int:
         with contextlib.redirect_stdout(sys.stderr):  # loading the commands and the engine must not print there either
             from fea.core.config import apply_runtime_env
             from fea.interfaces.mcp import run_stdio
-            from fea.interfaces.server import load_command_modules, make_engine
+            from fea.interfaces.server import make_engine, require_command_modules
 
             apply_runtime_env()
-            load_command_modules()
+            require_command_modules()
             engine = make_engine(workspace, local=local)
         return run_stdio(engine)
     except (FeaError, OSError, ValueError) as exc:
@@ -1406,7 +1411,7 @@ def _add_builtins(app: App, get_specs: Callable[[], Mapping[str, Any]], load_err
         emit(g, data, text=text)
         if errors and not values.get("debug"):
             note(g, f"note: {len(errors)} command module(s) failed to load; see `fea commands --debug`")
-        return EXIT_OK
+        return EXIT_ERROR if errors else EXIT_OK  # what loaded is listed, but a list that lacks commands is not a success
 
     app.command(_cli_function("commands", [_p("debug", Annotated[bool, Parameter(
         help="Also list command modules that failed to import, with the error, and each command's module.", negative=())], default=False)],

@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-import importlib.util
 import sys
 
 import pytest
+import test_gmsh_parts as parts
+from test_gmsh_process import LONG, SMALL, Watch, gone
 
-pytest.importorskip("OCP")
-if importlib.util.find_spec("gmsh") is None:  # looked up, never imported: Gmsh must not load beside OCP
-    pytest.skip("gmsh is not installed", allow_module_level=True)
-
-import test_gmsh_parts as parts  # noqa: E402
-from test_gmsh_process import LONG, SMALL, Watch, gone  # noqa: E402
-
-from fea.core.errors import InputError, MeshError  # noqa: E402
-from fea.core.study import MeshRecipe  # noqa: E402
-from fea.engine import limits  # noqa: E402
-from fea.engine.registry import LocalContext, call  # noqa: E402
-from fea.mesh import generate as gen  # noqa: E402
-from fea.mesh.generate import generate_mesh  # noqa: E402
+from fea.core.errors import InputError, MeshError
+from fea.core.study import MeshRecipe
+from fea.engine import limits
+from fea.engine.registry import LocalContext, call
+from fea.mesh import generate as gen
+from fea.mesh.generate import generate_mesh
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the limit is a Windows job object")
 CAP = 400 * 2**20

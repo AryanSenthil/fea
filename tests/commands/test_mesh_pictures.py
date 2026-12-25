@@ -27,7 +27,7 @@ def shop(tmp_path_factory):
 
 
 def _pixels(image) -> np.ndarray:
-    pil = pytest.importorskip("PIL.Image")
+    from PIL import Image as pil
     with pil.open(image.path) as im:
         assert im.format == "PNG" and im.size == (image.width, image.height)
         return np.asarray(im.convert("RGB"), dtype=np.int16)

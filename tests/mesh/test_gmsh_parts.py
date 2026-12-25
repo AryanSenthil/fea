@@ -15,30 +15,26 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import pytest
+from OCP.Bnd import Bnd_Box
+from OCP.BOPAlgo import BOPAlgo_Builder
+from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+from OCP.BRepTools import BRepTools
+from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS, TopoDS_Compound
 
-pytest.importorskip("OCP")
-
-from OCP.Bnd import Bnd_Box  # noqa: E402
-from OCP.BOPAlgo import BOPAlgo_Builder  # noqa: E402
-from OCP.BRep import BRep_Builder, BRep_Tool  # noqa: E402
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse  # noqa: E402
-from OCP.BRepBndLib import BRepBndLib  # noqa: E402
-from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet  # noqa: E402
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder  # noqa: E402
-from OCP.BRepTools import BRepTools  # noqa: E402
-from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher  # noqa: E402
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt  # noqa: E402
-from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain  # noqa: E402
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX  # noqa: E402
-from OCP.TopExp import TopExp_Explorer  # noqa: E402
-from OCP.TopoDS import TopoDS, TopoDS_Compound  # noqa: E402
-
-from fea.core.geometry import FaceInfo, GateReport, GeometryModel  # noqa: E402
-from fea.core.mesh import TET_FACES, Mesh  # noqa: E402
-from fea.fem.elemgeom import tet_geometry, tri_geometry  # noqa: E402
-from fea.fem.shape import tet_rule_degree, tri_rule_degree  # noqa: E402
-from fea.geometry.inspect import describe_shape  # noqa: E402
+from fea.core.geometry import FaceInfo, GateReport, GeometryModel
+from fea.core.mesh import TET_FACES, Mesh
+from fea.fem.elemgeom import tet_geometry, tri_geometry
+from fea.fem.shape import tet_rule_degree, tri_rule_degree
+from fea.geometry.inspect import describe_shape
 
 MM = 1e-3
 TET_FACE_CORNERS = TET_FACES[:, :3]  # corner nodes of the four faces of a tetrahedron

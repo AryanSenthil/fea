@@ -1,4 +1,4 @@
-"""One test (or more) per finding of scratch/codex/review-verify-mms.md, numbered M1..M18 as in that review.
+"""One test (or more) per finding of the independent review of ``fea.verify.mms``, numbered M1..M18 as there (it is not in the repository).
 
 Every expected number is worked out here from the definition (a series with a known limit, an exact
 integral, a hand calculation), not taken from the code under test.

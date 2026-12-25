@@ -4,7 +4,7 @@
 ``PreflightCheck`` per finding. ``fail`` blocks the run; ``warn`` does not; ``info`` records a fact; ``pass``
 records a check that found nothing. Each message says what is wrong and why it matters; ``hint`` says what to
 do. Items are named by their JSON path in the study (``loads[0]`` is the first load), so a client can edit
-exactly that item. Every numeric limit lives in ``PreflightLimits`` for the owner to review.
+exactly that item. Every numeric limit lives in ``PreflightLimits``, where the owner can change it.
 
 Nothing here runs a solver. Rough estimates (nominal stress, deflection, Euler load) use textbook beam
 formulas on the part's dimensions; each message shows the formula and the numbers it used.
@@ -19,6 +19,7 @@ import math
 import os
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import ModuleType
@@ -62,6 +63,7 @@ from fea.core.study import (
     ThermalOptions,
     added_inputs,
 )
+from fea.mesh.walls import FEWEST_ELEMENTS
 from fea.studies.describe import (
     StudyFacts,
     axis_label,
@@ -100,7 +102,8 @@ def _sharp_edge_angle() -> float:
 
 
 class PreflightLimits(BaseModel):
-    """Every number preflight compares against. Defaults are suggestions for the owner to review."""
+    """Every number preflight compares against. The defaults are working values: ``research/synthesis/working-assumptions.md`` lists
+    them, and each stands until the owner changes it."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -152,7 +155,7 @@ class PreflightLimits(BaseModel):
     buckling_slenderness: float = Field(20.0, description="effective length / radius of gyration below which buckling is not flagged (the part yields first)")
     # mesh
     min_face_triangles: int = Field(6, description="fewest triangles on a loaded or supported face")
-    min_elements_through_thickness: float = Field(2.0, description="fewest elements through a wall, compared with the measured count rounded to whole layers")
+    min_elements_through_thickness: float = Field(float(FEWEST_ELEMENTS), description="fewest elements through a wall, compared with the measured count rounded to whole layers")
     thin_area_fraction: float = Field(0.01, description="share of a body's surface that must be too coarse through its wall before it is reported; smaller patches are usually edges, not walls")
     sharp_corner_angle: float = Field(default_factory=_sharp_edge_angle, description="degrees between the faces of an inside corner above which it counts as sharp: the confidence card's own number (fea.fem.error.SHARP_EDGE_ANGLE_DEG)")
     explicit_max_increments: float = Field(1e6, description="explicit time increments above which a dynamic study is impractical")
@@ -437,12 +440,26 @@ def check_study(
     """
     run = _Run(study, StudyFacts(study, mesh=mesh, geometry=geometry, materials=materials), limits or PreflightLimits(),
                mesh_checks=mesh_checks, n_nodes=mesh.n_nodes if mesh is not None else mesh_nodes)
+    missing: dict[str, str] = {}
+    token = _MISSING.set(missing)
+    try:
+        _run_families(run)
+    finally:
+        _MISSING.reset(token)
+    for module, why in missing.items():
+        run.add("check_left_out", "fail",
+                f"The checks that need {module} were left out, because that part of the engine could not be loaded: {why}. What they "
+                "would have found is not known.",
+                "The installation is incomplete or broken: run 'fea doctor', then set the environment up again (README.md).", subject=module)
+    return run.out
+
+
+def _run_families(run: _Run) -> None:
     # temperatures come first: a bare 25 read as 25 K changes every thermal number, and lists of findings get cut short
     for family in (_check_temperatures, _check_selections, _check_completeness, _check_cooling, _check_ignored, _check_options,
                    _check_unused_settings, _check_materials, _check_rigid_body, _check_conflicts, _check_events, _check_repeats, _check_loads, _check_heat_balance, _check_units,
                    _check_mesh, _check_backend):
         family(run)
-    return run.out
 
 
 def _face_items(study: StudySpec) -> Iterator[tuple[str, object, object]]:
@@ -552,6 +569,9 @@ def _check_temperatures(run: _Run) -> None:
 
     Inside ``cool_temperature_range`` a value that was not written with a unit is a warning: 200 can be 200 K in a freezer or
     200 degC without its unit, and only the owner knows. '-50 degC' is 223.15 K and is taken as written.
+
+    Above that range such a value looks normal either way (300 is 27 degC, or 300 degC without its unit), so those that enter the
+    solve are named together in one note, ``temperature_read_as_kelvin``.
     """
     study, t, facts, lim = run.study, run.type, run.facts, run.limits
     solves, env = _solves_thermal(study), _cooling_env(study)
@@ -601,6 +621,14 @@ def _check_temperatures(run: _Run) -> None:
     data = ("for " + " and ".join(sorted({format_quantity(m.reference_temperature, "temperature") for m in mats}))) if mats else (
         "not known")
     q = format_quantity
+    bare = [(path, T) for path, T, _, enters, _, _ in found
+            if enters and max(cold, lo, lim.cool_temperature_range[1]) < T <= hi and not _written_with_unit(T)]
+    if bare:
+        run.add("temperature_read_as_kelvin", "info",
+                "Temperatures as they were read: " + ", ".join(f"{path} = {T:g} K ({q(T, 'temperature')})" for path, T in bare[:6])
+                + (f" and {len(bare) - 6} more" if len(bare) > 6 else "") + f". For each: {_UNIT_LESS}.",
+                f"If {bare[0][1]:g} K is right, nothing has to change; if degrees Celsius were meant, write the number with the unit degC.",
+                subject=bare[0][0])
     for path, T, what, enters, sink, idle in found:
         if T > hi:
             run.add("temperature_plausible", "warn",
@@ -646,13 +674,23 @@ def _check_temperatures(run: _Run) -> None:
 
 
 # ------------------------------------------------------------------------------------------ selections
+#: Refusals of a face name that keep their own code (``fea.geometry.select``): the name is there and stands for other faces.
+NAME_REFUSALS = ("face_name_changed", "face_name_rule")
+
+
 def _check_selections(run: _Run) -> None:
     facts, study = run.facts, run.study
     unresolved = []
     for where, item, sel in _face_items(study):
         ids = facts.face_ids(sel)
         if ids is None:
-            unresolved.append(where)
+            refused = facts.names_refused(sel)
+            if refused is None:
+                unresolved.append(where)
+            else:  # the run settles the names by the same rules and stops at them
+                run.add(refused.code if refused.code in NAME_REFUSALS else "empty_selection", "fail",
+                        f"{where} ({_item_word(item)}) stands for no faces: {refused.message.rstrip('.')}.",
+                        _sentence(refused.hint or "select the faces by id or by a geometric rule"), subject=where, final=run.refuses(where))
             continue
         if not ids:
             run.add("empty_selection", "fail", f"{where} ({_item_word(item)}) selects no faces, so it does nothing.",
@@ -2226,7 +2264,7 @@ def _check_materials(run: _Run) -> None:
         lacking = [m for m in mats if material_yield(m) is None]
         if lacking:
             # Not a refusal: the explicit, the nonlinear and the CalculiX path all take an elastic model for such a material, and
-            # give the same displacements to the last digit as with plasticity off (scratch/fix_preflight/probe_no_yield.txt).
+            # give the same displacements to the last digit as with plasticity off.
             run.add("material_plastic_data", "warn",
                     f"Plasticity is on (the default), but {', '.join(_material_where(run, m) for m in lacking)} "
                     f"{'has' if len(lacking) == 1 else 'have'} no yield strength or plastic curve, so "
@@ -2890,7 +2928,7 @@ def _check_events(run: _Run) -> None:
             gap, far = min(float(x.min()) for x in points), max(float(x.max()) for x in points)
             who = _who(group, len(facts.all_body_ids or []))
             if gap < -1e-6 * size and accepted:
-                # "allow" throws the part away: 0.18 m in 50 us for a bar that starts 5 mm inside (scratch/fix_preflight/probe_wall_overlap.txt)
+                # "allow" throws the part away: 0.18 m in 50 us for a bar that starts 5 mm inside
                 run.add("rigid_wall_side", "info" if choice == "offset" else "warn",
                         f"{who[0].upper()}{who[1:]} starts {q(-gap, 'length', 3)} behind {path}. The study accepts that "
                         f"(solver.extra.explicit_contact_initial_penetration = '{choice}'): "
@@ -4029,12 +4067,20 @@ def _smallest_height(mesh: Mesh, volumes: np.ndarray, block: int = 65536) -> flo
     return smallest
 
 
+#: Engine modules that did not load during the ``check_study`` at work, each with the error; None outside of one.
+_MISSING: ContextVar[dict[str, str] | None] = ContextVar("preflight_missing_modules", default=None)
+
+
 def _optional(module: str) -> ModuleType | None:
-    """Another engine's module, or None when it cannot be imported (its check is then skipped)."""
+    """Another engine's module, loaded when a check needs it. None when it does not load: its check is then left out, and
+    ``check_study`` says so with a failing check (``check_left_out``), because every such module is part of this project."""
     try:
         return importlib.import_module(module)
     except ImportError as exc:
-        log.warning("preflight skips the checks of %s: %s", module, exc)
+        log.warning("preflight leaves out the checks of %s: %s", module, exc)
+        missing = _MISSING.get()
+        if missing is not None:
+            missing.setdefault(module, str(exc) or type(exc).__name__)
         return None
 
 

@@ -6,13 +6,10 @@ import math
 
 import numpy as np
 import pytest
+from test_impact_references import _bars_fe, _hertz_ode, _taylor_rod
 
-pytest.importorskip("build123d")
-
-from test_impact_references import _bars_fe, _hertz_ode, _taylor_rod  # noqa: E402
-
-from fea.verify.cases import _impact_block as blk  # noqa: E402
-from fea.verify.cases import cases_for  # noqa: E402
+from fea.verify.cases import _impact_block as blk
+from fea.verify.cases import cases_for
 
 G = 9.80665
 CASES = {c.id: c for c in cases_for("dynamic")}

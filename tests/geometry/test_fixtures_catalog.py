@@ -7,10 +7,8 @@ import time
 
 import pytest
 
-pytest.importorskip("OCP")
-
-from fea.core.errors import InputError, NotFoundError  # noqa: E402
-from fea.geometry.fixtures import FixtureFile, build, catalog, file_stem, read_step, variants  # noqa: E402
+from fea.core.errors import InputError, NotFoundError
+from fea.geometry.fixtures import FixtureFile, build, catalog, file_stem, read_step, variants
 
 GOOD = {
     "cantilever_bar",

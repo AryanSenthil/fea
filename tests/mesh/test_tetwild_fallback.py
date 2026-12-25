@@ -7,21 +7,17 @@ import time
 
 import numpy as np
 import pytest
+from test_surface_shapes import MM, SHAPES, box, model_from_shape, plate_with_hole, tube
 
-pytest.importorskip("OCP")
-pytest.importorskip("pytetwild")
-
-from test_surface_shapes import MM, SHAPES, box, model_from_shape, plate_with_hole, tube  # noqa: E402
-
-from fea.core.errors import InputError  # noqa: E402
-from fea.core.geometry import FacesById, FacesByPlane  # noqa: E402
-from fea.core.mesh import Mesh  # noqa: E402
-from fea.core.study import LocalSize, MeshRecipe  # noqa: E402
-from fea.geometry import fixtures  # noqa: E402
-from fea.geometry.importer import read_step  # noqa: E402
-from fea.mesh.quality import quality_checks  # noqa: E402
-from fea.mesh.surface import Tessellation, tessellate  # noqa: E402
-from fea.mesh.tetwild import generate_mesh_tetwild  # noqa: E402
+from fea.core.errors import InputError
+from fea.core.geometry import FacesById, FacesByPlane
+from fea.core.mesh import Mesh
+from fea.core.study import LocalSize, MeshRecipe
+from fea.geometry import fixtures
+from fea.geometry.importer import read_step
+from fea.mesh.quality import quality_checks
+from fea.mesh.surface import Tessellation, tessellate
+from fea.mesh.tetwild import generate_mesh_tetwild
 
 #: Target edge length of the routine test meshes, as a fraction of the bounding-box diagonal.
 TEST_SIZE_REL = 0.1

@@ -16,7 +16,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -231,6 +231,23 @@ def gpu_processes(index: int) -> list[dict[str, Any]]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             row["name"] = None
     return sorted(procs.values(), key=lambda r: r["pid"])
+
+
+def cards_in_use(pids: Iterable[int]) -> list[int]:
+    """The cards (PCI order) on which any of these processes computes, as NVML lists them; empty when it lists none.
+
+    Asks NVML alone and only about computing: a process that draws a picture on the display card is not meant. NVML can be
+    slow to list a new process, so an empty answer proves nothing.
+    """
+    _require_windows()
+    wanted = set(pids)
+    cards = []
+    with _nvml() as nv:
+        for i in range(nv.nvmlDeviceGetCount()):
+            h = nv.nvmlDeviceGetHandleByIndex(i)
+            running = {int(p.pid) for p in _try(nv.nvmlDeviceGetComputeRunningProcesses, h) or []}
+            cards.append((_bus_key(_text(nv.nvmlDeviceGetPciInfo(h).busId)), bool(running & wanted)))
+    return [index for index, (_, used) in enumerate(sorted(cards)) if used]
 
 
 def tdr_settings() -> dict[str, int | None]:

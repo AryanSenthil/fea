@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import shutil
 import stat
 import time
 import uuid
@@ -23,6 +22,7 @@ from fea.core.errors import FeaError, InputError, NotFoundError
 from fea.core.units import Time
 from fea.engine import limits
 from fea.engine.registry import Context, command
+from fea.engine.removal import delete_tree
 
 if TYPE_CHECKING:
     from fea.engine.store import Catalog
@@ -198,15 +198,7 @@ def _delete(trash: Path) -> int:
             os.unlink(trash)
         return 0
     before = _size(trash)
-
-    def writable(function: Any, path: str, exc: BaseException) -> None:  # a read-only file is deleted all the same
-        with contextlib.suppress(OSError):
-            if not _is_link(path):
-                os.chmod(path, stat.S_IWRITE)
-            function(path)
-
-    shutil.rmtree(trash, onexc=writable)  # does not go through links or junctions
-    if trash.exists():
+    if not delete_tree(trash):
         log.warning("could not remove all of %s", trash)
         return before - _size(trash)
     return before

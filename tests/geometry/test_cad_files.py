@@ -17,16 +17,13 @@ import json
 import os
 from pathlib import Path
 
+import cad_files as cad
 import pytest
+import test_importer_parts as parts
 
-pytest.importorskip("OCP")
-
-import cad_files as cad  # noqa: E402
-import test_importer_parts as parts  # noqa: E402
-
-from fea.core.errors import NotSupportedError  # noqa: E402
-from fea.core.workspace import Workspace  # noqa: E402
-from fea.geometry import importer, store  # noqa: E402
+from fea.core.errors import NotSupportedError
+from fea.core.workspace import Workspace
+from fea.geometry import importer, store
 
 VARIABLE = "FEA_CAD_FILES"
 HARD = (

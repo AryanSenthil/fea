@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from OCP.Interface import Interface_Static
+from OCP.STEPCAFControl import STEPCAFControl_Controller
 
-pytest.importorskip("OCP")
-
-from OCP.Interface import Interface_Static  # noqa: E402
-from OCP.STEPCAFControl import STEPCAFControl_Controller  # noqa: E402
-
-from fea.core.errors import GeometryError, InputError, UnitError  # noqa: E402
-from fea.geometry.fixtures import _occ as o  # noqa: E402
-from fea.geometry.fixtures import read_step, write_step  # noqa: E402
+from fea.core.errors import GeometryError, InputError, UnitError
+from fea.geometry.fixtures import _occ as o
+from fea.geometry.fixtures import read_step, write_step
 
 
 def _box_named():
@@ -97,7 +94,7 @@ def test_bad_input_is_refused(tmp_path):
 
 
 def test_build123d_shapes_are_accepted(tmp_path):
-    bd = pytest.importorskip("build123d")
+    import build123d as bd
     part = bd.Box(10, 20, 30)
     top = part.faces().sort_by(bd.Axis.Z)[-1]
     rb = read_step(write_step(part, tmp_path / "b3d.step", face_names={"top": top}, body_names={"box": part}))
@@ -107,7 +104,7 @@ def test_build123d_shapes_are_accepted(tmp_path):
 
 def test_build123d_export_step_drops_face_names(tmp_path):
     """The finding behind write_step: build123d 0.14's own exporter writes no face labels."""
-    bd = pytest.importorskip("build123d")
+    import build123d as bd
     part = bd.Box(10, 20, 30)
     for i, face in enumerate(part.faces()):
         face.label = f"face_{i}"

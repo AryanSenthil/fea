@@ -12,11 +12,10 @@ import math
 
 import numpy as np
 import pytest
+import sympy as sp
 
 from fea.core.errors import InputError
 from fea.verify import analytic as an
-
-sp = pytest.importorskip("sympy")
 
 RTOL = 1e-11  # closed form vs SymPy evaluated in floating point
 FD_STEP = 1e-6  # relative central-difference step

@@ -385,9 +385,12 @@ def _check_surface_mesh(topo: _Topology, options: GateOptions) -> list[GateCheck
     """A coarse triangulation of every face must exist, cover the face's exact area and, body by body, close up."""
     if not options.check_tessellation:
         return [GateCheck(code="surface_mesh_not_checked", severity="info", passed=True, message="the surface triangulation check is switched off")]
-    try:
-        from fea.mesh.surface import surface_checks, tessellate
+    from fea.mesh.surface import (  # outside the try: a broken install is an error, not a finding about the part
+        surface_checks,
+        tessellate,
+    )
 
+    try:
         tess = tessellate(
             topo.shape,
             topo.scale,
