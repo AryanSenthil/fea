@@ -49,6 +49,8 @@ AirPressure = _quantity("Pa", "101.3 kPa")
 #: The pressure of a load. ``Pressure`` shows a stiffness as its example ('200 GPa'), which no load is.
 LoadPressure = _quantity("Pa", "2 MPa")
 TemperatureGradient = _quantity("K/m", "5 K/mm", delta=True)
+#: The heat a joint between two parts passes. ``FilmCoefficient`` shows a film of still air as its example ('25 W/(m^2*K)').
+ContactConductance = _quantity("W/(m^2*K)", "5000 W/(m^2*K)")
 MomentVector = tuple[Moment, Moment, Moment]
 AngularVelocityVector = tuple[AngularVelocity, AngularVelocity, AngularVelocity]
 GradientVector = tuple[TemperatureGradient, TemperatureGradient, TemperatureGradient]
@@ -346,6 +348,12 @@ class Contact(_Model):
     faces_a: FaceSelector = Field(description="Faces of the one body that touch faces_b.")
     faces_b: FaceSelector = Field(description="Faces of the other body.")
     friction: float = Field(default=0.0, ge=0.0, description="Coulomb coefficient, for kind 'frictional' only (dry metals: 0.1 to 0.8). Default: 0.")
+    #: Thermal contact conductance: 1 over the contact resistance of the joint. None: a bonded contact is perfect
+    #: thermal contact; a contact that can part has no perfect contact, and the heat solvers refuse it until this is given.
+    conductance: ContactConductance | None = _added(None, gt=0.0, description=_units(
+        "Heat that crosses the contact per area and per kelvin of temperature difference between its two sides (1 over the contact "
+        "resistance), in thermal, thermal_stress and electronics_cooling studies. Default: none. A bonded contact is then perfect "
+        "thermal contact; a frictionless or frictional one must give it.", "W/(m^2*K)", "5000 W/(m^2*K)"))
 
 
 # ------------------------------------------------------------- dynamic events
@@ -631,6 +639,8 @@ class StudySpec(_Model):
         for field, types in _ONLY_IN.items():
             if getattr(self, field) and self.type not in types:
                 raise ValueError(f"{field} has no meaning in a {kind} study: only in {_or(types)}")
+        if self.type not in _HEAT_TYPES and any(c.conductance is not None for c in self.contacts):
+            raise ValueError(f"contacts.conductance has no meaning in a {kind} study: only in {_or(_HEAT_TYPES)}")
         walls = [w.name for w in self.rigid_walls if w.name]
         if len(set(walls)) != len(walls):
             raise ValueError("rigid wall names must be unique")
@@ -658,6 +668,8 @@ NONLINEAR_CONTROLS = ("residual_tolerance", "correction_tolerance", "max_iterati
 _EVENT_TYPES = (StudyType.DYNAMIC, StudyType.QUASI_STATIC)
 _NONLINEAR_TYPES = (StudyType.NONLINEAR_STATIC, *_EVENT_TYPES)
 _ARC_LENGTH_TYPES = (StudyType.NONLINEAR_STATIC,)
+#: The study types that solve temperatures: a thermal contact conductance has a meaning in these only.
+_HEAT_TYPES = (StudyType.THERMAL, StudyType.THERMAL_STRESS, StudyType.ELECTRONICS_COOLING)
 _ONLY_IN = {"initial_velocity": (StudyType.DYNAMIC,), "rigid_walls": _EVENT_TYPES, "general_contact": _EVENT_TYPES}
 
 #: Added inputs by name (``added_inputs``) and the ``solver.extra`` keys that said the same before.
@@ -764,6 +776,8 @@ def added_inputs(study: StudySpec) -> dict[str, str]:
             out[name] = text
     if any(isinstance(c, Radiation) and c.view_factor != 1.0 for c in study.thermal):
         out["thermal.view_factor"] = "a view factor below 1 on a radiating face"
+    if any(c.conductance is not None for c in study.contacts):
+        out["contacts.conductance"] = "a thermal contact conductance"
     if study.initial_velocity:
         out["initial_velocity"] = "a start velocity"
     if study.rigid_walls:

@@ -12,6 +12,7 @@ from fea.core.geometry import EdgesBetween, FaceInfo
 from fea.core.results import BodyMean, FieldSelection, ValueAtPoint
 from fea.core.study import (
     NONLINEAR_CONTROLS,
+    Contact,
     CoolingEnvironment,
     InitialVelocity,
     MeshRecipe,
@@ -55,6 +56,7 @@ USED = {
     "nonlinear.load_stiffness": ("nonlinear_static", {"nonlinear": {"load_stiffness": "full"}}),
     "nonlinear.pressure": ("nonlinear_static", {"nonlinear": {"pressure": "dead"}}),
     "environment.critical_reynolds": ("electronics_cooling", {"environment": {"critical_reynolds": 1e5}}),
+    "contacts.conductance": ("thermal", {"contacts": [{"faces_a": F1, "faces_b": F2, "conductance": "5 kW/(m^2*K)"}]}),
 }
 
 
@@ -74,6 +76,7 @@ def test_a_study_that_uses_none_of_them_dumps_as_before():
     assert added_inputs(study()) == {}
     assert "critical_reynolds" not in CoolingEnvironment().model_dump()
     assert "view_factor" not in Radiation(faces=F1, emissivity=0.5, ambient_temperature=300).model_dump()
+    assert "conductance" not in Contact(faces_a=F1, faces_b=F2).model_dump()
     assert "perimeter" not in FaceInfo(id=1, body=1, surface_type="plane", area=1, centroid=(0, 0, 0), bbox=(0,) * 6).model_dump()
 
 
@@ -153,6 +156,21 @@ def test_wrong_values_are_refused():
         study("dynamic", rigid_walls=[{"name": "a", "point": [0, 0, 0], "normal": [0, 0, 1]}] * 2)
     assert MomentLoad(faces=F1, vector=(0, 0, "12 N*mm")).vector[2] == pytest.approx(0.012)
     assert InitialVelocity(angular_velocity=(0, 0, "60 rpm")).angular_velocity[2] == pytest.approx(2 * math.pi)
+
+
+def test_a_contact_conductance_is_for_the_study_types_that_solve_temperatures():
+    """Heat per area and per kelvin across a joint. A study type with no temperatures could only ignore it, so it is refused there."""
+    joint = {"faces_a": F1, "faces_b": F2, "conductance": "0.2 W/(cm^2*K)"}
+    for kind in ("thermal", "thermal_stress", "electronics_cooling"):
+        assert study(kind, contacts=[joint]).contacts[0].conductance == pytest.approx(2000.0)  # W/(m^2 K)
+    for kind in ("static", "modal", "buckling", "nonlinear_static", "dynamic", "quasi_static"):
+        with pytest.raises(ValidationError, match=f"contacts.conductance has no meaning in a {kind} study"):
+            study(kind, contacts=[joint])
+        assert study(kind, contacts=[{"faces_a": F1, "faces_b": F2}]).contacts[0].conductance is None  # a contact without one is as before
+    for bad in (0, -5.0, "5 W/m^2", "0 W/(m^2*K)", math.inf):  # nothing, less than nothing, a flux, no number
+        with pytest.raises(ValidationError):
+            Contact(faces_a=F1, faces_b=F2, conductance=bad)
+    assert Contact(kind="frictionless", faces_a=F1, faces_b=F2, conductance=800).conductance == 800.0  # any kind of contact may give one
 
 
 def test_effective_emissivity_is_that_of_the_opening_of_a_grey_cavity():
