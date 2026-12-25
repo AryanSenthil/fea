@@ -32,6 +32,7 @@ CASE_MODULES: tuple[str, ...] = (
     "slab_1d_convection",
     "slab_1d_generation",
     "pin_fin",
+    "lumped_block_cooling",
     "free_expansion",
     "restrained_bar",
     "nafems_le11",

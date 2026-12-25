@@ -57,6 +57,12 @@ HEAT_CONDUCTION = Citation(
     access="paid",
     note="closed form evaluated in code",
 )
+TRANSIENT_CONDUCTION = Citation(
+    document="Transient conduction, e.g. Incropera et al., Fundamentals of Heat and Mass Transfer, 6th ed. (2007), "
+    "chapter 5",
+    access="paid",
+    note="closed form evaluated in code",
+)
 THERMOELASTICITY = Citation(
     document="Linear thermoelasticity, uniform temperature change (e.g. Timoshenko and Goodier, ch. 13)",
     access="paid",

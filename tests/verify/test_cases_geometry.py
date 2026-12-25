@@ -192,6 +192,8 @@ def _conditions(built: Built) -> dict[str, object]:
         else:
             assert t.kind == "internal_heat"
             out["heat"] = t.power
+    if study.thermal_options.transient:  # a transient: the start temperature [K] and how long it is followed [s]
+        out["starts at"] = (study.thermal_options.initial_temperature, round(study.transient.duration, 6))
     for c in study.contacts:
         out["contact"] = (c.kind, *(_place(f) for f in each([*c.faces_a.names, *c.faces_b.names])))
     for v in study.initial_velocity:
@@ -225,6 +227,8 @@ CONDITIONS = {
     "slab_1d_convection": {"temperature": {"-x@0": 373.15}, "film": {"+x@100": (100, 293.15)}},
     "slab_1d_generation": {"temperature": {"-x@0": 293.15, "+x@100": 293.15}, "heat": 250},
     "pin_fin": {"temperature": {"-x@0": 373.15}, "film": {"curved@100": (25, 293.15)}},
+    "lumped_block_cooling": {"film": {f"{sign}{axis}@{at}": (20, 293.15) for axis in "xyz" for sign, at in (("-", 0), ("+", 20))},
+                             "starts at": (373.15, 810.0)},
     "free_expansion": {"held": OCTANT, "heated by": 100},
     "restrained_bar": {"held": {**OCTANT, "+x@200": "x"}, "temperature": {"-x@0": 393.15, "+x@200": 393.15}},
     "nafems_le11": {"held": {**OCTANT, "+z@1790": "z"}},
