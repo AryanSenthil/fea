@@ -2,10 +2,11 @@
 
 import numpy as np
 import pytest
+from contact_fake import FakeContact
 from explicit_cases import dofs, material
-from impact_cases import WallContact, contact_module_present, wall_setup
+from impact_cases import WallContact, wall_setup
 
-from fea.core.errors import NotSupportedError, SolverError
+from fea.core.errors import SolverError
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.explicit import (
     CONTACT_ENERGY_KEYS,
@@ -16,7 +17,6 @@ from fea.explicit import (
     run_explicit,
     solver,
 )
-from fea.explicit.contact_fake import FakeContact
 
 pytestmark = pytest.mark.gpu
 
@@ -148,14 +148,6 @@ def test_a_state_that_blows_up_inside_a_chunk_stops_the_run_with_its_reason(monk
         run_explicit(block(), {1: MAT}, duration=2.0e-5, output_interval=2.0e-5, contact=springs([]),
                      options=ExplicitOptions(material_model="neo_hookean"))
     assert info.value.code == "diverged" and info.value.partial.time_reached == 0.0
-
-
-def test_contact_without_the_module_is_refused():
-    if contact_module_present():
-        pytest.skip("the contact module is present")
-    with pytest.raises(NotSupportedError) as info:
-        run_explicit(block(), {1: MAT}, duration=1.0e-5, output_interval=1.0e-5, contact=ContactSetup(walls=("a wall",)))
-    assert info.value.code == "contact_not_available"
 
 
 def test_runs_without_contact_are_unchanged():

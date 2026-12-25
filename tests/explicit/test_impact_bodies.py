@@ -6,10 +6,9 @@ from explicit_cases import material
 from impact_cases import join
 
 from fea.core.testing import BOX_FACES, box_mesh
-from fea.explicit import ContactSetup, ExplicitOptions, lumped_mass, run_explicit
+from fea.explicit import ContactSetup, ExplicitOptions, contact, lumped_mass, run_explicit
 from fea.verify.analytic import bar_bar_impact
 
-contact = pytest.importorskip("fea.explicit.contact")
 pytestmark = pytest.mark.gpu
 
 STEEL = material(name="steel")

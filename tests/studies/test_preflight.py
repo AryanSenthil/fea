@@ -534,8 +534,12 @@ def test_amplitude_tables_and_explicit_damping():
     # milliseconds typed as seconds: the load history outlasts the event
     c = named(check_study(event([(0.0, 0.0), (5.0, 1.0)]), mesh=bar_mesh()), "amplitude_points")[0]
     assert c.status == "warn" and "never applied" in c.message
-    c = named(check_study(event([(0.0, 0.0), (0.1, 1.0)], scheme="explicit", rayleigh_beta=1e-6), mesh=bar_mesh()), "transient_options")[0]
-    assert c.status == "fail" and "rayleigh_beta" in c.message
+    # stiffness damping in an explicit event: the in-house engine takes it, CalculiX's explicit scheme does not
+    damped = event([(0.0, 0.0), (0.1, 1.0)], scheme="explicit", rayleigh_beta=1e-6)
+    assert not [c for c in check_study(damped, mesh=bar_mesh()) if "rayleigh_beta" in c.message and c.status in ("fail", "warn")]
+    on_ccx = damped.model_copy(update={"solver": damped.solver.model_copy(update={"backend": "ccx"})})
+    c = [c for c in named(check_study(on_ccx, mesh=bar_mesh()), "transient_options") if "rayleigh_beta" in c.message][0]
+    assert c.status == "fail" and c.final and "CalculiX" in c.message and "'inhouse'" in c.hint
 
 
 # -------------------------------------------------------------------------------- study-type mismatch

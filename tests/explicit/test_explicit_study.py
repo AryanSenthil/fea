@@ -109,7 +109,7 @@ PUSH = PressureLoad(faces=faces(X1), magnitude=1.0e5)
 REFUSED = {
     "a static study": (lambda: event("static"), "study_type_not_supported", "static study", NotSupportedError),
     "implicit time integration": (lambda: event(scheme="implicit"), "implicit_scheme", "integrates explicitly", NotSupportedError),
-    "stiffness damping": (lambda: event(rayleigh_beta=1e-7), "stiffness_damping_not_supported", "rayleigh_beta", NotSupportedError),
+    "negative stiffness damping": (lambda: event(rayleigh_beta=-1e-7), "bad_damping", "rayleigh_beta cannot be negative", InputError),
     "the CalculiX backend": (lambda: event(solver={"backend": "ccx"}), "backend_not_supported", "CalculiX", NotSupportedError),
     "another integration rule": (lambda: event(solver={"integration": "full"}), "integration_not_supported", "'full'", NotSupportedError),
     "an unknown option": (lambda: event(extra={"explicit_mass_scalling_dt": 1e-7}), "bad_option", "unknown option", InputError),
@@ -156,13 +156,13 @@ def test_supported_accepts_what_the_engine_runs():
 
 
 def test_several_reasons_are_all_named():
-    study = event(rayleigh_beta=1e-7, solver={"integration": "full"}, loads=[PUSH], extra={"explicit_pressure": "follower"})
+    study = event(scheme="implicit", solver={"integration": "full"}, loads=[PUSH], extra={"explicit_pressure": "follower"})
     ok, reason = supported(study)
     assert not ok and reason.count(";") == 2
     with pytest.raises(NotSupportedError) as info:
         run_explicit_study(block(), study, {1: STEEL})
     assert info.value.code == "explicit_study_not_supported"
-    assert info.value.details["codes"] == ["stiffness_damping_not_supported", "integration_not_supported", "follower_pressure_not_supported"]
+    assert info.value.details["codes"] == ["implicit_scheme", "integration_not_supported", "follower_pressure_not_supported"]
     assert len(info.value.details["reasons"]) == 3
 
 

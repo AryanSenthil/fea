@@ -561,6 +561,7 @@ class ExplicitContact:
         self.omega2_ref = omega2
         self.omega2_floor = self.frequency_floor * omega2
         self.step_factor = float(step_factor)
+        self.beta = 0.0  # stiffness damping of the elements, s (``set_stiffness_damping``)
         self._floor_units = int(math.ceil(self.frequency_floor * FREQUENCY_UNITS))
         self._units_scale = FREQUENCY_UNITS / omega2
         self._unit_omega2 = omega2 / FREQUENCY_UNITS
@@ -844,10 +845,29 @@ class ExplicitContact:
             inputs=[self.gid, self.held, u, v, scal, self._q, self.par, self.ub, self.uc, self.acc, self.cunits, self.force, self.work,
                     self.stat],
         )
-        wp.launch(k.fold, dim=1, inputs=[scal, self.stat, self._floor_units, self._unit_omega2, 1.0 / self.step_factor**2], device=dev)
+        wp.launch(k.fold, dim=1, device=dev,
+                  inputs=[scal, self.stat, self._floor_units, self._unit_omega2, 1.0 / self.step_factor**2, self._b1, self.beta])
+
+    @property
+    def _b1(self) -> float:
+        """The linear bulk viscosity behind ``step_factor = sqrt(1 + b1^2) - b1``."""
+        return (1.0 - self.step_factor**2) / (2.0 * self.step_factor)
+
+    def set_stiffness_damping(self, beta: float) -> None:
+        """Tell the contact that the elements have stiffness-proportional damping ``beta`` (s). Call it before the first
+        step: the stable step with contact is then worked out as ``fold`` (contact kernels) says."""
+        if not beta >= 0.0:
+            raise InputError("the stiffness damping cannot be negative")
+        self.beta = float(beta)
 
     def limit_dt(self, dt_elements: float) -> float:
         """The stable step with contact from the step of the elements alone, at the frequency floor."""
+        if self.beta > 0.0 and math.isfinite(dt_elements):
+            b1 = self._b1
+            free = dt_elements * (b1 + math.sqrt(1.0 + b1 * b1 + 2.0 * self.beta / dt_elements))
+            both = 1.0 / math.sqrt((1.0 / free) ** 2 + 0.25 * self.omega2_floor)
+            xi = b1 + self.beta / both
+            return both / (math.sqrt(1.0 + xi * xi) + xi)
         return 1.0 / math.sqrt((1.0 / dt_elements) ** 2 + 0.25 * self.omega2_floor / self.step_factor**2)
 
     # ---------------------------------------------------------------- reporting

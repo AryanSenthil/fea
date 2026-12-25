@@ -333,13 +333,7 @@ def _build_contact(setup: ContactSetup, mesh, materials, device, dtype: str, ref
     """The contact object of a run: from the contact module, or from the builder the set-up names."""
     builder = setup.builder
     if builder is None:
-        try:
-            from fea.explicit.contact import build_contact as builder
-        except ImportError as exc:
-            raise NotSupportedError(
-                "this build has no contact module (fea.explicit.contact), so surface pairs and rigid walls cannot be run",
-                code="contact_not_available", hint="run without contact, or use backend 'ccx'",
-            ) from exc
+        from fea.explicit.contact import build_contact as builder
     extra = {} if setup.options is None else {"options": setup.options}
     return builder(
         mesh, materials, pairs=tuple(setup.pairs), walls=tuple(setup.walls), device=device, dtype=dtype, mass=ref.mass_node,
@@ -391,6 +385,8 @@ class _Run:
 
         b1, b2 = options.bulk_viscosity_linear, options.bulk_viscosity_quadratic
         self.viscous_factor = math.sqrt(1.0 + b1 * b1) - b1
+        self.b1, self.b2 = float(b1), float(b2)
+        self.beta = float(options.stiffness_damping)
         elem_mat, model, lam, mu, hard_off, hard_eps, hard_sig = _material_tables(mesh, materials, options)
         self.has_j2 = bool((model == K.MODEL_IDS["j2"]).any())
         # the bodies that can yield: their nodal stresses are limited to what the material can carry (``fields``)
@@ -400,6 +396,10 @@ class _Run:
         self.step_follows_shape = bool((model != K.MODEL_IDS["linear"]).any())
         self.step_can_change = self.step_follows_shape or b2 != 0.0
         dt_factor = options.dt_safety * self.viscous_factor
+        if self.beta > 0.0 and options.mass_scaling_dt is not None:
+            # with stiffness damping the factor between 2 / omega and the step depends on the element: mass scaling needs
+            # the one of an element that just reaches the step asked for
+            dt_factor = options.dt_safety / (b1 + math.sqrt(1.0 + b1 * b1 + 2.0 * self.beta * options.dt_safety / options.mass_scaling_dt))
         if self.dev.is_cuda:
             cp = gpu.cupy()
             with cp.cuda.Device(self.dev.ordinal):
@@ -519,19 +519,31 @@ class _Run:
             self.state.append(self.vel)
         if self.n_therm:
             self.state += [self.x_ip, self.g_ip, self.e_heat]
+        # stiffness damping: the damping stress of the last step, for its work, and the sum of that work
+        n_damp = ne if self.beta > 0.0 else 1
+        self.sd_ip = wp.zeros((n_damp, 4), dtype=k.V6, device=dev)
+        self.e_damp = wp.zeros(n_damp, dtype=wp.float64, device=dev)
+        if self.beta > 0.0:
+            self.state += [self.sd_ip, self.e_damp]
         # contact: an object that writes nodal forces between the element kernel and the nodal update, lowers the
         # step bound of the step, and keeps its own changing arrays in ``state`` (rolled back with the rest)
         self.contact = None
         self.fcon = wp.zeros(1, dtype=V, device=dev)
         if contact is not None:
             self.contact = _build_contact(contact, mesh, materials, dev, dtype, ref, mask, u0, self.viscous_factor)
+            if self.beta > 0.0:
+                # the contact puts its frequency into the stable step, and with stiffness damping the rule for that changes
+                if not hasattr(self.contact, "set_stiffness_damping"):
+                    raise NotSupportedError(
+                        "this contact object does not take stiffness damping into its stable step", code="contact_stiffness_damping",
+                        hint="run without stiffness damping, or with the contact of fea.explicit.contact")
+                self.contact.set_stiffness_damping(self.beta)
             self.fcon = self.contact.force
             self.state += list(self.contact.state)
             self.step_can_change = True  # the stable step falls when nodes meet: keep the rollback armed
         self.backup = None
         self.graph = None
         self.damping = float(options.mass_damping)
-        self.b1, self.b2 = float(b1), float(b2)
         self.bodies = [int(b) for b in np.unique(mesh.tet_body)]
         self.body_sums = _body_blocks(wp, mesh, materials, self.bodies, dev) if 1 < len(self.bodies) <= MAX_BODY_SERIES else None
 
@@ -539,11 +551,12 @@ class _Run:
     def _launch_forces(self) -> None:
         wp, k, dev = self.wp, self.k, self.dev
         wp.launch(
-            k.element_forces_heat if self.n_therm else k.element_forces, dim=self.ne, device=dev,
+            k.element_kernels[self.n_therm > 0, self.beta > 0.0], dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.hard_off, self.hard_eps, self.hard_sig,
                     self.dnref, self.jit, self.wdet, self.gm, self.u, self.v, self.scal, self.b1, self.b2,
                     self.ebar, self.alpha, self.dt_elem, self.floc, self.e_plast, self.e_visc, self.qv_ip,
-                    self.cnt, self.amp_therm, self.therm, self.n_therm, self.x_ip, self.g_ip, self.e_heat],
+                    self.cnt, self.amp_therm, self.therm, self.n_therm, self.x_ip, self.g_ip, self.e_heat,
+                    self.beta, self.sd_ip, self.e_damp],
         )
         if self.contact is not None:
             # here u is u(n+1) and v the half-step velocity; the element kernel has left its step bound in scal[2]
@@ -656,10 +669,18 @@ class _Run:
         return float(s[K.SCAL_DT_CHUNK]), float(s[K.SCAL_DT_LAST])
 
     # ---------------------------------------------------------------- reporting
+    def usable_step(self, dt0: float) -> float:
+        """The stable step of an element whose bound without damping, ``2 / omega``, is ``dt0``: shortened by the linear
+        bulk viscosity and by the stiffness damping."""
+        if self.beta <= 0.0:
+            return self.viscous_factor * dt0
+        xi = self.b1 + self.beta / dt0
+        return dt0 / (math.sqrt(1.0 + xi * xi) + xi)
+
     def energies(self) -> np.ndarray:
-        """Sums over the mesh: kinetic, kinetic of constrained dofs, nodal internal work, external work, damping loss,
-        leapfrog term, stored elastic energy, plastic dissipation, viscous dissipation, and what the change of the
-        temperatures has put into the stored energy (zero without thermal strain)."""
+        """Sums over the mesh: kinetic, kinetic of constrained dofs, nodal internal work, external work, damping loss
+        (by mass and by stiffness), leapfrog term, stored elastic energy, plastic dissipation, viscous dissipation, and
+        what the change of the temperatures has put into the stored energy (zero without thermal strain)."""
         wp, k = self.wp, self.k
         wp.launch(
             k.node_energy, dim=self.nn, device=self.dev,
@@ -671,7 +692,10 @@ class _Run:
                     self.e_plast, self.e_visc, self.elem_e, self.x_ip, self.n_therm],
         )
         heat = float(wp.utils.array_sum(self.e_heat)) if self.n_therm else 0.0
-        return np.concatenate([np.asarray(wp.utils.array_sum(self.node_e)), np.asarray(wp.utils.array_sum(self.elem_e)), [heat]])
+        nodal = np.array(wp.utils.array_sum(self.node_e), dtype=np.float64)
+        if self.beta > 0.0:
+            nodal[4] += float(wp.utils.array_sum(self.e_damp))  # the loss by stiffness damping joins that by mass damping
+        return np.concatenate([nodal, np.asarray(wp.utils.array_sum(self.elem_e)), [heat]])
 
     def body_energies(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Kinetic and internal energy (stored elastic plus plastic) of every body in ``bodies``; None for one body, or for more
@@ -756,14 +780,17 @@ def internal_forces(
     dtype: str = "float64",
     options: ExplicitOptions = ExplicitOptions(),
     thermal: ThermalStrain | Sequence[ThermalStrain] | None = None,
+    velocity: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Internal nodal forces (n_nodes, 3) in newtons and nodal Cauchy stress (n_nodes, 6) for a displacement field.
 
     One evaluation of the element kernel with no time stepping: for checks against a stiffness matrix
     and for looking at a material model. Elastic models only (the plastic model needs a load history).
-    ``thermal``: thermal strains, taken at time zero.
+    ``thermal``: thermal strains, taken at time zero. ``velocity``: nodal velocities (n_nodes, 3) in m/s, which the
+    bulk viscosity and the stiffness damping of ``options`` answer with their part of the forces; the stress
+    returned is that of the material alone.
     """
-    run = _Run(mesh, materials, None, None, None, None, device, dtype, options, thermal=thermal)
+    run = _Run(mesh, materials, None, None, None, velocity, device, dtype, options, thermal=thermal)
     if run.has_j2:
         raise NotSupportedError("internal_forces evaluates elastic models only; the j2 model needs a load history")
     run.u.assign(_node_vectors(displacement, mesh.n_nodes, "displacement"))
@@ -829,7 +856,8 @@ def _check_inputs(duration: float, output_interval: float, dtype: str, options: 
         raise InputError(f"dtype must be 'float32' or 'float64', got {dtype!r}")
     if not (0.0 < options.dt_safety <= 1.0):
         raise InputError("dt_safety must be in (0, 1]")
-    if options.bulk_viscosity_linear < 0.0 or options.bulk_viscosity_quadratic < 0.0 or options.mass_damping < 0.0:
+    if (options.bulk_viscosity_linear < 0.0 or options.bulk_viscosity_quadratic < 0.0 or options.mass_damping < 0.0
+            or not options.stiffness_damping >= 0.0):
         raise InputError("bulk viscosity and damping coefficients cannot be negative")
     if options.dt_fixed is not None and not options.dt_fixed > 0.0:
         raise InputError("dt_fixed must be positive")
@@ -1139,9 +1167,12 @@ def run_explicit(
             info={
                 "n_nodes": run.nn, "n_elements": run.ne, "integrator": "central difference (velocity Verlet form)",
                 "mass_lumping": "HRZ", "dt_safety": opts.dt_safety, "bulk_viscosity": [opts.bulk_viscosity_linear, opts.bulk_viscosity_quadratic],
-                "mass_damping": opts.mass_damping, "max_chunk_steps": run.max_chunk, "warp": wp.config.version,
+                "mass_damping": opts.mass_damping, "stiffness_damping": opts.stiffness_damping, "max_chunk_steps": run.max_chunk, "warp": wp.config.version,
                 # the bound of the elements alone at the start; ``stable_dt_estimate`` has contact in it
-                "stable_dt_elements": run.viscous_factor * 2.0 / math.sqrt(float(ref.omega2.max())),
+                "stable_dt_elements": run.usable_step(2.0 / math.sqrt(float(ref.omega2.max()))),
+                # what the stiffness damping left of the stable step of the smallest element (1 without it)
+                "stiffness_damping_step_factor": run.usable_step(2.0 / math.sqrt(float(ref.omega2.max())))
+                / (run.viscous_factor * 2.0 / math.sqrt(float(ref.omega2.max()))),
             },
         )
 
