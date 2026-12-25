@@ -2,7 +2,7 @@
 
 It is not contact: every node is tied to where it started by a linear spring of stiffness ``k``. The force,
 the step limit and the energy terms go through the same seams as the real module
-(see ``scratch/explicit_contact/INTERFACE.md``), and all three have closed forms a hook test can check.
+(see ``fea.explicit.contact_contract``), and all three have closed forms a hook test can check.
 It is a test helper, handed to the engine through ``ContactSetup.builder``; it is not part of the package.
 """
 

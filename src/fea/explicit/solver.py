@@ -376,7 +376,8 @@ def _sliding(n_nodes: int, sliding, mask: np.ndarray, amp: np.ndarray) -> tuple[
 
 
 def _build_contact(setup: ContactSetup, mesh, materials, device, dtype: str, ref, held, displacement, step_factor: float):
-    """The contact object of a run: from the contact module, or from the builder the set-up names."""
+    """The contact object of a run: from the contact module, or from the builder the set-up names. What the solver asks of it
+    from here on (the calls and their order, the rollback, the step bound, the record) is written in ``fea.explicit.contact_contract``."""
     builder = setup.builder
     if builder is None:
         from fea.explicit.contact import build_contact as builder
@@ -591,7 +592,8 @@ class _Run:
         if self.follow_peak:
             self.state.append(self.vm_peak)
         # contact: an object that writes nodal forces between the element kernel and the nodal update, lowers the
-        # step bound of the step, and keeps its own changing arrays in ``state`` (rolled back with the rest)
+        # step bound of the step, and keeps its own changing arrays in ``state`` (rolled back with the rest): the contract is
+        # ``fea.explicit.contact_contract``
         self.contact = None
         self.fcon = wp.zeros(1, dtype=V, device=dev)
         if contact is not None:

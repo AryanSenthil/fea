@@ -1,7 +1,7 @@
 """Stand-ins and helpers for the tests of the contact hook and of impact on rigid walls.
 
 ``WallContact`` is a rigid frictionless plane by a penalty method, with the calls of the contact module
-(``scratch/explicit_contact/INTERFACE.md``): it lets the hook, the step control and the energy record of the
+(``fea.explicit.contact_contract``): it lets the hook, the step control and the energy record of the
 engine be tested with a one-sided force before, and beside, the module itself. It is a test helper, not the
 platform's contact.
 """

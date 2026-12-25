@@ -211,7 +211,7 @@ CONTACT_HISTORY_KEYS = ("time", "max_penetration", "active", "released", "missed
 
 @dataclass(frozen=True)
 class ContactSetup:
-    """Contact of a run, handed to ``fea.explicit.contact.build_contact`` (see ``scratch/explicit_contact/INTERFACE.md``).
+    """Contact of a run, handed to ``fea.explicit.contact.build_contact`` (see ``fea.explicit.contact_contract``).
 
     ``pairs`` are ``SurfacePair`` and ``walls`` ``RigidWall`` records of the contact module; ``options`` its
     ``ContactOptions`` (None: its defaults). ``builder`` replaces ``build_contact`` and is called with the same

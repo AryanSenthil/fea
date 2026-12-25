@@ -19,7 +19,7 @@ the corners too, so it fails the patch test: force, impulse and duration converg
 scheme "points" (``contact_point_kernels``) integrates a penalty pressure over the triangles at ``POINTS`` points each and spreads it
 by the shape functions of both sides, with one stiffness per area for a whole pair or wall; it passes the patch test.
 
-The interface to the solver is described in ``scratch/explicit_contact/INTERFACE.md``.
+The interface to the solver is described in ``fea.explicit.contact_contract``, and a test holds this module to it.
 """
 
 from __future__ import annotations
@@ -882,7 +882,7 @@ class ExplicitContact:
         return total
 
     def record(self) -> dict[str, Any]:
-        """Energy terms (J), forces (N) and counts at a record time; see INTERFACE.md for the keys."""
+        """Energy terms (J), forces (N) and counts at a record time; see ``contact_contract.RECORD_KEYS`` for the keys."""
         wp, k, dev = self.wp, self.k, self.dev
         stored = friction = wall_work = 0.0
         work = np.zeros(2)
