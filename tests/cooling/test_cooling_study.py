@@ -539,3 +539,18 @@ def test_a_refusal_has_a_hint_and_a_study_that_runs_has_none():
 
     assert refusal_hint(study_of(heat(5.0))) == ""
     assert "environment" in refusal_hint(study_of(heat(5.0)).model_copy(update={"environment": None}))
+
+
+@pytest.mark.gpu
+def test_the_conductivity_matrix_is_assembled_on_the_gpu_when_the_gpu_is_asked_for():
+    """Device 'gpu' on a study this small solves on the CPU; the matrix of the solid is assembled on the card, and the answer is the CPU's."""
+    mesh, study, materials, model = _two_sided_plate(emissivity=0.85)
+    on_cpu = run_cooling_study(mesh, study, materials, model)
+    asked = study.model_copy(update={"solver": study.solver.model_copy(update={"device": "gpu"})})
+    on_gpu = run_cooling_study(mesh, asked, materials, model)
+    assert (on_cpu.provenance.backend, on_cpu.provenance.assembly_device, on_cpu.provenance.solve_device) == ("inhouse-cpu", "cpu", "cpu")
+    assert on_gpu.provenance.assembly_device.startswith("cuda") and on_gpu.provenance.solve_device == "cpu"
+    assert on_gpu.provenance.backend == "inhouse-gpu" and on_gpu.provenance.device == on_gpu.provenance.assembly_device
+    a, b = on_cpu.steps[0].node_fields["temperature"], on_gpu.steps[0].node_fields["temperature"]
+    assert np.abs(a - b).max() < 1e-9 * a.max()
+    assert on_gpu.summary["max_temperature"] == pytest.approx(on_cpu.summary["max_temperature"], rel=1e-10)
