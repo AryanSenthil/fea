@@ -156,6 +156,19 @@ def ball_mesh(radius: float, divisions: int, *, centre=(0.0, 0.0, 0.0), focus: f
     and 1 makes the cells smaller towards the centre planes and the surface: the spacing at the six points
     where the axes leave the ball is (1 - ``focus``) times the even spacing ``radius / divisions``.
     """
+    nodes, tets = _octants(divisions, focus, np.array(np.meshgrid([1, -1], [1, -1], [1, -1], indexing="ij")).reshape(3, -1).T)
+    tris, tri_tet, tri_local = boundary_tris(tets)
+    skin = np.unique(tris)
+    nodes[skin] /= np.linalg.norm(nodes[skin], axis=1)[:, None]
+    mesh = Mesh(nodes=radius * nodes + np.asarray(centre, dtype=np.float64), tets=tets, tet_body=np.ones(len(tets), dtype=np.int32),
+                tris=tris, tri_face=np.ones(len(tris), dtype=np.int32), tri_tet=tri_tet, tri_local=tri_local)
+    mesh.validate()
+    return mesh
+
+
+def _octants(divisions: int, focus: float, signs) -> tuple[np.ndarray, np.ndarray]:
+    """Mirror images of one octant of the unit ball, joined: TET10 nodes and elements. The mid nodes of the surface are still on the
+    chords; ``signs`` has one row of three signs per image."""
     box = box_mesh((1.0, 1.0, 1.0), (divisions,) * 3)
     used, tet4 = np.unique(box.tets[:, :4], return_inverse=True)
     grid = box.nodes[used]
@@ -164,16 +177,33 @@ def ball_mesh(radius: float, divisions: int, *, centre=(0.0, 0.0, 0.0), focus: f
     octant = grid * (grid.max(axis=1) / np.where(length > 0.0, length, 1.0))[:, None]
     tet4 = tet4.reshape(-1, 4)
     points, cells = [], []
-    for index, signs in enumerate(np.array(np.meshgrid([1, -1], [1, -1], [1, -1], indexing="ij")).reshape(3, -1).T):
-        points.append(octant * signs)
-        cells.append((tet4[:, [0, 2, 1, 3]] if signs.prod() < 0 else tet4) + index * len(octant))  # a mirror image turns inside out
+    for index, image in enumerate(np.asarray(signs)):
+        points.append(octant * image)
+        cells.append((tet4[:, [0, 2, 1, 3]] if image.prod() < 0 else tet4) + index * len(octant))  # a mirror image turns inside out
     points = np.vstack(points)
     _, first, number = np.unique(np.round(points * 1e9).astype(np.int64), axis=0, return_index=True, return_inverse=True)
-    nodes, tets = tet4_to_tet10(points[first], number.reshape(-1)[np.vstack(cells)])
+    return tet4_to_tet10(points[first], number.reshape(-1)[np.vstack(cells)])
+
+
+#: CAD faces of ``quarter_ball_mesh``: the sphere, and the two planes of symmetry.
+QUARTER_BALL_FACES = {"sphere": 1, "x0": 2, "y0": 3}
+
+
+def quarter_ball_mesh(radius: float, divisions: int, *, centre=(0.0, 0.0, 0.0), focus: float = 0.0) -> Mesh:
+    """The quarter x >= 0, y >= 0 of ``ball_mesh``, with the same elements: two of its octants. Faces as in ``QUARTER_BALL_FACES``.
+
+    The planes x = 0 and y = 0 are flat to the last bit, so a frictionless support on them makes the quarter stand for a whole
+    ball that is loaded along z. ``centre`` moves the ball along z only, or the planes would no longer pass through the origin.
+    """
+    if centre[0] != 0.0 or centre[1] != 0.0:
+        raise ValueError("the planes of symmetry of a quarter ball pass through the z axis: its centre must lie on it")
+    nodes, tets = _octants(divisions, focus, [(1, 1, 1), (1, 1, -1)])
     tris, tri_tet, tri_local = boundary_tris(tets)
-    skin = np.unique(tris)
+    on_x0, on_y0 = ((nodes[tris][:, :, axis] == 0.0).all(axis=1) for axis in (0, 1))
+    face = np.where(on_x0, QUARTER_BALL_FACES["x0"], np.where(on_y0, QUARTER_BALL_FACES["y0"], QUARTER_BALL_FACES["sphere"])).astype(np.int32)
+    skin = np.unique(tris[face == QUARTER_BALL_FACES["sphere"]])
     nodes[skin] /= np.linalg.norm(nodes[skin], axis=1)[:, None]
     mesh = Mesh(nodes=radius * nodes + np.asarray(centre, dtype=np.float64), tets=tets, tet_body=np.ones(len(tets), dtype=np.int32),
-                tris=tris, tri_face=np.ones(len(tris), dtype=np.int32), tri_tet=tri_tet, tri_local=tri_local)
+                tris=tris, tri_face=face, tri_tet=tri_tet, tri_local=tri_local)
     mesh.validate()
     return mesh
