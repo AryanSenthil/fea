@@ -1,7 +1,8 @@
 """Heat across faces that touch without shared nodes: the interface term against closed forms.
 
 Two blocks are meshed apart and put against each other, so each has its own nodes where they touch and the triangles
-of the two do not match. The figures in the comments and docstrings were measured on these meshes.
+of the two do not match. The figures in the comments and docstrings were measured on these meshes. What counts as
+touching is held by test_thermal_contact_rules.py.
 """
 
 import math
@@ -10,11 +11,23 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
-from stacked_blocks import X1, Z0, Z1, face, join, nodes_of, reshaped, stack
+from stacked_blocks import (
+    X1,
+    Z0,
+    Z1,
+    contact,
+    face,
+    faces,
+    join,
+    material,
+    nodes_of,
+    reshaped,
+    stack,
+    study,
+    with_bodies,
+)
 
 from fea.core.errors import InputError
-from fea.core.materials import Material
-from fea.core.study import StudySpec
 from fea.core.testing import box_mesh
 from fea.fem import thermal as th
 from fea.fem import thermal_contact as tc
@@ -26,33 +39,18 @@ K_LOWER, K_UPPER = 50.0, 20.0  # W/(m K)
 T_FIXED, FLUX, CONDUCTANCE = 300.0, 2.0e4, 5000.0  # K, W/m^2, W/(m^2 K)
 
 # Limits, each with what was measured.
-ROUND_OFF = 1e-12  # relative; areas, patch test fields and matrix sums that are exact in theory: measured 3e-16 to 1.1e-14
-EXACT_HEAT = 1e-10  # relative; jumps, resistances and heat flows of the patch test, through a linear solve: measured 6e-16 to 1.7e-13
+ROUND_OFF = 2e-13  # relative; areas, patch test fields and matrix sums that are exact in theory: measured 1e-16 to 1.7e-14
+EXACT_HEAT = 1e-11  # relative; jumps, resistances and heat flows of a uniform flux, through a linear solve: measured 2e-15 to 1.2e-12
 SWAP_RTOL = 1e-13  # the matrix with the sides swapped, relative to its largest entry: measured 0, flat and curved
-PERFECT_ERROR_FACTOR = 1.25  # error with a bonded contact over the error of one mesh of the finer divisions: measured 1.14 and 1.005
-PERFECT_CONDITION_FACTOR = 100.0  # condition number with a bonded contact over that of one mesh: measured 50.7
+PERFECT_ERROR_FACTOR = 1.25  # error with a bonded contact over the error of one mesh that shares its nodes: measured 1.000 to 1.100
+PERFECT_CONDITION_FACTOR = 60.0  # condition number with a bonded contact over that of one mesh: measured 42.3
 LUMPED_RTOL = 2e-3  # two bodies in time against the backward-Euler closed form of two lumps: measured 5.8e-4 (Biot number 3.8e-4)
 STEP_ORDER = (0.9, 1.1)  # order in the time step: measured 1.00 and 0.99
-ENERGY_RTOL = 1e-10  # heat kept by two insulated bodies over a run in time: measured 4e-12 (the linear solves leave 2e-12)
-
-
-def material(k: float, rho: float = 2000.0, c: float = 900.0) -> Material:
-    return Material(name=f"k{k:g}", youngs_modulus=1e9, poisson_ratio=0.3, density=rho, conductivity=k, specific_heat=c)
+ENERGY_RTOL = 4e-11  # heat kept by two insulated bodies over a run in time: measured 4.1e-12 (the linear solves leave 2e-12)
+OVERLAP_RTOL = 2e-4  # a part at one temperature on a partial overlap against P / (h A): measured 4.0e-5 and 8.1e-5
 
 
 MATERIALS = {1: material(K_LOWER), 2: material(K_UPPER)}
-
-
-def faces(*ids: int) -> dict:
-    return {"by": "id", "ids": list(ids)}
-
-
-def contact(a: int, b: int, **more) -> dict:
-    return {"kind": "bonded", "faces_a": faces(a), "faces_b": faces(b), **more}
-
-
-def study(thermal: list, contacts: list, **more) -> StudySpec:
-    return StudySpec(name="t", type="thermal", materials=[{"material": "steel"}], thermal=thermal, contacts=contacts, **more)
 
 
 def blocks(lower=COARSE, upper=FINE):
@@ -199,28 +197,86 @@ def test_a_contact_that_can_part_conducts_where_the_faces_touch():
     assert th.heat_balance(system, T).by_contact[0]["power"] == pytest.approx(FLUX * WIDTH**2, rel=EXACT_HEAT)  # from the upper block now
 
 
-def element_size(mesh, side: int) -> float:
-    """The size the perfect contact takes for a face: the root of twice the mean area of its triangles."""
-    area, _ = mesh.tri_areas_normals(mesh.face_tris([side]))
-    return math.sqrt(2.0 * area.mean())
-
-
 def test_a_bonded_contact_is_perfect_contact_to_a_stated_jump():
-    """A bonded contact with no conductance is held by ``PERFECT_CONTACT_FACTOR`` (500) times the conductance of one
-    element, ``k / size``, of the side where that is smaller. Under a uniform flux the temperatures stay linear and the
-    jump left is exactly the flux over that conductance: a 500th of the temperature difference across one element of that
-    side. Here 0.0224 K of a 38 K rise; the linear fields hold to 1.5e-11 K."""
+    """A bonded contact with no conductance is held by ``PERFECT_CONTACT_FACTOR`` (250) times the conductance of one
+    element of the side where that is smaller: ``k / depth``, with the depth of the elements normal to the interface.
+    Under a uniform flux the temperatures stay linear, and the jump that is left is a 250th of the temperature
+    difference across one element at the interface. Both are taken from the solved temperatures here: the upper block
+    (k = 20, three elements over 30 mm) has 10 K across each element, and the jump is 0.04 K of a 38 K rise (the ratio
+    is 250 to 9.8e-13; the linear fields hold to 1.7e-14 of the temperature)."""
     mesh = blocks()
     system, T = through(mesh, [contact(face(1, Z1), face(2, Z0))])
     joint, = system.contacts
-    per_side = [K_LOWER / element_size(mesh, face(1, Z1)), K_UPPER / element_size(mesh, face(2, Z0))]
-    assert joint.perfect and joint.conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * min(per_side), rel=1e-12)
-    jump = FLUX / joint.conductance
+    assert joint.perfect and joint.record(T)["basis"] == "perfect contact"
+    z, upper = mesh.nodes[:, 2], np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 2))
+    at_joint, one_up = upper & (np.abs(z - LOWER) < 1e-12), upper & (np.abs(z - (LOWER + UPPER / FINE[2])) < 1e-12)
+    across_one_element = T[one_up].mean() - T[at_joint].mean()
+    jump = T[at_joint].mean() - T[mesh.face_nodes([face(1, Z1)])].mean()
+    assert across_one_element == pytest.approx(10.0, rel=EXACT_HEAT)  # K: the flux times 10 mm over 20 W/(m K)
+    assert jump == pytest.approx(across_one_element / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT)
+    assert jump == pytest.approx(0.04, rel=EXACT_HEAT)  # K
     assert np.abs(T - series(mesh, jump)).max() <= ROUND_OFF * T.max()
-    across_one_element = FLUX / min(per_side)  # the temperature difference the flux makes across one element of that side
-    assert jump == pytest.approx(across_one_element / tc.PERFECT_CONTACT_FACTOR, rel=1e-12)
-    assert jump < 1e-3 * (T.max() - T_FIXED)
-    assert system.contacts[0].record(T)["basis"] == "perfect contact"
+    assert tc.element_depth(mesh, mesh.face_tris([face(2, Z0)])) == pytest.approx(UPPER / FINE[2], rel=ROUND_OFF)
+
+
+def test_perfect_contact_is_set_by_the_side_whose_elements_conduct_less():
+    """Which side sets the conductance is decided by ``k / depth``, not by the conductivity alone. Here the lower block
+    conducts less (k = 20 against 50) but has thin elements, 2.5 mm deep, and the upper block is one element of 30 mm:
+    one element of the upper block conducts less (1667 against 8000 W/(m^2 K)), so it sets the value. The jump is a
+    250th of the 12 K across that one element, from the solved temperatures (to 1.2e-12); by the conductivity alone it
+    would be 4.8 times smaller."""
+    mesh = stack(WIDTH, (LOWER, UPPER), [(3, 3, 8), (4, 5, 1)])
+    k_lower, k_upper = 20.0, 50.0
+    system, T = through(mesh, [contact(face(1, Z1), face(2, Z0))], {1: material(k_lower), 2: material(k_upper)})
+    top, bottom = T[mesh.face_nodes([face(2, Z1)])].mean(), T[mesh.face_nodes([face(2, Z0)])].mean()
+    jump = bottom - T[mesh.face_nodes([face(1, Z1)])].mean()
+    assert top - bottom == pytest.approx(FLUX * UPPER / k_upper, rel=EXACT_HEAT)  # 12 K across the one element
+    assert jump == pytest.approx((top - bottom) / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT)
+    assert system.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * k_upper / UPPER, rel=ROUND_OFF)
+
+
+def test_a_bonded_contact_over_bodies_of_different_conductivity_is_held_pair_by_pair():
+    """A copper block and a plastic block side by side, 10 mm apart, with an aluminium plate on both: one bonded contact
+    names the tops of both blocks. One conductance for all of it, set by the plastic, would let the heat that goes
+    through the copper jump as well (a rise of 21.2 K). The contact is held as two interfaces, each with the conductance
+    of its own pair of bodies (4.2e6 and 4250 W/(m^2 K)), and the temperatures are those of two contacts written out
+    one by one: the same to the last bit here, with a rise of 9.12 K. 49.94 of the 50 W cross to the copper."""
+    copper, plastic, aluminium = material(385.0), material(0.17), material(167.0)
+    mesh = join([box_mesh((0.02, WIDTH, LOWER), (2, 5, 2)), box_mesh((0.02, WIDTH, LOWER), (2, 5, 2), origin=(0.03, 0.0, 0.0)),
+                 box_mesh((WIDTH, WIDTH, UPPER), (5, 5, 3), origin=(0.0, 0.0, LOWER))])
+    materials = {1: copper, 2: plastic, 3: aluminium}
+    conditions = [{"kind": "fixed_temperature", "faces": faces(face(1, Z0), face(2, Z0)), "temperature": T_FIXED},
+                  {"kind": "heat_flux", "faces": faces(face(3, Z1)), "flux": FLUX}]
+
+    def solved(contacts):
+        system = th.assemble_thermal(mesh, study(conditions, contacts), materials)
+        return system, th.solve_steady(system)
+
+    both_tops = {"kind": "bonded", "faces_a": faces(face(1, Z1), face(2, Z1)), "faces_b": faces(face(3, Z0))}
+    system, T = solved([both_tops])
+    one_by_one, T_one_by_one = solved([contact(face(1, Z1), face(3, Z0)), contact(face(2, Z1), face(3, Z0))])
+    assert [(c.index, c.pieces, c.interface.bodies_a, c.interface.bodies_b) for c in system.contacts] == [(0, 2, (1,), (3,)), (0, 2, (2,), (3,))]
+    assert [c.conductance for c in system.contacts] == pytest.approx([c.conductance for c in one_by_one.contacts], rel=ROUND_OFF)
+    depth = LOWER / 2.0  # of the elements of the blocks; those of the plate are as deep
+    assert [c.conductance for c in system.contacts] == pytest.approx(
+        [tc.PERFECT_CONTACT_FACTOR * 167.0 / depth, tc.PERFECT_CONTACT_FACTOR * 0.17 / depth], rel=ROUND_OFF)
+    assert np.abs(T - T_one_by_one).max() <= ROUND_OFF * T.max()
+    assert T.max() - T_FIXED == pytest.approx(9.12, abs=0.01)
+    heats = [c.heat(T) for c in system.contacts]
+    assert sum(heats) == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT) and heats[0] == pytest.approx(-49.94, abs=0.01)
+    assert [(row["index"], row["faces_a"]) for row in th.heat_balance(system, T).by_contact] == [(0, [face(1, Z1)]), (0, [face(2, Z1)])]
+    assert any("held as 2 interfaces, one per pair of bodies" in note for note in system.notes)
+    first, second = tc.statements(system.contacts)
+    assert "here from body 1 to body 3" in first.text and "here from body 2 to body 3" in second.text
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "pass" and "contacts[0] (body 1 to body 3): -49.94 W" in check.message
+    # one conductance for the whole contact, that of the plastic: what the contact must not be
+    alike, T_alike = solved([{**both_tops, "conductance": system.contacts[1].conductance}])
+    assert T_alike.max() - T_FIXED > 2.0 * (T.max() - T_FIXED)  # measured 21.2 K against 9.12 K
+
+
+#: Conductivities of the lower and of the upper block, W/(m K), for the cost of perfect contact.
+PAIRS = ((50.0, 50.0), (50.0, 20.0), (50.0, 5.0), (5.0, 50.0), (200.0, 0.5), (0.5, 200.0))
 
 
 def wave(x: np.ndarray, upper: np.ndarray | bool = False, ratio: float = 1.0) -> np.ndarray:
@@ -232,10 +288,11 @@ def wave(x: np.ndarray, upper: np.ndarray | bool = False, ratio: float = 1.0) ->
     return 300.0 + 10.0 * np.cos(p * x[:, 0]) * np.where(upper, above, below)
 
 
-def wave_error(mesh, materials, joint_matrix=None, held=(face(1, Z0), face(2, Z1))) -> tuple[float, float]:
-    """Largest nodal error (K) against ``wave`` with its values held on the two ends, and the condition number of the equations."""
-    upper = np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 2)) if 2 in mesh.body_ids() else False
-    exact = wave(mesh.nodes, upper, materials[1].conductivity / materials[max(materials)].conductivity)
+def wave_error(mesh, materials, joint_matrix=None, held=(face(1, Z0), face(2, Z1)), condition: bool = False) -> tuple[float, float]:
+    """Largest nodal error (K) against ``wave`` with its values held on the two ends, and, when asked for, the condition
+    number of the equations. Nodes that two bodies share lie on the joint, where the two halves of ``wave`` agree."""
+    upper = np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 2))
+    exact = wave(mesh.nodes, upper, materials[1].conductivity / materials[2].conductivity)
     K = th.assemble_conductivity(mesh, materials)
     if joint_matrix is not None:
         K = sp.csr_matrix(K + joint_matrix)
@@ -244,34 +301,54 @@ def wave_error(mesh, materials, joint_matrix=None, held=(face(1, Z0), face(2, Z1
     T = exact.copy()
     reduced = sp.csc_matrix(K[free][:, free])
     T[free] = spla.spsolve(reduced, -K[free][:, fixed] @ exact[fixed])
-    return float(np.abs(T - exact).max()), float(np.linalg.cond(reduced.toarray())) if mesh.n_nodes < 2000 else math.nan
+    return float(np.abs(T - exact).max()), float(np.linalg.cond(reduced.toarray())) if condition else math.nan
+
+
+def one_mesh(divisions) -> object:
+    """The whole stack as one mesh: the lower block is body 1 and the upper one body 2, and they share their nodes."""
+    whole = box_mesh((WIDTH, WIDTH, LOWER + UPPER), divisions)
+    above = whole.nodes[whole.tets[:, :4]].mean(axis=1)[:, 2] > LOWER
+    return with_bodies(whole, np.where(above, 2, 1))
 
 
 def test_what_perfect_contact_by_a_large_conductance_costs():
     """The price of holding a bonded contact by a large conductance and not by a constraint, on a field that is no
-    polynomial (one material, so that one mesh of the whole stack can be compared).
+    polynomial, against one mesh of the whole stack in which the two bodies share their nodes (with the finer
+    divisions across, and as many layers).
 
-    * Accuracy: the largest nodal error is 0.521 K with the contact against 0.458 K for one mesh (factor 1.14); with both
-      meshes at twice the divisions 0.0630 K against 0.0627 K (factor 1.005). It converges with the mesh like one mesh does.
-    * Conditioning: the condition number of the equations is 8254 against 163 for one mesh, a factor of 50.7.
-    * A far larger factor is worse, not better: at 1e8 times the element conductance the two sides must agree point by
-      point, which two different meshes cannot, and the error is 3.16 K and 0.375 K (6.9 and 6.0 times that of one mesh).
+    * Accuracy, as the largest nodal error over that of the one mesh, for the six pairs of conductivities of ``PAIRS``
+      on the two meshes of this file and on both at twice the divisions: 1.067 and 1.006 (50/50), 1.006 and 1.014
+      (50/20), 1.013 and 1.023 (50/5), 1.008 and 1.100 (5/50), 1.017 and 1.028 (200/0.5), 1.000 and 1.094 (0.5/200).
+      It converges with the mesh like one mesh does.
+    * The factor is a compromise, held from both sides: twice the value gives 1.35 for 50/50 on the coarser meshes (the
+      two sides are then tied too stiffly for two meshes that do not match), and four tenths of it gives 1.76 for
+      200/0.5 on the finer ones (the jump it leaves is then seen). At 4e5 times the value the error is 6.9 and 6.0 times
+      that of one mesh for 50/50.
+    * Conditioning: the condition number of the equations for 50/50 on the coarser meshes is 42 times that of one mesh.
     """
-    same = {1: material(K_LOWER), 2: material(K_LOWER)}
-    for refine, measured in ((1, 1.14), (2, 1.00)):
-        lower, upper = (tuple(refine * n for n in d) for d in (COARSE, FINE))
-        mesh = blocks(lower, upper)
-        interface = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
-        perfect = tc.perfect_conductance(mesh, same, interface)
-        one = box_mesh((WIDTH, WIDTH, LOWER + UPPER), (upper[0], upper[1], lower[2] + upper[2]))
-        alone, condition_alone = wave_error(one, {1: same[1]}, held=(Z0, Z1))
-        joined, condition = wave_error(mesh, same, perfect * interface.G)
-        assert joined <= PERFECT_ERROR_FACTOR * alone, (refine, joined / alone, measured)
-        stiff, _ = wave_error(mesh, same, 1e8 / tc.PERFECT_CONTACT_FACTOR * perfect * interface.G)
-        assert stiff > 3.0 * alone, (refine, stiff / alone)
-        if refine == 1:
-            assert condition <= PERFECT_CONDITION_FACTOR * condition_alone, condition / condition_alone
-            assert condition > 10.0 * condition_alone  # the cost is real: it is stated, not hidden
+    for k_lower, k_upper in PAIRS:
+        materials = {1: material(k_lower), 2: material(k_upper)}
+        for refine in (1, 2):
+            lower, upper = (tuple(refine * n for n in d) for d in (COARSE, FINE))
+            mesh = blocks(lower, upper)
+            interface = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
+            perfect = tc.perfect_conductance(mesh, materials, interface)
+            equal, coarse = k_lower == k_upper, refine == 1
+            alone, condition_alone = wave_error(one_mesh((upper[0], upper[1], lower[2] + upper[2])), materials, held=(Z0, Z1),
+                                                condition=equal and coarse)
+            joined, condition = wave_error(mesh, materials, perfect * interface.G, condition=equal and coarse)
+            assert joined <= PERFECT_ERROR_FACTOR * alone, (k_lower, k_upper, refine, joined / alone)
+            if equal:
+                stiff, _ = wave_error(mesh, materials, 4.0e5 * perfect * interface.G)
+                assert stiff > 3.0 * alone, (refine, stiff / alone)
+            if equal and coarse:
+                twice, _ = wave_error(mesh, materials, 2.0 * perfect * interface.G)
+                assert twice > PERFECT_ERROR_FACTOR * alone, twice / alone
+                assert condition <= PERFECT_CONDITION_FACTOR * condition_alone, condition / condition_alone
+                assert condition > 10.0 * condition_alone  # the cost is real: it is stated, not hidden
+            if (k_lower, k_upper) == (200.0, 0.5) and not coarse:
+                soft, _ = wave_error(mesh, materials, 0.4 * perfect * interface.G)
+                assert soft > PERFECT_ERROR_FACTOR * alone, soft / alone
 
 
 # ------------------------------------------------------------------ a curved interface
@@ -299,8 +376,8 @@ def ring_heat(refine: int) -> tuple[float, float]:
 def test_a_curved_interface_converges_with_the_mesh():
     """On a piece of a cylinder the two meshes are two different approximations of the same surface, so nothing is exact
     any more. The area that conducts is off by 1.7e-5 and then 1.1e-6 (order 4.0); the heat through two rings with a
-    contact conductance between them, against the closed form of a thick tube, by 2.4e-5 and then 2.0e-6 (order 3.6).
-    The limits are twice what was measured."""
+    contact conductance between them, against the closed form of a thick tube, by 3.4e-5 and then 2.3e-6 (order 3.9).
+    The limits are twice what was measured for the area, and 1.5 and 1.7 times for the heat."""
     coarse, fine = ring_heat(1), ring_heat(2)
     assert coarse[0] < 3.5e-5 and fine[0] < 2.2e-6 and math.log2(coarse[0] / fine[0]) > 3.0
     assert coarse[1] < 5e-5 and fine[1] < 4e-6 and math.log2(coarse[1] / fine[1]) > 3.0
@@ -357,6 +434,8 @@ def test_a_contact_that_cannot_be_honoured_is_refused_by_name():
         (contact(face(1, Z1), face(2, Z1)), "contact_faces_apart", "do not lie against each other"),  # top of one, top of the other
         (contact(face(1, X1), face(2, X1)), "contact_faces_apart", "do not lie against each other"),  # side by side, not face to face
         (contact(face(1, Z1), face(1, X1), conductance=CONDUCTANCE), "contact_on_shared_nodes", "share 7 of 35 nodes"),  # one mesh there
+        # faces that share nodes and can part, with no conductance: the shared nodes are what is wrong, and are said first
+        ({**contact(face(1, Z1), face(1, X1)), "kind": "frictionless"}, "contact_on_shared_nodes", "is frictionless, and its two sides share 7"),
     ]
     for joint, code, words in cases:
         with pytest.raises(InputError, match=words) as e:
@@ -366,6 +445,7 @@ def test_a_contact_that_cannot_be_honoured_is_refused_by_name():
     # judged without the mesh, only what the study itself shows is refused
     assert tc.refusal(study(held, [cases[0][0]]))[0] == "contact_conductance_missing"
     assert tc.refusal(study(held, [cases[2][0]])) is None and tc.refusal(study(held, [cases[4][0]])) is None
+    assert tc.refusal(study(held, [cases[5][0]]))[0] == "contact_conductance_missing"  # all that the study alone shows
     # and with the mesh the faces are looked at only when asked
     apart = study(held, [cases[2][0]]).contacts[0]
     assert tc.contact_refusal(apart, mesh) is None and tc.contact_refusal(apart, mesh, touching=True)[0] == "contact_faces_apart"
@@ -396,7 +476,9 @@ def test_the_statement_says_what_was_assumed():
     system, T = through(mesh, [contact(face(1, Z1), face(2, Z0)), ])
     perfect, = tc.statements(system.contacts)
     assert perfect.source == "engine" and perfect.topic == "contact"
-    assert "perfect thermal contact" in perfect.text and "500 times" in perfect.text and "100 % of the first" in perfect.text
+    assert "perfect thermal contact" in perfect.text and "250 times" in perfect.text and "100 % of the first" in perfect.text
+    assert "a temperature jump of a 250th of the difference across one such element is left" in perfect.text
+    assert "within 60 degrees of opposed and are closer than 0.1 of an element size, measured along the normal" in perfect.text
     system, T = through(mesh, [{**contact(face(1, Z1), face(2, Z0), conductance=CONDUCTANCE), "kind": "frictionless"}])
     given, = tc.statements(system.contacts)
     assert given.source == "owner" and "5000 W/(m^2 K)" in given.text and "taken as closed" in given.text and "25 cm^2" in given.text
@@ -431,10 +513,101 @@ def test_parts_that_share_no_nodes_are_found_and_what_joins_them_is_said():
     assert [row["faces"] for row in one.details["touching_without_contact"]] == [[face(2, Z1), face(3, Z0)]]
     assert "through 1 contact of the study" in one.message and "They form 2 groups" in one.message
     both = found(lower, upper)
-    assert both.status == "pass" and both.details == {"bodies": [[1], [2], [3]], "groups_without_heat_exchange": 1, "touching_without_contact": []}
-    assert both.message == "The mesh is in 3 parts that share no nodes. Heat passes between them through 2 contacts of the study."
+    assert both.status == "pass" and both.details == {"bodies": [[1], [2], [3]], "groups_without_heat_exchange": 1, "gap_limit_share": 0.1,
+                                                      "touching_without_contact": []}
+    rule = ("Faces count as lying against each other where they face each other within 60 degrees of opposed and are closer than 0.1 of "
+            "an element size, measured along the normal.")
+    assert both.message == f"The mesh is in 3 parts that share no nodes. Heat passes between them through 2 contacts of the study. {rule}"
+    assert alone.message.endswith(rule) and one.message.endswith(rule)
     cooled = tc.parts_check(mesh, [], cooled=True)  # the cooling study's wording
     assert "each is cooled on its own" in cooled.message and "and they are not cooled there" in cooled.message
+    assert cooled.message.endswith(tc.CAVITY_NOT_FOUND)
+
+
+def test_three_slabs_meshed_apart_are_three_slabs_in_series():
+    """The same three blocks solved, with a conductance at each joint: under a uniform flux the top face is
+    ``q (L1/k1 + 1/h1 + L2/k2 + 1/h2 + L3/k3)`` = 71 K above the held bottom (to 2.8e-14), and all of the 50 W cross
+    each joint (to 8.4e-14). The second contact names the upper block first, so its heat has the other sign."""
+    heights, conductances = (LOWER, UPPER, 0.01), (5000.0, 800.0)
+    mesh = stack(WIDTH, heights, [COARSE, FINE, (2, 2, 1)])
+    spec = study([{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": T_FIXED},
+                  {"kind": "heat_flux", "faces": faces(face(3, Z1)), "flux": FLUX}],
+                 [contact(face(1, Z1), face(2, Z0), conductance=conductances[0]), contact(face(3, Z0), face(2, Z1), conductance=conductances[1])])
+    system = th.assemble_thermal(mesh, spec, {**MATERIALS, 3: MATERIALS[1]})
+    T = th.solve_steady(system)
+    rise = FLUX * (LOWER / K_LOWER + 1.0 / conductances[0] + UPPER / K_UPPER + 1.0 / conductances[1] + heights[2] / K_LOWER)
+    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT) and rise == pytest.approx(71.0, rel=ROUND_OFF)
+    assert [joint.heat(T) for joint in system.contacts] == pytest.approx([-FLUX * WIDTH**2, FLUX * WIDTH**2], rel=EXACT_HEAT)
+    assert system.floating_bodies == [] and tc.parts_check(mesh, system.contacts).status == "pass"
+
+
+def test_the_patch_test_holds_along_no_axis_and_on_triangles_that_match():
+    """The stack turned by three angles and moved, so that the interface lies along no axis: the area is right to 6.7e-16
+    and the uniform flux crosses to 3.7e-15 of the temperature. With the same divisions on both sides every cut runs
+    along a side of the other triangle: area to 2.0e-15, temperatures to 3.7e-15."""
+    a, b, c = 0.7, -0.4, 1.1  # rad, about x, y and z
+    about_x = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]])
+    about_y = np.array([[math.cos(b), 0.0, math.sin(b)], [0.0, 1.0, 0.0], [-math.sin(b), 0.0, math.cos(b)]])
+    about_z = np.array([[math.cos(c), -math.sin(c), 0.0], [math.sin(c), math.cos(c), 0.0], [0.0, 0.0, 1.0]])
+    turn = about_z @ about_y @ about_x
+    flat = blocks()
+    turned = reshaped(flat, lambda x: x @ turn.T + np.array([0.3, -0.2, 0.1]))
+    joint = [contact(face(1, Z1), face(2, Z0), conductance=CONDUCTANCE)]
+    cases = [(turned, flat)] + [(same, same) for same in (stack(WIDTH, (LOWER, UPPER), [d, d]) for d in ((3, 3, 2), (4, 4, 2)))]
+    for mesh, as_stacked in cases:
+        interface = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
+        assert interface.area == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+        assert (interface.share_a, interface.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+        _, T = through(mesh, joint)
+        assert np.abs(T - series(as_stacked, FLUX / CONDUCTANCE)).max() <= ROUND_OFF * T.max()
+
+
+def test_two_bodies_that_share_their_nodes_and_a_third_on_a_contact():
+    """Two slabs in one mesh (bodies 1 and 2 share their nodes) and a third meshed apart on top of them. The mesh is in
+    two parts, [[1, 2], [3]]; without a contact the third body floats and the joint is named, with one the top face is
+    ``q (L1/k1 + L2/k2 + 1/h + L3/k3)`` above the held bottom (to 4.3e-13) and nothing is left to warn of. A bonded
+    contact is set by the elements of body 2, the one that lies at the joint, not by body 1."""
+    heights, conductivities = (0.01, 0.01, 0.03), (50.0, 20.0, 80.0)
+    below = box_mesh((WIDTH, WIDTH, heights[0] + heights[1]), (3, 3, 2))
+    joined = join([below, box_mesh((WIDTH, WIDTH, heights[2]), FINE, origin=(0.0, 0.0, heights[0] + heights[1]))])
+    body = np.full(joined.n_tets, 3)
+    body[:below.n_tets] = np.where(below.nodes[below.tets[:, :4]].mean(axis=1)[:, 2] < heights[0], 1, 2)
+    mesh = with_bodies(joined, body)
+    materials = {i + 1: material(k) for i, k in enumerate(conductivities)}
+    conditions = [{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": T_FIXED},
+                  {"kind": "heat_flux", "faces": faces(face(2, Z1)), "flux": FLUX}]
+    assert tc.separate_groups(mesh)[0] == [[1, 2], [3]]
+    apart = th.assemble_thermal(mesh, study(conditions, []), materials)
+    assert apart.floating_bodies == [3]
+    loose = tc.parts_check(mesh, [])
+    assert loose.status == "warn" and loose.details["bodies"] == [[1, 2], [3]] and loose.details["groups_without_heat_exchange"] == 2
+    assert [row["faces"] for row in loose.details["touching_without_contact"]] == [[face(1, Z1), face(2, Z0)]]
+
+    system = th.assemble_thermal(mesh, study(conditions, [contact(face(1, Z1), face(2, Z0), conductance=CONDUCTANCE)]), materials)
+    T = th.solve_steady(system)
+    rise = FLUX * (heights[0] / conductivities[0] + heights[1] / conductivities[1] + 1.0 / CONDUCTANCE + heights[2] / conductivities[2])
+    assert T[mesh.face_nodes([face(2, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT)
+    assert system.floating_bodies == [] and (system.contacts[0].interface.bodies_a, system.contacts[0].interface.bodies_b) == ((2,), (3,))
+    held = tc.parts_check(mesh, system.contacts)
+    assert held.status == "pass" and held.details["bodies"] == [[1, 2], [3]] and held.details["groups_without_heat_exchange"] == 1
+    bonded = th.assemble_thermal(mesh, study(conditions, [contact(face(1, Z1), face(2, Z0))]), materials)
+    assert bonded.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * conductivities[1] / heights[1], rel=ROUND_OFF)
+
+
+def test_a_part_that_overlaps_another_in_part_passes_heat_over_the_overlap_alone():
+    """A small block that hangs over two edges of a large one, both of a material that conducts so well that each is
+    at one temperature. The heat of the small block can only leave through the 3.61 cm^2 they share, so its top is
+    ``P / (h A)`` above the held bottom of the large one: 58.6 K at 500 W/(m^2 K) and 29.3 K at 1000. Measured 4.0e-5 and
+    8.1e-5 above that, which is the conduction in the two blocks (their Biot number); the whole footprint of the small
+    block instead of the overlap would give 0.68 of it."""
+    small, shift = 0.023, (0.031, -0.004)
+    mesh = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), box_mesh((small, small, UPPER), (2, 3, 1), origin=(*shift, LOWER))])
+    shared = (WIDTH - shift[0]) * (small + shift[1])
+    conducting = {1: material(4.0e5), 2: material(4.0e5)}
+    for conductance in (500.0, 1000.0):
+        _, T = through(mesh, [contact(face(1, Z1), face(2, Z0), conductance=conductance)], conducting)
+        rise = FLUX * small**2 / (conductance * shared)
+        assert T[mesh.face_nodes([face(2, Z1)])].mean() - T_FIXED == pytest.approx(rise, rel=OVERLAP_RTOL)
 
 
 def test_a_contact_of_which_little_touches_is_a_warning():
@@ -447,7 +620,7 @@ def test_a_contact_of_which_little_touches_is_a_warning():
     system = th.assemble_thermal(mesh, study(held, [contact(face(1, Z1), face(2, Z0))]), MATERIALS)
     T = th.solve_steady(system)
     interface = system.contacts[0].interface
-    assert (interface.share_a, interface.share_b) == pytest.approx((0.05 * 0.01 / WIDTH**2, 0.25), rel=1e-9)
+    assert (interface.share_a, interface.share_b) == pytest.approx((0.05 * 0.01 / WIDTH**2, 0.25), rel=ROUND_OFF)  # measured 4.4e-16
     check = tc.contact_check(system.contacts, T)
     assert check.status == "warn" and "check that the faces named are the ones that touch" in check.message
-    assert check.value == pytest.approx(0.25, rel=1e-9) and check.limit == tc.MATCHED_SHARE_WARN
+    assert check.value == pytest.approx(0.25, rel=ROUND_OFF) and check.limit == tc.MATCHED_SHARE_WARN  # measured 4.4e-16

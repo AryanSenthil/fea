@@ -19,7 +19,7 @@ import logging
 import math
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -228,6 +228,9 @@ def _cooled_faces(mesh: Mesh, study: StudySpec, exposure: Exposure) -> tuple[lis
     hidden = [i for i in wanted if shares[i][0] > 1.0 - MIN_EXPOSED_SHARE]
     if hidden:
         notes.append(f"not cooled, because another body covers them: {_names(hidden)}")
+    found = _found_by_where_they_lie(exposure, wanted)
+    if found:
+        notes.append(found)
     for i in wanted:
         if MIN_EXPOSED_SHARE < shares[i][0] <= 1.0 - MIN_EXPOSED_SHARE:
             notes.append(f"face {i} is {100 * shares[i][0]:.0f} % covered by another body: only the open part is cooled, with the film "
@@ -268,6 +271,22 @@ def _gaps_by_heated_walls(geometry: GeometryModel, mesh: Mesh, cold: set[int]) -
     return gaps
 
 
+def _found_by_where_they_lie(exposure: Exposure, wanted: Sequence[int]) -> str:
+    """The rule by which faces of parts that are meshed apart count as covered, and the largest distance that was found
+    between two such faces; empty when no face to cool lies against another part."""
+    from fea.fem.thermal_contact import GAP_ROUND_OFF, touching_rule
+
+    pairs = {pair: gap for pair, gap in exposure.gaps.items() if set(pair) & set(wanted)}
+    if not pairs:
+        return ""
+    (a, b), widest = max(pairs.items(), key=lambda item: item[1].share)
+    seen = (f"the largest distance found is {widest.largest * 1e3:.3g} mm, between face {a} and face {b}: if that is a gap in the "
+            "model, whether those faces count as covered depends on the element size" if widest.share > GAP_ROUND_OFF
+            else "no distance between such faces was found")
+    rule = touching_rule()
+    return f"parts that are meshed apart cover each other where their faces lie against each other. {rule}; {seen}"
+
+
 def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
     """Refuse a contact that the nodes of the mesh show to be wrong, before anything is worked out: a conductance, or a
     contact that can part, between faces that share nodes. Whether the faces of a contact touch at all is found when
@@ -281,12 +300,13 @@ def _parts_check(mesh: Mesh, exposure: Exposure, contacts: list[Any]) -> Check |
     """What the run did with parts of the mesh that share no nodes; None when the mesh is one part.
 
     ``fea.fem.thermal_contact.parts_check`` with what the exposure already found: a warning where two parts lie against
-    each other with no contact (no heat crosses there, and they are not cooled there), and when parts are left that
-    exchange no heat with the others.
+    each other with no contact (no heat crosses there, and they are not cooled there), when parts are left that
+    exchange no heat with the others, and whenever parts lie against each other: a cavity that they close between them
+    is not found, and its walls are cooled as if open to the fluid.
     """
     from fea.fem.thermal_contact import parts_check
 
-    return parts_check(mesh, contacts, groups=exposure.separate_groups, touching=exposure.touching, cooled=True)
+    return parts_check(mesh, contacts, groups=exposure.separate_groups, touching=exposure.touching, gaps=exposure.gaps, cooled=True)
 
 
 # ------------------------------------------------------------------ what is reported
@@ -355,15 +375,17 @@ def _assumptions(study: StudySpec, mesh: Mesh, geometry: GeometryModel, material
                  solved: Solved, notes: list[str], provenance: Provenance, parts: Check | None = None) -> list[Assumption]:
     """The study's own list, with its general remarks on cooling replaced by what this run really did.
 
-    ``parts`` is the check on parts that share no nodes. When it warns, some of them exchange no heat, and the general
-    remark that touching bodies conduct heat perfectly is replaced by what the check found."""
+    ``parts`` is the check on parts that share no nodes. When it warns, what it found is stated: parts that lie against
+    each other can close a cavity that is not found, and where some of them exchange no heat, the general remark that
+    touching bodies conduct heat perfectly is taken out as well. Only the engine's own rows are taken out: a sentence
+    of the owner stays, whatever its words."""
     from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
 
-    apart = parts is not None and parts.status == "warn"
-    general = {e.text for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_") or (apart and e.key == "perfect_thermal_contact")}
-    listed = collect_assumptions(study, mesh=mesh, geometry=geometry, materials=materials, provenance=provenance)
-    rows = [a for a in listed if a.text not in general]
-    if apart:
+    said = parts is not None and parts.status == "warn"
+    apart = said and bool(parts.details["groups_without_heat_exchange"] > 1 or parts.details["touching_without_contact"])
+    general = [e.key for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_") or (apart and e.key == "perfect_thermal_contact")]
+    rows = collect_assumptions(study, mesh=mesh, geometry=geometry, materials=materials, provenance=provenance, withdrawn=general)
+    if said:
         rows.append(Assumption(text=parts.message, source="engine", topic="contact"))
     rows += [a for a in solved.cooling.general_assumptions if a.source != "default"]  # the study's list already states the defaults
     env = study.environment

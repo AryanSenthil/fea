@@ -354,7 +354,9 @@ def test_loose_part_is_reported():
     r = run_cooling_study(mesh, study_of(heat(1.0)), {1: ALUMINIUM, 2: ALUMINIUM}, model)
     check = next(c for c in r.checks if c.name == "separate_parts")
     # the two blocks are 10 mm apart: they touch nowhere, and no heat passes from one to the other
-    assert check.status == "warn" and check.details == {"bodies": [[1], [2]], "groups_without_heat_exchange": 2, "touching_without_contact": []}
+    assert check.status == "warn" and check.details == {"bodies": [[1], [2]], "groups_without_heat_exchange": 2, "gap_limit_share": 0.1,
+                                                        "touching_without_contact": []}
+    assert "No faces of different parts were found to lie against each other." in check.message
     assert "2 parts that exchange no heat with each other" in check.message
     assert r.summary["min_temperature"] == pytest.approx(TA, abs=0.05)  # the second block has no heat
 

@@ -11,7 +11,9 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 
+from fea.core.materials import Material
 from fea.core.mesh import Mesh
+from fea.core.study import StudySpec
 from fea.core.testing import box_mesh
 
 FACES_PER_BLOCK = 6
@@ -65,5 +67,31 @@ def reshaped(mesh: Mesh, move: Callable[[np.ndarray], np.ndarray]) -> Mesh:
     """The same mesh with every node moved by ``move`` (n, 3) -> (n, 3): mid-side nodes land on the curved shape."""
     out = Mesh(nodes=move(mesh.nodes), tets=mesh.tets, tet_body=mesh.tet_body, tris=mesh.tris, tri_face=mesh.tri_face,
                tri_tet=mesh.tri_tet, tri_local=mesh.tri_local)
+    out.validate()
+    return out
+
+
+def material(k: float, rho: float = 2000.0, c: float = 900.0) -> Material:
+    """A material of conductivity ``k`` W/(m K); the density and the specific heat matter only in time."""
+    return Material(name=f"k{k:g}", youngs_modulus=1e9, poisson_ratio=0.3, density=rho, conductivity=k, specific_heat=c)
+
+
+def faces(*ids: int) -> dict:
+    return {"by": "id", "ids": list(ids)}
+
+
+def contact(a: int, b: int, **more) -> dict:
+    """A bonded contact between face ``a`` and face ``b``; ``more`` adds or replaces fields (conductance, kind)."""
+    return {"kind": "bonded", "faces_a": faces(a), "faces_b": faces(b), **more}
+
+
+def study(thermal: list, contacts: list, **more) -> StudySpec:
+    return StudySpec(name="t", type="thermal", materials=[{"material": "steel"}], thermal=thermal, contacts=contacts, **more)
+
+
+def with_bodies(mesh: Mesh, body_of_tet: np.ndarray) -> Mesh:
+    """The same mesh with other body numbers for its tetrahedra: several bodies that share their nodes."""
+    out = Mesh(nodes=mesh.nodes, tets=mesh.tets, tet_body=np.asarray(body_of_tet, dtype=np.int32), tris=mesh.tris,
+               tri_face=mesh.tri_face, tri_tet=mesh.tri_tet, tri_local=mesh.tri_local)
     out.validate()
     return out

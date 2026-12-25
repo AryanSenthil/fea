@@ -1,0 +1,344 @@
+"""What counts as touching: the rules that decide where two meshes that share no nodes lie against each other.
+
+``fea.fem.thermal_contact`` takes two faces as touching where they face each other within 60 degrees of opposed and
+the one lies in front of the other, along the normal, by less than a tenth of the element size, or behind it by no
+more than two meshes of one surface overlap; the nearer of two surfaces is the partner. Each of those limits is held
+from both sides here, on flat faces, on faces with a round rim and on cylinders. The figures in the comments and
+docstrings were measured on these meshes.
+"""
+
+import math
+
+import numpy as np
+import pytest
+from stacked_blocks import X1, Z0, Z1, contact, face, faces, join, material, nodes_of, reshaped, stack, study
+
+from fea.core.errors import InputError
+from fea.core.testing import box_mesh
+from fea.fem import thermal as th
+from fea.fem import thermal_contact as tc
+
+WIDTH, LOWER, UPPER = 0.05, 0.02, 0.03  # m
+COARSE, FINE = (3, 3, 2), (4, 5, 3)
+COARSE_SIZE = WIDTH / 3.0  # m; the size of a coarse triangle (the root of twice its area): its leg
+FINE_SIZE = math.sqrt((WIDTH / 4.0) * (WIDTH / 5.0))  # m; the same for a fine one
+K_LOWER, K_UPPER = 50.0, 20.0  # W/(m K)
+T_FIXED, FLUX, CONDUCTANCE = 300.0, 2.0e4, 5000.0  # K, W/m^2, W/(m^2 K)
+MATERIALS = {1: material(K_LOWER), 2: material(K_UPPER)}
+JOINT = (face(1, Z1), face(2, Z0))  # the top of the lower block and the bottom of the upper one
+
+# Limits, each with what was measured.
+ROUND_OFF = 1e-13  # relative; areas, shares and distances that are exact in theory: measured up to 1.6e-14
+EXACT_HEAT = 1e-11  # relative; jumps and rises of a uniform flux, through a linear solve: measured up to 8.1e-13
+
+
+def lifted(gap: float, lower=COARSE, upper=FINE, heights=(LOWER, UPPER)):
+    """Two blocks meshed apart, the upper one ``gap`` above the top of the lower one (negative: sunk into it)."""
+    return join([box_mesh((WIDTH, WIDTH, heights[0]), lower), box_mesh((WIDTH, WIDTH, heights[1]), upper, origin=(0.0, 0.0, heights[0] + gap))])
+
+
+def between(mesh, a: int = JOINT[0], b: int = JOINT[1]) -> tc.Interface:
+    return tc.find_interface(mesh, [a], [b])
+
+
+def through(mesh, contacts, materials=MATERIALS, top: int = face(2, Z1)):
+    """A uniform flux into ``top``, the bottom of the lowest block held: system and temperatures."""
+    spec = study([{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": T_FIXED},
+                  {"kind": "heat_flux", "faces": faces(top), "flux": FLUX}], contacts)
+    system = th.assemble_thermal(mesh, spec, materials)
+    return system, th.solve_steady(system)
+
+
+# ------------------------------------------------------------------ how far apart
+def test_faces_touch_up_to_a_tenth_of_the_larger_triangle_and_no_further():
+    """The upper block lifted off the lower one. At 0.09 of the size of the coarse triangles all of both faces still
+    count as touching (shares 1 to 3e-16), at 0.11 nothing does. The size that counts is that of the larger triangle of
+    a pair: 0.09 of the coarse size is 0.134 of the fine one, and fine on coarse touches there while fine on fine does
+    not; fine on fine touches up to 0.09 of its own size."""
+    near, far = between(lifted(0.09 * COARSE_SIZE)), between(lifted(0.11 * COARSE_SIZE))
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF) and near.left_out == 0.0
+    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF)  # cut, and left out by the rule
+    assert far.nearest_left_out == pytest.approx(0.11 * COARSE_SIZE, rel=ROUND_OFF)
+    assert between(lifted(0.09 * COARSE_SIZE, FINE, FINE)).area == 0.0
+    own = between(lifted(0.09 * FINE_SIZE, FINE, FINE))
+    assert (own.share_a, own.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+    assert between(lifted(0.11 * FINE_SIZE, FINE, FINE)).area == 0.0
+
+
+def test_a_face_that_lies_behind_touches_only_as_far_as_two_meshes_overlap():
+    """The upper block sunk into the lower one. Behind, the limit is the same tenth of the triangle size (0.09 touches,
+    0.11 does not) and also half the depth of the elements at the two faces: two sheets 1 mm thick, one element
+    through, touch when they overlap by 0.4 mm and not by 0.6 mm, although both are far below a tenth of their 16.7 mm
+    triangles. That second limit is what keeps the two faces of a thin sheet apart."""
+    near, far = between(lifted(-0.09 * COARSE_SIZE)), between(lifted(-0.11 * COARSE_SIZE))
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF) and far.area == 0.0
+    thin = dict(lower=(3, 3, 1), upper=(4, 5, 1), heights=(0.001, 0.001))
+    near, far = between(lifted(-0.4e-3, **thin)), between(lifted(-0.6e-3, **thin))
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+
+
+def test_a_gap_that_counts_as_touching_is_stated_and_warned_of():
+    """Whether a real gap counts as touching depends on the element size, so what was found is said. With the blocks
+    1.5 mm apart (0.09 of the coarse size) the contact conducts over all of both faces; its record, its statement and the
+    check give the 1.5 mm, and the check warns. Without a contact the check on the parts names the pair with its
+    distance. Faces that touch are stated with no distance and no warning; 0.11 of the size apart, the contact is
+    refused with the distance that was seen."""
+    mesh = lifted(0.09 * COARSE_SIZE)
+    system, T = through(mesh, [contact(*JOINT, conductance=CONDUCTANCE)])
+    row = system.contacts[0].record(T)
+    assert row["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF) and row["largest_gap_share"] == pytest.approx(0.09, rel=ROUND_OFF)
+    assert row["gap_limit_share"] == 0.1 and row["left_out"] == 0.0 and row["screened"] == 0.0
+    words = "the largest distance found between them is 1.5 mm, 9 % of an element size"
+    assert words in tc.statement(system.contacts[0])
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "warn" and words in check.message
+    assert "The faces are apart where they count as touching: contacts[0] (up to 1.5 mm)" in check.message
+    assert "closer than 0.1 of an element size, measured along the normal" in check.message
+    loose = tc.parts_check(mesh, [])
+    assert "face 6 and face 11 (25 cm^2, up to 1.5 mm apart)" in loose.message and "depends on the element size" in loose.message
+    pair, = loose.details["touching_without_contact"]
+    assert pair["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF) and loose.details["gap_limit_share"] == 0.1
+
+    system, T = through(lifted(0.0), [contact(*JOINT, conductance=CONDUCTANCE)])
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "pass" and "no distance between them was found" in check.message
+    assert "no distance between them was found" in tc.statement(system.contacts[0])
+    assert "apart" not in tc.parts_check(lifted(0.0), []).message
+
+    with pytest.raises(InputError, match="at least 1.83 mm apart") as e:
+        through(lifted(0.11 * COARSE_SIZE), [contact(*JOINT, conductance=CONDUCTANCE)])
+    assert e.value.code == "contact_faces_apart"
+
+
+# ------------------------------------------------------------------ at what angle
+def tilted(degrees: float):
+    """The two blocks with the upper one turned about the edge ``y = 0`` of the interface, so that the two faces make
+    that angle and meet along the edge."""
+    angle = math.radians(degrees)
+    mesh = lifted(0.0)
+    upper = np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 2))
+
+    def move(x: np.ndarray) -> np.ndarray:
+        y, z = x[:, 1], x[:, 2] - LOWER
+        turned = np.column_stack([x[:, 0], y * math.cos(angle) - z * math.sin(angle), LOWER + y * math.sin(angle) + z * math.cos(angle)])
+        return np.where(upper[:, None], turned, x)
+
+    return reshaped(mesh, move)
+
+
+def test_faces_touch_only_within_sixty_degrees_of_opposed():
+    """Two faces that meet along an edge at an angle. At 59 degrees they count as facing each other, and the strip
+    along the edge where they are closer than a tenth of the element size conducts: 0.67 cm^2 of the 25 (the points
+    of the integration rule are sorted, so the strip is not cut exactly). The rest was cut and left out for its
+    distance: the record gives it (5.9 cm^2) and the check warns. At 61 degrees they do not face each other, and
+    nothing is looked at."""
+    near, far = between(tilted(59.0)), between(tilted(61.0))
+    strip = WIDTH * 0.1 * COARSE_SIZE / math.tan(math.radians(59.0))  # 0.50 cm^2 where the gap is exactly a tenth
+    assert 1.0 * strip < near.area < 1.5 * strip  # measured 1.35
+    assert far.area == 0.0 and far.left_out == 0.0
+    system, T = through(tilted(59.0), [contact(*JOINT, conductance=CONDUCTANCE)])
+    row = system.contacts[0].record(T)
+    assert 5.0e-4 < row["left_out"] < 6.5e-4  # m^2; measured 5.89e-4
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "warn" and "lies too far from it to count as touching, and passes no heat: 5.887 cm^2 of contacts[0]" in check.message
+
+
+# ------------------------------------------------------------------ which of two surfaces
+def test_the_nearer_part_is_the_partner_and_a_contact_through_it_is_refused():
+    """A pad 1 mm thick (k = 1 W/(m K)) between two blocks, each of the three with its own mesh. The blocks are 1 mm
+    apart, closer than a tenth of their 16.7 mm triangles, but the pad lies between them: each block touches the pad
+    over all 25 cm^2 (to 2.7e-15) and the blocks do not touch each other; all of that area is found behind the pad.
+
+    With the two contacts that are there, the top rises by the 40 K of three slabs in series and the two jumps of
+    perfect contact, and each jump is a 250th of the 20 K across the pad, which is one element thick (measured: 8e-13
+    and 1e-13 off). The check on the parts has nothing to warn of, and a contact from block to block is refused by name:
+    it would let the heat pass the pad by (20 K instead of 40)."""
+    thickness, k_block, k_pad = 0.001, 50.0, 1.0
+    mesh = join([box_mesh((WIDTH, WIDTH, LOWER), (3, 3, 2)), box_mesh((WIDTH, WIDTH, thickness), (10, 10, 1), origin=(0.0, 0.0, LOWER)),
+                 box_mesh((WIDTH, WIDTH, UPPER), (3, 4, 2), origin=(0.0, 0.0, LOWER + thickness))])
+    materials = {1: material(k_block), 2: material(k_pad), 3: material(k_block)}
+    block_top, pad_bottom, pad_top, block_bottom = face(1, Z1), face(2, Z0), face(2, Z1), face(3, Z0)
+
+    _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert sorted(pairs) == [(block_top, pad_bottom), (pad_top, block_bottom)]
+    assert list(pairs.values()) == pytest.approx([WIDTH**2, WIDTH**2], rel=ROUND_OFF)
+    past = between(mesh, block_top, block_bottom)
+    assert past.area == 0.0 and past.left_out == 0.0
+    assert (past.screened_a, past.screened_b) == pytest.approx((WIDTH**2, WIDTH**2), rel=ROUND_OFF)
+
+    right = [contact(block_top, pad_bottom), contact(pad_top, block_bottom)]
+    system, T = through(mesh, right, materials, top=face(3, Z1))
+    across_pad = T[mesh.face_nodes([pad_top])].mean() - T[mesh.face_nodes([pad_bottom])].mean()
+    jumps = [row["temperature_b"] - row["temperature_a"] for row in tc.contact_records(system.contacts, T)]
+    assert across_pad == pytest.approx(FLUX * thickness / k_pad, rel=EXACT_HEAT)  # 20 K
+    assert jumps == pytest.approx([across_pad / tc.PERFECT_CONTACT_FACTOR] * 2, rel=EXACT_HEAT)  # 0.08 K each
+    rise = FLUX * (LOWER / k_block + thickness / k_pad + UPPER / k_block)  # 40 K
+    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise + sum(jumps), rel=EXACT_HEAT)
+    parts = tc.parts_check(mesh, system.contacts)
+    assert parts.status == "pass" and parts.details["touching_without_contact"] == []
+    assert tc.contact_check(system.contacts, T).status == "pass"
+
+    by_the_pad = contact(block_top, block_bottom)
+    with pytest.raises(InputError, match="another part lies between them over all of that area") as e:
+        through(mesh, [*right, by_the_pad], materials, top=face(3, Z1))
+    assert e.value.code == "contact_faces_covered" and "contact 2" in e.value.message and "contacts[2]" in e.value.hint
+    asked = study([], [by_the_pad]).contacts[0]
+    assert tc.contact_refusal(asked, mesh) is None and tc.contact_refusal(asked, mesh, touching=True)[0] == "contact_faces_covered"
+
+
+def test_faces_that_are_back_to_back_do_not_touch():
+    """Two sheets 1 mm thick on 25 mm triangles, one on the other. Their outer faces are 2 mm apart, 0.08 of the triangle
+    size, and they look away from each other: only the two faces between the sheets touch. A contact between the outer
+    faces is refused with the distance that was seen."""
+    mesh = stack(WIDTH, (0.001, 0.001), [(2, 2, 1), (3, 3, 1)])
+    below, inner_lower, inner_upper, above = face(1, Z0), face(1, Z1), face(2, Z0), face(2, Z1)
+    share, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert list(pairs) == [(inner_lower, inner_upper)] and pairs[inner_lower, inner_upper] == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+    assert share[np.isin(mesh.tri_face, [below, above])].max() == 0.0
+    assert share[np.isin(mesh.tri_face, [inner_lower, inner_upper])] == pytest.approx(1.0, rel=ROUND_OFF)
+    outer = between(mesh, below, above)
+    assert outer.area == 0.0 and outer.nearest_left_out == pytest.approx(0.002, rel=ROUND_OFF)
+    with pytest.raises(InputError, match="do not lie against each other anywhere .where one lies over the other they are at least 2 mm apart") as e:
+        th.assemble_thermal(mesh, study([], [contact(below, above, conductance=CONDUCTANCE)]), MATERIALS)
+    assert e.value.code == "contact_faces_apart"
+
+
+def test_a_contact_between_two_faces_of_one_body_is_refused():
+    """The top and the bottom of one plate 1 mm thick: heat inside a body is conducted by its elements, and a contact
+    between two of its faces would be a second path. It is refused by name whatever it says, also between two faces
+    that share an edge; the faces of one body are never compared, so they have no area in common."""
+    plate = box_mesh((WIDTH, WIDTH, 0.001), (2, 2, 1))
+    assert tc.find_interface(plate, [Z0], [Z1]).area == 0.0
+    joints = [contact(Z1, Z0, conductance=CONDUCTANCE), contact(Z1, Z0), {**contact(Z1, Z0, conductance=CONDUCTANCE), "kind": "frictionless"},
+              contact(Z1, X1)]
+    for joint in joints:
+        with pytest.raises(InputError, match="which are both faces of body 1") as e:
+            th.assemble_thermal(plate, study([], [joint]), {1: material(K_LOWER)})
+        assert e.value.code == "contact_same_body" and "contacts[0]" in e.value.hint
+    assert tc.refusal(study([], [joints[0]])) is None  # without the mesh nothing shows it
+
+
+# ------------------------------------------------------------------ curved faces and curved rims
+def ring(degrees_per_element: float):
+    """Two thin rings meshed apart, the inner one with three elements round the arc and the outer one with four:
+    their triangles are about as long round the cylinder as along it."""
+    angle = 3.0 * math.radians(degrees_per_element)
+    radius = WIDTH / angle  # of the cylinder on which the two touch
+    inner, outer = 0.004, 0.008  # m, the two thicknesses
+
+    def bend(x: np.ndarray) -> np.ndarray:
+        turn, r = angle * x[:, 0] / WIDTH, radius - inner + x[:, 2]
+        return np.column_stack([r * np.sin(turn), x[:, 1], r * np.cos(turn)])
+
+    return reshaped(stack(WIDTH, (inner, outer), [(3, 3, 1), (4, 4, 1)]), bend), radius, angle, (inner, outer)
+
+
+#: Per case of ``ring``: the limits of the area that found a partner over the whole area of each side (relative), of the
+#: conducting area against the cylinder and of the heat against a thick tube. Twice what was measured, which is:
+#: 60 degrees per element 1.9e-5 and 3.1e-6, 7.7e-4, 5.4e-4; 90 degrees 1.8e-4 and 3.1e-5, 3.6e-3, 2.4e-3.
+RING_LIMITS = {60.0: (4e-5, 1.6e-3, 1.1e-3), 90.0: (3.6e-4, 7.2e-3, 4.8e-3)}
+
+
+@pytest.mark.parametrize("degrees", sorted(RING_LIMITS))
+def test_coarse_rings_touch_over_all_of_both_faces(degrees):
+    """Six and four elements round a full circle. Both meshes have their nodes on the cylinder and differ between the
+    nodes by a share of the element size that grows with the angle of an element, so a distance measured from the
+    flat triangles would leave area out here. Measured along the normal of the curved faces, all of both sides has a
+    partner and nothing is left out; the distance found (0.2 and 0.8 % of the element size) is what the curved elements
+    explain, so the check does not warn. What remains is how well six or four parabolas round a circle."""
+    mesh, radius, angle, (inner, outer) = ring(degrees)
+    matched, area, heat = RING_LIMITS[degrees]
+    face_ = between(mesh)
+    assert face_.matched_a == pytest.approx(face_.area_a, rel=matched) and face_.matched_b == pytest.approx(face_.area_b, rel=matched)
+    assert face_.left_out == 0.0 and face_.screened == 0.0 and face_.open_share == 0.0
+    assert 1e-3 < face_.gap_share < 1e-2
+    assert face_.area == pytest.approx(radius * angle * WIDTH, rel=area)
+    hot, cold = 350.0, 300.0
+    spec = study([{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": hot},
+                  {"kind": "fixed_temperature", "faces": faces(face(2, Z1)), "temperature": cold}], [contact(*JOINT, conductance=CONDUCTANCE)])
+    system = th.assemble_thermal(mesh, spec, MATERIALS)
+    T = th.solve_steady(system)
+    span = angle * WIDTH
+    resistance = (math.log(radius / (radius - inner)) / (K_LOWER * span) + 1.0 / (CONDUCTANCE * radius * span)
+                  + math.log((radius + outer) / radius) / (K_UPPER * span))
+    assert system.contacts[0].heat(T) == pytest.approx((hot - cold) / resistance, rel=heat)
+    assert tc.contact_check(system.contacts, T).status == "pass"
+
+
+WASHER_INNER, WASHER_OUTER = 0.02, 0.04  # m
+#: The two corners of the edge that each mid-side node 4 .. 9 of a tetrahedron lies on.
+TET_EDGES = ((0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3))
+
+
+def quarter_washer(lower, upper):
+    """The two blocks as a quarter of a flat washer, as a mesher makes one: x becomes the radius and y the angle for
+    the corner nodes, and a mid-side node lies at the middle of its two corners, so every edge is straight, except
+    on the two round rims, where it lies on the circle. The interface stays flat; only its rims are curved."""
+    flat = stack(WIDTH, (LOWER, UPPER), [lower, upper])
+    x = flat.nodes
+    radius = WASHER_INNER + (WASHER_OUTER - WASHER_INNER) * x[:, 0] / WIDTH
+    turn = 0.5 * math.pi * x[:, 1] / WIDTH
+    nodes = np.column_stack([radius * np.cos(turn), radius * np.sin(turn), x[:, 2]])
+    on_rim = (np.abs(x[:, 0]) < 1e-12) | (np.abs(x[:, 0] - WIDTH) < 1e-12)
+    for k, (i, j) in enumerate(TET_EDGES):
+        middle, a, b = flat.tets[:, 4 + k], flat.tets[:, i], flat.tets[:, j]
+        straight = 0.5 * (nodes[a] + nodes[b])
+        along_rim = on_rim[a] & on_rim[b] & (np.abs(x[a, 0] - x[b, 0]) < 1e-12)
+        at = np.arctan2(straight[:, 1], straight[:, 0])
+        on_circle = np.column_stack([radius[a] * np.cos(at), radius[a] * np.sin(at), straight[:, 2]])
+        nodes[middle] = np.where(along_rim[:, None], on_circle, straight)
+    by_node = nodes
+    return reshaped(flat, lambda _: by_node)
+
+
+def washer_error(lower, upper) -> tuple[float, float, float]:
+    """The patch test on the washer: the largest error at a node (K) of two slabs in series with a contact conductance
+    under a uniform flux, and the shares of the two sides that found a partner."""
+    mesh = quarter_washer(lower, upper)
+    system, T = through(mesh, [contact(*JOINT, conductance=CONDUCTANCE)])
+    z = mesh.nodes[:, 2]
+    exact = T_FIXED + FLUX * z / K_LOWER
+    above = nodes_of(mesh, 2)
+    exact[above] = T_FIXED + FLUX * LOWER / K_LOWER + FLUX / CONDUCTANCE + FLUX * (z[above] - LOWER) / K_UPPER
+    interface = system.contacts[0].interface
+    assert tc.contact_check(system.contacts, T).status == "pass" and interface.left_out == 0.0
+    return float(np.abs(T - exact).max()), interface.share_a, interface.share_b
+
+
+def test_a_flat_interface_with_a_round_rim_passes_a_uniform_flux():
+    """A flat interface whose rims are arcs: the triangles at a rim have one curved side. The two meshes round the
+    same arc with different parabolas, so slivers at the rim have no partner and the patch test is no longer exact;
+    with the cut made along the curved sides the rest is small and falls fast with the mesh.
+
+    Elements round the full circle, lower against upper: 12 against 20 leaves 5.7e-3 K at the worst node (of a 4 K jump
+    and a 42 K rise) with 99.995 % and 99.98 % of the two sides matched; 24 against 40 leaves 4.3e-4 K (order 3.7). With
+    the same 20 elements round on both sides the two parabolas are the same and 1.0e-6 K is left. Cut along the chords
+    of the rim instead, the first case was 1.2 K off, with 98.8 % and 95.2 % matched."""
+    coarse, share_a, share_b = washer_error((3, 3, 2), (4, 5, 3))
+    fine, _, _ = washer_error((6, 6, 4), (8, 10, 6))
+    assert coarse < 9e-3 and fine < 7e-4 and math.log2(coarse / fine) > 3.0  # K: measured 5.7e-3 and 4.3e-4, order 3.7
+    assert share_a > 0.9999 and share_b > 0.9997  # measured 0.99995 and 0.99983
+    same, share_a, share_b = washer_error((3, 5, 2), (4, 5, 3))
+    assert same < 1e-5 and share_a > 1.0 - 1e-6 and share_b > 1.0 - 1e-6  # K: measured 1.0e-6; shares 1 to 1e-8
+
+
+# ------------------------------------------------------------------ the search
+def test_one_large_triangle_far_away_does_not_widen_the_search():
+    """Two thin plates on fine triangles, and one coarse block a metre away. The triangles are looked up in classes of
+    size, each with its own reach, so the block adds only the pairs among its own twelve triangles: 70 436 candidate
+    pairs without it and 70 580 with it. With one reach for all, set by the largest triangle, they were 1 185 460."""
+    lower = box_mesh((WIDTH, WIDTH, 0.002), (12, 12, 1))
+    upper = box_mesh((WIDTH, WIDTH, 0.002), (10, 10, 1), origin=(0.0, 0.0, 0.002))
+    block = box_mesh((WIDTH, WIDTH, WIDTH), (1, 1, 1), origin=(1.0, 0.0, 0.0))
+
+    def candidates(mesh) -> int:
+        triangles = tc._Triangles.of(mesh, np.arange(mesh.n_tris), tc.solid_labels(mesh))
+        return sum(len(i) for i, _ in tc._candidates(triangles, triangles))
+
+    alone, with_block = candidates(join([lower, upper])), candidates(join([lower, upper, block]))
+    assert with_block - alone == block.n_tris**2 == 144
+    assert alone < 70 * (lower.n_tris + upper.n_tris)  # measured 61 for each triangle: its neighbours on four thin faces
+    mesh = join([lower, upper, block])
+    _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert list(pairs) == [(face(1, Z1), face(2, Z0))] and pairs[face(1, Z1), face(2, Z0)] == pytest.approx(WIDTH**2, rel=ROUND_OFF)

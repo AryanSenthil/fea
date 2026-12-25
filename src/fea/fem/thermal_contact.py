@@ -11,19 +11,31 @@ between the two sides and adds none.
 
 How the interface is integrated. The meshes of the two sides do not match, so the triangles of one side are cut along
 the triangles of the other: every piece lies in one triangle of A and in one of B, and both temperatures are polynomials
-on it. A rule of degree 4 on the pieces integrates the term exactly where the faces are flat (and the elements
-straight-sided), which is why a uniform heat flux crosses two non-matching meshes without any error (the patch test).
-A rule on whole triangles with the points projected onto the other side does not: the temperature of the other side has
-kinks inside a triangle, and the heat is then shared out wrongly among its nodes.
+on it. The cut is made in the reference triangle of the side that is cut, where its own outline is three straight
+lines whatever the shape of its sides, and every point of a piece is paired with the point of the other side that lies
+on the normal through it. A rule of degree 4 on the pieces integrates the term exactly where both triangles are flat
+with straight sides, which is why a uniform heat flux crosses two non-matching meshes without any error (the patch
+test). A rule on whole triangles with the points projected onto the other side does not: the temperature of the other
+side has kinks inside a triangle, and the heat is then shared out wrongly among its nodes.
+
+Triangles with a curved side (the round rim of a flat face) and triangles on a curved face. The outline of the other
+side is followed along its curved sides, ``CURVED_EDGE_PIECES`` chords to a side, and both reference points are found
+on the curved TRI6 maps by Newton's method. That is not exact: two meshes round the same circle with different
+parabolas, and the lines of one mesh are curves in the reference triangle of the other. What is left falls fast with
+the mesh; tests/fem/test_thermal_contact.py holds the figures (a washer with a round rim, rings on a cylinder).
 
 Which side is cut. Both: once the triangles of A are cut along those of B and once the other way round, and the two
-results are averaged. On flat faces the two are the same. On curved faces they differ a little (each measures the area
-on its own side), and the average does not depend on which side is called A.
+results are averaged. On flat faces with straight sides the two are the same. Elsewhere each measures the area on its
+own side, and the average does not depend on which side is called A.
 
-What does not conduct. A piece conducts only where the two sides face each other (their normals opposed within
-``OPPOSED_ANGLE_COSINE``) and lie closer than ``GAP_TOLERANCE`` times the size of the larger of the two triangles. The
-rest of a face adds nothing, and the share of each side that found a partner is reported (``Interface.share_a``,
-``share_b``).
+What counts as touching (``GAP_TOLERANCE``, ``OPPOSED_ANGLE_COSINE``, ``BEHIND_SHARE``). A piece conducts where the
+two sides face each other and the other side lies close in front of this one, measured along the normal, or behind it
+by no more than the meshes of two touching faces can overlap. Two faces that look away from each other (the outer
+faces of two thin sheets, or two faces of one thin body) therefore do not touch, however thin the sheets are. Where
+two other surfaces lie in front of a point, the nearer one is its partner: a face does not touch another through a
+third part that lies between them. Area that faces the other side within reach of its triangles and is left out by
+these rules is counted and reported (``Interface.left_out``, ``Interface.screened``), as is the largest distance
+between the two sides where they count as touching (``Interface.largest_gap``).
 
 A bonded contact with no conductance is perfect thermal contact. It is enforced by a large conductance,
 ``PERFECT_CONTACT_FACTOR`` times the conductance of one element of the less conducting side (``perfect_conductance``),
@@ -35,7 +47,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from itertools import chain
+from typing import Any, NamedTuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -51,37 +64,67 @@ from fea.fem.shape import tri6_grad, tri6_shape, tri_rule_degree
 
 log = logging.getLogger(__name__)
 
-#: Two triangles are taken to touch when they lie closer than this share of the size of the larger one (the square
-#: root of twice its area, the leg of a right triangle of that area). Faces that touch in the CAD model are meshed to
-#: within the mesher's own accuracy of each other, which is far below this; a real air gap of this width has no
-#: flow in it worth a film coefficient. A suggestion for the owner to review.
+#: Two triangles are taken to touch where the one lies in front of the other, along the normal, by less than this
+#: share of the size of the larger of the two (the square root of twice its area, the leg of a right triangle of that
+#: area). The distance is measured along the normal of the triangle that is cut, between the two points paired on
+#: it, so it is the distance of the two surfaces there and not the offset of two meshes along a curved face. Faces
+#: that touch in the CAD model lie far closer than this in the mesh; what was found is stated in every result
+#: (``Interface.largest_gap``). The limit is a share of the element size, so a real gap of a fixed width can count as
+#: touching on a coarse mesh and as open on a fine one. A suggestion for the owner to review.
 GAP_TOLERANCE = 0.1
 #: Two triangles face each other when the cosine of the angle between their outward normals is below minus this
 #: (within 60 degrees of opposed). Neighbouring triangles of a curved face differ by far less.
 OPPOSED_ANGLE_COSINE = 0.5
+#: A face that lies BEHIND the triangle that is cut (inside its body) still touches it when it is behind by no more
+#: than ``GAP_TOLERANCE`` of the triangle size and no more than this share of the depth of the elements behind the two
+#: triangles (the height of each tetrahedron over its surface triangle). Two meshes of one curved face overlap by a
+#: small part of an element; two faces that are back to back are at least the sum of those two depths apart.
+BEHIND_SHARE = 0.5
+#: A distance between two faces below this share of the triangle size is round-off.
+GAP_ROUND_OFF = 1e-9
+#: A side of a triangle whose mid-side node lies off the middle of its chord by less than this share of the triangle
+#: size is straight.
+STRAIGHT_SHARE = 1e-10
+#: When a triangle with a curved side or a curved map is cut along another, every side of the other's outline near
+#: it is followed in this many parts (``_curved_polygon``).
+CURVED_EDGE_PIECES = 4
+#: Newton's method on a curved TRI6 map stops when the point is met to this share of the triangle size, or after
+#: ``NEWTON_STEPS`` steps. A point that is not met then is left out and counted (``Interface.left_out``).
+NEWTON_TOLERANCE = 1e-12
+NEWTON_STEPS = 12
+#: The cut of a curved triangle starts in a window that is wider than the triangle by this share of its size.
+WINDOW_MARGIN = 0.01
+#: A point may be paired with a point this far outside the reference triangle of the other side (in its area
+#: coordinates): the chords that follow a curved side leave slivers of that width at most.
+PARTNER_REACH = 0.1
 #: A bonded contact with no conductance gets this many times the conductance of one element of the less conducting
-#: side, ``k / size`` (``perfect_conductance``). What it costs, measured in tests/fem/test_thermal_contact.py:
+#: side, ``k / depth`` with the depth of the elements normal to the interface (``perfect_conductance``). What that
+#: costs is held by tests/fem/test_thermal_contact.py, which states the measured figures:
 #: * the temperature jump it leaves is the heat flux over that conductance: a 1/``PERFECT_CONTACT_FACTOR`` of the
 #:   temperature difference across one element at the interface;
-#: * the condition number of the conduction matrix grows in proportion to the factor: 51 times that of the same block
-#:   as one mesh at this value (8254 against 163 on the block of the test);
-#: * the error of a curved temperature field is that of one mesh to within 14 % on a coarse mesh (0.521 K against
-#:   0.458 K) and 0.5 % on one twice as fine.
-#: A smaller factor leaves a jump that shows (the error doubles at 30 on the finer mesh). A much larger one makes the
-#: two sides agree point by point, which two different meshes cannot do: at 1e8 the error is 6 to 7 times that of one
-#: mesh, and it stops falling as the meshes are made finer. 500 is the value with the least error over the meshes and
-#: the pairs of conductivities that were tried (30 to 1e8; 50/50, 50/5, 5/50 and 200/0.5 W/(m K)).
-PERFECT_CONTACT_FACTOR = 500.0
+#: * the condition number of the conduction matrix grows with it;
+#: * the error of a temperature field that is no polynomial stays within 1.25 times that of one mesh that shares its
+#:   nodes, for six pairs of conductivities (equal, and up to 400 to 1 either way) on two mesh sizes;
+#: * the value is a compromise: twice as much breaks that limit on one of those cases, and four tenths of it on another.
+PERFECT_CONTACT_FACTOR = 250.0
 #: A cut piece smaller than this share of its triangle is rounding, and is left out.
 MIN_PIECE_SHARE = 1e-12
 #: Degree of the rule on a cut piece: exact for the product of two TRI6 shape functions on a flat piece.
 PIECE_RULE_DEGREE = 4
-#: Corners kept for a cut piece. Two triangles cut each other into at most six; the rest is room for rounding.
+#: Corners kept for a cut piece of two straight triangles. They cut each other into at most six; the rest is room
+#: for rounding. A curved outline starts with six corners and gets ``CURVED_ROOM`` more when it is cut to the window.
 MAX_CORNERS = 8
-#: Pairs of triangles cut at a time, to bound memory.
+CURVED_ROOM = 12
+#: Pairs of triangles cut at a time, to bound memory (a triangle's pairs are kept together, so a little more).
 PAIR_CHUNK = 100_000
+#: Triangles whose partners are looked up at a time, which bounds the lists of candidates.
+SEARCH_BLOCK = 20_000
+#: Pairs of a piece and a nearer surface that are compared at a time.
+SCREEN_CHUNK = 50_000
 #: A contact of which less than this share of both sides found a partner is reported with a warning.
 MATCHED_SHARE_WARN = 0.5
+#: Area of a contact that was left out, as a share of its conducting area, above which the check warns.
+LEFT_OUT_ROUND_OFF = 1e-9
 #: Name of the check that reports the contacts of a run.
 CHECK_CONTACT = "thermal_contact"
 #: Name of the check on parts of the mesh that share no nodes.
@@ -90,51 +133,77 @@ CHECK_PARTS = "separate_parts"
 MAX_PAIRS_IN_TEXT = 12
 
 _TINY = 1e-300
+#: The reference triangle as three half planes ``a r + b s + c >= 0``.
+_UNIT_TRIANGLE = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (-1.0, -1.0, 1.0))
+#: Columns of a corner of an outline that is being cut (``_half_planes`` with ``outline``), after its two coordinates:
+#: where on the outline the corner lies (0 to 3: the side of the triangle and how far along it), where the side that
+#: starts at the corner ends, whether the corner lies on the outline, whether that side follows the outline.
+_AT, _SIDE_ENDS, _ON, _FOLLOWS = 2, 3, 4, 5
+
+
+def _outline(pieces: int) -> np.ndarray:
+    """Shape functions (3 * pieces, 6) at points that walk round the reference triangle, ``pieces`` to a side."""
+    corner = np.array([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
+    step = np.arange(pieces)[:, None] / pieces
+    return tri6_shape(np.vstack([corner[k] + step * (corner[(k + 1) % 3] - corner[k]) for k in range(3)]))
 
 
 # ------------------------------------------------------------------ cutting triangles along triangles
-def _clip(subject: np.ndarray, cutter: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """What m triangles have in common with m others, in a plane: ``subject`` and ``cutter`` are (m, 3, 2).
+def _half_planes(corners: np.ndarray, count: np.ndarray, planes: Sequence[tuple[Any, Any, Any]],
+                 outline: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """What m polygons have in common with half planes: ``corners`` (m, room, 2 or more) with ``count`` (m,) corners each.
 
-    Returns the corners (m, MAX_CORNERS, 2) of each common piece, a convex polygon, and how many it has (m,); fewer
-    than three means the two do not overlap. Each side of the cutter cuts in turn (Sutherland and Hodgman).
+    A half plane is ``(a, b, c)``, numbers or arrays (m,): the side where ``a x + b y + c >= 0`` is kept. Each cuts in
+    turn (Sutherland and Hodgman), which is right for any polygon as long as what it is cut along is convex. Returns
+    the corners and their number; fewer than three means nothing is left.
+
+    With ``outline`` every corner has four more columns that say where it lies on the outline that was handed in
+    (``_curved_polygon``): where on that outline the corner is, where the side that starts at it ends, whether the
+    corner lies on the outline, and whether the side that starts at it follows the outline. A corner made where a
+    side of the outline is cut lies on the outline, as far along it as along the side that was cut; the side from
+    where the polygon leaves a half plane to where it comes back runs along the cut and does not follow the outline.
     """
-    m = len(subject)
+    m, room = corners.shape[:2]
     rows = np.arange(m)
-    turn = ((cutter[:, 1, 0] - cutter[:, 0, 0]) * (cutter[:, 2, 1] - cutter[:, 0, 1])
-            - (cutter[:, 1, 1] - cutter[:, 0, 1]) * (cutter[:, 2, 0] - cutter[:, 0, 0]))
-    cutter = np.where((turn < 0.0)[:, None, None], cutter[:, ::-1], cutter)  # counter-clockwise: inside is to the left
-    corners = np.zeros((m, MAX_CORNERS, 2))
-    corners[:, :3] = subject
-    count = np.full(m, 3, dtype=np.int64)
-    for side in range(3):
-        start, edge = cutter[:, side], cutter[:, (side + 1) % 3] - cutter[:, side]
-        inside = (edge[:, None, 0] * (corners[..., 1] - start[:, None, 1])
-                  - edge[:, None, 1] * (corners[..., 0] - start[:, None, 0]))  # (m, MAX_CORNERS), positive inside
+    for a, b, c in planes:
+        a, b, c = (np.broadcast_to(np.asarray(v, dtype=np.float64), (m,))[:, None] for v in (a, b, c))
+        inside = a * corners[..., 0] + b * corners[..., 1] + c  # (m, room), positive inside
         kept = np.zeros_like(corners)
         n_kept = np.zeros(m, dtype=np.int64)
 
         def put(which: np.ndarray, points: np.ndarray, kept=kept, n_kept=n_kept) -> None:
-            kept[rows[which], np.minimum(n_kept[which], MAX_CORNERS - 1)] = points
+            kept[rows[which], np.minimum(n_kept[which], room - 1)] = points
             n_kept[which] += 1
 
-        for i in range(MAX_CORNERS):
-            live = i < count
-            if not live.any():
-                break
-            j = np.where(i + 1 < count, i + 1, 0)
-            here, there = inside[:, i], inside[rows, j]
+        for k in range(int(count.max(initial=0))):
+            live = k < count
+            nxt = np.where(k + 1 < count, k + 1, 0)
+            here, there = inside[:, k], inside[rows, nxt]
             stays = live & (here >= 0.0)
-            put(stays, corners[stays, i])
             crosses = live & ((here >= 0.0) != (there >= 0.0))
             t = here[crosses] / (here[crosses] - there[crosses])
-            put(crosses, corners[crosses, i] + t[:, None] * (corners[rows[crosses], j[crosses]] - corners[crosses, i]))
-        corners, count = kept, np.minimum(n_kept, MAX_CORNERS)
+            this = corners[:, k].copy()
+            new = this[crosses] + t[:, None] * (corners[rows[crosses], nxt[crosses]] - this[crosses])
+            if outline:
+                begins, ends, follows = this[crosses, _AT], this[crosses, _SIDE_ENDS], this[crosses, _FOLLOWS]
+                comes_back = here[crosses] < 0.0
+                new[:, _AT] = begins + t * (ends - begins)
+                new[:, _SIDE_ENDS] = ends  # coming back in, the new corner starts the rest of the side that was cut
+                new[:, _ON] = follows
+                new[:, _FOLLOWS] = np.where(comes_back, follows, 0.0)
+                leaves = np.flatnonzero(crosses)[~comes_back]
+                this[leaves, _SIDE_ENDS] = new[~comes_back, _AT]  # the side of the corner that stays now ends at the cut
+            put(stays, this[stays])
+            put(crosses, new)
+        if (n_kept > room).any():  # a triangle with gently curved sides cannot get here
+            raise InputError("a surface triangle is too distorted to be cut along the triangles of the face it lies against",
+                             code="contact_triangle_distorted", hint="mesh the faces of the contact again: an element there is folded")
+        corners, count = kept, n_kept
     return corners, count
 
 
 def _reference(points: np.ndarray, corners: np.ndarray) -> np.ndarray:
-    """Reference coordinates (r, s) of plane points (m, nq, 2) in triangles with corners (m, 3, 2)."""
+    """Reference coordinates (r, s) of plane points (m, k, 2) in straight triangles with corners (m, 3, 2)."""
     e1, e2 = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
     det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
     det = np.where(det == 0.0, _TINY, det)[:, None]
@@ -144,25 +213,78 @@ def _reference(points: np.ndarray, corners: np.ndarray) -> np.ndarray:
     return np.stack([r, s], axis=-1)
 
 
+def _invert(target: np.ndarray, nodes: np.ndarray, start: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Reference coordinates at which curved TRI6 maps in a plane reach given points, by Newton's method.
+
+    ``target`` (m, k, 2) are the points, ``nodes`` (m, 6, 2) the six nodes of each map in the same plane, ``start``
+    (m, k, 2) where to begin (the answer for a triangle with straight sides) and ``scale`` (m,) the size of each
+    triangle. Returns the coordinates and, for every point, whether it was met (``NEWTON_TOLERANCE``).
+    """
+    m, k = target.shape[:2]
+    ref = start.copy()
+    limit = (NEWTON_TOLERANCE * scale)[:, None]
+    met = np.zeros((m, k), dtype=bool)
+    for step in range(NEWTON_STEPS + 1):
+        flat = ref.reshape(-1, 2)
+        at = np.einsum("mkn,mni->mki", tri6_shape(flat).reshape(m, k, 6), nodes)
+        miss = target - at
+        met = np.linalg.norm(miss, axis=2) <= limit
+        if met.all() or step == NEWTON_STEPS:
+            break
+        slope = np.einsum("mknd,mni->mkid", tri6_grad(flat).reshape(m, k, 6, 2), nodes)  # d(point i) / d(coordinate d)
+        det = slope[..., 0, 0] * slope[..., 1, 1] - slope[..., 0, 1] * slope[..., 1, 0]
+        det = np.where(np.abs(det) < _TINY, _TINY, det)
+        move = np.stack([(slope[..., 1, 1] * miss[..., 0] - slope[..., 0, 1] * miss[..., 1]) / det,
+                         (slope[..., 0, 0] * miss[..., 1] - slope[..., 1, 0] * miss[..., 0]) / det], axis=-1)
+        ref = ref + np.clip(np.where(met[..., None], 0.0, move), -1.0, 1.0)
+    return ref, met
+
+
 @dataclass(eq=False)
 class _Triangles:
-    """Surface triangles as the search needs them."""
+    """Surface triangles as the search and the cut need them."""
 
+    index: np.ndarray  # (nt,) rows of ``mesh.tris``
     tris: np.ndarray  # (nt, 6) node numbers
     x: np.ndarray  # (nt, 6, 3) their coordinates
-    normal: np.ndarray  # (nt, 3) unit normal of the flat corner triangle
+    normal: np.ndarray  # (nt, 3) unit outward normal of the flat corner triangle
     area: np.ndarray  # (nt,) of the flat corner triangle
     middle: np.ndarray  # (nt, 3)
     reach: np.ndarray  # (nt,) largest distance of a node from the middle
+    size: np.ndarray  # (nt,) square root of twice the area
+    depth: np.ndarray  # (nt,) height of the tetrahedron behind the triangle, normal to it
+    bulge: np.ndarray  # (nt,) how far the mid-side nodes lie out of the plane of the corners
+    bent: np.ndarray  # (nt,) True when a side is not straight (``STRAIGHT_SHARE``)
+    label: np.ndarray  # (nt,) one number per piece of solid: triangles with the same number are never compared
 
     @classmethod
-    def of(cls, nodes: np.ndarray, tris: np.ndarray) -> _Triangles:
-        x = nodes[tris]
+    def of(cls, mesh: Mesh, index: np.ndarray, label: np.ndarray) -> _Triangles:
+        """The triangles ``index`` of a mesh; ``label`` (n_tets,) numbers the piece of solid of every tetrahedron."""
+        index = np.asarray(index, dtype=np.int64)
+        tris = mesh.tris[index].astype(np.int64)
+        x = mesh.nodes[tris]
         cross = np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0])
         twice = np.linalg.norm(cross, axis=1)
+        normal = cross / np.where(twice > 0.0, twice, 1.0)[:, None]
+        area = 0.5 * twice
+        size = np.sqrt(twice)
         middle = x[:, :3].mean(axis=1)
         reach = np.linalg.norm(x - middle[:, None], axis=2).max(axis=1) if len(x) else np.zeros(0)
-        return cls(tris, x, cross / np.where(twice > 0.0, twice, 1.0)[:, None], 0.5 * twice, middle, reach)
+        off = x[:, 3:] - 0.5 * (x[:, :3] + x[:, [1, 2, 0]])  # mid-side nodes from the middles of their chords
+        bent = np.linalg.norm(off, axis=2).max(axis=1, initial=0.0) > STRAIGHT_SHARE * size
+        bulge = np.abs(np.einsum("tki,ti->tk", off, normal)).max(axis=1, initial=0.0)
+        tet = mesh.tri_tet[index].astype(np.int64)
+        c = mesh.nodes[mesh.tets[tet, :4]]
+        volume = np.abs(np.linalg.det(c[:, 1:] - c[:, :1])) / 6.0 if len(c) else np.zeros(0)
+        depth = 3.0 * volume / np.where(area > 0.0, area, 1.0)
+        return cls(index, tris, x, normal, area, middle, reach, size, depth, bulge, bent, np.asarray(label)[tet])
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def with_more(self, other: _Triangles) -> _Triangles:
+        """These triangles followed by those of ``other``."""
+        return _Triangles(*(np.concatenate([getattr(self, name), getattr(other, name)]) for name in self.__dataclass_fields__))
 
 
 @dataclass(eq=False)
@@ -171,86 +293,309 @@ class _Pieces:
 
     s: np.ndarray  # (np,) triangle of the first set each piece lies in
     o: np.ndarray  # (np,) triangle of the other set
-    weight: np.ndarray  # (np, nq) m^2, measured on the first set; zero where the two are too far apart
+    weight: np.ndarray  # (np, nq) m^2, measured on the first set; zero where the two do not count as touching
     shape_s: np.ndarray  # (np, nq, 6) shape functions of the first set's triangle at the points
-    shape_o: np.ndarray  # (np, nq, 6) of the other's
+    shape_o: np.ndarray  # (np, nq, 6) of the other's, at the points paired with them
+    gap: np.ndarray  # (np, nq) m, how far the other side lies in front of the first along its normal; behind: negative
+    left_out: np.ndarray  # (np,) m^2 of the piece that the rules of touching leave out
+    screened: np.ndarray  # (np,) m^2 of the piece that lies behind a nearer surface
+    nearest_miss: np.ndarray  # (np,) m, the smallest distance between the two sides where area was left out; else infinite
+    size: np.ndarray  # (np,) m, the size of the larger of the two triangles
+    slack: np.ndarray  # (np,) m, how far the two triangles bulge out of the planes of their corners
 
 
-def _near(a: _Triangles, b: _Triangles, apart: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray]:
-    """Pairs (i of a, j of b) of triangles that may touch: close enough and facing each other. ``apart`` holds a
-    label per triangle of ``a`` and of ``b``; with it, pairs that carry the same label are left out."""
-    if not len(a.tris) or not len(b.tris):
-        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-    size = np.sqrt(2.0 * np.maximum(a.area.max(), b.area.max()))
-    found = cKDTree(b.middle).query_ball_point(a.middle, a.reach + float(b.reach.max()) + GAP_TOLERANCE * size)
-    counts = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
-    i = np.repeat(np.arange(len(found)), counts)
-    j = np.fromiter((k for f in found for k in f), dtype=np.int64, count=int(counts.sum()))
-    keep = np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -OPPOSED_ANGLE_COSINE
-    if apart is not None:
-        keep &= apart[0][i] != apart[1][j]
-    reach = a.reach[i] + b.reach[j] + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[i], b.area[j]))
-    keep &= np.linalg.norm(a.middle[i] - b.middle[j], axis=1) <= reach
-    return i[keep], j[keep]
+def _candidates(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Pairs (i of a, j of b) of triangles within reach of each other, for one block of ``a`` at a time.
+
+    The triangles of ``b`` are sorted into classes of reach, each a factor of two wide and each with its own tree, and
+    a class is searched with its own largest reach: one large triangle somewhere does not widen the search for all
+    the others. ``a`` is searched ``SEARCH_BLOCK`` triangles at a time, which bounds the lists the trees hand back.
+    """
+    if not len(a) or not len(b):
+        return
+    smallest = max(float(b.reach.min()), _TINY)
+    octave = np.floor(np.log2(np.maximum(b.reach, smallest) / smallest)).astype(np.int64)
+    classes = []
+    for c in np.unique(octave):
+        members = np.flatnonzero(octave == c)
+        classes.append((members, cKDTree(b.middle[members]), float(b.reach[members].max()), float(b.area[members].max())))
+    for begin in range(0, len(a), SEARCH_BLOCK):
+        block = np.arange(begin, min(begin + SEARCH_BLOCK, len(a)))
+        found_i, found_j = [], []
+        for members, tree, reach, area in classes:
+            radius = a.reach[block] + reach + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[block], area))
+            found = tree.query_ball_point(a.middle[block], radius)
+            counts = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
+            total = int(counts.sum())
+            if total:
+                found_i.append(np.repeat(block, counts))
+                found_j.append(members[np.fromiter(chain.from_iterable(found), dtype=np.int64, count=total)])
+        if found_i:
+            yield np.concatenate(found_i), np.concatenate(found_j)
 
 
-def _pieces(a: _Triangles, b: _Triangles, apart: tuple[np.ndarray, np.ndarray] | None = None) -> Iterator[_Pieces]:
-    """Cut the triangles of ``a`` along those of ``b`` and put integration points on the pieces, some pairs at a time."""
-    i_all, j_all = _near(a, b, apart)
+def _near(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Pairs (i of a, j of b) of triangles that may touch: of different pieces of solid, close enough and facing each
+    other. One block of ``a`` at a time, sorted by i, so that all the pairs of a triangle come together."""
+    for i, j in _candidates(a, b):
+        keep = (a.label[i] != b.label[j]) & (np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -OPPOSED_ANGLE_COSINE)
+        i, j = i[keep], j[keep]
+        reach = a.reach[i] + b.reach[j] + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[i], b.area[j]))
+        keep = np.linalg.norm(a.middle[i] - b.middle[j], axis=1) <= reach
+        i, j = i[keep], j[keep]
+        order = np.argsort(i, kind="stable")
+        yield i[order], j[order]
+
+
+@dataclass(eq=False)
+class _Cut:
+    """What ``_cut`` hands on: integration points per fan triangle, and the cut polygon of every pair."""
+
+    s: np.ndarray  # (nf,)
+    o: np.ndarray  # (nf,)
+    pair: np.ndarray  # (nf,) the pair each fan triangle belongs to (a row of ``polygon``)
+    ref: np.ndarray  # (nf, nq, 2) reference coordinates in the triangle of s
+    full: np.ndarray  # (nf, nq) m^2 on s, before any rule
+    touching: np.ndarray  # (nf, nq) the point passes the rules of touching
+    shape_s: np.ndarray
+    shape_o: np.ndarray
+    gap: np.ndarray  # (nf, nq)
+    size: np.ndarray  # (nf,)
+    slack: np.ndarray  # (nf,)
+    pair_s: np.ndarray  # (m,) triangle of s of every pair
+    pair_o: np.ndarray  # (m,)
+    polygon: np.ndarray  # (m, room, 2) the piece of every pair in the reference triangle of s
+    corners: np.ndarray  # (m,) how many corners it has
+
+
+def _curved_polygon(plane_s: np.ndarray, plane_o: np.ndarray, size_s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The outline of triangles of o in the reference triangles of s, when a side or a map of the pair is curved.
+
+    ``plane_s`` and ``plane_o`` (m, 6, 2) are the six nodes of both in the plane of the corners of s. Returns the
+    polygons (m, room, 2) in the reference coordinates of s, their numbers of corners, and whether every corner was
+    met on the curved map of s. The steps:
+
+    * the outline of o through its corners and mid-side nodes is cut down, in the plane, to a window round the
+      triangle of s: the map of s is only inverted near the triangle, where it has one answer;
+    * every side of what is left is divided into ``CURVED_EDGE_PIECES`` parts, and the points that lie on the outline
+      of o are put onto its curved sides, so that the outline is followed closely where it matters, however large
+      the triangle of o is;
+    * the points are taken to the reference triangle of s by Newton's method.
+
+    Each corner carries where on the outline of o it lies and the marks of ``_half_planes``: a corner of the window,
+    or a point on a side that runs along the window, is not moved.
+    """
+    m = len(plane_s)
+    polygon = np.zeros((m, 6 + CURVED_ROOM, 6))
+    polygon[:, :6, :2] = np.einsum("kn,mni->mki", _outline(2), plane_o)
+    polygon[:, :6, _AT] = 0.5 * np.arange(6)
+    polygon[:, :6, _SIDE_ENDS] = 0.5 * np.arange(1, 7)
+    polygon[:, :6, _ON] = polygon[:, :6, _FOLLOWS] = 1.0
+    count = np.full(m, 6, dtype=np.int64)
+    # the window: three half planes, each pushed out as far as its side of s bulges, and by what a chord of o can be off
+    chord_o = np.linalg.norm(plane_o[:, 3:] - 0.5 * (plane_o[:, :3] + plane_o[:, [1, 2, 0]]), axis=2).max(axis=1)
+    margin = WINDOW_MARGIN * size_s + 0.5 * chord_o
+    window = []
+    for k in range(3):
+        start, edge = plane_s[:, k], plane_s[:, (k + 1) % 3] - plane_s[:, k]
+        length = np.linalg.norm(edge, axis=1)
+        a, b = -edge[:, 1] / length, edge[:, 0] / length  # the normal of the side that points into the triangle
+        out = -(a * (plane_s[:, 3 + k, 0] - start[:, 0]) + b * (plane_s[:, 3 + k, 1] - start[:, 1]))
+        window.append((a, b, np.maximum(out, 0.0) + margin - (a * start[:, 0] + b * start[:, 1])))
+    polygon, count = _half_planes(polygon, count, window, outline=True)
+    top = int(count.max(initial=0))
+    if top < 3:
+        return np.zeros((m, 3, 2)), np.zeros(m, dtype=np.int64), np.ones(m, dtype=bool)
+    k = np.arange(top)[None, :]
+    start = polygon[:, :top]
+    end = np.take_along_axis(start, np.where(k + 1 < count[:, None], k + 1, 0)[:, :, None], axis=1)
+    part = (np.arange(CURVED_EDGE_PIECES) / CURVED_EDGE_PIECES)[None, None, :]
+    points = top * CURVED_EDGE_PIECES
+    straight = (start[:, :, None, :2] + part[..., None] * (end - start)[:, :, None, :2]).reshape(m, points, 2)
+    at = (start[:, :, None, _AT] + part * (start[..., _SIDE_ENDS] - start[..., _AT])[:, :, None]).reshape(m, points)
+    # the first point of a side is its corner; the others lie on the side
+    on_outline = np.concatenate([start[:, :, None, _ON], np.repeat(start[:, :, None, _FOLLOWS], CURVED_EDGE_PIECES - 1, axis=2)], axis=2)
+    on_outline = on_outline.reshape(m, points) > 0.5
+    count = count * CURVED_EDGE_PIECES
+    side = np.clip(np.floor(at), 0.0, 2.0).astype(np.int64)
+    corner = np.array([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
+    on_side = corner[side] + (at - side)[..., None] * (corner[(side + 1) % 3] - corner[side])
+    curved = np.einsum("mkn,mni->mki", tri6_shape(on_side.reshape(-1, 2)).reshape(m, points, 6), plane_o)
+    polygon = np.zeros((m, points + 6, 2))
+    polygon[:, :points] = np.where(on_outline[..., None], curved, straight)
+    polygon, met = _invert(polygon, plane_s, _reference(polygon, plane_s[:, :3]), size_s)
+    return polygon, count, (met | (np.arange(polygon.shape[1])[None, :] >= count[:, None])).all(axis=1)
+
+
+def _cut(s: _Triangles, o: _Triangles, i: np.ndarray, j: np.ndarray, curved: bool) -> _Cut | None:
+    """Cut triangles ``i`` of ``s`` along triangles ``j`` of ``o`` and put integration points on the pieces.
+
+    ``curved``: follow curved sides and curved maps (needed when a triangle of a pair is ``bent``); without it the
+    triangles are taken as flat with straight sides, which is then exact.
+    """
+    m = len(i)
+    if m == 0:
+        return None
     points, weights = tri_rule_degree(PIECE_RULE_DEGREE)
-    corner_share = np.column_stack([1.0 - points.sum(axis=1), points])  # (nq, 3)
-    for begin in range(0, len(i_all), PAIR_CHUNK):
-        i, j = i_all[begin:begin + PAIR_CHUNK], j_all[begin:begin + PAIR_CHUNK]
-        # a frame in the plane of each triangle of a: its first edge, and the normal turned onto it
-        origin = a.x[i, 0]
-        e1 = a.x[i, 1] - origin
-        e1 /= np.linalg.norm(e1, axis=1)[:, None]
-        e2 = np.cross(a.normal[i], e1)
+    nq = len(weights)
+    # a frame in the plane of the corners of each triangle of s: its first side, and the normal turned onto it
+    origin = s.x[i, 0]
+    e1 = s.x[i, 1] - origin
+    e1 /= np.linalg.norm(e1, axis=1)[:, None]
+    normal = s.normal[i]
+    e2 = np.cross(normal, e1)
 
-        def flat(x: np.ndarray, origin=origin, e1=e1, e2=e2) -> np.ndarray:
-            d = x - origin[:, None]
-            return np.stack([np.einsum("mki,mi->mk", d, e1), np.einsum("mki,mi->mk", d, e2)], axis=-1)
+    def flat(x: np.ndarray, rows: slice | np.ndarray = slice(None)) -> tuple[np.ndarray, np.ndarray]:
+        """In-plane coordinates (.., 2) and heights along the normal of points (m, k, 3)."""
+        d = x - origin[rows, None]
+        return (np.stack([np.einsum("mki,mi->mk", d, e1[rows]), np.einsum("mki,mi->mk", d, e2[rows])], axis=-1),
+                np.einsum("mki,mi->mk", d, normal[rows]))
 
-        in_a, in_b = flat(a.x[i, :3]), flat(b.x[j, :3])
-        corners, count = _clip(in_a, in_b)
-        # a fan of triangles from the first corner of every piece
-        pair, first, second, third = [], [], [], []
-        for k in range(1, MAX_CORNERS - 1):
-            has = np.flatnonzero(count > k + 1)
-            if not has.size:
-                break
-            pair.append(has)
-            first.append(corners[has, 0])
-            second.append(corners[has, k])
-            third.append(corners[has, k + 1])
-        if not pair:
+    plane_s, _ = flat(s.x[i])
+    plane_o, height_o = flat(o.x[j])
+    if curved:
+        polygon, count, found = _curved_polygon(plane_s, plane_o, s.size[i])
+    else:
+        polygon = np.zeros((m, MAX_CORNERS, 2))
+        polygon[:, :3] = _reference(plane_o[:, :3], plane_s[:, :3])
+        count = np.full(m, 3, dtype=np.int64)
+        found = np.ones(m, dtype=bool)
+    polygon, count = _half_planes(polygon, count, _UNIT_TRIANGLE)
+
+    # a fan of triangles from the first corner of every polygon; a polygon that is not convex gets pieces of both signs
+    pair, first, second, third = [], [], [], []
+    for k in range(1, int(count.max(initial=0)) - 1):
+        has = np.flatnonzero(count > k + 1)
+        pair.append(has)
+        first.append(polygon[has, 0])
+        second.append(polygon[has, k])
+        third.append(polygon[has, k + 1])
+    if not pair:
+        return None
+    pair = np.concatenate(pair)
+    first, e, f = np.concatenate(first), np.concatenate(second), np.concatenate(third)
+    e, f = e - first, f - first
+    signed = 0.5 * (e[:, 0] * f[:, 1] - e[:, 1] * f[:, 0])
+    whole = np.bincount(pair, weights=signed, minlength=m)
+    real = (np.abs(whole)[pair] > MIN_PIECE_SHARE * 0.5) & (np.abs(signed) > MIN_PIECE_SHARE * 0.5)
+    pair, first, e, f = pair[real], first[real], e[real], f[real]
+    if not pair.size:
+        return None
+    share = signed[real] * np.sign(whole)[pair]  # of the reference triangle; positive unless the polygon turns inward
+    ref = first[:, None] + points[None, :, 0, None] * e[:, None] + points[None, :, 1, None] * f[:, None]  # (nf, nq, 2)
+    nf = len(pair)
+    si, oj = i[pair], j[pair]
+    shape_s = tri6_shape(ref.reshape(-1, 2)).reshape(nf, nq, 6)
+    at = np.einsum("pqn,pni->pqi", shape_s, s.x[si])  # the points on the surface of s
+    in_plane, height_s = flat(at, pair)
+    paired = np.ones((nf, nq), dtype=bool)
+    partner = _reference(in_plane, plane_o[pair, :3])
+    if curved:
+        slope = tri6_grad(ref.reshape(-1, 2)).reshape(nf, nq, 6, 2)
+        stretch = np.linalg.norm(np.cross(np.einsum("pqn,pni->pqi", slope[..., 0], s.x[si]),
+                                          np.einsum("pqn,pni->pqi", slope[..., 1], s.x[si])), axis=2)
+        partner, paired = _invert(in_plane, plane_o[pair], partner, o.size[oj])
+        paired &= found[pair, None] & (np.minimum(partner.min(axis=2), 1.0 - partner.sum(axis=2)) >= -PARTNER_REACH)
+    else:
+        stretch = (2.0 * s.area[si])[:, None]
+    shape_o = tri6_shape(partner.reshape(-1, 2)).reshape(nf, nq, 6)
+    full = (2.0 * share)[:, None] * weights[None, :] * stretch
+    gap = np.einsum("pqn,pn->pq", shape_o, height_o[pair]) - height_s
+    size = np.maximum(s.size[si], o.size[oj])
+    front = GAP_TOLERANCE * size
+    behind = np.minimum(front, BEHIND_SHARE * np.minimum(s.depth[si], o.depth[oj]))
+    touching = paired & (gap <= front[:, None]) & (gap >= -behind[:, None])
+    return _Cut(si, oj, pair, ref, full, touching, shape_s, shape_o, gap, size, s.bulge[si] + o.bulge[oj], i, j, polygon, count)
+
+
+def _inside(points: np.ndarray, polygon: np.ndarray, count: np.ndarray) -> np.ndarray:
+    """Whether points (r, nq, 2) lie in polygons (r, room, 2) of ``count`` (r,) corners: an odd number of crossings."""
+    room = polygon.shape[1]
+    k = np.arange(room)[None, :]
+    nxt = np.where(k + 1 < count[:, None], k + 1, 0)
+    end = np.take_along_axis(polygon, nxt[:, :, None], axis=1)
+    live = (k < count[:, None])[:, None, :]
+    px, py = points[..., 0, None], points[..., 1, None]  # (r, nq, 1)
+    ax, ay, bx, by = polygon[:, None, :, 0], polygon[:, None, :, 1], end[:, None, :, 0], end[:, None, :, 1]
+    rise = by - ay
+    crossing = ((ay > py) != (by > py)) & (px < ax + (py - ay) * (bx - ax) / np.where(rise == 0.0, 1.0, rise))
+    return (crossing & live).sum(axis=2) % 2 == 1
+
+
+def _nearer_surfaces(cuts: list[_Cut], label_o: np.ndarray) -> list[np.ndarray]:
+    """For every integration point of every cut, whether another surface lies nearer in front of it.
+
+    Pieces of one triangle of s that belong to different pieces of solid can lie over each other: a pad between two
+    blocks, seen from one block, covers the other block. A point of a piece is then taken by the nearer surface:
+    it is marked here when a piece of another solid holds it and that piece lies nearer than the point's own partner
+    (its mean distance against the distance at the point, by more than round-off). Only triangles of s that met more
+    than one piece of solid are looked at, so two parts that touch cost nothing here.
+    """
+    marks = [np.zeros(c.touching.shape, dtype=bool) for c in cuts]
+    room = max(c.polygon.shape[1] for c in cuts)
+    # every pair of every cut: its triangle of s, the solid of its partner, its polygon and its mean distance
+    pair_s, pair_label, polygon, corners, distance, has = [], [], [], [], [], []
+    for c in cuts:
+        m = len(c.pair_s)
+        counted = np.where(c.touching, np.abs(c.full), 0.0)
+        area = np.bincount(c.pair, weights=counted.sum(axis=1), minlength=m)
+        far = np.bincount(c.pair, weights=(counted * np.abs(c.gap)).sum(axis=1), minlength=m)
+        pair_s.append(c.pair_s)
+        pair_label.append(label_o[c.pair_o])
+        polygon.append(np.pad(c.polygon, ((0, 0), (0, room - c.polygon.shape[1]), (0, 0))))
+        corners.append(c.corners)
+        has.append(area > 0.0)
+        distance.append(far / np.where(area > 0.0, area, 1.0))
+    pair_s, pair_label, polygon, corners, distance, has = (np.concatenate(v) for v in (pair_s, pair_label, polygon, corners, distance, has))
+    solids = np.unique(np.column_stack([pair_s[has], pair_label[has]]), axis=0)
+    triangle, met = np.unique(solids[:, 0], return_counts=True)
+    contested = triangle[met > 1]
+    if not contested.size:
+        return marks
+    near = np.flatnonzero(has & np.isin(pair_s, contested))  # the pairs that may take points from others
+    near = near[np.argsort(pair_s[near], kind="stable")]
+    for c, mark in zip(cuts, marks, strict=True):
+        fans = np.flatnonzero(np.isin(c.s, contested) & c.touching.any(axis=1))
+        if not fans.size:
             continue
-        pair = np.concatenate(pair)
-        fan = np.stack([np.concatenate(first), np.concatenate(second), np.concatenate(third)], axis=1)  # (np, 3, 2)
-        e, f = fan[:, 1] - fan[:, 0], fan[:, 2] - fan[:, 0]
-        area = 0.5 * np.abs(e[:, 0] * f[:, 1] - e[:, 1] * f[:, 0])
-        real = area > MIN_PIECE_SHARE * a.area[i[pair]]
-        pair, fan, area = pair[real], fan[real], area[real]
-        if not pair.size:
-            continue
-        s, o = i[pair], j[pair]
-        at = np.einsum("qc,pci->pqi", corner_share, fan)  # (np, nq, 2) in the plane
-        ref_s, ref_o = _reference(at, in_a[pair]), _reference(at, in_b[pair])
-        n_pieces, nq = at.shape[:2]
-        shape_s = tri6_shape(ref_s.reshape(-1, 2)).reshape(n_pieces, nq, 6)
-        shape_o = tri6_shape(ref_o.reshape(-1, 2)).reshape(n_pieces, nq, 6)
-        # the area is measured on the surface of a, curved or not: its Jacobian over that of the flat triangle
-        slope = tri6_grad(ref_s.reshape(-1, 2)).reshape(n_pieces, nq, 6, 2)
-        t1 = np.einsum("pqn,pni->pqi", slope[..., 0], a.x[s])
-        t2 = np.einsum("pqn,pni->pqi", slope[..., 1], a.x[s])
-        stretch = np.linalg.norm(np.cross(t1, t2), axis=2) / (2.0 * a.area[s])[:, None]
-        weight = (2.0 * area)[:, None] * weights[None, :] * stretch
-        # a point counts only where the two surfaces are close there
-        gap = np.linalg.norm(np.einsum("pqn,pni->pqi", shape_s, a.x[s]) - np.einsum("pqn,pni->pqi", shape_o, b.x[o]), axis=2)
-        limit = GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[s], b.area[o]))
-        weight = np.where(gap <= limit[:, None], weight, 0.0)
-        used = weight.sum(axis=1) > 0.0
-        yield _Pieces(s[used], o[used], weight[used], shape_s[used], shape_o[used])
+        begin, end = np.searchsorted(pair_s[near], c.s[fans], side="left"), np.searchsorted(pair_s[near], c.s[fans], side="right")
+        many = end - begin
+        fan = np.repeat(fans, many)
+        other = near[np.repeat(begin, many) + (np.arange(int(many.sum())) - np.repeat(np.cumsum(many) - many, many))]
+        round_off = GAP_ROUND_OFF * c.size[fan]
+        keep = (pair_label[other] != label_o[c.o[fan]]) & (distance[other] + round_off < np.abs(c.gap[fan]).max(axis=1))
+        fan, other, round_off = fan[keep], other[keep], round_off[keep]
+        for lo in range(0, len(fan), SCREEN_CHUNK):
+            f, p = fan[lo:lo + SCREEN_CHUNK], other[lo:lo + SCREEN_CHUNK]
+            hit = _inside(c.ref[f], polygon[p], corners[p]) & ((distance[p] + round_off[lo:lo + SCREEN_CHUNK])[:, None] < np.abs(c.gap[f]))
+            np.logical_or.at(mark, f, hit)
+    return marks
+
+
+def _runs(i: np.ndarray, limit: int) -> Iterator[tuple[int, int]]:
+    """Ranges of a sorted array of at least ``limit`` entries each (the last may be shorter) that end where it changes."""
+    change = np.append(np.flatnonzero(np.diff(i)) + 1, len(i))
+    begin = 0
+    while begin < len(i):
+        end = int(change[min(np.searchsorted(change, begin + limit), len(change) - 1)])
+        yield begin, end
+        begin = end
+
+
+def _pieces(s: _Triangles, o: _Triangles) -> Iterator[_Pieces]:
+    """Cut the triangles of ``s`` along those of ``o`` and put integration points on the pieces, some pairs at a time."""
+    for i_all, j_all in _near(s, o):
+        for begin, end in _runs(i_all, PAIR_CHUNK):
+            i, j = i_all[begin:end], j_all[begin:end]
+            curved = s.bent[i] | o.bent[j]
+            cuts = [c for c in (_cut(s, o, i[~curved], j[~curved], False), _cut(s, o, i[curved], j[curved], True)) if c is not None]
+            if not cuts:
+                continue
+            for c, nearer in zip(cuts, _nearer_surfaces(cuts, o.label), strict=True):
+                weight = np.where(c.touching & ~nearer, c.full, 0.0)
+                yield _Pieces(c.s, c.o, weight, c.shape_s, c.shape_o, c.gap, np.where(c.touching, 0.0, c.full).sum(axis=1),
+                              np.where(c.touching & nearer, c.full, 0.0).sum(axis=1),
+                              np.where(c.touching, np.inf, np.abs(c.gap)).min(axis=1), c.size, c.slack)
 
 
 # ------------------------------------------------------------------ the interface of two face sets
@@ -264,14 +609,33 @@ class Interface:
     G: sp.csr_matrix  # (n, n) m^2: int (N_a - N_b)(N_a - N_b) dA; times a conductance it is the matrix of the term
     side_a: np.ndarray  # (n,) m^2: int N_a dA over the area that found a partner
     side_b: np.ndarray  # (n,) m^2: int N_b dA over the same area
-    area_a: float  # m^2 of all of faces_a
+    area_a: float  # m^2 of all the triangles of side a
     area_b: float
-    matched_a: float  # m^2 of faces_a that lie against faces_b, measured on a
-    matched_b: float  # m^2 of faces_b that lie against faces_a, measured on b
+    matched_a: float  # m^2 of side a that lies against side b, measured on a
+    matched_b: float  # m^2 of side b that lies against side a, measured on b
     links: np.ndarray  # (m, 2) a node of a and a node of b for every pair of triangles that touch
-    #: Triangles of the mesh (rows of ``mesh.tris``) on faces_a, and on faces_b, that found a partner.
+    #: Triangles of the mesh (rows of ``mesh.tris``) on side a, and on side b, that found a partner.
     tri_a: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     tri_b: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    #: Area (m^2, measured on a and on b) that faces the other side within reach of its triangles and is not
+    #: counted: farther in front than ``GAP_TOLERANCE``, or farther behind than ``BEHIND_SHARE`` allows.
+    left_out_a: float = 0.0
+    left_out_b: float = 0.0
+    #: Area (m^2) that would count but lies behind a nearer surface of another part.
+    screened_a: float = 0.0
+    screened_b: float = 0.0
+    #: Largest distance (m) between the two sides where they count as touching, and the same as a share of the size
+    #: of the larger triangle there (to be read against ``GAP_TOLERANCE``).
+    largest_gap: float = 0.0
+    gap_share: float = 0.0
+    #: The largest such share after taking off what the curved shape of the two triangles explains (how far their
+    #: mid-side nodes lie out of the planes of their corners): above ``GAP_ROUND_OFF`` the faces are really apart.
+    open_share: float = 0.0
+    #: Smallest distance (m) between the two sides where area was left out; infinite when none was.
+    nearest_left_out: float = float("inf")
+    #: The bodies of the mesh on each side.
+    bodies_a: tuple[int, ...] = ()
+    bodies_b: tuple[int, ...] = ()
 
     @property
     def area(self) -> float:
@@ -279,9 +643,19 @@ class Interface:
         return 0.5 * (self.matched_a + self.matched_b)
 
     @property
+    def left_out(self) -> float:
+        """Area left out by the rules of touching, m^2: the mean of what the two sides measure."""
+        return 0.5 * (self.left_out_a + self.left_out_b)
+
+    @property
+    def screened(self) -> float:
+        """Area that lies behind a nearer surface of another part, m^2: the mean of what the two sides measure."""
+        return 0.5 * (self.screened_a + self.screened_b)
+
+    @property
     def share_a(self) -> float:
-        """Share of the area of faces_a that lies against faces_b. Never above 1: on a curved face the pieces and the
-        whole triangles are two integration rules for the same area, and they differ in the last digits."""
+        """Share of the area of side a that lies against side b. Never above 1: the pieces and the whole triangles
+        are two integration rules for the same area, and on triangles that are not flat they differ a little."""
         return min(1.0, self.matched_a / self.area_a) if self.area_a > 0.0 else 0.0
 
     @property
@@ -296,87 +670,177 @@ def _scatter(n: int, conn: np.ndarray, blocks: np.ndarray) -> sp.csr_matrix:
     return sp.coo_matrix((blocks.ravel(), (rows, cols)), shape=(n, n)).tocsr()
 
 
+def solid_labels(mesh: Mesh) -> np.ndarray:
+    """One number per tetrahedron for the piece of solid it is in: a body, within a part of the mesh that shares nodes."""
+    part = separate_groups(mesh)[1].astype(np.int64)
+    body = mesh.tet_body.astype(np.int64)
+    return part * (int(body.max(initial=0)) + 1) + body
+
+
+def _curved_areas(x: np.ndarray) -> np.ndarray:
+    """Areas (m^2) of TRI6 triangles with node coordinates (nt, 6, 3), integrated over their curved surface."""
+    points, weights = tri_rule_degree(PIECE_RULE_DEGREE)
+    slope = tri6_grad(points)
+    t1, t2 = np.einsum("qn,tni->tqi", slope[..., 0], x), np.einsum("qn,tni->tqi", slope[..., 1], x)
+    return np.linalg.norm(np.cross(t1, t2), axis=2) @ weights
+
+
+def _bystanders(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray) -> np.ndarray:
+    """Surface triangles on neither side that lie near the two sides: what could sit between them."""
+    both = np.concatenate([tri_a, tri_b])
+    rest = np.setdiff1d(np.arange(mesh.n_tris), both)
+    if not both.size or not rest.size:
+        return rest[:0]
+    x = mesh.nodes[mesh.tris[both, :3]]
+    low, high = x.min(axis=(0, 1)), x.max(axis=(0, 1))
+    pad = float(np.linalg.norm(x.max(axis=1) - x.min(axis=1), axis=1).max())  # no gap that counts is wider than a triangle
+    y = mesh.nodes[mesh.tris[rest, :3]]
+    return rest[((y.max(axis=1) >= low - pad) & (y.min(axis=1) <= high + pad)).all(axis=1)]
+
+
+def _interface(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, label: np.ndarray | None = None) -> Interface:
+    """Integrate the interface of two sets of surface triangles (rows of ``mesh.tris``) that share no nodes there.
+
+    Every other surface triangle near the two sides is looked at as well: where a third part lies between them, the
+    nearer surface is the partner and the area behind it is not matched (``Interface.screened``).
+    """
+    from fea.fem import thermal
+
+    n = mesh.n_nodes
+    label = solid_labels(mesh) if label is None else label
+    tri = [np.asarray(tri_a, dtype=np.int64), np.asarray(tri_b, dtype=np.int64)]
+    sides = [_Triangles.of(mesh, t, label) for t in tri]
+    others = _Triangles.of(mesh, _bystanders(mesh, *tri), label)
+    G = sp.csr_matrix((n, n))
+    integral = [np.zeros(n), np.zeros(n)]
+    matched, left_out, screened = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
+    largest_gap = gap_share = open_share = 0.0
+    nearest_left_out = float("inf")
+    links = []
+    met = [np.zeros(len(t), dtype=bool) for t in tri]
+    for turn in (0, 1):
+        s, partner = sides[turn], sides[1 - turn]
+        for p in _pieces(s, partner.with_more(others)):
+            mine = p.o < len(partner)  # the rest are other parts, here only for what they hide
+            if not mine.any():
+                continue
+            ps, po, weight, shape_s, shape_o = p.s[mine], p.o[mine], p.weight[mine], p.shape_s[mine], p.shape_o[mine]
+            left_out[turn] += float(p.left_out[mine].sum())
+            screened[turn] += float(p.screened[mine].sum())
+            nearest_left_out = min(nearest_left_out, float(p.nearest_miss[mine].min()))
+            apart = np.abs(p.gap[mine])
+            counted = weight != 0.0
+            used = counted.any(axis=1)
+            if not used.any():
+                continue
+            ps, po, weight, shape_s, shape_o, apart, counted = ps[used], po[used], weight[used], shape_s[used], shape_o[used], apart[used], counted[used]
+            size, slack = p.size[mine][used][:, None], p.slack[mine][used][:, None]
+            largest_gap = max(largest_gap, float(apart[counted].max()))
+            gap_share = max(gap_share, float((apart / size)[counted].max()))
+            open_share = max(open_share, float((np.maximum(apart - slack, 0.0) / size)[counted].max()))
+            met[turn][ps] = True
+            met[1 - turn][po] = True
+            jump = np.concatenate([shape_s, -shape_o], axis=2)  # (np, nq, 12): T_s - T_o at the points
+            conn = np.hstack([s.tris[ps], partner.tris[po]])
+            G = G + _scatter(n, conn, np.einsum("pq,pqi,pqj->pij", weight, jump, jump))
+            integral[turn] += np.bincount(s.tris[ps].ravel(), weights=np.einsum("pq,pqi->pi", weight, shape_s).ravel(), minlength=n)
+            integral[1 - turn] += np.bincount(partner.tris[po].ravel(), weights=np.einsum("pq,pqi->pi", weight, shape_o).ravel(), minlength=n)
+            matched[turn] += float(weight.sum())
+            if turn == 0:
+                links.append(np.column_stack([s.tris[ps, 0], partner.tris[po, 0]]))
+    G = thermal._symmetric_global(0.5 * G)
+    links = np.unique(np.vstack(links), axis=0) if links else np.zeros((0, 2), dtype=np.int64)
+    faces = [tuple(int(f) for f in np.unique(mesh.tri_face[t])) for t in tri]
+    bodies = [tuple(int(b) for b in np.unique(mesh.tet_body[mesh.tri_tet[t]])) for t in tri]
+    return Interface(
+        n, faces[0], faces[1], G, 0.5 * integral[0], 0.5 * integral[1], float(_curved_areas(sides[0].x).sum()),
+        float(_curved_areas(sides[1].x).sum()), matched[0], matched[1], links.astype(np.int64), tri[0][met[0]], tri[1][met[1]],
+        left_out[0], left_out[1], screened[0], screened[1], largest_gap, gap_share, open_share, nearest_left_out, bodies[0], bodies[1])
+
+
 def find_interface(mesh: Mesh, faces_a: Sequence[int], faces_b: Sequence[int]) -> Interface:
     """Integrate the interface of two face sets of a mesh that share no nodes there (see the module text).
 
     Nothing is refused here: face sets that do not touch give an interface of no area.
     """
-    from fea.fem import thermal
-
-    n = mesh.n_nodes
-    ids_a, ids_b = tuple(int(i) for i in faces_a), tuple(int(i) for i in faces_b)
-    tri_a, tri_b = mesh.face_tris(list(ids_a)), mesh.face_tris(list(ids_b))
-    a, b = _Triangles.of(mesh.nodes, mesh.tris[tri_a]), _Triangles.of(mesh.nodes, mesh.tris[tri_b])
-    G = sp.csr_matrix((n, n))
-    sides = [np.zeros(n), np.zeros(n)]
-    matched = [0.0, 0.0]
-    links = []
-    met = [np.zeros(len(tri_a), dtype=bool), np.zeros(len(tri_b), dtype=bool)]
-    for turn, (s, o) in enumerate(((a, b), (b, a))):
-        for p in _pieces(s, o):
-            met[turn][p.s] = True
-            met[1 - turn][p.o] = True
-            jump = np.concatenate([p.shape_s, -p.shape_o], axis=2)  # (np, nq, 12): T_s - T_o at the points
-            conn = np.hstack([s.tris[p.s], o.tris[p.o]])
-            G = G + _scatter(n, conn, np.einsum("pq,pqi,pqj->pij", p.weight, jump, jump))
-            sides[turn] += np.bincount(s.tris[p.s].ravel(), weights=np.einsum("pq,pqi->pi", p.weight, p.shape_s).ravel(), minlength=n)
-            sides[1 - turn] += np.bincount(o.tris[p.o].ravel(), weights=np.einsum("pq,pqi->pi", p.weight, p.shape_o).ravel(), minlength=n)
-            matched[turn] += float(p.weight.sum())
-            if turn == 0:
-                links.append(np.column_stack([s.tris[p.s, 0], o.tris[p.o, 0]]))
-    G = thermal._symmetric_global(0.5 * G)
-    links = np.unique(np.vstack(links), axis=0) if links else np.zeros((0, 2), dtype=np.int64)
-    return Interface(n, ids_a, ids_b, G, 0.5 * sides[0], 0.5 * sides[1], thermal.surface_area(mesh, list(ids_a)),
-                     thermal.surface_area(mesh, list(ids_b)), matched[0], matched[1], links.astype(np.int64), tri_a[met[0]], tri_b[met[1]])
+    ids_a, ids_b = [int(i) for i in faces_a], [int(i) for i in faces_b]
+    face = _interface(mesh, mesh.face_tris(ids_a), mesh.face_tris(ids_b))
+    face.faces_a, face.faces_b = tuple(ids_a), tuple(ids_b)
+    return face
 
 
-def touching_shares(mesh: Mesh, part: np.ndarray, candidates: np.ndarray | None = None) -> tuple[np.ndarray, dict[tuple[int, int], float]]:
+class Gap(NamedTuple):
+    """The largest distance found between two faces where they count as touching."""
+
+    largest: float  # m
+    share: float  # of the size of the larger triangle there, to be read against ``GAP_TOLERANCE``
+    open_share: float  # the same after what the curved shape of the triangles explains; above ``GAP_ROUND_OFF``: really apart
+
+
+def touching_shares(mesh: Mesh, part: np.ndarray,
+                    candidates: np.ndarray | None = None) -> tuple[np.ndarray, dict[tuple[int, int], float], dict[tuple[int, int], Gap]]:
     """Where parts of a mesh that share no nodes lie against each other.
 
     ``part`` (n_tris,) labels the part every surface triangle belongs to; only triangles of different parts are
-    compared. ``candidates`` marks the triangles to look at (default: all). Returns the share (n_tris,) of each
-    triangle's area that lies against a triangle of another part, and the area (m^2) per pair of CAD faces
-    ``(face, other face)`` with the lower id first.
+    reported, and where two other surfaces lie in front of a triangle the nearer one counts. ``candidates`` marks the
+    triangles to look at (default: all). Returns the share (n_tris,) of each triangle's area that lies against a
+    triangle of another part, the area (m^2) per pair of CAD faces ``(face, other face)`` with the lower id first,
+    and for the same pairs the largest distance found between the two faces (``Gap``).
     """
     share = np.zeros(mesh.n_tris)
     which = np.arange(mesh.n_tris) if candidates is None else np.flatnonzero(candidates)
     if which.size == 0 or np.unique(part[which]).size < 2:
-        return share, {}
-    t = _Triangles.of(mesh.nodes, mesh.tris[which])
-    label = part[which]
+        return share, {}, {}
+    body = mesh.tet_body.astype(np.int64)
+    solid = np.zeros(mesh.n_tets, dtype=np.int64)
+    solid[mesh.tri_tet] = np.asarray(part, dtype=np.int64) * (int(body.max()) + 1) + body[mesh.tri_tet]
+    t = _Triangles.of(mesh, which, solid)
+    own = np.asarray(part)[which]
     covered = np.zeros(which.size)
     pairs: dict[tuple[int, int], float] = {}
-    for p in _pieces(t, t, (label, label)):
-        area = p.weight.sum(axis=1)
-        covered += np.bincount(p.s, weights=area, minlength=which.size)
-        face_s, face_o = mesh.tri_face[which[p.s]], mesh.tri_face[which[p.o]]
-        for (fs, fo), value in zip(*_sum_by_pair(face_s, face_o, area), strict=True):
-            if fs < fo:  # every pair of triangles is met twice, once from each side
-                pairs[(int(fs), int(fo))] = pairs.get((int(fs), int(fo)), 0.0) + float(value)
-    points, weights = tri_rule_degree(PIECE_RULE_DEGREE)
-    slope = tri6_grad(points)
-    t1, t2 = np.einsum("qn,tni->tqi", slope[..., 0], t.x), np.einsum("qn,tni->tqi", slope[..., 1], t.x)
-    whole = np.linalg.norm(np.cross(t1, t2), axis=2) @ weights
+    gaps: dict[tuple[int, int], Gap] = {}
+    for p in _pieces(t, t):
+        apart = own[p.s] != own[p.o]  # two bodies of one part are compared only for what they hide
+        if not apart.any():
+            continue
+        weight = p.weight[apart]
+        area = weight.sum(axis=1)
+        covered += np.bincount(p.s[apart], weights=area, minlength=which.size)
+        face_s, face_o = mesh.tri_face[which[p.s[apart]]], mesh.tri_face[which[p.o[apart]]]
+        far = np.where(weight != 0.0, np.abs(p.gap[apart]), 0.0)
+        size, slack = p.size[apart][:, None], p.slack[apart][:, None]
+        seen = np.column_stack([far.max(axis=1), (far / size).max(axis=1), (np.maximum(far - slack, 0.0) / size).max(axis=1)])
+        both, inverse = np.unique(np.column_stack([face_s, face_o]), axis=0, return_inverse=True)
+        total = np.bincount(inverse.reshape(-1), weights=area, minlength=len(both))
+        worst = np.zeros((len(both), 3))
+        np.maximum.at(worst, inverse.reshape(-1), seen)
+        for (fs, fo), value, gap in zip(both.tolist(), total, worst, strict=True):
+            key = (min(fs, fo), max(fs, fo))
+            if value > 0.0:
+                old = gaps.get(key, Gap(0.0, 0.0, 0.0))
+                gaps[key] = Gap(*(max(a, float(b)) for a, b in zip(old, gap, strict=True)))
+            if fs < fo and value > 0.0:  # every pair of triangles is met twice, once from each side
+                pairs[key] = pairs.get(key, 0.0) + float(value)
+    whole = _curved_areas(t.x)
     share[which] = np.clip(covered / np.where(whole > 0.0, whole, 1.0), 0.0, 1.0)
-    return share, pairs
-
-
-def _sum_by_pair(first: np.ndarray, second: np.ndarray, values: np.ndarray) -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Sums of ``values`` per pair ``(first, second)``: the pairs and their sums."""
-    both, inverse = np.unique(np.column_stack([first, second]), axis=0, return_inverse=True)
-    return [tuple(row) for row in both.tolist()], np.bincount(inverse.reshape(-1), weights=values, minlength=len(both))
+    return share, pairs, {key: gaps[key] for key in pairs}
 
 
 # ------------------------------------------------------------------ the contacts of a study
 @dataclass(eq=False)
 class ThermalContact:
-    """One contact of a study as the conduction equations hold it."""
+    """One contact of a study as the conduction equations hold it.
+
+    A bonded contact with no conductance whose side holds bodies of different conductivity is held as several of
+    these, one per pair of bodies, each with its own conductance (``pieces`` says how many).
+    """
 
     index: int  # position in ``StudySpec.contacts``
     kind: str  # bonded, frictionless or frictional
     interface: Interface
     conductance: float  # W/(m^2 K), the value in the equations
     perfect: bool  # True: a bonded contact with no conductance given, held by ``perfect_conductance``
+    pieces: int = 1  # interfaces that this contact of the study is held as
 
     @property
     def K(self) -> sp.csr_matrix:
@@ -387,13 +851,29 @@ class ThermalContact:
         """Heat (W) that crosses from faces_a to faces_b at these temperatures; negative when it goes the other way."""
         return self.conductance * float((self.interface.side_a - self.interface.side_b) @ temperature)
 
+    @property
+    def name(self) -> str:
+        """The contact as a message names it, with its two bodies when the contact of the study is held in pieces."""
+        if self.pieces == 1:
+            return f"contacts[{self.index}]"
+        return (f"contacts[{self.index}] ({_bodies_text(self.interface.bodies_a)} to {_bodies_text(self.interface.bodies_b)})")
+
     def record(self, temperature: np.ndarray | None = None) -> dict[str, Any]:
-        """The contact as a result holds it (plain numbers), with the heat that crosses when temperatures are given."""
+        """The contact as a result holds it (plain numbers), with the heat that crosses when temperatures are given.
+
+        ``largest_gap`` (m) is the largest distance found between the two sides where they count as touching and
+        ``largest_gap_share`` the same as a share of the element size, to be read against ``gap_limit_share``.
+        ``left_out`` (m^2) faces the other side within reach of its triangles and lies too far apart to count;
+        ``screened`` (m^2) lies behind a nearer part.
+        """
         face = self.interface
         row: dict[str, Any] = {
             "contact": self.index, "kind": self.kind, "faces_a": list(face.faces_a), "faces_b": list(face.faces_b),
+            "bodies_a": list(face.bodies_a), "bodies_b": list(face.bodies_b),
             "conductance": float(self.conductance), "basis": "perfect contact" if self.perfect else "given",
             "area": float(face.area), "matched_share_a": float(face.share_a), "matched_share_b": float(face.share_b),
+            "largest_gap": float(face.largest_gap), "largest_gap_share": float(face.gap_share), "gap_limit_share": GAP_TOLERANCE,
+            "left_out": float(face.left_out), "screened": float(face.screened),
         }
         if temperature is not None and face.area > 0.0:
             mean_a, mean_b = float(face.side_a @ temperature) / face.area, float(face.side_b @ temperature) / face.area
@@ -406,10 +886,38 @@ def _names(ids: Sequence[int]) -> str:
     return f"{'face' if len(ids) == 1 else 'faces'} {', '.join(map(str, ids))}"
 
 
+def _bodies_text(ids: Sequence[int]) -> str:
+    ids = sorted(ids)
+    return f"{'body' if len(ids) == 1 else 'bodies'} {', '.join(map(str, ids))}"
+
+
+def _length_text(length: float) -> str:
+    return f"{length * 1e3:.3g} mm"
+
+
 def _shared(mesh: Mesh, faces_a: Sequence[int], faces_b: Sequence[int]) -> tuple[int, int]:
     """How many nodes two face sets share, and how many the smaller of the two has."""
     a, b = mesh.face_nodes(list(faces_a)), mesh.face_nodes(list(faces_b))
     return int(np.intersect1d(a, b, assume_unique=True).size), int(min(a.size, b.size))
+
+
+def _bodies(mesh: Mesh, faces: Sequence[int]) -> list[int]:
+    """The bodies whose surface the faces are."""
+    return [int(b) for b in np.unique(mesh.tet_body[mesh.tri_tet[mesh.face_tris(list(faces))]])]
+
+
+def touching_rule() -> str:
+    """What counts as touching, as one sentence for a message (no full stop)."""
+    angle = float(np.degrees(np.arccos(OPPOSED_ANGLE_COSINE)))
+    return (f"Faces count as lying against each other where they face each other within {angle:.3g} degrees of opposed and are closer "
+            f"than {GAP_TOLERANCE:g} of an element size, measured along the normal")
+
+
+def _gap_text(largest: float, share: float) -> str:
+    """The largest distance found between two faces that count as touching, in words (no full stop)."""
+    if share <= GAP_ROUND_OFF:
+        return "no distance between them was found"
+    return f"the largest distance found between them is {_length_text(largest)}, {100.0 * share:.2g} % of an element size"
 
 
 def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[int] | None = None, faces_b: Sequence[int] | None = None, *,
@@ -418,24 +926,29 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
 
     The second entry goes on after the name of the contact ("contact 0 ..."). Without the mesh only the contact itself
     is judged; ``faces_a`` and ``faces_b`` are its face ids when the caller has settled them (default: those of the
-    contact, if they are ids). With ``touching`` the faces are also looked at: they must lie against each other somewhere.
+    contact, if they are ids). With ``touching`` the faces are also looked at: they must lie against each other
+    somewhere, with no other part between them. What is looked at, in this order:
 
-    * A contact that can part (frictionless or frictional) has no perfect thermal contact: it must give a conductance.
     * Faces that share nodes are one mesh there, and the temperature cannot jump: a conductance, or a contact that
-      can part, has no meaning on them and is refused, not left out without a word.
+      can part, has no meaning on them and is refused, not left out without a word (``contact_on_shared_nodes``).
+    * Two faces of one body: heat inside a body is conducted by its elements (``contact_same_body``).
+    * A contact that can part (frictionless or frictional) has no perfect thermal contact: it must give a
+      conductance (``contact_conductance_missing``). This is all that can be said without the mesh.
+    * With ``touching``: ``contact_faces_apart``, or ``contact_faces_covered`` when another part lies between.
     """
+    missing = None
     if contact.kind != "bonded" and contact.conductance is None:
-        return ("contact_conductance_missing",
-                f"is {contact.kind} and gives no conductance: faces that can part are not in perfect thermal contact, so nothing says how "
-                "much heat crosses them",
-                "give the contact a conductance, the heat flow per area and per kelvin across the joint (1 over its contact resistance), or "
-                "make it bonded for perfect thermal contact")
+        missing = ("contact_conductance_missing",
+                   f"is {contact.kind} and gives no conductance: faces that can part are not in perfect thermal contact, so nothing says "
+                   "how much heat crosses them",
+                   "give the contact a conductance, the heat flow per area and per kelvin across the joint (1 over its contact resistance), "
+                   "or make it bonded for perfect thermal contact")
     if faces_a is None or faces_b is None:
         if getattr(contact.faces_a, "by", None) != "id" or getattr(contact.faces_b, "by", None) != "id":
-            return None
+            return missing
         faces_a, faces_b = contact.faces_a.ids, contact.faces_b.ids
     if mesh is None or not len(faces_a) or not len(faces_b):
-        return None
+        return missing
     common, smaller = _shared(mesh, faces_a, faces_b)
     if common and (contact.conductance is not None or contact.kind != "bonded"):
         what = f"gives a conductance of {contact.conductance:g} W/(m^2 K)" if contact.conductance is not None else f"is {contact.kind}"
@@ -444,17 +957,35 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
                 "across it",
                 "mesh the bodies with mesh.conformal_interfaces false, so that each side has its own nodes, or leave the conductance out "
                 "and make the contact bonded: bodies that share their nodes conduct as one piece")
-    if touching and common < smaller and not find_interface(mesh, faces_a, faces_b).area > 0.0:
-        return _apart(faces_a, faces_b)
+    both = sorted(set(_bodies(mesh, faces_a)) & set(_bodies(mesh, faces_b)))
+    if both and common < smaller:
+        return ("contact_same_body",
+                f"joins {_names(faces_a)} and {_names(faces_b)}, which are both faces of body {both[0]}: heat inside a body is conducted "
+                "by its own elements, and a contact between two of its faces would be a second path that is not there",
+                "name faces of two different bodies, or remove the contact")
+    if missing is not None:
+        return missing
+    if touching and common < smaller:
+        face = find_interface(mesh, faces_a, faces_b)
+        if not face.area > 0.0:
+            return _apart(face)
     return None
 
 
-def _apart(faces_a: Sequence[int], faces_b: Sequence[int]) -> tuple[str, str, str]:
-    """The refusal of a contact whose faces do not touch."""
+def _apart(face: Interface) -> tuple[str, str, str]:
+    """The refusal of a contact whose faces do not touch, or touch only through another part."""
+    if face.screened > 0.0:
+        return ("contact_faces_covered",
+                f"joins {_names(face.faces_a)} and {_names(face.faces_b)}, which face each other, but another part lies between them "
+                f"over all of that area ({_area_text(face.screened)}): heat passes through that part, not from the one face to the other",
+                "give the study one contact between each of the two faces and the part that lies between them instead")
+    seen = (f" (where one lies over the other they are at least {_length_text(face.nearest_left_out)} apart)"
+            if np.isfinite(face.nearest_left_out) else "")
     return ("contact_faces_apart",
-            f"joins {_names(faces_a)} and {_names(faces_b)}, which do not lie against each other anywhere, so no heat can cross",
+            f"joins {_names(face.faces_a)} and {_names(face.faces_b)}, which do not lie against each other anywhere{seen}, so no heat can "
+            "cross",
             f"name the faces that touch: faces count as touching where they face each other and lie closer than {GAP_TOLERANCE:g} of an "
-            "element size")
+            "element size, measured along the normal, with no other part between them")
 
 
 def refusal(study: StudySpec, mesh: Mesh | None = None) -> tuple[str, str, str] | None:
@@ -471,12 +1002,26 @@ def refusal(study: StudySpec, mesh: Mesh | None = None) -> tuple[str, str, str] 
     return None
 
 
+def element_depth(mesh: Mesh, tri: np.ndarray) -> float:
+    """Mean depth (m), normal to the surface, of the tetrahedra behind surface triangles (rows of ``mesh.tris``).
+
+    Three times the volume of a tetrahedron over the area of its surface triangle is its height over that triangle;
+    the mean is weighted with the areas.
+    """
+    corners = mesh.nodes[mesh.tets[mesh.tri_tet[tri], :4]]
+    volume = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.0
+    area, _ = mesh.tri_areas_normals(tri)
+    return float(3.0 * volume.sum() / area.sum())
+
+
 def perfect_conductance(mesh: Mesh, materials: dict[int, Material], interface: Interface) -> float:
     """The conductance (W/(m^2 K)) that stands for perfect contact across an interface.
 
-    ``PERFECT_CONTACT_FACTOR`` times ``k / size`` of the side where that is smaller: ``k`` the lowest conductivity of
-    the bodies on that side and ``size`` the square root of twice the mean area of its triangles that found a partner.
-    One value for the whole contact, so a uniform flux crosses it with a uniform jump.
+    ``PERFECT_CONTACT_FACTOR`` times ``k / depth`` of the side where that is smaller: ``k`` the lowest conductivity of
+    the bodies on that side and ``depth`` the mean depth, normal to the interface, of the elements behind its triangles
+    that found a partner (``element_depth``). ``k / depth`` is the conductance of one element across the interface, so
+    under a heat flux the jump left is a ``PERFECT_CONTACT_FACTOR``-th of the temperature difference across that
+    element. One value for the whole interface, so a uniform flux crosses it with a uniform jump.
     """
     from fea.fem import thermal
 
@@ -484,18 +1029,33 @@ def perfect_conductance(mesh: Mesh, materials: dict[int, Material], interface: I
     for tri in (interface.tri_a, interface.tri_b):
         bodies = np.unique(mesh.tet_body[mesh.tri_tet[tri]])
         k = min(thermal._conductivity(thermal._material_of(materials, int(body))) for body in bodies)
-        area, _ = mesh.tri_areas_normals(tri)
-        per_side.append(k / float(np.sqrt(2.0 * area.mean())))
+        per_side.append(k / element_depth(mesh, tri))
     return PERFECT_CONTACT_FACTOR * min(per_side)
+
+
+def _by_body(mesh: Mesh, materials: dict[int, Material], face: Interface, tri_a: np.ndarray,
+             tri_b: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """The two sides of an interface sorted into pairs of bodies, when a side holds bodies of different conductivity."""
+    from fea.fem import thermal
+
+    def differ(bodies: Sequence[int]) -> bool:
+        return len({thermal._conductivity(thermal._material_of(materials, body)) for body in bodies}) > 1
+
+    if not differ(face.bodies_a) and not differ(face.bodies_b):
+        return None
+    body_a, body_b = mesh.tet_body[mesh.tri_tet[tri_a]], mesh.tet_body[mesh.tri_tet[tri_b]]
+    return [(tri_a[body_a == p], tri_b[body_b == q]) for p in face.bodies_a for q in face.bodies_b]
 
 
 def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Material]) -> tuple[list[ThermalContact], list[str]]:
     """The contacts of a resolved study that need an interface term, and notes on those that need none.
 
-    A bonded contact whose smaller side shares all its nodes with the other is one mesh already and adds nothing. Any
-    other contact is integrated over the area where its faces lie against each other; a bonded one with no
-    conductance gets ``perfect_conductance``. Raises ``InputError`` by name for a contact that cannot be honoured
-    (``refusal``), and for one whose faces do not touch anywhere.
+    Triangles whose nodes all belong to the other side are one mesh with it already and are left out; a bonded
+    contact of which nothing else touches adds nothing. Any other contact is integrated over the area where its faces
+    lie against each other; a bonded one with no conductance gets ``perfect_conductance``, one value per pair of
+    bodies when a side holds bodies of different conductivity. Raises ``InputError`` by name for a contact that cannot
+    be honoured (``refusal``), for one whose faces do not touch anywhere, and for one whose faces touch only through
+    another part that lies between them.
     """
     problem = refusal(study, mesh)
     if problem is not None:
@@ -503,24 +1063,41 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
         raise InputError(f"the heat across a contact cannot be worked out: {reason}", code=code, hint=hint)
     contacts: list[ThermalContact] = []
     notes: list[str] = []
+    label = None
     for k, c in enumerate(study.contacts):
         for side in (c.faces_a, c.faces_b):
             if getattr(side, "by", None) != "id":
                 raise InputError(f"contact {k} uses a '{getattr(side, 'by', '?')}' face selector", code="unresolved_selector",
                                  hint="resolve the study (fea.core.study.resolve_study) before assembling")
-        common, smaller = _shared(mesh, c.faces_a.ids, c.faces_b.ids)
-        if common == smaller:
-            notes.append(f"contact {k} (bonded) joins faces that share their nodes: the bodies are one mesh there and conduct as one piece, "
-                         "so nothing was added")
-            continue
-        interface = find_interface(mesh, c.faces_a.ids, c.faces_b.ids)
-        if not interface.area > 0.0:
-            code, what, hint = _apart(interface.faces_a, interface.faces_b)
+        ids_a, ids_b = [int(i) for i in c.faces_a.ids], [int(i) for i in c.faces_b.ids]
+        tri_a, tri_b = mesh.face_tris(ids_a), mesh.face_tris(ids_b)
+        common, smaller = _shared(mesh, ids_a, ids_b)
+        one_mesh = 0
+        if common:
+            nodes_a, nodes_b = mesh.face_nodes(ids_a), mesh.face_nodes(ids_b)
+            own_a, own_b = ~np.isin(mesh.tris[tri_a], nodes_b).all(axis=1), ~np.isin(mesh.tris[tri_b], nodes_a).all(axis=1)
+            one_mesh = int((~own_a).sum() + (~own_b).sum())
+            tri_a, tri_b = tri_a[own_a], tri_b[own_b]
+        label = solid_labels(mesh) if label is None else label
+        whole = _interface(mesh, tri_a, tri_b, label)
+        whole.faces_a, whole.faces_b = tuple(ids_a), tuple(ids_b)
+        if not whole.area > 0.0:
+            if one_mesh:
+                notes.append(f"contact {k} (bonded) joins faces that share their nodes: the bodies are one mesh there and conduct as one "
+                             "piece, and nothing else of the faces named lies against each other, so nothing was added")
+                continue
+            code, what, hint = _apart(whole)
             raise InputError(f"the heat across a contact cannot be worked out: contact {k} {what}", code=code, hint=f"contacts[{k}]: {hint}",
-                             details={"contact": k, "faces_a": list(interface.faces_a), "faces_b": list(interface.faces_b)})
+                             details={"contact": k, "faces_a": ids_a, "faces_b": ids_b})
         perfect = c.conductance is None
-        value = perfect_conductance(mesh, materials, interface) if perfect else float(c.conductance)
-        contacts.append(ThermalContact(k, c.kind, interface, value, perfect))
+        sides = _by_body(mesh, materials, whole, tri_a, tri_b) if perfect else None
+        found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label) for a, b in sides) if face.area > 0.0]
+        for face in found:
+            value = perfect_conductance(mesh, materials, face) if perfect else float(c.conductance)
+            contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found)))
+        if len(found) > 1:
+            notes.append(f"contact {k} (bonded, no conductance given) joins bodies of different conductivity: it is held as {len(found)} "
+                         "interfaces, one per pair of bodies, each with the conductance that stands for perfect contact between those two")
         if common:
             notes.append(f"contact {k} joins faces that share {common} of {smaller} nodes: where the nodes are shared the bodies conduct "
                          "as one piece, and the rest is joined across the two meshes")
@@ -536,12 +1113,15 @@ def statement(contact: ThermalContact) -> str:
     """What was assumed about the heat across one contact, in one paragraph for the list of assumptions."""
     face = contact.interface
     where = (f"{_names(face.faces_a)} and {_names(face.faces_b)} lie against each other over {_area_text(face.area)}: "
-             f"{100.0 * face.share_a:.3g} % of the first and {100.0 * face.share_b:.3g} % of the second. Heat crosses only there")
+             f"{100.0 * face.share_a:.3g} % of the first and {100.0 * face.share_b:.3g} % of the second. Heat crosses only there. "
+             f"{touching_rule()}; {_gap_text(face.largest_gap, face.gap_share)}")
+    between = "" if contact.pieces == 1 else (f", here from {_bodies_text(face.bodies_a)} to {_bodies_text(face.bodies_b)} (the contact "
+                                               f"joins bodies of different conductivity and is held as {contact.pieces} interfaces)")
     if contact.perfect:
         return (f"contacts[{contact.index}] (bonded, no conductance given) is perfect thermal contact between two meshes that share no "
-                f"nodes. It is held by a conductance of {contact.conductance:.4g} W/(m^2 K), {PERFECT_CONTACT_FACTOR:g} times that of one "
-                f"element of the less conducting side, so a temperature jump of a {PERFECT_CONTACT_FACTOR:g}th of the difference across "
-                f"one element is left. {where}.")
+                f"nodes{between}. It is held by a conductance of {contact.conductance:.4g} W/(m^2 K), {PERFECT_CONTACT_FACTOR:g} times "
+                "that of one element of the less conducting side (its conductivity over the depth of the elements at the interface), so a "
+                f"temperature jump of a {PERFECT_CONTACT_FACTOR:g}th of the difference across one such element is left. {where}.")
     closed = "" if contact.kind == "bonded" else (f" The contact is {contact.kind}: it is taken as closed wherever the faces touch in "
                                                    "the mesh, whatever the load does to it.")
     return (f"contacts[{contact.index}] ({contact.kind}) passes heat with the conductance given, {contact.conductance:.4g} W/(m^2 K), the "
@@ -549,12 +1129,12 @@ def statement(contact: ThermalContact) -> str:
 
 
 def statements(contacts: Sequence[ThermalContact]) -> list[Assumption]:
-    """The rows for a result's list of assumptions, one per contact."""
+    """The rows for a result's list of assumptions, one per interface of a contact."""
     return [Assumption(text=statement(c), source="engine" if c.perfect else "owner", topic="contact") for c in contacts]
 
 
 def contact_records(contacts: Sequence[ThermalContact], temperature: np.ndarray | None = None) -> list[dict[str, Any]]:
-    """One plain row per contact for a result step (``ThermalContact.record``)."""
+    """One plain row per interface of a contact for a result step (``ThermalContact.record``)."""
     return [c.record(temperature) for c in contacts]
 
 
@@ -563,33 +1143,82 @@ def step_meta(contacts: Sequence[ThermalContact], temperature: np.ndarray) -> di
     return {"contacts": contact_records(contacts, temperature)} if contacts else {}
 
 
-def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, when: str = "") -> Check:
-    """What crossed each contact at these temperatures, and whether enough of its faces found a partner.
+def same_faces(contacts: Sequence[ThermalContact]) -> list[tuple[ThermalContact, ThermalContact, tuple[int, int]]]:
+    """Pairs of contacts of the study that join the same two faces, each with one such pair of faces.
 
-    A warning when less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other side: the faces
-    named are then likely not the ones that touch. A small face on a large one is no warning: all of it has a partner.
+    Their terms add up: two conductances in parallel. A perfect contact beside a conductance given leaves nothing of
+    the conductance.
+    """
+    out = []
+    joined = [{frozenset((a, b)) for a in c.interface.faces_a for b in c.interface.faces_b} for c in contacts]
+    for first in range(len(contacts)):
+        for second in range(first + 1, len(contacts)):
+            both = joined[first] & joined[second]
+            if both and contacts[first].index != contacts[second].index:
+                out.append((contacts[first], contacts[second], tuple(sorted(min(both, key=sorted)))))
+    return out
+
+
+def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, when: str = "") -> Check:
+    """What crossed each contact at these temperatures, and what the faces were found to do.
+
+    A warning
+    * when less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other side: the faces named are
+      then likely not the ones that touch (a small face on a large one is no warning: all of it has a partner);
+    * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
+    * when the faces are apart where they count as touching by more than round-off and more than the curved shape of
+      their triangles explains: whether they count then depends on the element size;
+    * when two contacts join the same faces.
     ``when`` says which state the temperatures are, for a run in time (" at the end of the run").
     """
-    parts, doubts = [], []
+    parts, doubts, lost, hidden, open_gaps = [], [], [], [], []
     least = 1.0
     for c in contacts:
         face, row = c.interface, c.record(temperature)
         best = max(face.share_a, face.share_b)
         least = min(least, best)
-        parts.append(f"contacts[{c.index}]: {row['heat']:.4g} W{when} from {_names(face.faces_a)} to {_names(face.faces_b)} over "
+        parts.append(f"{c.name}: {row['heat']:.4g} W{when} from {_names(face.faces_a)} to {_names(face.faces_b)} over "
                      f"{_area_text(face.area)} ({100.0 * face.share_a:.3g} % of the first, {100.0 * face.share_b:.3g} % of the second), at "
-                     f"{c.conductance:.4g} W/(m^2 K){' for perfect contact' if c.perfect else ''}.")
+                     f"{c.conductance:.4g} W/(m^2 K){' for perfect contact' if c.perfect else ''}; "
+                     f"{_gap_text(face.largest_gap, face.gap_share)}.")
         if best < MATCHED_SHARE_WARN:
-            doubts.append(f"contacts[{c.index}]")
-    doubt = (f" Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side: check that "
-             "the faces named are the ones that touch.") if doubts else ""
-    return Check(name=CHECK_CONTACT, kind="note", status="warn" if doubts else "pass", value=float(least), limit=MATCHED_SHARE_WARN, unit="1",
+            doubts.append(c.name)
+        if face.left_out > LEFT_OUT_ROUND_OFF * face.area:
+            lost.append(f"{_area_text(face.left_out)} of {c.name}, at least {_length_text(face.nearest_left_out)} apart")
+        if face.screened > LEFT_OUT_ROUND_OFF * face.area:
+            hidden.append(f"{_area_text(face.screened)} of {c.name}")
+        if face.open_share > GAP_ROUND_OFF:
+            open_gaps.append(f"{c.name} (up to {_length_text(face.largest_gap)})")
+    remarks = []
+    if doubts:
+        remarks.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side: "
+                       "check that the faces named are the ones that touch.")
+    if lost:
+        remarks.append(f"Area that faces the other side within reach of its triangles lies too far from it to count as touching, and "
+                       f"passes no heat: {'; '.join(lost)}. If those faces touch in the model, the mesh is too coarse there.")
+    if hidden:
+        remarks.append(f"Area of the faces named lies behind a nearer part and passes no heat through that contact: {'; '.join(hidden)}.")
+    if open_gaps:
+        remarks.append(f"The faces are apart where they count as touching: {', '.join(open_gaps)}. That is more than round-off and more "
+                       "than the curved shape of the elements explains: if it is a gap in the model, whether it counts as touching "
+                       f"depends on the element size (the limit is {GAP_TOLERANCE:g} of it).")
+    for first, second, (face_a, face_b) in same_faces(contacts):
+        cancels = (f" {(first if first.perfect else second).name} is perfect contact, which leaves nothing of the conductance the other "
+                   "gives.") if first.perfect != second.perfect else ""
+        remarks.append(f"{first.name} and {second.name} both join face {face_a} and face {face_b}: their conductances add up there."
+                       f"{cancels}")
+    return Check(name=CHECK_CONTACT, kind="note", status="warn" if remarks else "pass", value=float(least), limit=MATCHED_SHARE_WARN, unit="1",
                  message="Heat crosses between meshes that share no nodes, where the faces of a contact lie against each other. "
-                         + " ".join(parts) + doubt,
+                         + " ".join(parts + remarks) + f" {touching_rule()}.",
                  details={"contacts": contact_records(contacts, temperature)})
 
 
 # ------------------------------------------------------------------ parts that share no nodes
+#: What a cooling study does not find yet, said in its result whenever parts that are meshed apart lie against each other.
+CAVITY_NOT_FOUND = ("A cavity that parts meshed apart close between them is not found: its walls are cooled as if they were open to "
+                    "the fluid.")
+
+
 def separate_groups(mesh: Mesh) -> tuple[list[list[int]], np.ndarray]:
     """The parts of a mesh that share no node with each other: the body ids of each, and the part of every tetrahedron."""
     corners = mesh.tets[:, :4].astype(np.int64)
@@ -601,15 +1230,19 @@ def separate_groups(mesh: Mesh) -> tuple[list[list[int]], np.ndarray]:
 
 
 def parts_check(mesh: Mesh, contacts: Sequence[ThermalContact], *, groups: list[list[int]] | None = None,
-                touching: dict[tuple[int, int], float] | None = None, cooled: bool = False) -> Check | None:
+                touching: dict[tuple[int, int], float] | None = None, gaps: dict[tuple[int, int], Gap] | None = None,
+                cooled: bool = False) -> Check | None:
     """What a run did with parts of the mesh that share no nodes; None when the mesh is one part.
 
     Heat passes between such parts through the contacts alone. A warning where two of them lie against each other
-    with no contact (no heat crosses there), and when parts are left that exchange no heat with the others.
+    with no contact (no heat crosses there), and when parts are left that exchange no heat with the others. The
+    message names the rule for what lies against each other and the largest distance found for every pair.
 
-    ``groups`` (the body ids of each part) and ``touching`` (the area over which two faces of different parts lie
-    against each other, as ``touching_shares`` gives it) are worked out here unless the caller has them already.
-    ``cooled``: a fluid cools the parts, and the message says what the finding means for that.
+    ``groups`` (the body ids of each part), ``touching`` (the area over which two faces of different parts lie
+    against each other) and ``gaps`` (the largest distance found between them), as ``touching_shares`` gives them, are
+    worked out here unless the caller has them already. ``cooled``: a fluid cools the parts, and the message says what
+    the finding means for that; such a run also warns whenever parts lie against each other, because a cavity they
+    close between them is not found (``CAVITY_NOT_FOUND``).
     """
     part = None
     if groups is None:
@@ -619,7 +1252,8 @@ def parts_check(mesh: Mesh, contacts: Sequence[ThermalContact], *, groups: list[
     if touching is None:
         if part is None:
             part = separate_groups(mesh)[1]
-        touching = touching_shares(mesh, part[mesh.tri_tet])[1]
+        _, touching, gaps = touching_shares(mesh, part[mesh.tri_tet])
+    gaps = gaps or {}
     of_body = {body: k for k, group in enumerate(groups) for body in group}
     island = list(range(len(groups)))  # parts that a contact joins get the same number
 
@@ -639,40 +1273,68 @@ def parts_check(mesh: Mesh, contacts: Sequence[ThermalContact], *, groups: list[
     loose = sorted((pair, area) for pair, area in touching.items() if frozenset(pair) not in joined)
     text = f"The mesh is in {len(groups)} parts that share no nodes."
     if contacts:
-        text += f" Heat passes between them through {len(contacts)} contact{'s' if len(contacts) > 1 else ''} of the study."
+        many = len({c.index for c in contacts})
+        text += f" Heat passes between them through {many} contact{'s' if many > 1 else ''} of the study."
     if islands > 1:
         text += (f" {'They form' if contacts else 'They are'} {islands} {'groups' if contacts else 'parts'} that exchange no heat with "
                  f"each other: each {'is cooled on its own' if cooled else 'has its temperatures from its own conditions alone'}.")
     if loose:
-        shown = "; ".join(f"face {a} and face {b} ({area * 1e4:.3g} cm^2)" for (a, b), area in loose[:MAX_PAIRS_IN_TEXT])
+        def one(pair: tuple[int, int], area: float) -> str:
+            gap = gaps.get(pair)
+            apart = f", up to {_length_text(gap.largest)} apart" if gap is not None and gap.share > GAP_ROUND_OFF else ""
+            return f"face {pair[0]} and face {pair[1]} ({area * 1e4:.3g} cm^2{apart})"
+
+        shown = "; ".join(one(pair, area) for pair, area in loose[:MAX_PAIRS_IN_TEXT])
         more = f" and {len(loose) - MAX_PAIRS_IN_TEXT} more pairs" if len(loose) > MAX_PAIRS_IN_TEXT else ""
         text += (f" These faces lie against each other with no contact between them: {shown}{more}. No heat crosses there"
                  f"{', and they are not cooled there' if cooled else ''}. Give the study a contact between them if heat passes.")
-    return Check(name=CHECK_PARTS, kind="note", status="warn" if loose or islands > 1 else "pass", message=text,
-                 details={"bodies": groups, "groups_without_heat_exchange": islands,
-                          "touching_without_contact": [{"faces": [a, b], "area": float(area)} for (a, b), area in loose]})
+        if any(gaps.get(pair) is not None and gaps[pair].open_share > GAP_ROUND_OFF for pair, _ in loose):
+            text += (" Where a distance is given the faces are apart in the mesh by more than round-off: if that is a gap in the model, "
+                     "whether they count as lying against each other depends on the element size.")
+    if not touching:
+        text += " No faces of different parts were found to lie against each other."
+    text += f" {touching_rule()}."
+    hidden_cavity = cooled and bool(touching)
+    if hidden_cavity:
+        text += f" {CAVITY_NOT_FOUND}"
+
+    def row(pair: tuple[int, int], area: float) -> dict[str, Any]:
+        gap = gaps.get(pair, Gap(0.0, 0.0, 0.0))
+        return {"faces": list(pair), "area": float(area), "largest_gap": float(gap.largest), "largest_gap_share": float(gap.share)}
+
+    return Check(name=CHECK_PARTS, kind="note", status="warn" if loose or islands > 1 or hidden_cavity else "pass", message=text,
+                 details={"bodies": groups, "groups_without_heat_exchange": islands, "gap_limit_share": GAP_TOLERANCE,
+                          "touching_without_contact": [row(pair, area) for pair, area in loose]})
 
 
 __all__ = [
-    "GAP_TOLERANCE",
+    "BEHIND_SHARE",
+    "CAVITY_NOT_FOUND",
     "CHECK_CONTACT",
     "CHECK_PARTS",
+    "GAP_ROUND_OFF",
+    "GAP_TOLERANCE",
     "MATCHED_SHARE_WARN",
     "OPPOSED_ANGLE_COSINE",
     "PERFECT_CONTACT_FACTOR",
+    "Gap",
     "Interface",
     "ThermalContact",
     "assemble_contacts",
     "contact_check",
     "contact_refusal",
     "contact_records",
+    "element_depth",
     "find_interface",
     "parts_check",
     "perfect_conductance",
     "refusal",
+    "same_faces",
     "separate_groups",
+    "solid_labels",
     "statement",
     "statements",
     "step_meta",
+    "touching_rule",
     "touching_shares",
 ]

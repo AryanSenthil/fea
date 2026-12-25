@@ -12,6 +12,7 @@ against another part, and only the rest of it touches the fluid.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -32,6 +33,9 @@ class Exposure:
     against: np.ndarray | None = None
     #: Area (m^2) over which two faces of parts that share no nodes lie against each other, by (face id, face id), lower first.
     touching: dict[tuple[int, int], float] = field(default_factory=dict)
+    #: For the same pairs, the largest distance found between the two faces where they count as lying against each
+    #: other (``fea.fem.thermal_contact.Gap``): what was found, to be read against the rule that decides it.
+    gaps: dict[tuple[int, int], Any] = field(default_factory=dict)
 
     def hidden(self) -> np.ndarray:
         """Share (n_tris,) of each triangle that another body covers, with shared nodes or without."""
@@ -114,11 +118,11 @@ def classify_surface(mesh: Mesh) -> Exposure:
         enclosed[free] = inside[piece]
     label = _groups(mesh.n_nodes, mesh.tets[:, :4].astype(np.int64))[mesh.tets[:, 0]]
     groups = [sorted({int(b) for b in mesh.tet_body[label == k]}) for k in np.unique(label)]
-    against, touching = None, {}
+    against, touching, gaps = None, {}, {}
     if len(groups) > 1:
         from fea.fem.thermal_contact import touching_shares
 
-        against, touching = touching_shares(mesh, label[mesh.tri_tet], candidates=~covered)
+        against, touching, gaps = touching_shares(mesh, label[mesh.tri_tet], candidates=~covered)
         if not touching:
             against = None
-    return Exposure(covered, enclosed, area, groups, against, touching)
+    return Exposure(covered, enclosed, area, groups, against, touching, gaps)

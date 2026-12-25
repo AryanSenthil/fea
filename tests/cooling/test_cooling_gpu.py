@@ -138,46 +138,71 @@ def test_a_run_in_time_on_the_gpu_gives_the_history_of_the_cpu(mesh):
     assert gpu.summary["max_temperature_low"] < gpu.summary["max_temperature"] < gpu.summary["max_temperature_high"]
 
 
-#: The contact heat of the two-layer wall is the power to this (relative). It is the conductance times a temperature jump
-#: of 3.4e-5 K, so the round-off of the temperatures shows in it. Measured: 3.4e-9 on the card, 1.6e-9 on the CPU.
-CONTACT_HEAT_RTOL = 1.0e-6
+#: The contact heat of the two-layer wall is the power to this (relative), and the jump is the flux over the conductance
+#: to this. The heat is the conductance times a temperature jump of 6.4e-5 K, so the round-off of the temperatures shows
+#: in it, and on the card that round-off is what the refinement to a residual of 1e-10 leaves, which differs from run to
+#: run. Measured on the card in three runs: 5.0e-10, 6.8e-10 and 1.6e-9 for the heat, 5.7e-10 for the jump; on the CPU
+#: 1.1e-10 and 3.2e-10. The limit is ten times the largest.
+CONTACT_HEAT_RTOL = 2.0e-8
+#: The two solvers give the same temperatures of the two-layer wall to this [K]. Measured in three runs: 4.5e-10 to
+#: 9.5e-10 with perfect contact, 7.1e-12 in time with a conductance of 2000 W/(m^2 K).
+CONTACT_SAME_ANSWER = 1.0e-8
+CONTACT_SAME_ANSWER_IN_TIME = 1.0e-10
+#: Areas cut on flat faces (relative). Measured: 1.7e-15.
+CONTACT_AREA_RTOL = 2.0e-14
+#: In time, the heat that crosses in a step against the power less what the heated layer stored (relative to the power):
+#: what the solves to a relative residual of 1e-10 leave. Measured: 3.3e-11 on the card, 3.2e-11 on the CPU.
+CONTACT_STORED_RTOL = 3.0e-10
+#: In time, the heat that crosses on the card against the CPU's (relative). Measured: 4.7e-12.
+CONTACT_HEAT_BOTH_RTOL = 5.0e-11
 
 
-def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu():
-    """The wall as two layers of 10 mm, each with its own mesh (32 x 32 cells against 28 x 28), bonded where they touch.
-
-    The matrix now holds the interface term, with the large conductance of perfect contact (2.3e7 W/(m^2 K)) in it: the
-    solver on the card must take that as the CPU's does. Measured: the temperatures of the two differ by 2.1e-9 K, the
-    cooled and the heated face are the closed form to 1.2e-4 K (the film tolerance is 1e-3 K), 6.5 s on the card and 13 s
-    on the CPU. With a conductance of 2000 W/(m^2 K) given instead, the two solvers differ by 7e-11 K.
-    """
+def two_layers():
+    """The wall as two layers of 10 mm, each with its own mesh (32 x 32 cells against 28 x 28) and its own nodes."""
     from fea.studies.inhouse import GPU_SOLVE_MIN_DOFS
 
     width, layer = SIZE[0], SIZE[2] / 2
     mesh, model = stack(width, (layer, layer), ((32, 32, 3), (28, 28, 3)))
     assert mesh.n_nodes == 52_318 >= GPU_SOLVE_MIN_DOFS, "one unknown per node: make the meshes finer if the limit moves up"
+    return mesh, model
 
-    def run(device: str):
-        study = StudySpec(
-            type="electronics_cooling", name="two layers", materials=[MaterialAssignment(bodies=BodiesById(ids=[1, 2]), material="aluminum_6061_t6")],
-            thermal=[HeatFlow(faces=FacesById(ids=[face(1, Z0)]), power=POWER)],
-            contacts=[Contact(faces_a=FacesById(ids=[face(1, Z1)]), faces_b=FacesById(ids=[face(2, Z0)]))],
-            environment=CoolingEnvironment(air_temperature=T_AIR, velocity=(SPEED, 0.0, 0.0), gravity=(0.0, 0.0, 0.0),
-                                           faces=FacesById(ids=[face(2, Z1)])),
-            solver=SolverOptions(device=device, extra={"film_tolerance": FILM_TOLERANCE}))
-        return run_cooling_study(mesh, study, {1: ALUMINIUM, 2: ALUMINIUM}, model)
 
-    gpu, cpu = run("auto"), run("cpu")
+def run_two_layers(mesh, model, device: str, *, conductance: float | None = None, in_time: TransientOptions | None = None):
+    """8 W into the bottom of the lower layer, the fan over the top of the upper one, and a contact where they touch."""
+    more = {} if in_time is None else {"thermal_options": ThermalOptions(transient=True, initial_temperature=T_AIR), "transient": in_time}
+    extra = {"film_tolerance": FILM_TOLERANCE} if in_time is None else {"film_tolerance": FILM_TOLERANCE, "film_band": False}
+    study = StudySpec(
+        type="electronics_cooling", name="two layers", materials=[MaterialAssignment(bodies=BodiesById(ids=[1, 2]), material="aluminum_6061_t6")],
+        thermal=[HeatFlow(faces=FacesById(ids=[face(1, Z0)]), power=POWER)],
+        contacts=[Contact(faces_a=FacesById(ids=[face(1, Z1)]), faces_b=FacesById(ids=[face(2, Z0)]), conductance=conductance)],
+        environment=CoolingEnvironment(air_temperature=T_AIR, velocity=(SPEED, 0.0, 0.0), gravity=(0.0, 0.0, 0.0),
+                                       faces=FacesById(ids=[face(2, Z1)])),
+        solver=SolverOptions(device=device, extra=extra), **more)
+    return run_cooling_study(mesh, study, {1: ALUMINIUM, 2: ALUMINIUM}, model)
+
+
+def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu():
+    """The wall as two layers of 10 mm, each with its own mesh (32 x 32 cells against 28 x 28), bonded where they touch.
+
+    The matrix now holds the interface term, with the large conductance of perfect contact in it (250 times the 167
+    W/(m K) of aluminium over an element depth of 3.3 mm, 1.25e7 W/(m^2 K)): the solver on the card must take that as
+    the CPU's does. Measured: the temperatures of the two differ by 4.5e-10 to 9.5e-10 K, the cooled and the heated face
+    are the closed form to 1.2e-4 K (the film tolerance is 1e-3 K), 4.5 to 10 s on the card and 13 to 15 s on the CPU.
+    """
+    mesh, model = two_layers()
+    width, layer = SIZE[0], SIZE[2] / 2
+    gpu, cpu = run_two_layers(mesh, model, "auto"), run_two_layers(mesh, model, "cpu")
     assert gpu.provenance.backend == "inhouse-gpu" and gpu.provenance.device.startswith("cuda") and gpu.provenance.linear_solver == "cudss"
     assert cpu.provenance.backend == "inhouse-cpu" and cpu.provenance.device == "cpu"
     temperature = gpu.steps[0].node_fields["temperature"]
-    np.testing.assert_allclose(temperature, cpu.steps[0].node_fields["temperature"], rtol=0.0, atol=SAME_ANSWER)
+    np.testing.assert_allclose(temperature, cpu.steps[0].node_fields["temperature"], rtol=0.0, atol=CONTACT_SAME_ANSWER)
     assert gpu.steps[0].meta["film_iterations"] == cpu.steps[0].meta["film_iterations"]
     assert {c.name: c.status for c in gpu.checks} == {
         "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
-        "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "pass"}
+        "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "warn"}  # the last: a cavity between parts is not looked for
     (joint,) = gpu.steps[0].meta["contacts"]
-    assert joint["basis"] == "perfect contact" and joint["area"] == pytest.approx(width**2, rel=1e-12)
+    assert joint["basis"] == "perfect contact" and joint["area"] == pytest.approx(width**2, rel=CONTACT_AREA_RTOL)
+    assert joint["conductance"] == pytest.approx(250.0 * ALUMINIUM.conductivity / (layer / 3), rel=CONTACT_AREA_RTOL)  # 1.25e7 W/(m^2 K)
     assert joint["heat"] == pytest.approx(POWER, rel=CONTACT_HEAT_RTOL)  # all the power crosses, from the heated layer to the cooled one
     # the closed form of the one wall above, with the small jump that perfect contact by a large conductance leaves
     flux = POWER / width**2
@@ -188,7 +213,41 @@ def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu(
 
     cooled = brentq(lambda T: film(T) * (T - T_AIR) - flux, T_AIR + 1.0, T_AIR + 200.0, xtol=1e-12)
     jump = flux / joint["conductance"]
-    assert joint["temperature_a"] - joint["temperature_b"] == pytest.approx(jump, rel=1e-6) and jump < 1e-4
+    assert joint["temperature_a"] - joint["temperature_b"] == pytest.approx(jump, rel=CONTACT_HEAT_RTOL) and jump < 1e-4
     z = mesh.nodes[:, 2]
     assert temperature[np.isclose(z, 2 * layer)] == pytest.approx(cooled, abs=FILM_TOLERANCE)
     assert temperature[z == 0.0] == pytest.approx(cooled + flux * 2 * layer / ALUMINIUM.conductivity + jump, abs=FILM_TOLERANCE)
+
+
+def test_two_layers_with_a_contact_are_solved_in_time_on_the_gpu_as_on_the_cpu():
+    """The two layers from the air temperature, with 2000 W/(m^2 K) across the joint, over six steps of 20 s.
+
+    Every step is a solve on the card with the interface term in the matrix. The lower layer has the 8 W and the joint
+    and nothing else, so what crosses at the end of a step is the power less what that layer stored over it (3.00 W in
+    the first step, 4.18 W in the sixth): measured to 3.3e-11 of the power on the card and 3.2e-11 on the CPU. The two
+    solvers give the same temperatures to 7.1e-12 K and the same heat across to 4.7e-12. 10 s on the card, 24 s on the CPU.
+    """
+    from fea.fem import thermal
+
+    mesh, model = two_layers()
+    steps, dt = 6, 20.0
+    in_time = TransientOptions(duration=steps * dt, initial_increment=dt)
+    gpu, cpu = (run_two_layers(mesh, model, device, conductance=2000.0, in_time=in_time) for device in ("auto", "cpu"))
+    assert gpu.provenance.backend == "inhouse-gpu" and gpu.provenance.device.startswith("cuda") and gpu.provenance.linear_solver == "cudss"
+    assert cpu.provenance.backend == "inhouse-cpu" and len(gpu.steps) == len(cpu.steps) == steps + 1
+    capacity = thermal.assemble_capacity(mesh, {1: ALUMINIUM, 2: ALUMINIUM})
+    heated = np.unique(mesh.tets[mesh.tet_body == 1])
+    for result in (gpu, cpu):
+        stored = [float((capacity[heated] @ (b.node_fields["temperature"] - a.node_fields["temperature"])).sum()) / dt
+                  for a, b in zip(result.steps, result.steps[1:], strict=False)]
+        crossed = [step.meta["contacts"][0]["heat"] for step in result.steps[1:]]
+        assert crossed == pytest.approx([POWER - s for s in stored], rel=0.0, abs=CONTACT_STORED_RTOL * POWER)
+        assert crossed[0] == pytest.approx(3.00, abs=0.01) and crossed[-1] == pytest.approx(4.18, abs=0.01)
+        assert all(step.meta["contacts"][0]["basis"] == "given" and step.meta["contacts"][0]["conductance"] == 2000.0 for step in result.steps)
+    for a, b in zip(gpu.steps, cpu.steps, strict=True):
+        np.testing.assert_allclose(a.node_fields["temperature"], b.node_fields["temperature"], rtol=0.0, atol=CONTACT_SAME_ANSWER_IN_TIME)
+    assert [s.meta["contacts"][0]["heat"] for s in gpu.steps[1:]] == pytest.approx([s.meta["contacts"][0]["heat"] for s in cpu.steps[1:]],
+                                                                                 rel=CONTACT_HEAT_BOTH_RTOL)
+    assert {c.name: c.status for c in gpu.checks} == {
+        "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
+        "thermal_contact": "pass", "separate_parts": "warn"}  # the last: a cavity between parts is not looked for
