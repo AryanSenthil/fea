@@ -43,7 +43,7 @@ from fea.explicit.options import (
     SlidingPlane,
     ThermalStrain,
 )
-from fea.explicit.setup import build_reference
+from fea.explicit.setup import build_reference, part_labels
 from fea.fem.shape import tet10_grad, tet_rule, tri6_grad, tri6_shape, tri_rule_degree
 from fea.results.yield_limit import limit_to_yield
 
@@ -711,12 +711,16 @@ class _Run:
         for this evaluation, and the forces are those of the material alone.
 
         The kernel reads the velocity at the nodes in the working precision and takes its differences inside an
-        element. A shift of the whole mesh changes none of them, so the mean of the change is taken off first: in
-        single precision it would cost the digits of the rest (measured on a yielded bar turned by 137 degrees and
-        moved 100 m in one step: the forces were wrong by six times their size with the shift in, and by 0.4 % without
-        it, which is what the turn alone costs)."""
+        element. A shift of a part of the mesh that shares no node with the rest changes none of them, so the mean of
+        the change over every such part is taken off first: in single precision it would cost the digits of the rest
+        (measured on a yielded bar turned by 137 degrees and moved 100 m in one step: the forces were wrong by six
+        times their size with the shift in, and by 0.4 % without it, which is what the turn alone costs)."""
         change = displacement - start.displacement
-        change -= change.mean(axis=0)
+        count, part = part_labels(self.mesh)
+        in_part = part >= 0  # a node that no element uses is in none, and no element reads it
+        sums = np.zeros((count, 3))
+        np.add.at(sums, part[in_part], change[in_part])
+        change[in_part] -= (sums / np.bincount(part[in_part], minlength=count)[:, None])[part[in_part]]
         self.u.assign(displacement)
         self.vel.assign(change)
         if self.vel is not self.v:
@@ -953,8 +957,10 @@ def internal_forces(
     no displacement. The call returns ``(forces, stress, state)`` with the state the step ends in, which the next
     call takes, so a load history is walked call by call. What one call means:
 
-    * Where no material yields during the step, the answer is that of the elastic law the model has below yield and
-      does not depend on the steps taken.
+    * Where no material yields during the step, the answer is that of the elastic law the model has below yield,
+      from the state given. Such steps add up: two of them end where one does (measured: to 1e-12 of the stress at
+      the elastic strains of steel, and to 1e-6 at elastic strains of 10 %, where it shows that the kernel keeps
+      the elastic shape change at unit volume to third order in its size).
     * Where material yields, the answer depends on the steps taken: the stress is brought back to the yield surface
       once, at the end of the step, along the trial stress of the whole step. The same displacement reached in one
       step, in several, or by a detour gives other stresses and other plastic strains (measured on a bar stretched
@@ -964,9 +970,10 @@ def internal_forces(
     * The stress is the nodal stress as a run stores it: where material has yielded it is cut back to what the
       material can carry (``fea.results.yield_limit``). ``state`` holds the values of the integration points.
     * In single precision the change of displacement of the step is held at the nodes in single precision, as the
-      velocity of a time step is. The small steps of a run lose nothing by that. One call that turns a body far
-      loses digits (measured on yielded steel turned by 137 degrees in one call: 0.4 % of the forces and 0.1 % of the
-      stress, against 1e-11 in double precision, the default).
+      velocity of a time step is. The small steps of a run lose nothing by that, and a move of a body as a whole
+      costs nothing, however far. One call that turns a body far loses digits (measured on yielded steel turned by
+      137 degrees in one call: 0.4 % of the forces and 0.1 % of the stress, against 1e-11 in double precision, the
+      default).
 
     Elements of a body with an elastic model are evaluated as in any call, and hold zeros in the state.
 

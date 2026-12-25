@@ -13,7 +13,7 @@ Both are measured for contact at nodes (``ContactOptions.scheme = "nodes"``, the
 an edge, so flush edges carry, and crossed edges overlap by up to about 0.15 of an element edge.
 
 Neither adds a force: they tell the reader where the contact model was blind. The parts are groups of elements that share
-no node with the others (``study_contact.part_labels``).
+no node with the others (``setup.part_labels``).
 """
 
 # No "from __future__ import annotations" here: Warp reads the kernel argument annotations as objects.

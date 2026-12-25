@@ -247,6 +247,20 @@ def gradient_moment(
     return largest, sums
 
 
+def part_labels(mesh: Mesh) -> tuple[int, np.ndarray]:
+    """Number of groups of elements that share no node with the others, and the group of every node."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    first = np.repeat(mesh.tets[:, 0], 9)
+    graph = coo_matrix((np.ones(first.size, dtype=np.int8), (first, mesh.tets[:, 1:].ravel())), shape=(mesh.n_nodes, mesh.n_nodes))
+    count, label = connected_components(graph, directed=False)
+    used = np.unique(label[mesh.tets[:, 0]])  # a node no element uses is a group of its own: not a part
+    renumber = np.full(count, -1, dtype=np.int64)
+    renumber[used] = np.arange(used.size)
+    return int(used.size), renumber[label]
+
+
 def node_adjacency(tets: np.ndarray, n_nodes: int) -> tuple[np.ndarray, np.ndarray]:
     """CSR list of the (element, local node) slots that touch each node, in a fixed order."""
     flat = tets.reshape(-1).astype(np.int64)

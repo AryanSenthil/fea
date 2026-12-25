@@ -35,6 +35,7 @@ from fea.core.results import Check
 from fea.core.study import StudySpec, added_inputs
 from fea.explicit.extras import EXTRA_OPTIONS, default_of
 from fea.explicit.options import ContactSetup, ExplicitResult
+from fea.explicit.setup import part_labels
 
 WALLS_KEY = "explicit_rigid_walls"
 GENERAL_KEY = "explicit_general_contact"
@@ -256,20 +257,6 @@ def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node
                         f"{smaller} are common): the explicit engine has no tie between separate meshes",
                         "mesh the bodies conformally (shared nodes), or use backend 'ccx' for a tied contact", False))
     return out
-
-
-def part_labels(mesh: Mesh) -> tuple[int, np.ndarray]:
-    """Number of groups of elements that share no node with the others, and the group of every node."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    first = np.repeat(mesh.tets[:, 0], 9)
-    graph = coo_matrix((np.ones(first.size, dtype=np.int8), (first, mesh.tets[:, 1:].ravel())), shape=(mesh.n_nodes, mesh.n_nodes))
-    count, label = connected_components(graph, directed=False)
-    used = np.unique(label[mesh.tets[:, 0]])  # a node no element uses is a group of its own: not a part
-    renumber = np.full(count, -1, dtype=np.int64)
-    renumber[used] = np.arange(used.size)
-    return int(used.size), renumber[label]
 
 
 def parts_in_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
