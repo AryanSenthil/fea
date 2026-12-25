@@ -409,7 +409,7 @@ def test_spreading_series_is_the_printed_one_for_a_source_in_the_middle():
 def test_no_spreading_when_the_source_covers_the_block():
     assert spreading_resistance(0.06, 0.04, 0.008, 200.0, 800.0, 0.06, 0.04) == 0.0
     by_elements = block_with_a_heated_patch((0.06, 0.04, 0.008), (12, 8, 2), 200.0, 800.0, (0.06, 0.04))
-    assert abs(by_elements) < 1e-12  # measured: -7e-15 K/W, against 0.0625 K/W for the block itself
+    assert abs(by_elements) < 1e-13  # measured: -7e-15 K/W, against 0.0625 K/W for the block itself
 
 
 def test_spreading_series_against_a_strip_on_a_thin_plate_worked_by_hand():
@@ -492,7 +492,8 @@ def test_a_small_heat_source_adds_the_spreading_of_the_base_plate_and_leaves_the
     assert "over 30 x 20 mm, in the middle of the base" in said and "mean over the heat source" in said and "no spreading resistance" not in said
     # the temperature of the source in place of the power gives the power back
     back = heat_sink_estimate(sink, base_temperature=small.base_temperature, **source, **moving)
-    assert back.power == pytest.approx(50.0, rel=1e-9) and back.resistance == pytest.approx(small.resistance, rel=1e-9)  # measured: 1.3e-15, 4e-16
+    # the search for the base temperature stops within 1e-10 K, which is 3e-12 of these rises; measured: 1.3e-15 and 4e-16
+    assert back.power == pytest.approx(50.0, rel=3e-11) and back.resistance == pytest.approx(small.resistance, rel=3e-11)
     aside = heat_sink_estimate(sink, power=50.0, **source, source_offset=(0.03, -0.035), **moving)
     assert aside.spreading_resistance > 2.0 * small.spreading_resistance  # measured: 0.3707 and 0.4126 K/W
     assert "its middle 30 mm across the fins and -35 mm along them from the middle of the base" in aside.assumptions[1].text
@@ -533,6 +534,7 @@ def test_bypass_worked_example_of_simons_and_schmidt():
     fins lose 0.33 lb/ft^2. Printed: A_f 0.04, A_b 0.045, A_d 0.146 ft^2; duct velocity 8.2 and bypass velocity 19 ft/s;
     71.3 CFM in the duct, 19.8 between the fins, 51.5 around them."""
     fins, room, duct = 3 * (4 - 20 * 0.105) / 144 * FT**2, (6 * 3.5 - 4 * (3 + 0.625)) / 144 * FT**2, 6 * 3.5 / 144 * FT**2
+    # each number below is held to the last digit that is printed: half a unit of it is the limit
     assert (fins / FT**2, room / FT**2, duct / FT**2) == pytest.approx((0.04, 0.045, 0.146), abs=6e-4)  # 0.03958, 0.04514, 0.14583
     density, speed, lost = 0.0725 * LB_PER_FT3, 8.33 * FT, 0.33 * LBF_PER_FT2
     asked = split_duct_flow(0.0, fins, room, density, lambda flow: lost, fin_flow=speed * fins)  # their way round: the duct flow for a fin speed
@@ -542,7 +544,8 @@ def test_bypass_worked_example_of_simons_and_schmidt():
     # the way round that the estimate needs: the fin speed for a duct flow, with fins that lose their 0.33 lb/ft^2 at their speed
     grows = lost / (speed * fins) ** 2
     found = split_duct_flow(asked.duct_flow, fins, room, density, lambda flow: grows * flow**2)
-    assert found.fin_flow == pytest.approx(asked.fin_flow, rel=1e-12) and found.bypass_velocity == pytest.approx(asked.bypass_velocity, rel=1e-12)  # measured: 2e-16
+    # the search stops within 1e-14 of the flow; measured: 2e-16
+    assert found.fin_flow == pytest.approx(asked.fin_flow, rel=1e-13) and found.bypass_velocity == pytest.approx(asked.bypass_velocity, rel=1e-13)
     printed = split_duct_flow(71.3 * CFM, fins, room, density, lambda flow: grows * flow**2)
     assert printed.fin_flow / fins / FT == pytest.approx(8.33, rel=1e-3) and printed.pressure_drop / LBF_PER_FT2 == pytest.approx(0.33, rel=2e-3)  # 8.326, 0.3297
     assert printed.bypass_fraction == pytest.approx(51.5 / 71.3, rel=1e-3)  # 0.7227 against 0.7223
@@ -593,7 +596,9 @@ def test_the_air_between_the_fins_and_the_air_around_them_end_at_one_pressure():
         around = (r.duct_flow_rate - r.flow_rate) / (wide * high - 0.1 * 0.03)
         left = 0.5 * film_air.density * around**2
         right = 0.5 * film_air.density * r.channel_velocity**2 + heat_sink_pressure_drop(sink, r.flow_rate, film_air)
-        assert left == pytest.approx(right, rel=1e-12)  # measured: at most 9e-15
+        # The search stops within 1e-14 of the flow between the fins. With the least room here 1.1 % of the air passes around,
+        # and its speed is that small difference: up to 2e-12 of the balance. Measured: at most 1.2e-14.
+        assert left == pytest.approx(right, rel=5e-12)
         assert r.pressure_drop == heat_sink_pressure_drop(sink, r.flow_rate, film_air) and r.duct_flow_rate == flow
         assert r.bypass_fraction == pytest.approx(1.0 - r.flow_rate / flow, rel=1e-12) and r.channel_velocity == r.flow_rate / sink.flow_area
         shares.append(r.bypass_fraction)
@@ -643,7 +648,7 @@ def test_the_three_ways_of_giving_the_air_in_a_duct():
     assert between.resistance == same.resistance and between.flow_rate == same.flow_rate and same.duct_flow_rate is None
     assert between.duct_flow_rate == pytest.approx(0.016370, rel=1e-4) and between.bypass_fraction == pytest.approx(0.64493, rel=1e-4)
     back = heat_sink_estimate(sink, power=50.0, flow_rate=between.duct_flow_rate, **duct)
-    assert back.channel_velocity == pytest.approx(2.5, rel=1e-12) and back.resistance == pytest.approx(between.resistance, rel=1e-12)  # measured: 2e-16
+    assert back.channel_velocity == pytest.approx(2.5, rel=1e-13) and back.resistance == pytest.approx(between.resistance, rel=1e-13)  # measured: 2e-16
     top_only = heat_sink_estimate(sink, power=50.0, flow_rate=0.006, duct_height=0.04)  # the width left out: no room beside the fins
     assert "(100 x 40 mm at the fins)" in top_only.assumptions[1].text and 0.0 < top_only.bypass_fraction < by_speed.bypass_fraction
 
