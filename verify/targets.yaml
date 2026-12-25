@@ -4490,3 +4490,321 @@ cases:
         - 0.0
     formula: L1 - L0, L1 = X + integral of x(e) (2 - e) / (2 (1 - e)) de over 0..e0, e0^2 / (1 - e0) = rho U^2 /
       Y
+- id: autofrettage_ring
+  title: 'Autofrettage of a thick ring: stresses that stay after overpressure'
+  study_type: quasi_static
+  tier: T1
+  needs_ccx: false
+  source:
+    document: Nadai, A. (1931) Plasticity, McGraw-Hill (thick ring in plane stress with the von Mises condition);
+      Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a tube, residual stresses)
+    access: paid
+    note: 'not read for this case: the closed form is derived in the case module and checked numerically in the
+      tests'
+  targets:
+  - name: ur_outer_loaded
+    quantity: radial displacement (x) of the outside at the peak pressure, on the y = 0 plane
+    value: 0.00012395372799661787
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.2
+      - 0.0
+      - 0.005
+      at: 0.017
+    formula: 2 A b / E, A = Y c^2 / sqrt(c^4 + 3 b^4)
+  - name: hoop_outer_loaded
+    quantity: hoop stress (yy on the y = 0 plane) at the outside at the peak pressure, averaged through the thickness
+    value: 130151414.39644873
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.2
+      - 0.0
+      - 0.0
+      end:
+      - 0.2
+      - 0.0
+      - 0.01
+      samples: 11
+      at: 0.017
+    formula: 2 A, A = Y c^2 / sqrt(c^4 + 3 b^4)
+  - name: hoop_plastic_radius_loaded
+    quantity: 'hoop stress (yy on the y = 0 plane) at the plastic radius at the peak pressure: the highest in the
+      wall, averaged through the thickness'
+    value: 198448808.35015702
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.13970286710761234
+      - 0.0
+      - 0.0
+      end:
+      - 0.13970286710761234
+      - 0.0
+      - 0.01
+      samples: 11
+      at: 0.017
+    formula: A (1 + b^2 / c^2), A = Y c^2 / sqrt(c^4 + 3 b^4)
+  - name: hoop_bore_loaded
+    quantity: hoop stress (yy on the y = 0 plane) at the bore at the peak pressure, averaged through the thickness
+    value: 115959179.4226542
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.1
+      - 0.0
+      - 0.0
+      end:
+      - 0.1
+      - 0.0
+      - 0.01
+      samples: 11
+      at: 0.017
+    formula: (sqrt(4 Y^2 - 3 p^2) - p) / 2 (the yield condition with sigma_r = -p)
+  - name: plastic_strain_elastic_zone
+    quantity: 'equivalent plastic strain at the peak pressure 10 mm (half a coarse element) beyond the plastic radius
+      (none: the plastic zone ends at the plastic radius)'
+    value: 0.0
+    unit: '1'
+    tolerances:
+    - kind: fail
+      absolute: 1.1428571428571429e-05
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: plastic_strain
+      point:
+      - 0.14970286710761235
+      - 0.0
+      - 0.005
+      at: 0.017
+    formula: 0 for r > c
+  - name: residual_hoop_bore
+    quantity: hoop stress (yy on the y = 0 plane) at the bore after unloading, averaged through the thickness
+    value: -150707487.24401242
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.1
+      - 0.0
+      - 0.0
+      end:
+      - 0.1
+      - 0.0
+      - 0.01
+      samples: 11
+      at: last
+    formula: (sqrt(4 Y^2 - 3 p^2) - p) / 2 - K (1 + b^2 / a^2), K = p a^2 / (b^2 - a^2)
+  - name: residual_hoop_plastic_radius
+    quantity: 'hoop stress (yy on the y = 0 plane) at the plastic radius after unloading: the highest tension that
+      stays, averaged through the thickness'
+    value: 35808448.359870255
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.13970286710761234
+      - 0.0
+      - 0.0
+      end:
+      - 0.13970286710761234
+      - 0.0
+      - 0.01
+      samples: 11
+      at: last
+    formula: (A - K) (1 + b^2 / c^2), A = Y c^2 / sqrt(c^4 + 3 b^4), K = p a^2 / (b^2 - a^2)
+  - name: residual_hoop_outer
+    quantity: hoop stress (yy on the y = 0 plane) at the outside after unloading, averaged through the thickness
+    value: 23484747.729782075
+    unit: Pa
+    tolerances:
+    - kind: warn
+      relative: 0.05
+    - kind: fail
+      relative: 0.1
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'closed form evaluated by fea.verify.analytic: elastic_plastic_cylinder'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: line_average
+      field: stress
+      component: yy
+      start:
+      - 0.2
+      - 0.0
+      - 0.0
+      end:
+      - 0.2
+      - 0.0
+      - 0.01
+      samples: 11
+      at: last
+    formula: 2 (A - K), A = Y c^2 / sqrt(c^4 + 3 b^4), K = p a^2 / (b^2 - a^2)
+  - name: residual_ur_outer
+    quantity: radial displacement (x) of the outside after unloading, on the y = 0 plane
+    value: 2.2366426409316262e-05
+    unit: m
+    tolerances:
+    - kind: fail
+      relative: 0.01
+    status: confirmed
+    basis: closed_form
+    citation:
+      document: Hill, R. (1950) The Mathematical Theory of Plasticity, Oxford, ch. V (expansion of a cylindrical
+        tube); Chakrabarty, J. (2006) Theory of Plasticity, 3rd ed. (thick-walled tube; plane stress with the von
+        Mises criterion after Nadai, A. (1931) Plasticity, McGraw-Hill); Koiter, W. T. (1953) 'On partially plastic
+        thick-walled tubes', Biezeno Anniversary Volume on Applied Mechanics, Haarlem, pp. 232-251 (range of the
+        Tresca solution; the bounds used here are re-derived from the principal-stress ordering); residual stresses
+        by elastic unloading (Lame)
+      access: paid
+      note: 'residual_hoop(b) from fea.verify.analytic: elastic_plastic_cylinder; u(b) = b residual_hoop(b) / E
+        is worked out in the case module (residual_outer_displacement)'
+    confirmation: closed form evaluated in code and re-evaluated independently in the tests
+    extraction:
+      kind: point
+      field: displacement
+      component: x
+      point:
+      - 0.2
+      - 0.0
+      - 0.005
+      at: last
+    formula: 2 (A - K) b / E, A = Y c^2 / sqrt(c^4 + 3 b^4), K = p a^2 / (b^2 - a^2)

@@ -95,7 +95,7 @@ log `worker.log`; a solver's own working files are temporary and are removed aft
 ## Without Claude
 
 With the engine running: check that it answers, show its settings, list every command, explain a setting; then one
-command without the engine, and the check of the solvers (its cases, the ten quick ones, the last run again).
+command without the engine, and the check of the solvers (its cases, the 13 quick ones, the last run again).
 
 ```powershell
 C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe system ping
@@ -116,7 +116,7 @@ inside that field: name, default and meaning. Where an option takes JSON, write 
 engine is stopped or busy. It works in the same workspace; a study started this way ends when the window closes.
 
 `verify` runs cases with known answers through the built-in solvers and CalculiX and says which targets were missed.
-Tier T0 is the ten quick cases (minutes, on the graphics card); all 32 take hours. Its reports are kept in `verify`.
+Tier T0 is the 13 quick cases (minutes, on the graphics card); all 37 take hours. Its reports are kept in `verify`.
 
 ## If it does not work
 

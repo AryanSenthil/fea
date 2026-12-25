@@ -200,6 +200,8 @@ def _conditions(built: Built) -> dict[str, object]:
         out["air"] = (air.velocity, air.gravity, air.emissivity)
     if study.thermal_options.transient:  # a transient: the start temperature [K] and how long it is followed [s]
         out["starts at"] = (study.thermal_options.initial_temperature, round(study.transient.duration, 6))
+    if study.type.value == "quasi_static":  # an event in time: its length [s], the kind of its pressure, the history of each load
+        out["event"] = (round(study.transient.duration, 6), study.nonlinear.pressure, *(x.amplitude for x in study.loads))
     for c in study.contacts:
         out["contact"] = (c.kind, *(_place(f) for f in each([*c.faces_a.names, *c.faces_b.names])))
     for v in study.initial_velocity:
@@ -257,6 +259,8 @@ CONDITIONS = {
     "impact_block_slope_holds": {"gravity": (1.07782, 0, -9.74724, "weight_on"), "walls": [(ORIGIN, UP, 0.2)]},
     "impact_block_slope_slides": {"gravity": (2.75403, 0, -9.412, "weight_on"), "walls": [(ORIGIN, UP, 0.2)]},
     "impact_taylor_bar": {"held": QUARTER, "starts with": {"rod": (0, 0, -227)}, "walls": [(ORIGIN, UP, 0)]},
+    # the end face z = 10 mm is free; the pressure stays on the bore as drawn and follows a history over 34 ms
+    "autofrettage_ring": {"held": OCTANT, "pressure": {"curved@100": 160e6}, "event": (0.034, "dead", "pressure_cycle")},
 }
 
 

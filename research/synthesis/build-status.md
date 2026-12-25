@@ -75,7 +75,7 @@ About 108,000 lines of engine code and 82,000 lines of tests. Tests are counts f
 | Results and pictures | Store, tables (Parquet and SQL), queries, summary; field, mode, mesh and set-up pictures | 273 |
 | Engine and interfaces | Durable jobs in worker processes, GPU routing; MCP server, HTTP API and command line from one registry of 61 commands | 902 |
 | Commands | geometry, mesh, materials, study, set-up, results, render, verify, system | 375 |
-| Verification | 32 cases with 142 numbers from closed forms or published benchmarks | 1,404 |
+| Verification | 37 cases with 168 numbers from closed forms or published benchmarks | 1,404 |
 
 ## Measured so far
 

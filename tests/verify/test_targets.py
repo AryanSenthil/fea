@@ -17,7 +17,7 @@ from fea.verify.cases import targets_io  # noqa: E402
 
 CASES = api.all_cases()
 TARGETS = {f"{c.id}.{t.name}": t for c in CASES.values() for t in c.targets}
-UNITS = {"displacement": "m", "velocity": "m/s", "stress": "Pa", "von_mises": "Pa", "temperature": "K"}
+UNITS = {"displacement": "m", "velocity": "m/s", "stress": "Pa", "von_mises": "Pa", "temperature": "K", "plastic_strain": "1"}
 
 #: Published numbers, typed here again from the cited pages: a slip in either place fails the test.
 PUBLISHED = {
@@ -116,6 +116,30 @@ def _closed_forms() -> dict[str, float]:
     e_star = E / (2 * (1 - nu**2))
     out |= {"hertz_sphere_flat.szz_contact": -((6 * 10e3 * e_star**2 / (pi**3 * 0.05**2)) ** (1 / 3)),
             "hertz_sphere_flat.block_reaction_z": 2500.0}
+    # quasi-static: a ring of 100 mm bore and 200 mm outer radius with free ends, yielding at 240 MPa (von Mises, no
+    # hardening), takes 160 MPa at its bore and is unloaded. In the plastic zone write sigma_r = q cos(phi + pi/6) and
+    # sigma_t = q cos(phi - pi/6) with q = 2 Y / sqrt 3: that is at yield for every phi, and equilibrium keeps
+    # r^2 sin(phi) exp(sqrt 3 phi) the same at every radius. Beyond the plastic radius c the ring is Lame's and just
+    # yields at c, where tan(phi) = sqrt 3 b^2 / c^2. Unloading takes Lame's stresses of the whole pressure off again
+    def ring():
+        a, b, Y, p = 0.1, 0.2, 240e6, 160e6
+        root3 = math.sqrt(3)
+        q = 2 * Y / root3
+
+        def kept(r, phi):
+            return r**2 * math.sin(phi) * math.exp(root3 * phi)
+
+        phi_bore = math.acos(-p / q) - pi / 6  # the bore carries the pressure: sigma_r = -p
+        c = brentq(lambda r: kept(r, math.atan2(root3 * b**2, r**2)) - kept(a, phi_bore), a, b, xtol=1e-15)
+        A, K = Y * c**2 / math.sqrt(c**4 + 3 * b**4), p * a**2 / (b**2 - a**2)
+        hoop_bore = q * math.cos(phi_bore - pi / 6)
+        return {"ur_outer_loaded": 2 * A * b / E, "hoop_outer_loaded": 2 * A, "hoop_plastic_radius_loaded": A * (1 + b**2 / c**2),
+                "hoop_bore_loaded": hoop_bore, "plastic_strain_elastic_zone": 0.0,
+                "residual_hoop_bore": hoop_bore - K * (1 + b**2 / a**2),
+                "residual_hoop_plastic_radius": (A - K) * (1 + b**2 / c**2), "residual_hoop_outer": 2 * (A - K),
+                "residual_ur_outer": 2 * (A - K) * b / E}
+
+    out |= {f"autofrettage_ring.{k}": v for k, v in ring().items()}
     return out
 
 

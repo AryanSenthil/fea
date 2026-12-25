@@ -10,7 +10,10 @@ from fea.core.study import StudyType
 
 from .base import TIERS, BenchmarkCase, Tier
 
-#: One module per case, in the build order (static, eigen, thermal, nonlinear, impact). Each has ``case()``.
+#: One module per case, in groups named after the steps of the build plan (research/synthesis/build-plan.md,
+#: section 7). The groups do not all stand in the plan's order: the cooling cases (step 7) stand next to the
+#: thermal ones, and the quasi-static case (step 5) was added after the impact cases (step 6) and stands last, so
+#: that verify/targets.yaml only grew at its end. Each has ``case()``.
 CASE_MODULES: tuple[str, ...] = (
     # step 1: static stress
     "patch_uniaxial",
@@ -43,7 +46,7 @@ CASE_MODULES: tuple[str, ...] = (
     "epp_thick_cylinder",
     "end_moment_cantilever",
     "hertz_sphere_flat",
-    # step 5: impact (explicit dynamics, on the GPU)
+    # step 6: impact (explicit dynamics, on the GPU)
     "impact_bar_wall",
     "impact_two_bars_equal",
     "impact_two_bars_unequal",
@@ -54,6 +57,8 @@ CASE_MODULES: tuple[str, ...] = (
     "impact_block_slope_holds",
     "impact_block_slope_slides",
     "impact_taylor_bar",
+    # step 5: quasi-static (an event in time, stepped explicitly on the GPU); added after the impact cases
+    "autofrettage_ring",
 )
 
 
@@ -69,7 +74,7 @@ def _load() -> dict[str, BenchmarkCase]:
 
 
 def all_cases() -> dict[str, BenchmarkCase]:
-    """Every case by id, in build order (fresh copies, safe to modify)."""
+    """Every case by id, in the order of ``CASE_MODULES`` (fresh copies, safe to modify)."""
     return {k: v.model_copy(deep=True) for k, v in _load().items()}
 
 
