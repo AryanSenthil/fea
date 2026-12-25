@@ -39,6 +39,7 @@ from fea.explicit.options import (
     FacePressure,
     NodalLoad,
     PrescribedMotion,
+    SlidingPlane,
     ThermalStrain,
 )
 from fea.explicit.setup import build_reference
@@ -329,6 +330,51 @@ def _constraints(n_nodes: int, fixed_dofs, prescribed):
     return mask, amp, scale, amplitudes
 
 
+#: Directions a node is held in count as different when the singular value they add is above this (of unit vectors).
+SLIDING_RANK_TOL = 1e-8
+#: A sliding plane and a prescribed motion at one node go together when the normal has less than this along the moved axis.
+SLIDING_SQUARE_TOL = 1e-9
+
+
+def _sliding(n_nodes: int, sliding, mask: np.ndarray, amp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The nodes held to planes fixed in space and, for each, the matrix that keeps what of a vector the node is free to
+    have. ``mask`` (the held dofs) gains the nodes that their planes and held dofs leave no direction at all."""
+    none = np.zeros(0, np.int32), np.zeros((0, 3, 3))
+    if sliding is None:
+        return none
+    items = (sliding,) if isinstance(sliding, SlidingPlane) else tuple(sliding)
+    held: dict[int, list[np.ndarray]] = {}
+    for item in items:
+        if not isinstance(item, SlidingPlane):
+            raise InputError(f"sliding must be SlidingPlane records, got {type(item).__name__}")
+        normal = np.asarray(item.normal, dtype=np.float64).reshape(-1)
+        if normal.shape != (3,) or not np.isfinite(normal).all() or not np.linalg.norm(normal) > 0.0:
+            raise InputError("the normal of a sliding plane must be three finite numbers that are not all zero")
+        nodes = np.unique(np.asarray(item.nodes, dtype=np.int64).reshape(-1))
+        if nodes.size and (nodes[0] < 0 or nodes[-1] >= n_nodes):
+            raise InputError(f"a sliding plane names nodes outside 0..{n_nodes - 1}")
+        for node in nodes.tolist():
+            held.setdefault(node, []).append(normal / np.linalg.norm(normal))
+    nodes, keep = [], []
+    for node, normals in sorted(held.items()):
+        moved = [c for c in range(3) if amp[node, c] >= 0]
+        if any(abs(n[c]) > SLIDING_SQUARE_TOL for n in normals for c in moved):
+            raise InputError(
+                f"node {node} is held to a sliding plane and follows a prescribed motion that is not square to the plane's normal",
+                code="sliding_plane_prescribed", hint="a node can follow a prescribed motion only in the plane it slides in")
+        fixed = [np.eye(3)[c] for c in range(3) if (int(mask[node]) >> c) & 1 and c not in moved]
+        _, size, rows = np.linalg.svd(np.array(normals + fixed))
+        rank = int((size > SLIDING_RANK_TOL).sum())
+        if rank == 3:  # nothing is left: the node is fixed
+            mask[node] = 7
+            continue
+        nodes.append(node)
+        keep.append(np.eye(3) - rows[:rank].T @ rows[:rank])
+    if not nodes:
+        return none
+    return np.array(nodes, np.int32), np.array(keep)
+
+
 def _build_contact(setup: ContactSetup, mesh, materials, device, dtype: str, ref, held, displacement, step_factor: float):
     """The contact object of a run: from the contact module, or from the builder the set-up names."""
     builder = setup.builder
@@ -379,7 +425,7 @@ class _Run:
     """Device state of one explicit run and the operations the time loop needs."""
 
     def __init__(self, mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact=None,
-                 pressure=None, moment=None, thermal=None):
+                 pressure=None, moment=None, thermal=None, sliding=None):
         wp, self.dev = _resolve_device(device)
         self.wp = wp
         self.k = K.kernels(dtype)
@@ -439,6 +485,11 @@ class _Run:
         self.mass = arr(ref.mass_node.astype(npf), S)
 
         mask, amp, scale, self.bc_amplitudes = _constraints(nn, fixed_dofs, prescribed)
+        # nodes that slide in planes fixed in space: after the nodal update their held directions are taken off (``slide_project``)
+        self.slide_nodes, self.slide_keep = _sliding(nn, sliding, mask, amp)
+        self.n_slide = len(self.slide_nodes)
+        self.slide_node = arr(self.slide_nodes if self.n_slide else np.zeros(1, np.int32), wp.int32)
+        self.slide_mat = arr(self.slide_keep if self.n_slide else np.zeros((1, 3, 3)), wp.mat33d)
         self.bc_mask, self.bc_amp, self.bc_scale = arr(mask, wp.int32), arr(amp, wp.vec3i), arr(scale, wp.vec3d)
         # host copies, for the reaction forces and the acceleration of held dofs in the output
         self.held = ((mask[:, None] >> np.arange(3)[None, :]) & 1).astype(bool)
@@ -499,6 +550,9 @@ class _Run:
             sel = amp == kk
             u0[sel] = scale[sel] * float(amplitude(0.0))
         v0 = np.zeros((nn, 3)) if initial_velocity is None else _node_vectors(initial_velocity, nn, "initial_velocity")
+        if self.n_slide:  # like a held dof, a node on a sliding plane starts with no velocity along what holds it
+            v0 = np.array(v0, dtype=np.float64)
+            v0[self.slide_nodes] = np.einsum("nij,nj->ni", self.slide_keep, v0[self.slide_nodes])
         # displacement and velocity are float64 in every precision; ``v`` is the copy of the velocity the other kernels read
         self.u, self.vel = arr(u0, wp.vec3d), arr(v0, wp.vec3d)
         self.v = self.vel if S is wp.float64 else arr(v0.astype(npf), V)
@@ -587,6 +641,8 @@ class _Run:
                     self.grav, self.bc_mask, self.vel, self.v, self.acc, self.fint, self.fext, self.work, self.scal, self.cnt,
                     self.damping, self.fcon, int(self.contact is not None), self.fol, int(self.has_follower)],
         )
+        if self.n_slide:
+            wp.launch(k.slide_project, dim=self.n_slide, device=dev, inputs=[self.slide_node, self.slide_mat, self.vel, self.v, self.acc])
 
     def _launch_step(self) -> None:
         wp, k, dev = self.wp, self.k, self.dev
@@ -758,6 +814,14 @@ class _Run:
         if self.contact is not None:  # a contact force on a held dof is carried by the support too
             applied = applied + self.fcon.numpy().astype(np.float64)
         reaction = np.where(held, self.fint.numpy().astype(np.float64) - applied + inertia, 0.0)
+        if self.n_slide:
+            # a node on a sliding plane: the support carries what of the forces lies in the directions it holds (its dofs
+            # that are held at zero are among them; one that follows a prescribed motion keeps the value from above)
+            at = self.slide_nodes
+            unbalanced = self.fint.numpy().astype(np.float64)[at] - applied[at]
+            off_plane = unbalanced - np.einsum("nij,nj->ni", self.slide_keep, unbalanced)
+            moved = self.host_amp[at] >= 0
+            reaction[at] = np.where(moved, reaction[at], off_plane)
         stress = self.sig_node.numpy().astype(np.float64)
         at_points = self.sig_ip.numpy().astype(np.float64) if store_ip or self.has_j2 else None
         plastic = self.alpha.numpy().astype(np.float64) if self.has_j2 else np.zeros((self.ne, 4))
@@ -962,6 +1026,7 @@ def run_explicit(
     pressure: FacePressure | Sequence[FacePressure] | None = None,
     moment: FaceMoment | Sequence[FaceMoment] | None = None,
     thermal: ThermalStrain | Sequence[ThermalStrain] | None = None,
+    sliding: SlidingPlane | Sequence[SlidingPlane] | None = None,
 ) -> ExplicitResult:
     """Integrate the motion of a TET10 mesh from rest or ``initial_velocity`` for ``duration`` seconds.
 
@@ -979,6 +1044,9 @@ def run_explicit(
     ``thermal``: ``ThermalStrain`` records, the linear expansion ``alpha dT`` of every element or integration point
     times a function of time. The temperatures are given: no heat flows. The energy record then has the key
     ``thermal`` (``THERMAL_ENERGY_KEYS``), what the change of the temperatures put into the stored energy.
+
+    ``sliding``: ``SlidingPlane`` records, nodes that slide without friction in planes fixed in space (a frictionless
+    support on a flat face of any direction). Their motion along the normal is held at zero; the support does no work.
 
     ``contact``: surface pairs and rigid walls for the contact module (``ContactSetup``). Its forces enter every
     step, its energies join the energy record (``CONTACT_ENERGY_KEYS``) and ``ExplicitResult.contact`` keeps
@@ -999,7 +1067,7 @@ def run_explicit(
     _check_inputs(duration, output_interval, dtype, options)
     t_setup = time.perf_counter()
     run = _Run(mesh, materials, f_ext, fixed_dofs, prescribed, initial_velocity, device, dtype, options, contact, pressure, moment,
-               thermal)
+               thermal, sliding)
     wp, opts = run.wp, options
     bound = run.initial_forces()
     if not (math.isfinite(bound) and bound > 0.0):

@@ -181,7 +181,7 @@ def test_what_only_the_mesh_or_the_materials_show_is_refused_at_the_run():
     sliding = event(supports=[Frictionless(faces=faces(X0))])
     assert supported(sliding, mesh=mesh, materials=materials) == (True, "")
     tilted = dataclasses.replace(mesh, nodes=mesh.nodes @ rotation((0.0, 0.0, 1.0), np.pi / 6).T)
-    refused(sliding, tilted, materials, "frictionless_inclined", "inclined to the axes")
+    assert supported(sliding, mesh=tilted, materials=materials) == (True, "")  # a flat face of any direction (test_sliding_plane.py)
     refused(event(supports=[Frictionless(faces=faces(X1))]), quarter_cylinder(0.01, 0.02, 2, 2), materials, "frictionless_not_planar", "support 0")
 
     glued = event(materials=[assigned(STEEL, 1), assigned(STEEL, 2)], contacts=[Contact(kind="bonded", faces_a=faces(X1), faces_b=faces(6 + X0))])
