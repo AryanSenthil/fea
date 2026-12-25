@@ -104,6 +104,27 @@ def test_a_target_that_a_solve_left_without_a_value_is_not_checked():
     assert tier.judge_report(whole)["exit_code"] == 0  # a limit load is read from a run that stops
 
 
+def test_a_run_that_stopped_on_its_way_is_listed_and_no_fault_by_itself():
+    whole = report()
+    assert tier.judge_report(whole)["partial_runs"] == []
+    run = whole.cases[0].runs[1]
+    run.status, run.reached, run.reason = "partial", 0.75, "the increment fell below the minimum"
+    said = tier.judge_report(whole)
+    assert said["exit_code"] == 0 and said["not_checked"] == []
+    assert said["partial_runs"] == ["demo [ccx, medium]: reached 0.75 of the load; the increment fell below the minimum"]
+    run.reached = run.reason = None
+    assert tier.judge_report(whole)["partial_runs"] == ["demo [ccx, medium]: no reason was given"]
+
+
+def test_the_partial_runs_are_in_the_outcome_file(tmp_path):
+    whole = report()
+    whole.cases[0].runs[1].status = "partial"
+    (tmp_path / "whole.json").write_text(whole.model_dump_json(), encoding="utf-8")
+    folder, outcome = outcome_of(tmp_path, f"(folder / 'report.json').write_text(pathlib.Path({str(tmp_path / 'whole.json')!r}).read_text())")
+    stored = json.loads((folder / "outcome.json").read_text(encoding="utf-8"))
+    assert outcome["exit_code"] == 0 and stored == outcome and stored["partial_runs"] == ["demo [ccx, medium]: why"]
+
+
 def test_a_known_miss_is_listed_and_a_new_or_larger_one_counts():
     old = report("miss", 2.0)
     same = tier.judge_report(report("miss", 2.0), [old])

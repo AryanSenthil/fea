@@ -259,6 +259,32 @@ def test_a_stored_mesh_judged_with_other_limits_says_so(shop, monkeypatch):
         assert "(poor_scaled_jacobian: 0.2 then, 0.3 now)" in note and "reuse=false" in note and answer.usable == "yes"
 
 
+def test_a_stored_mesh_compared_with_cad_by_other_limits_says_so(shop, monkeypatch):
+    """The two limits of that comparison are in the record. A looser and a stricter one are told; a record from before says nothing."""
+    from fea.mesh import generate
+
+    ask, record = {"mesh_id": shop.meshes["l_bracket"]}, shop.ws.mesh_dir(shop.meshes["l_bracket"]) / "mesh.json"
+    kept = json.loads(record.read_text(encoding="utf-8"))["meta"]["cad_agreement"]["limits"]
+    assert kept == {"volume_warn_rel": generate.VOLUME_WARN_REL, "area_warn_rel": generate.AREA_WARN_REL} == {"volume_warn_rel": 1e-3, "area_warn_rel": 1e-2}
+    assert go(shop.ws, "mesh.info", **ask).notes == []
+    for name, key, value in (("VOLUME_WARN_REL", "volume_warn_rel", 5e-3), ("AREA_WARN_REL", "area_warn_rel", 2e-3)):
+        with monkeypatch.context() as patch:
+            patch.setattr(generate, name, value)
+            for command in ("mesh.info", "mesh.quality"):
+                answer = go(shop.ws, command, **ask)
+                (note,) = answer.notes
+                assert f"({key}: {kept[key]} then, {value} now)" in note and "reuse=false" in note and "CAD part" in note
+            plain = record.read_text(encoding="utf-8")
+            older = json.loads(plain)
+            del older["meta"]["cad_agreement"]["limits"]
+            try:
+                record.write_text(json.dumps(older), encoding="utf-8")
+                assert go(shop.ws, "mesh.info", **ask).notes == []
+            finally:
+                record.write_text(plain, encoding="utf-8")
+    assert go(shop.ws, "mesh.info", **ask).notes == []
+
+
 def test_refinements_make_smaller_elements_where_they_were_asked_for(shop):
     gid, holes = shop.ids["l_bracket"], {"by": "cylinder", "radius": "4 mm", "holes_only": True}
     faces = [f.id for f in go(shop.ws, "geometry.faces", geometry_id=gid, select=holes).faces]

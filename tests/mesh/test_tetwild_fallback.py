@@ -16,7 +16,7 @@ from fea.core.study import LocalSize, MeshRecipe
 from fea.geometry import fixtures
 from fea.geometry.importer import read_step
 from fea.mesh.quality import quality_checks
-from fea.mesh.surface import Tessellation, tessellate
+from fea.mesh.surface import SurfaceLocator, Tessellation, tessellate
 from fea.mesh.tetwild import generate_mesh_tetwild
 
 #: Target edge length of the routine test meshes, as a fraction of the bounding-box diagonal.
@@ -107,7 +107,9 @@ def test_every_cad_face_receives_triangles(meshed, name):
 def test_planar_faces_are_tagged_exactly(meshed, name):
     """Every triangle on a planar face carries its tag, and none is tilted, except for a sliver at an edge: fTetWild may lower a corner
     by the envelope there, which tilts a triangle only two envelopes high a good deal. The plane is still the right face up to
-    45 degrees (cos 0.707), where the face on the other side of a right-angled edge fits as well.
+    45 degrees (cos 0.707), where the face on the other side of a right-angled edge fits as well. A sliver with a corner farther
+    than one envelope from the plane goes to the other face, whatever its normal (1 of 61 meshes had some, up to 1.14 envelopes).
+    Only where the corners are not all within one envelope of any single face does the normal decide: such a sliver may be up to two off.
 
     Every run differs. On the tube the worst cosine was below 0.99 in 6 of 164 meshes and below 0.9 in 2 (0.84 and 0.76); where it was measured
     (0.84), the two tilted slivers were 6e-5 of the area of their face. On the other parts it was 0.9988 or more in 12 meshes each."""
@@ -127,8 +129,13 @@ def test_planar_faces_are_tagged_exactly(meshed, name):
         offset = float(n @ tess.vertices[tess.triangles[sel[0], 0]])
         tagged = mesh.tri_face == face.id
         # every triangle tagged with this face lies on its plane and faces the same way
-        assert (np.abs(x[tagged] @ n - offset) <= tol).all()
         alignment = normal[tagged] @ n
+        off = np.abs(x[tagged] @ n - offset).max(axis=1)
+        assert (off[alignment > 0.9] <= tol).all() and (off <= 2.0 * tol).all()
+        for corners in x[tagged][off > tol]:
+            for other in model.faces:
+                surface = SurfaceLocator(tess.vertices, tess.triangles[tess.face_triangles(other.id)])
+                assert surface.nearest(corners)[0].max() > tol, f"face {other.id} is within the envelope of every corner"
         assert area[tagged][alignment <= 0.9].sum() < 1e-3 * area[tagged].sum()
         worst_alignment = min(worst_alignment, float(alignment.min()))
         # every triangle on the plane, facing the same way, inside the face's box, carries this tag
@@ -139,6 +146,36 @@ def test_planar_faces_are_tagged_exactly(meshed, name):
         assert (mesh.tri_face[on_plane] == face.id).all()
     print(f"\n{name}: worst normal alignment of a planar-face triangle {worst_alignment:.6f}")
     assert worst_alignment > 0.7
+
+
+def test_a_sliver_at_the_rim_gets_the_face_its_corners_are_on():
+    """Three corners 1.03, 0.54 and 0.93 envelopes below the end of the tube and 0.27, 0.83 and 0.37 off its wall, as in one of 61 meshes. Its
+    normal is nearer to that of the end (0.75 against 0.66), but one corner is farther from the end than fTetWild may move it."""
+    from fea.mesh.tetwild import _tag_faces
+
+    tess = tessellate(tube(), MM, linear_deflection=0.001 * MM, relative=False)
+    eps, top, wall = 0.1 * MM, 40 * MM, 30 * MM
+    areas, normals = tess.areas_normals()
+    face_of = {name: int(tess.tri_face[np.argmax(score)]) for name, score in (
+        ("end", normals[:, 2]), ("wall", normals[:, 0] * (tess.vertices[tess.triangles].mean(axis=1)[:, 0] > 0.9 * wall)))}
+
+    def tag(below, inside, along):
+        a = np.asarray(along) * eps / wall
+        r = wall - np.asarray(inside) * eps
+        nodes = np.column_stack([r * np.cos(a), r * np.sin(a), top - np.asarray(below) * eps])
+        normal = np.cross(nodes[1] - nodes[0], nodes[2] - nodes[0])
+        order = [0, 1, 2] if normal[2] > 0 else [0, 2, 1]
+        normal *= np.sign(normal[2]) / np.linalg.norm(normal)
+        chosen, stats = _tag_faces(nodes, np.array([order]), tess, SurfaceLocator(tess.vertices, tess.triangles), eps, tess.deflection)
+        assert stats["ambiguous_fraction"] == 1.0
+        return int(chosen[0]), normal
+
+    # the same triangle twice: as it was, and a little higher, where the end is within reach of every corner and the normal decides
+    corners = {"inside": (0.27, 0.83, 0.37), "along": (0.0, 0.2, 3.0)}
+    face, normal = tag((1.03, 0.54, 0.93), **corners)
+    assert normal[2] > normal[0] > 0.6  # by its normal alone it would go to the end
+    assert face == face_of["wall"]
+    assert tag((0.99, 0.50, 0.89), **corners)[0] == face_of["end"]
 
 
 def test_progress_and_timings_are_reported(meshed):

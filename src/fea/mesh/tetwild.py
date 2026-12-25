@@ -13,7 +13,7 @@ What this path gives up compared with the main mesher:
   assumption needing their OK; ``mesh.meta["assumptions"]`` states it for the confidence card.
 * **Face tags are approximate near sharp edges.** Faces are re-tagged by projecting each boundary
   triangle's centroid onto the CAD tessellation; a triangle within the envelope of two faces is
-  ambiguous and is resolved by its normal. ``meta["face_tagging"]["ambiguous_fraction"]`` reports it.
+  ambiguous. It goes to a face that all three corners are within the envelope of, and among those by its normal. ``meta["face_tagging"]["ambiguous_fraction"]`` reports it.
 * **Not deterministic.** fTetWild seeds its random choices from ``std::random_device`` and pytetwild
   exposes no seed. Measured: the same input gives different node and element counts on every run,
   with 1 thread or 8, with or without optimization. ``meta["deterministic"]`` is ``False``.
@@ -693,7 +693,9 @@ def _coincident_copies(tess: Tessellation, tol: float) -> np.ndarray:
 # ------------------------------------------------------------------------ face tags
 def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: float,
                deflection: float) -> tuple[np.ndarray, dict[str, Any]]:
-    """CAD face id of every boundary triangle: nearest face, ties within the envelope broken by normal."""
+    """CAD face id of every boundary triangle: the nearest face; where several are within the envelope, one that no corner is
+    farther from than the envelope, then the one with the closest normal. A sliver at an edge can be tilted by 40 degrees, and its
+    normal alone then names the face on the other side."""
     x = nodes[tris[:, :3]]
     centroid = x.mean(axis=1)
     normal = np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0])
@@ -710,8 +712,19 @@ def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: f
     q, f, d, a = q[first], f[first], d[first], a[first]
     n_faces_near = np.bincount(q, minlength=len(tris))
     nearest_face = tess.tri_face[pairs.nearest_tri].astype(np.int64)
-    # choose: best normal alignment, then smaller distance, then lower face id
-    order = np.lexsort((f, d, -a, q))
+    away = np.zeros(len(q), dtype=bool)  # a corner is farther from this face than the envelope
+    several = np.flatnonzero(n_faces_near > 1)
+    if len(several):
+        corners = cad.near(x[several].reshape(-1, 3), slack=tol)
+        close = corners.dist <= envelope * (1.0 + 1e-6)
+        stride = tess.n_faces + 1
+        key = np.unique(corners.query[close].astype(np.int64) * stride + tess.tri_face[corners.tri[close]])  # one per corner and face
+        within, count = np.unique(key // stride // 3 * stride + key % stride, return_counts=True)
+        row = np.full(len(tris), -1, dtype=np.int64)
+        row[several] = np.arange(len(several))
+        away = (row[q] >= 0) & ~np.isin(row[q] * stride + f, within[count == 3])
+    # choose: all corners near, best normal alignment, then smaller distance, then lower face id
+    order = np.lexsort((f, d, -a, away, q))
     q, f = q[order], f[order]
     pick = np.r_[True, q[1:] != q[:-1]]
     chosen = np.empty(len(tris), dtype=np.int64)
@@ -721,7 +734,7 @@ def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: f
     has_cad = np.bincount(tess.tri_face, minlength=tess.n_faces + 1)[1:] > 0
     n = max(len(tris), 1)
     stats = {
-        "method": "nearest CAD face of the centroid; faces within the tolerance decided by normal",
+        "method": "nearest CAD face of the centroid; faces within the tolerance decided by the distance of the corners, then by normal",
         "ambiguity_tolerance_m": tol,
         "ambiguous_fraction": float((n_faces_near > 1).sum() / n),
         "retagged_by_normal_fraction": float((chosen != nearest_face).sum() / n),

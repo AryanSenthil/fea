@@ -645,19 +645,31 @@ def _notes(ws: Workspace, stored: StoredMesh, gate: dict[str, Any] | None) -> li
     except FeaError:
         out.append("the geometry this mesh was made from is no longer stored, so its face ids cannot be looked up or shown; the same STEP file imported "
                    "with the same options gets the same geometry_id back")
-    if changed := changed_limits(stored):
-        out.append(f"the elements of this stored mesh were judged with other quality limits than those of today ({listed(changed)}), and what is said of them here "
+    elements, against_cad = changed_limits(stored)
+    if elements:
+        out.append(f"the elements of this stored mesh were judged with other quality limits than those of today ({listed(elements)}), and what is said of them here "
                    "still goes by the old ones; a study run judges them again, and so does mesh.generate with reuse=false")
+    if against_cad:
+        out.append(f"this stored mesh was compared with the CAD part by other limits than those of today ({listed(against_cad)}), and the warnings about its volume and "
+                   "its face areas still go by the old ones; only mesh.generate with reuse=false makes that comparison again")
     return out
 
 
-def changed_limits(stored: StoredMesh) -> list[str]:
-    """The quality limits that were changed in the code after this mesh was judged, as ``name: then, now``."""
-    then = (stored.meta.get("quality") or {}).get("thresholds")
-    if not isinstance(then, dict):
-        return []
-    now = QualityThresholds().model_dump()
-    return [f"{name}: {then.get(name, 'none')} then, {now.get(name, 'none')} now" for name in dict.fromkeys([*now, *then]) if then.get(name) != now.get(name)]
+def changed_limits(stored: StoredMesh) -> tuple[list[str], list[str]]:
+    """The limits that were changed in the code after this mesh was judged, as ``name: then, now``: those on the shape of the
+    elements, and those on the difference from the CAD part. A record that does not hold its limits says nothing of them."""
+
+    def changes(then: Any, now: dict[str, Any]) -> list[str]:
+        if not isinstance(then, dict):
+            return []
+        return [f"{name}: {then.get(name, 'none')} then, {now.get(name, 'none')} now" for name in dict.fromkeys([*now, *then]) if then.get(name) != now.get(name)]
+
+    against_cad = (stored.meta.get("cad_agreement") or {}).get("limits")
+    if against_cad is not None:
+        from fea.mesh.generate import agreement_limits
+
+        against_cad = changes(against_cad, agreement_limits())
+    return changes((stored.meta.get("quality") or {}).get("thresholds"), QualityThresholds().model_dump()), against_cad or []
 
 
 def summary(ws: Workspace, stored: StoredMesh, *, unreadable: str | None = None) -> dict[str, Any]:

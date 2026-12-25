@@ -19,11 +19,13 @@ import scipy.sparse as sp
 
 from fea.core.errors import FeaError, InputError, JobCancelled
 from fea.core.results import Check, ResultStep, von_mises
+from fea.core.study import TemperatureFromResult
 from fea.studies.inhouse import (
     CHECK_EIGEN,
     CHECK_HEAT_BALANCE,
     DEGREE_FOR_POINTS,
     NON_FINITE_STRESS,
+    THERMAL_FORCE_SUM,
     Output,
     Run,
     StudySolver,
@@ -259,11 +261,13 @@ def run_static(run: Run) -> Output:
     elem_fields = {"stress_ip": stress_ip, "strain_ip": strain_ip}
     if error is not None:
         elem_fields["stress_error"] = error
+    meta = {"strain_energy": energy, "stress_error_relative": relative_error, "integration_points": points}
+    if any(isinstance(load, TemperatureFromResult) for load in run.study.loads):  # the card cannot work it out: those temperatures are not in the study
+        meta[THERMAL_FORCE_SUM] = float(np.linalg.norm(static.load.reshape(-1, 3), axis=1).sum())
     step = ResultStep(
         index=0, kind="static", value=1.0, label="static",
         node_fields={"displacement": u.reshape(-1, 3), "stress": stress, "strain": strain, "reaction_force": reaction},
-        elem_fields=elem_fields,
-        meta={"strain_energy": energy, "stress_error_relative": relative_error, "integration_points": points},
+        elem_fields=elem_fields, meta=meta,
     )
     checks = [restraint_check(constraints), solver_check(static.solver), equilibrium_check(mesh, static.load, reaction)]
     return Output([step], checks + stress_checks, summary, static.solver, mesh.n_dof, estimate)

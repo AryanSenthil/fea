@@ -458,7 +458,9 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         loose_parts_touch=(t == _S.DYNAMIC and study.transient is not None and study.transient.scheme == "explicit" and _can_touch(study)
                            and (multi or not study.supports)),
         in_time=t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient),
-        dead_pressure="dead" in (study.nonlinear.pressure, study.solver.extra.get("nl_pressure"), study.solver.extra.get("explicit_pressure")),
+        # with small deformation every pressure is dead: the row on its direction then says that it was asked for
+        dead_pressure=nonlinear and study.nonlinear.large_deformation
+        and "dead" in (study.nonlinear.pressure, study.solver.extra.get("nl_pressure"), study.solver.extra.get("explicit_pressure")),
         first_increment_given=t == _S.QUASI_STATIC and study.transient is not None
         and study.transient.initial_increment is not None,
     )
@@ -938,6 +940,11 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
         elif more.get("options", {}).get("pressure") == "dead":
             unused(study.nonlinear, "nonlinear", ("load_stiffness",), "the pressure does not follow the deformed faces")
             unused_keys({k: "the pressure does not follow the deformed faces" for k in ("nl_load_stiffness",) if s.extra.get(k) is not None})
+        if s.extra.get("nl_line_search") is False:
+            from fea.nonlinear.extras import default_of
+
+            unused_keys({k: "solver.extra['nl_line_search'] = False switches the line search off" for k in ("nl_line_search_tolerance", "nl_line_search_steps")
+                         if s.extra.get(k, default_of(k)) != default_of(k)})
         if "nl_rule_points" in s.extra and s.integration == "full":  # "calculix" also sets the rule of the loads, so it still acts
             unused(s, "solver", ("integration",), "solver.extra['nl_rule_points'] gives the number of points itself")
         replaced.add("solver_tolerance")
@@ -1140,11 +1147,12 @@ def collect_assumptions(
         if not found:
             continue
         obj, name = where
-        v, how = getattr(obj, name), "as given"
+        v, how, by_key = getattr(obj, name), "as given", ""
         if v == _field_default(obj, name):
             if d.path in older:  # the same setting by its older name: it was given
                 key, v = older[d.path]
-                how = f"as given by solver.extra['{key}']"
+                by_key = f"solver.extra['{key}']"
+                how = f"as given by {by_key}"
             elif not d.text:
                 continue
             else:
@@ -1157,7 +1165,7 @@ def collect_assumptions(
                     text = _heat_steps_text(study) or text
                 rows.append(Assumption(text=text, source="default", topic=d.topic))
                 continue
-        if d.given and d.path not in idle:
+        if d.given and d.path not in idle and by_key not in idle:
             text = _modes_text(study, v, how, modes_found) if d.key == "modal_n_modes" else d.given.format(v=_words(v, d.kind), how=how)
             rows.append(Assumption(text=text, source="owner", topic=d.topic))
     rows += _item_defaults(study, facts, f)

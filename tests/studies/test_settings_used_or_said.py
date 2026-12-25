@@ -4,6 +4,7 @@ Every case runs a small real study; what is said is checked against what ran."""
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -234,6 +235,64 @@ def test_an_option_without_effect_is_said_not_to_be_used(kind, extra, more, why)
     key = list(extra)[-1]
     assert unused(result) == {f"solver.extra['{key}'] = {extra[key]!r}": why}
     assert len([a for a in result.assumptions if key in a.text and f"not used: {why}" in a.text]) == 1
+
+
+SMALL = {"plasticity": False, "large_deformation": False}
+
+
+@pytest.mark.parametrize("kind, key, more", [
+    ("nonlinear_static", "nl_pressure", {}), ("dynamic", "explicit_pressure", {"transient": TransientOptions(duration=2.0e-6, scheme="explicit")})])
+def test_a_dead_pressure_asked_for_with_small_deformation_is_stated_too(kind, key, more):
+    """It keeps its direction then anyway; there was no row on the pressure at all. The new name of the setting says the same."""
+    result = run(make(kind, solver=inhouse(extra={key: "dead"}), loads=PRESSED, nonlinear=SMALL, **more), confidence=False)
+    rows = [a for a in result.assumptions if "ressure" in a.text and "direction" in a.text]
+    assert [(a.source, a.text) for a in rows] == [("owner", f"The direction of a pressure is 'dead' (as given by solver.extra['{key}']).")] and unused(result) == {}
+    by_name = collect_assumptions(make(kind, solver=inhouse(), loads=PRESSED, nonlinear={**SMALL, "pressure": "dead"}, **more))
+    assert [a.source for a in by_name if a.text == "The direction of a pressure is 'dead' (as given)."] == ["owner"]
+
+
+def test_the_settings_of_a_line_search_that_is_switched_off_are_not_used():
+    extra = {"nl_line_search": False, "nl_line_search_steps": 3}
+    result = run(make("nonlinear_static", solver=inhouse(extra=extra)), confidence=False)
+    assert unused(result) == {"solver.extra['nl_line_search_steps'] = 3": "solver.extra['nl_line_search'] = False switches the line search off"}
+    assert len([a for a in result.assumptions if "nl_line_search_steps" in a.text]) == 1
+    on = run(make("nonlinear_static", solver=inhouse(extra={"nl_line_search_steps": 3})), confidence=False)
+    assert unused(on) == {} and len([a for a in on.assumptions if "nl_line_search_steps" in a.text and a.source == "owner"]) == 1
+
+
+#: Rows that give the value of the key in other words and do not name it.
+IN_OTHER_WORDS = {"ccx_residual_tolerance": "An increment is accepted when", "ccx_correction_tolerance": "An increment is accepted when"}
+
+
+def away_from(default, key):
+    named = {"nl_pressure": "dead", "ccx_contact_type": "mortar", "ccx_contact_bonded_method": "tied_contact", "ccx_contact_dependent": "a", "ccx_hht_alpha": -0.1,
+             "nl_model": "svk", "nl_load_stiffness": "none", "nl_arc_branch": "switch", "nl_element_device": "cpu", "nl_load_points": [0.5], "nl_rule_points": 15}
+    if key in named:
+        return named[key]
+    return not default if isinstance(default, bool) else 0.5 * default if isinstance(default, float) else 18
+
+
+@pytest.mark.parametrize("backend", ["inhouse", "ccx"])
+@pytest.mark.parametrize("curved", [False, True], ids=["linear model", "nonlinear model"])
+def test_every_key_of_every_table_has_one_row_in_a_nonlinear_study(backend, curved):
+    """One key at a time, away from its default. ccx_max_iterations had two in a linear model: the owner's, and that it was not used."""
+    from fea.studies.extras import option_tables
+
+    plain = make("nonlinear_static", solver=inhouse(backend=backend), loads=PRESSED, nonlinear={"plasticity": False, "large_deformation": curved})
+    record, wrong = run(plain, confidence=False).provenance, {}
+    assert backend != "ccx" or record.linear_model is not curved
+    for table in option_tables().values():
+        for key, (default, _) in table.items():
+            if key == "nl_pressure" and curved and backend == "inhouse":
+                continue  # the run itself writes that row: test_follower_thermal.py
+            study = plain.model_copy(update={"solver": plain.solver.model_copy(update={"extra": {key: away_from(default, key)}})})
+            made = record.model_copy(update={"options": {**(record.model_extra.get("options") or {}), "pressure": "dead"}}) if key == "nl_pressure" else record
+            rows = [a.text for a in collect_assumptions(study, provenance=made) if re.search(rf"\b{key}\b", a.text) and (a.source == "owner" or "not used" in a.text)]
+            if not rows and key in IN_OTHER_WORDS:
+                rows = [a.text for a in collect_assumptions(study, provenance=made) if a.source == "owner" and a.text.startswith(IN_OTHER_WORDS[key])]
+            if len(rows) != 1:
+                wrong[key] = rows
+    assert wrong == {}
 
 
 # ------------------------------------------------------------------------------------------ the file's unit

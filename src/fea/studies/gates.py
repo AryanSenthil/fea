@@ -1188,7 +1188,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      singular_kind: Literal["geometry", "support", "load", "point"] = "geometry", unusable: str = "",
                      at_yield: bool = False, plastic_strain: float | None = None, cut_from: float | None = None,
                      zero_within: Literal["", "mesh", "rounding"] = "", largest_component: float | None = None,
-                     defaults: GateDefaults | None = None) -> Check:
+                     hidden_by: float | None = None, defaults: GateDefaults | None = None) -> Check:
     """Say whether the headline stress can be trusted, or sits on a suspected singularity.
 
     The check's ``value`` is the relative error at the peak (``None`` when unknown or singular); the peak
@@ -1219,6 +1219,10 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
     leaves (``fea.studies.evidence.zero_stress``). An error relative to zero means nothing and the place of the largest value
     is chance, so nothing is graded: a note with that finding, neither a pass nor a failure. ``largest_component`` (Pa) is
     the largest stress component of the part, for the text: equal stress in all directions has no von Mises stress.
+
+    ``hidden_by`` is the pressure (Pa) at the peak when the peak is a very small share of it and the error estimate cannot tell it
+    from zero (``fea.studies.evidence.HIDDEN_STRESS``). A warning without an error; at a suspected singularity the grade stays
+    what it is, and the message says that the peak may be error.
     """
     d = _d(defaults)
     _check_fidelity(fidelity)
@@ -1260,6 +1264,10 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
         return Check(name=STRESS_PEAK, unit=RATIO, status="info", value=None, limit=None,
                      message=f"The {label} is zero to within the error of this result: its largest value, {_stress_text(peak)}{where}, "
                              f"{left}. There is no peak to judge, and no stress band is given.{carried}")
+    hidden = "" if hidden_by is None else (
+        f" It is only {percent_text(peak / hidden_by)} of the pressure in the material there ({_stress_text(hidden_by)}). The error of the pressure on this "
+        "mesh is as large as that, so the mesh is too coarse to tell this stress from zero, as happens in a nearly incompressible material that is "
+        "held or pressed on all sides.")
     if is_singular_suspect:
         if singular_kind not in SINGULAR_ADVICE:
             raise InputError(f"unknown kind of singularity '{singular_kind}'", code="bad_singular_kind",
@@ -1269,16 +1277,19 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
             return Check(name=STRESS_PEAK, unit=RATIO, status=d.support_rim_peak_status, value=None, limit=None,
                          message=f"{head} sits at the rim of a support ({why}): the stress there has no converged "
                                  "value and keeps rising as the mesh is refined, so no stress band is given. "
-                                 f"{SINGULAR_ADVICE['support']}")
+                                 f"{SINGULAR_ADVICE['support']}{hidden}")
         if singular_kind == "load":
             return Check(name=STRESS_PEAK, unit=RATIO, status=d.load_edge_peak_status, value=None, limit=None,
                          message=f"{head} sits at the edge of a load ({why}): the stress there has no converged value and "
                                  "keeps rising slowly as the mesh is refined, so no stress band is given. "
-                                 f"{SINGULAR_ADVICE['load']}")
+                                 f"{SINGULAR_ADVICE['load']}{hidden}")
         return Check(name=STRESS_PEAK, unit=RATIO, status=d.singular_peak_status, value=None, limit=None,
                      message=f"{head} sits on a suspected singularity ({why}): it is not converged and keeps rising "
                              f"as the mesh is refined, so it is not a usable number. {SINGULAR_ADVICE[singular_kind]} "
-                             f"{STILL_HOLDS}")
+                             f"{STILL_HOLDS}{hidden}")
+    if hidden:
+        return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
+                     message=f"{head} is unverified.{hidden} No stress band is given. If the peak falls on a finer mesh, it was error.")
     if discretisation_error_at_peak is None:
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
                      message=f"{head}: its discretisation error is unknown, so the peak is unverified.")

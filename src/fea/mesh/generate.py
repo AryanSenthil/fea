@@ -68,6 +68,13 @@ QUALITY_THRESHOLDS = {"sicn": [0.1, 0.2, 0.3]}
 #: ``mesh.meta["warnings"]`` (coarse or straight-sided meshes of curved faces exceed them legitimately).
 VOLUME_WARN_REL = 1.0e-3
 AREA_WARN_REL = 1.0e-2
+
+
+def agreement_limits() -> dict[str, float]:
+    """Those two limits as a mesh record keeps them (``cad_agreement["limits"]``), so that a later change can be told."""
+    return {"volume_warn_rel": VOLUME_WARN_REL, "area_warn_rel": AREA_WARN_REL}
+
+
 #: A point size counts as reached when the mean edge in its sphere is at most this many times the size asked for. Gmsh's
 #: edges are longer than the size it is given: in the same spheres of a part meshed at that size throughout the mean was
 #: 1.02 to 1.53 times the size (short on CAD edges, long inside the material), with point sizes 1.05 to 1.73 times.
@@ -638,6 +645,7 @@ def _cad_agreement(mesh: Mesh, model: GeometryModel) -> tuple[dict[str, Any], li
         "volume_cad": volume_cad,
         "volume_rel_error": abs(volume - volume_cad) / volume_cad,
         "body_volume_rel_error": {str(b.id): abs(volumes.get(b.id, 0.0) - b.volume) / b.volume for b in model.bodies},
+        "limits": agreement_limits(),
     }
     if out["volume_rel_error"] > VOLUME_WARN_REL:
         warnings.append(f"the mesh volume differs from the CAD volume by {100 * out['volume_rel_error']:.3g} %")

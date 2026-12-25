@@ -4,7 +4,8 @@ T0 is meant for every commit, T1 for every night and T2 for every week; each hol
 The run writes into a folder of its own, ``<workspace>/verify/<date>_<tier>``, where ``fea verify report`` finds it:
 
 * ``report.json`` and ``report.md``, as ``verify.run`` writes them, after every case;
-* ``outcome.json``: the exit code in words, every miss and every solve that did not finish;
+* ``outcome.json``: the exit code in words, every miss, every solve that did not finish, and under ``partial_runs`` every
+  solve that stopped on its way and left a result (which a limit load is read from, so it does not change the exit code);
 * ``run.log``: the output of the run.
 
 The solves run in a second process, which this one ends when the whole tier takes longer than ``--max-hours``: a
@@ -99,6 +100,13 @@ def _failures(report: VerificationReport, levels: Sequence[str]) -> dict[str, st
     return out
 
 
+def _partial(report: VerificationReport) -> list[str]:
+    """Every solve that stopped before the full load or the end time, how far it came, and why. It is no fault by itself (a
+    limit load is read from such a run); a target it leaves without a value is in ``_failures``."""
+    return [f"{case.id} [{r.variant}, {r.level}]: " + ("" if r.reached is None else f"reached {r.reached:.4g} of the load; ") + (r.reason or "no reason was given")
+            for case in report.cases for r in case.runs if r.status == "partial"]
+
+
 def _read(report: VerificationReport, levels: Sequence[str]) -> tuple[int, int, list[str]]:
     """Targets with and without a value at the level that counts, over every variant, and the cases without any value. A
     target whose reference is not confirmed judges nothing and is in neither number, as in the summary of the report."""
@@ -139,7 +147,7 @@ def judge_report(report: VerificationReport, known: Sequence[VerificationReport]
     code = EXIT_MISSED if misses else EXIT_UNCHECKED if unchecked else EXIT_PASSED
     return {"exit_code": code, "misses": misses, "not_checked": unchecked, "known": known_lines,
             "targets_read": read, "targets_not_run": not_run, "cases_without_a_value": empty,
-            "manufactured_read": sum(m.verdict != "not_run" for m in report.manufactured)}
+            "partial_runs": _partial(report), "manufactured_read": sum(m.verdict != "not_run" for m in report.manufactured)}
 
 
 # ----------------------------------------------------------------------------------------- the folder
@@ -236,7 +244,7 @@ def run_tier(args: argparse.Namespace, command: Sequence[str]) -> tuple[Path | N
         outcome = judge_report(report, known)
     except (OSError, ValueError):
         report, outcome = None, {"misses": [], "not_checked": ["no report was written"], "known": [],
-                           "targets_read": 0, "targets_not_run": 0, "cases_without_a_value": [], "manufactured_read": 0}
+                           "targets_read": 0, "targets_not_run": 0, "cases_without_a_value": [], "partial_runs": [], "manufactured_read": 0}
     if not in_time:
         outcome["exit_code"] = EXIT_TIME
     elif code != 0 or report is None:
@@ -245,7 +253,7 @@ def run_tier(args: argparse.Namespace, command: Sequence[str]) -> tuple[Path | N
                "started": started.isoformat(timespec="seconds"), "seconds": round(time.perf_counter() - t0, 1),
                "cases_done": len(report.cases) if report else 0, "targets_read": outcome["targets_read"],
                "targets_not_run": outcome["targets_not_run"], "cases_without_a_value": outcome["cases_without_a_value"],
-               "manufactured_read": outcome["manufactured_read"], "misses": outcome["misses"],
+               "partial_runs": outcome["partial_runs"], "manufactured_read": outcome["manufactured_read"], "misses": outcome["misses"],
                "not_checked": outcome["not_checked"], "known": outcome["known"]}
     (folder / OUTCOME_NAME).write_text(json.dumps(outcome, indent=1), encoding="utf-8")
     if report is not None:  # verify.report shows this run as the last one
@@ -310,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.max_hours = args.max_hours or MAX_HOURS[args.tier]
     folder, outcome = run_tier(args, [sys.executable, "-m", "fea.verify.tier", *given])
     for title, key in (("missed", "misses"), ("not checked", "not_checked"), ("known", "known"),
-                       ("no value", "cases_without_a_value")):
+                       ("no value", "cases_without_a_value"), ("stopped on its way", "partial_runs")):
         for line in outcome.get(key, ()):
             print(f"{title}: {line}")
     print(f"exit code {outcome['exit_code']}: {outcome['meaning']}\nreport: {folder / 'report.md'}")

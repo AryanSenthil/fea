@@ -252,14 +252,21 @@ def _as_record(mesh: Mesh, model: GeometryModel, recipe: MeshRecipe, resolved: R
 
 def _compare_with_cad(mesh: Mesh, model: GeometryModel, *, volume_told: bool) -> tuple[dict[str, Any], list[str]]:
     """Volume and face areas against the CAD values, in the form ``fea.mesh.generate`` records them."""
-    from fea.mesh.generate import AREA_WARN_REL, VOLUME_WARN_REL, WORST_FACES_LISTED, surface_measures
+    from fea.mesh.generate import (
+        AREA_WARN_REL,
+        VOLUME_WARN_REL,
+        WORST_FACES_LISTED,
+        agreement_limits,
+        surface_measures,
+    )
 
     model = model.measured()  # the settled sizes of freeform faces, not the first estimate
     areas, volumes = surface_measures(mesh)
     cad = sum(b.volume for b in model.bodies)
     volume = sum(volumes.values())
     out: dict[str, Any] = {"volume": volume, "volume_cad": cad, "volume_rel_error": abs(volume - cad) / cad if cad > 0 else None,
-                           "body_volume_rel_error": {str(b.id): abs(volumes.get(b.id, 0.0) - b.volume) / b.volume for b in model.bodies if b.volume > 0}}
+                           "body_volume_rel_error": {str(b.id): abs(volumes.get(b.id, 0.0) - b.volume) / b.volume for b in model.bodies if b.volume > 0},
+                           "limits": agreement_limits()}
     errors = sorted(((abs(areas.get(f.id, 0.0) - f.area) / f.area, f.id, areas.get(f.id, 0.0), f.area) for f in model.faces if f.area > 0), reverse=True)
     out["face_area_max_rel_error"] = errors[0][0] if errors else None
     out["face_area_worst"] = [{"face": i, "rel_error": e, "mesh_area": a, "cad_area": c} for e, i, a, c in errors[:WORST_FACES_LISTED]]
