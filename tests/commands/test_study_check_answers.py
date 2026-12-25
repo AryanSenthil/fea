@@ -191,15 +191,18 @@ def test_a_bonded_contact_between_faces_that_share_no_nodes_is_found_by_the_chec
 
 # ------------------------------------------------------------------------------- the lane
 def test_a_run_that_calculix_makes_does_not_take_the_gpu_lane(shop):
-    """With large deformation a pressure follows the surface, which the explicit engine does not do: 'auto' goes to CalculiX, on the
-    CPU. The lane was chosen by the first backend of the runner's order, the GPU engine."""
+    """The explicit engine has no thermal strain, so an event with a temperature change goes to CalculiX with 'auto', on the CPU.
+    The lane was chosen by the first backend of the runner's order, the GPU engine.
+
+    The study this was found on had a pressure and large deformation, which the explicit engine refused then. It takes that now
+    (the pressure follows the surface), so that study stays in-house and on the GPU lane."""
     made = ask(shop.ws, "study.create", name="Pressure pulse", type="dynamic", geometry_id=shop.bar, material="steel", transient={"duration": "0.01 ms", "scheme": "explicit"})
     ask(shop.ws, "study.update", study_id=made.study_id, add={"supports": [FIXED], "loads": [{"kind": "pressure", "faces": {"by": "name", "names": ["load"]}, "magnitude": "1 MPa"}]})
     run = get_command("study.run")
+    assert ask(shop.ws, "study.check", study_id=made.study_id, mesh_id=shop.mesh).solver.backend == "inhouse"
+    assert run.needs_gpu(run.input_model(study_id=made.study_id, mesh_id=shop.mesh)) is (settings().gpu_device is not None)
+    ask(shop.ws, "study.update", study_id=made.study_id, add={"loads": [{"kind": "temperature_change", "delta": "10 K"}]})
     seen = ask(shop.ws, "study.check", study_id=made.study_id, mesh_id=shop.mesh)
     assert (seen.solver.backend, seen.solver.status, seen.solver.device) == ("ccx", "yes", "cpu") and seen.solver.passed_over
     assert store.backend_of_run(shop.ws, store.open_study(shop.ws, made.study_id).spec) == "ccx"
     assert run.needs_gpu(run.input_model(study_id=made.study_id, mesh_id=shop.mesh)) is False
-    ask(shop.ws, "study.update", study_id=made.study_id, nonlinear={"pressure": "dead"})  # now the explicit engine takes it
-    assert ask(shop.ws, "study.check", study_id=made.study_id, mesh_id=shop.mesh).solver.backend == "inhouse"
-    assert run.needs_gpu(run.input_model(study_id=made.study_id, mesh_id=shop.mesh)) is (settings().gpu_device is not None)

@@ -378,10 +378,13 @@ def test_new_inputs_the_engine_does_not_have_are_refused_by_name():
 def test_how_a_pressure_turns_is_read_from_the_study():
     push = {"kind": "pressure", "faces": F1, "magnitude": 1.0e5}
     base = event().model_dump(mode="json")
-    for choice, runs, words in (("dead", True, ""), ("follower", False, "nonlinear.pressure = 'follower'"),
-                                ("auto", False, "with large deformation on, a pressure follows the deformed surface")):
-        study = StudySpec.model_validate({**base, "loads": [push], "nonlinear": {"large_deformation": True, "pressure": choice}})
+    for large, choice, runs, words, planned in (
+            (True, "dead", True, "", "dead"), (True, "follower", True, "", "follower"), (True, "auto", True, "", "follower"),
+            (False, "auto", True, "", "dead"), (False, "dead", True, "", "dead"),
+            (False, "follower", False, "nonlinear.pressure = 'follower' asks for a pressure that follows the deformed surface, and large deformation is off", None)):
+        study = StudySpec.model_validate({**base, "loads": [push], "nonlinear": {"large_deformation": large, "pressure": choice}})
         assert supported(study)[0] is runs and words in supported(study)[1]
+        assert planned is None or plan_study(study).pressure == planned
 
 
 def test_a_moment_and_a_support_on_an_edge_reach_the_engine():

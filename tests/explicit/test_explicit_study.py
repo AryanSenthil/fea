@@ -117,10 +117,10 @@ REFUSED = {
     "a bad option value": (lambda: event(extra={"explicit_dt_safety": 2.0}), "bad_option", "at most 1", InputError),
     "a start velocity in a slow event": (lambda: event("quasi_static", extra={"explicit_initial_velocity": [1.0, 0.0, 0.0]}),
                                          "initial_velocity_in_quasi_static", "no initial velocity", InputError),
-    "a pressure with large deformation": (lambda: event(large=True, loads=[PUSH]), "follower_pressure_not_supported", "follows the deformed surface",
-                                          NotSupportedError),
-    "a pressure asked to follow": (lambda: event(loads=[PUSH], extra={"explicit_pressure": "follower"}), "follower_pressure_not_supported",
-                                   "undeformed surface only", NotSupportedError),
+    "a pressure asked to follow without large deformation": (lambda: event(loads=[PUSH], extra={"explicit_pressure": "follower"}),
+                                                             "follower_pressure_not_supported", "large deformation is off", NotSupportedError),
+    "the same by the field of the study": (lambda: event(loads=[PUSH]).model_copy(update={"nonlinear": NonlinearOptions(large_deformation=False, pressure="follower")}),
+                                           "follower_pressure_not_supported", "nonlinear.pressure = 'follower'", NotSupportedError),
     "a temperature change": (lambda: event(loads=[TemperatureChange(bodies=BodiesById(ids=[1]), delta=50.0)]), "thermal_strain_not_supported", "no thermal strain",
                              NotSupportedError),
     "heat conditions": (lambda: event(thermal=[FixedTemperature(faces=faces(X0), temperature=300.0)]), "thermal_not_supported", "heat conditions",
@@ -147,6 +147,8 @@ def test_supported_accepts_what_the_engine_runs():
         event(),
         event("quasi_static", supports=[Fixed(faces=faces(X0)), Displacement(faces=faces(X1), ux=1e-5)]),
         event(large=True, plastic=True, mat=SOFT_STEEL, rayleigh_alpha=50.0, loads=[Gravity(), ForceLoad(faces=faces(X1), vector=(1.0, 0.0, 0.0))]),
+        event(large=True, loads=[PUSH]),  # with large deformation a pressure follows the surface
+        event(large=True, loads=[PUSH], extra={"explicit_pressure": "follower"}),
         event(large=True, loads=[PUSH], extra={"explicit_pressure": "dead"}),
         event(loads=[PUSH]),  # without large deformation a pressure is a dead load on every engine
         event(extra={"some_other_engine_option": 3}),  # keys of other engines are left alone
@@ -157,7 +159,7 @@ def test_supported_accepts_what_the_engine_runs():
 
 
 def test_several_reasons_are_all_named():
-    study = event(rayleigh_beta=1e-7, solver={"integration": "full"}, large=True, loads=[PUSH])
+    study = event(rayleigh_beta=1e-7, solver={"integration": "full"}, loads=[PUSH], extra={"explicit_pressure": "follower"})
     ok, reason = supported(study)
     assert not ok and reason.count(";") == 2
     with pytest.raises(NotSupportedError) as info:

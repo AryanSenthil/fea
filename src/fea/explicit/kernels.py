@@ -4,6 +4,9 @@ One time step is four launches: ``begin_step`` (bookkeeping), ``kick_drift`` (ha
 boundary conditions, displacement update), ``element_forces`` (stress update and element nodal
 forces) and ``gather_update`` (nodal assembly, acceleration, second half velocity update, energy).
 Nodal assembly is a gather over a fixed node-to-element list, so a rerun is bit-identical.
+A run with pressures that follow the surface has two more, in front of ``gather_update``: ``pressure_faces``
+(the forces of every loaded triangle on its deformed shape) and ``pressure_gather`` (their sum at the nodes,
+again a gather over a fixed list).
 
 Kinematics are total Lagrangian: gradients are taken with respect to the reference configuration
 and strains come from the displacement gradient ``H`` (not from ``F - I``), so float32 keeps its
@@ -42,6 +45,7 @@ def kernels(dtype: str) -> SimpleNamespace:
     V6 = wp.types.vector(6, S)
     M = wp.types.matrix((3, 3), S)
     M103 = wp.types.matrix((10, 3), S)
+    M63 = wp.types.matrix((6, 3), S)
     E6 = wp.types.vector(6, wp.float64)
     f64 = wp.float64
 
@@ -355,6 +359,64 @@ def kernels(dtype: str) -> SimpleNamespace:
         e_visc[e] = e_visc[e] + d_visc
 
     @wp.kernel(enable_backward=False, module=mod)
+    def pressure_faces(
+        tri: wp.array2d(dtype=wp.int32),
+        xrel: wp.array2d(dtype=V),
+        p_tri: wp.array(dtype=S),
+        hist: wp.array(dtype=wp.int32),
+        amp_press: wp.array2d(dtype=S),
+        shp: wp.array2d(dtype=S),
+        dshp_r: wp.array2d(dtype=S),
+        dshp_s: wp.array2d(dtype=S),
+        u: wp.array(dtype=wp.vec3d),
+        cnt: wp.array(dtype=wp.int32),
+        ploc: wp.array2d(dtype=V),
+    ):
+        """Nodal forces of a pressure on one six-node triangle in its deformed shape: f_a = -p sum_q w_q N_a (g1 x g2).
+
+        ``g1 = dx/dr`` and ``g2 = dx/ds`` are taken from the current positions, so ``(g1 x g2) dr ds`` is the outward
+        normal times the deformed area. ``xrel`` holds the reference positions relative to the triangle's first node
+        and the displacements are taken relative to it too (a rigid shift changes no tangent), ``shp`` the shape
+        functions times the weights of the rule, ``p_tri`` the pressure at amplitude 1 and ``hist`` its column in
+        ``amp_press``.
+        """
+        t = wp.tid()
+        p = p_tri[t] * amp_press[cnt[0], hist[t]]
+        u0 = u[tri[t, 0]]
+        x = M63()
+        for b in range(6):
+            x[b] = xrel[t, b] + relative(u, tri[t, b], u0)
+        f = M63()
+        for q in range(shp.shape[0]):
+            g1 = V()
+            g2 = V()
+            for b in range(6):
+                g1 += dshp_r[q, b] * x[b]
+                g2 += dshp_s[q, b] * x[b]
+            n = wp.cross(g1, g2)
+            for a in range(6):
+                f[a] = f[a] - (p * shp[q, a]) * n
+        for a in range(6):
+            ploc[t, a] = f[a]
+
+    @wp.kernel(enable_backward=False, module=mod)
+    def pressure_gather(
+        node: wp.array(dtype=wp.int32),
+        off: wp.array(dtype=wp.int32),
+        slot: wp.array(dtype=wp.int32),
+        ploc: wp.array2d(dtype=V),
+        fol: wp.array(dtype=V),
+    ):
+        """Sum the triangle forces of ``pressure_faces`` at every loaded node, in a fixed order."""
+        k = wp.tid()
+        f = V()
+        for p in range(off[k], off[k + 1]):
+            s = slot[p]
+            t = s // 6
+            f += ploc[t, s - 6 * t]
+        fol[node[k]] = f
+
+    @wp.kernel(enable_backward=False, module=mod)
     def gather_update(
         adj_off: wp.array(dtype=wp.int32),
         adj_slot: wp.array(dtype=wp.int32),
@@ -376,11 +438,15 @@ def kernels(dtype: str) -> SimpleNamespace:
         damping: S,
         fcon: wp.array(dtype=V),
         has_contact: int,
+        fol: wp.array(dtype=V),
+        has_follower: int,
     ):
         """Assemble nodal forces, a(n+1) = (f_ext + f_contact - f_int) / m, v(n+1) = v(n+1/2) + dt/2 a(n+1), and add the work of the step.
 
         ``fcon`` is the contact object's nodal force (read only when ``has_contact`` is not zero). Its work is counted
-        by the contact object, not here. ``vel`` is the velocity in float64, ``v`` its copy (see ``kick_drift``).
+        by the contact object, not here. ``fol`` is the force of the pressures that follow the surface (read only when
+        ``has_follower`` is not zero): it is part of the external force, and its work part of the external work.
+        ``vel`` is the velocity in float64, ``v`` its copy (see ``kick_drift``).
         """
         i = wp.tid()
         dtd = scal[1]
@@ -394,6 +460,8 @@ def kernels(dtype: str) -> SimpleNamespace:
         fx = m * grav[j] + load_free[i]
         for k in range(load_pat.shape[0]):
             fx += amp_load[j, k] * load_pat[k, i]
+        if has_follower != 0:
+            fx += fol[i]
         vh = vel[i]
         f_old = fint[i]
         fx_old = fext[i]
@@ -636,5 +704,6 @@ def kernels(dtype: str) -> SimpleNamespace:
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, gather_update=gather_update,
+        pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         node_energy=node_energy, body_kinetic=body_kinetic, body_internal=body_internal, elem_energy=elem_energy, recover_stress=recover_stress, node_average=node_average,
     )

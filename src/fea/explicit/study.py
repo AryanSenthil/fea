@@ -7,8 +7,10 @@ rather than approximates. ``run_explicit_study`` maps the contract onto ``fea.ex
   event, and the start); ``transient.scheme`` must be ``"explicit"``; ``transient.rayleigh_alpha`` is the
   mass-proportional damping; ``rayleigh_beta`` is refused; ``initial_increment`` is not used (the step follows
   from the stability limit);
-* loads: forces, moments (not with large deformation) and pressures are dead loads from ``fea.fem.loads.assemble_loads``, one pattern per load
-  history, scaled in time by ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
+* loads: forces, moments (not with large deformation) and, without large deformation, pressures are dead loads from
+  ``fea.fem.loads.assemble_loads``, one pattern per load history. With large deformation a pressure follows the surface:
+  at every step it acts normal to the deformed faces, on their deformed area (``nonlinear.pressure`` 'dead' keeps it a
+  dead load). All are scaled in time by ``fea.fem.loads.amplitude_factor``. Without a history a load acts in full from
   time zero in a dynamic event and grows linearly over a quasi-static one (the platform's rule for both).
   Gravity is an acceleration of the lumped nodal masses, not the consistent load vector: with a lumped mass
   only that lets a free body fall without straining;
@@ -74,9 +76,11 @@ from fea.explicit.study_plan import (
     NO_EMULATED,
     OPTION_PREFIX,
     PRESSURE_DEAD,
+    PRESSURE_FOLLOWER,
     PRESSURE_KEY,
     Plan,
     explicit_options,
+    face_pressures,
     nodal_loads,
     option_names,
     plan_study,
@@ -366,10 +370,14 @@ def _assumptions(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]
         add("material", _material_statement(body, model, materials[body]))
     add("material", "No rate effects, damage, failure or element erosion: a material never breaks or softens.")
     if study.nonlinear.large_deformation:  # without it the shared list already says that loads are dead
-        dead = any(isinstance(load, PressureLoad) for load in study.loads)
-        add("load", "Loads keep their original direction and area as the part deforms (dead loads)"
-                    + (f", pressures included, by {given_as(study, 'nonlinear.pressure', PRESSURE_KEY)} = '{PRESSURE_DEAD}'." if dead else "."),
-            "owner" if dead else "engine")
+        has_pressure = any(isinstance(load, PressureLoad) for load in study.loads)
+        if has_pressure and plan.pressure == PRESSURE_FOLLOWER:
+            add("load", "A pressure follows the surface: at every time step it acts normal to the deformed faces, on their deformed area. "
+                        "Forces keep their original direction as the part deforms (dead loads).")
+        else:
+            add("load", "Loads keep their original direction and area as the part deforms (dead loads)"
+                        + (f", pressures included, by {given_as(study, 'nonlinear.pressure', PRESSURE_KEY)} = '{PRESSURE_DEAD}'." if has_pressure else "."),
+                "owner" if has_pressure else "engine")
     if o["explicit_initial_velocity"]:
         where = "; ".join(f"{'every body' if body is None else f'body {body}'} at ({', '.join(f'{x:g}' for x in v)}) m/s"
                           for body, v in o["explicit_initial_velocity"].items())
@@ -477,6 +485,7 @@ def _result(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], pla
         "mass": outcome.mass_total - outcome.mass_added, "mass_added": outcome.mass_added,
         "mass_scaled_elements": outcome.mass_scaled_elements, "mass_scaling_dt": plan.mass_scaling_dt,
         "damping_alpha": float(study.transient.rayleigh_alpha),
+        "pressure": plan.pressure if any(isinstance(load, PressureLoad) for load in study.loads) else None,  # "follower" or "dead"
         "energy_balance_error": checks[0].value, "peak_kinetic_energy": float(energy["kinetic"].max()) if energy["kinetic"].size else 0.0,
         "kinetic_energy_share": share,
         "element_steps_per_second": outcome.element_steps_per_second,
@@ -568,7 +577,8 @@ def run_explicit_study(
         outcome = run_explicit(
             mesh, materials, duration=plan.duration, f_ext=loads or None, fixed_dofs=plan.fixed_dofs, prescribed=plan.prescribed or None,
             initial_velocity=plan.initial_velocity, output_interval=plan.output_interval, device=plan.device, dtype=plan.dtype,
-            options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options))
+            options=options, progress=report, cancel=stop, contact=contact_setup(mesh, study, plan.options),
+            pressure=face_pressures(study, plan) or None)
     except InputError as exc:
         if exc.code == "initial_penetration":
             raise explain_start_penetration(exc, mesh, study, plan.options) from exc
