@@ -13,8 +13,8 @@ You are one of about a dozen builders working in parallel on the same folder, ea
 ## The machine and the environment
 
 - Windows 11, Threadripper 3990X (64 cores), 128 GB, 2x RTX A6000 48 GB (sm_86; FP64 is 1/64 the speed of FP32 on these cards), driver 597.06.
-- Project root: `C:\Users\hello\Documents\FEA_draft`. Work only inside it.
-- Python: `C:\Users\hello\Documents\FEA_draft\.venv\Scripts\python.exe` (CPython 3.14.11). Every package you need is already installed; see `pyproject.toml`.
+- Project root: `<project folder>`. Work only inside it.
+- Python: `<project folder>\.venv\Scripts\python.exe` (CPython 3.14.11). Every package you need is already installed; see `pyproject.toml`.
   - Run tests with `.venv/Scripts/python.exe -m pytest tests/<your area> -q` from the project root. `tests/conftest.py` puts `src` on the path and sets the runtime environment.
   - Lint with `.venv/Scripts/ruff.exe check src/fea/<your area> tests/<your area>` and fix what it reports.
 - Do not run `uv add`, `uv sync`, `uv lock`, `pip install`, `pixi add`, winget or any installer. Do not edit `pyproject.toml`, `uv.lock`, `oracle/pixi.toml` or `tools.lock.json`. If you need a package that is missing, say so in your report and work around it.

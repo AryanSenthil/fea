@@ -33,6 +33,7 @@ def machine(monkeypatch, tmp_path):
         monkeypatch.setenv("FEA_ROOT", str(tmp_path))
         monkeypatch.setattr(sched, "_nvml_cards", lambda: list(cards))
         monkeypatch.setattr(sched, "_compute_gpu_indices", lambda: [i for i, display in cards if not display] or [i for i, _ in cards])
+        monkeypatch.setattr("fea.core.config._nvml_cards", lambda: tuple(display for _, display in cards))
         project_root.cache_clear()
         settings.cache_clear()
 
@@ -92,11 +93,11 @@ def test_a_card_named_twice_is_refused(machine):
 
 
 def test_the_default_card_number_stops_no_engine(machine):
-    """gpu_device is 1 when nobody set it; a machine with one card, or none, still starts."""
+    """Nobody set gpu_device: it is the card the machine has, and a machine without a card still starts."""
     machine([(0, True)])
-    assert job_cards() == [0]
+    assert job_cards() == [0] and settings().gpu_device == 0 and not settings().gpu_device_set
     machine([])
-    assert job_cards() == []
+    assert job_cards() == [] and settings().gpu_device == 0  # a number: "none" would be the owner's switch
 
 
 # ------------------------------------------------------------------------------- system.settings
@@ -129,8 +130,11 @@ def test_settings_say_which_cards_the_jobs_use(machine, workspace):
 
 
 def test_settings_claim_no_card_that_is_not_used(machine, workspace):
-    machine([(0, True)])  # one card: the default gpu_device, 1, does not exist
+    machine([(0, True)])  # one card and nothing set: gpu_device was 1 here, a card the machine does not have
     out = _told(workspace)
+    assert out.gpu_device == 0 and out.sources["gpu_device"] == "chosen by the engine" and out.job_gpus == [0] and not out.notes
+    machine([(0, True)], FEA_GPU_DEVICE="1")  # asked for, and not there
+    out = _told(workspace, lanes=None)
     assert out.job_gpus == [0] and any("gpu_device is 1" in n and "does not have" in n for n in out.notes)
     machine()
     out = _told(workspace, lanes=tuple(make_lanes(1, 2, [0], pin=False)))  # an engine given its lanes by a script
@@ -166,6 +170,46 @@ def test_settings_say_what_a_running_engine_does_not_use(machine, workspace, tmp
     assert any("gpu_lane," in n and "no effect" in n for n in out.notes) and not any("doctor" in n for n in out.notes)
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_settings_name_the_source_of_a_file_with_a_byte_order_mark(machine, workspace, tmp_path, encoding):
+    """The values were right, and the command said that the file could not be read and called each of them a default."""
+    machine()
+    (tmp_path / "machine.toml").write_text("gpu_device = 0\ncpu_threads = 8\n", encoding=encoding)
+    settings.cache_clear()
+    out = _told(workspace)
+    assert (out.gpu_device, out.cpu_threads) == (0, 8) and out.sources["gpu_device"] == out.sources["cpu_threads"] == "machine.toml"
+    assert out.job_gpus_from == "gpu_device (machine.toml)" and not out.notes
+
+
+def test_settings_without_a_file(machine, workspace, tmp_path):
+    machine()
+    (tmp_path / "machine.toml").unlink()
+    settings.cache_clear()
+    out = _told(workspace)
+    assert out.machine_toml is None and out.sources["cpu_threads"] == "default" and out.sources["gpu_device"] == "chosen by the engine" and not out.notes
+
+
+def test_settings_answer_when_the_file_was_broken_after_the_start(machine, workspace, tmp_path):
+    machine(toml="gpu_device = 1")
+    lanes = tuple(default_lanes())
+    (tmp_path / "machine.toml").write_text("gpu_device = \n", encoding="utf-8")
+    out = _told(workspace, lanes=lanes)
+    assert out.gpu_device == 1 and out.sources["gpu_device"] == "given when the engine was started"
+    assert any(n.startswith("machine.toml could not be read") for n in out.notes) and any("the next start will fail" in n for n in out.notes)
+    (tmp_path / "machine.toml").write_text("cpu_threads = 'many'\n", encoding="utf-8")  # a value that cannot be used: the command ended with an error
+    assert any("the next start will fail" in n and "'many'" in n for n in _told(workspace, lanes=lanes).notes)
+
+
+def test_settings_say_that_the_engine_chose_the_card(machine, workspace):
+    machine([(0, False), (1, False)])  # two cards for the jobs, and card 1 for the engine's own process
+    out = _told(workspace)
+    assert out.job_gpus == [0, 1] and out.gpu_device == 1 and out.sources["gpu_device"] == "chosen by the engine"
+    note, = out.notes
+    assert note.startswith("gpu_device 1 was chosen by the engine") and "jobs use card 0, card 1" in note and "default" not in note
+    machine([(0, False), (1, False)])
+    assert _told(workspace, lanes=None).job_gpus_from == "gpu_device (chosen by the engine)"
+
+
 def test_the_engine_tells_its_commands_its_lanes(machine, workspace):
     machine(FEA_GPU_DEVICE="0")
     with EngineService(workspace) as engine:
@@ -193,3 +237,24 @@ def test_the_doctor_names_the_cards_of_the_jobs(monkeypatch):
     assert status == "fail" and "GPU 5" in message and "does not start" in message and "gpu_lanes" in hint
     status, message, _ = _checked(gpu_device=9, gpu_device_set=True)["gpu.compute_device"]
     assert status == "fail" and "does not start" in message
+
+
+def test_the_doctor_says_who_chose_the_card(monkeypatch):
+    monkeypatch.delenv("FEA_GPU_DEVICE", raising=False)
+    status, message, _ = _checked()["gpu.compute_device"]
+    assert status == "pass" and "chosen by the engine" in message
+    status, message, _ = _checked(gpu_device_set=True)["gpu.compute_device"]
+    assert status == "pass" and "chosen by the engine" not in message
+
+
+def test_a_one_card_machine_without_settings_has_no_failed_card_check(machine):
+    """It was a failed check, and every deep GPU check failed with it: the default was card 1."""
+    machine([(0, True)])
+    card = {"index": 0, "name": "Card", "memory_gib": 24.0, "compute_capability": [8, 6], "drives_display": True,
+            "driver_model": "WDDM", "bus_id": "00000000:01:00.0"}
+    ctx = doctor._Ctx(settings=settings(), tools_lock={}, machine={}, cards=[card])
+    sink = doctor._Sink()
+    doctor._check_compute_device(sink, ctx)
+    (check,) = sink.checks
+    assert check.status == "warn" and check.value == 0 and "also drives a display" in check.message
+    assert doctor._deep_gpu_index(ctx) == (0, "")

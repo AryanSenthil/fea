@@ -13,4 +13,4 @@ Key questions:
 
 Suggested sources: Tauri, Electron and Qt documentation; MCP SDK documentation; NVIDIA Warp, CuPy and cuDSS documentation; VTK and HDF5 documentation; license texts and FAQs (GNU, OCCT); experience reports from developers who built desktop engineering tools with these stacks.
 
-Save your report to C:\Users\hello\OneDrive\fea\research\raw\fable-03-architecture-roadmap.md
+Save your report to <user folder>\OneDrive\fea\research\raw\fable-03-architecture-roadmap.md

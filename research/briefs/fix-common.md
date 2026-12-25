@@ -1,6 +1,6 @@
 # Fix brief: acting on an independent review (2026-12-22)
 
-You work in `C:\Users\hello\Documents\FEA_draft`, a private finite element engine. About 20 other agents are editing other files at the same time.
+You work in `<project folder>`, a private finite element engine. About 20 other agents are editing other files at the same time.
 
 Read first, in this order:
 

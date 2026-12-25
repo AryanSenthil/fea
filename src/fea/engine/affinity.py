@@ -1,7 +1,7 @@
 """Processor groups, NUMA nodes and CPU lanes on Windows: read the topology, plan lanes, pin processes.
 
-What Windows lets you do (Windows 11, measured on the 128-thread machine, see
-``tests/engine/test_affinity.py`` and ``scratch/engine_windows/exp_groups.py``):
+What Windows lets you do (Windows 11, measured on a machine with 128 threads, see
+``tests/engine/test_affinity.py``):
 
 - More than 64 logical processors are split into processor groups of at most 64. Since Windows 11 a
   process is *not* confined to one group: by default its threads may run on every processor of every
@@ -516,7 +516,7 @@ def plan_lanes(n_cpu_lanes: int, threads_per_lane: int, *, smt: bool = False) ->
     With ``smt=False`` a lane runs one thread per core and leaves the hyper-thread siblings free (for
     the engine, the mesher's helpers and the desktop). With ``smt=True`` it uses every processor of its
     cores and needs fewer cores. Lanes are spread round-robin over the groups; inside a group cores are taken in
-    L3-cache order, so a 16-core lane on a 3990X sits on whole CCDs. Every lane runs on exactly
+    L3-cache order, so a 16-core lane on a processor with 8-core CCDs sits on whole CCDs. Every lane runs on exactly
     ``threads_per_lane`` processors, or the plan is refused.
     """
     _require_windows()
@@ -609,10 +609,10 @@ def default_lane_plan(*, threads_per_lane: int | None = None, n_lanes: int | Non
     never more than the cores of the largest processor group (a lane cannot span groups). Lanes: the argument,
     else ``settings().cpu_lanes``, else as many as fit: the lanes that fit in each group, added up, limited by
     memory (``usable_memory_bytes`` // ``MIN_LANE_MEMORY_BYTES``) and ``MAX_CPU_LANES``, at least 1. A machine
-    with fewer cores than threads gets one lane of all the cores of a group. Gives 4 x 16 on the 64-core machine
-    and 2 x 16 on the 32-core one. ``memory_bytes`` of each lane is an equal share of the usable memory: what is
-    left after ``RESERVED_MEMORY_BYTES``, and at least half the machine's memory. It is information; a cap on a
-    lane comes only from ``settings().lane_memory_gb``.
+    with fewer cores than threads gets one lane of all the cores of a group. For example, with 16 threads
+    64 cores give 4 lanes and 32 cores give 2. ``memory_bytes`` of each lane is an equal share of the usable
+    memory: what is left after ``RESERVED_MEMORY_BYTES``, and at least half the machine's memory. It is
+    information; a cap on a lane comes only from ``settings().lane_memory_gb``.
     """
     _require_windows()
     import psutil

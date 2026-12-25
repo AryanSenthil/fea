@@ -483,15 +483,12 @@ _SHAPES_LOCK = threading.Lock()  # guards _SHAPES; shapes are loaded outside it
 
 def _load_model_shape(model: GeometryModel) -> Any | None:
     """The model's cached shape via ``fea.geometry.store.load_shape``, else read from ``brep_path``, else None."""
+    from fea.geometry.store import load_shape
+
     try:
-        from fea.geometry.store import load_shape  # builder G1's engine; may not exist yet
-    except ImportError:
-        load_shape = None
-    if load_shape is not None:
-        try:
-            return load_shape(model)
-        except Exception as exc:
-            log.warning("load_shape failed for model %s (%s); reading the .brep directly", model.id, exc)
+        return load_shape(model)
+    except Exception as exc:
+        log.warning("load_shape failed for model %s (%s); reading the .brep directly", model.id, exc)
     path = Path(model.brep_path) if model.brep_path else None
     if path is None or not path.is_file():
         return None

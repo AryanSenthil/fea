@@ -613,13 +613,11 @@ def _certified_quality(mesh: Mesh, threads: int, allow_invalid: bool) -> tuple[d
     """The quality gate's full report (``fea.mesh.quality.mesh_quality``) as plain data, and warnings from it.
 
     The gate bounds the Jacobian over the whole curved element, so it sees folded elements that quadrature
-    points miss. It is another engine's module: when it is absent or fails, the mesh is still returned and
-    the reason is recorded. When it finds invalid elements, ``MeshError`` is raised unless ``allow_invalid``.
+    points miss. When it fails, the mesh is still returned and the reason is recorded. When it finds invalid
+    elements, ``MeshError`` is raised unless ``allow_invalid``.
     """
-    try:
-        from fea.mesh.quality import mesh_quality
-    except ImportError:
-        return None, ["the certified quality report was not made: fea.mesh.quality is not available"]
+    from fea.mesh.quality import mesh_quality
+
     try:
         report = mesh_quality(mesh, backend="cpu", threads=threads)
     except Exception as exc:  # noqa: BLE001 - a failing report must not cost the owner the mesh

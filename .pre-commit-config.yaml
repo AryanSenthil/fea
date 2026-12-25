@@ -1,0 +1,43 @@
+# Checks before a commit and before a push. Read by pre-commit and by prek; neither comes with this project.
+# Every hook is local and uses the tools of the project's own environment (.venv) and uv, so nothing is downloaded.
+#   install:      prek install --hook-type pre-commit --hook-type pre-push     (or the same with pre-commit)
+#   run by hand:  prek run --all-files
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        language: system
+        entry: .venv/Scripts/python.exe -m ruff check --no-cache --force-exclude
+        types_or: [python, pyi]
+      - id: uv-lock-check
+        name: uv.lock matches pyproject.toml
+        language: system
+        entry: uv lock --check --offline
+        files: ^(pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+      - id: test-sets
+        name: the smoke and T0 lists name tests that exist
+        language: system
+        entry: .venv/Scripts/python.exe -m pytest tests/test_suite_rules.py -q -p no:cacheprovider -k "listed or package"
+        files: ^(tests/.*\.py|src/fea/[^/]+/__init__\.py)$
+        pass_filenames: false
+      - id: no-user-folder
+        name: no folder of a user's machine (write <project folder>)
+        language: pygrep
+        entry: '([A-Za-z]:[\\/]+|(?<!\w)/[a-z]/)Users[\\/]+(?!someone\b)\w'
+        files: ^((src|tests|docs|scripts|research|verify|oracle)/|README\.md$|pyproject\.toml$|tools\.lock\.json$)
+      - id: no-private-key
+        name: no private key
+        language: pygrep
+        entry: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+        types: [text]
+      - id: smoke
+        name: smoke set (under two minutes)
+        language: system
+        entry: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false

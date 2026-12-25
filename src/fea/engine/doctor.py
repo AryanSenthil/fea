@@ -29,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -41,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from fea.core.config import RUNTIME_ENV, Settings, settings
+from fea.core.config import RUNTIME_ENV, Settings, read_toml, settings
 
 if TYPE_CHECKING:
     from fea.core.results import Check
@@ -457,9 +456,11 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
+    from fea.core.errors import InputError
+
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return read_toml(path)
+    except (InputError, OSError):
         return {}
 
 
@@ -623,7 +624,7 @@ def _check_cpu(sink: _Sink, ctx: _Ctx) -> None:
     sink.facts.update({"machine.cpu": name, "machine.physical_cores": physical, "machine.logical_cores": logical})
     sink.add("machine", "machine.cpu", "pass" if physical else "warn",
              f"{name}: {physical} cores, {logical} logical processors", value=physical,
-             expected="core count is per machine (A: 64, B: 32)")
+             expected="the core count differs from machine to machine")
     threads = ctx.settings.cpu_threads
     sink.facts["settings.cpu_threads"] = threads
     ok = 0 < threads <= max(physical, 1)
@@ -644,7 +645,7 @@ def _check_processor_groups(sink: _Sink, ctx: _Ctx) -> None:
     sink.facts["machine.processor_groups"] = groups
     if len(groups) > 1:
         msg = (f"{len(groups)} processor groups ({' + '.join(map(str, groups))} logical processors): "
-               "a worker sees one group unless its affinity is set")
+               "on Windows 11 a process may run on all of them; a job pinned to a CPU lane stays inside one")
     else:
         msg = f"1 processor group ({groups[0] if groups else 0} logical processors)"
     sink.add("machine", "machine.processor_groups", "info", msg, value=len(groups))
@@ -855,11 +856,19 @@ def _cuda_runtime() -> tuple[str, str]:
     return "", "no CUDA runtime wheel installed"
 
 
+def _no_card_needed(ctx: _Ctx) -> bool:
+    """GPU use is switched off (gpu_device "none", no card in gpu_lanes) and machine.toml does not expect a card or a driver."""
+    return ctx.settings.gpu_device is None and not ctx.settings.gpu_lanes and not ctx.expect.get("gpu_count") and not ctx.expect.get("driver")
+
+
 def _check_gpus(sink: _Sink, ctx: _Ctx) -> None:
     try:
         driver, cuda, cards, source = _nvml_cards()
     except Exception as exc:  # noqa: BLE001 - no NVML means no NVIDIA driver; that is a finding
         sink.facts["gpu.count"] = 0
+        if _no_card_needed(ctx):
+            sink.add("gpu", "gpu.nvml", "info", f"no NVIDIA driver was found ({type(exc).__name__}: {exc}); GPU use is switched off, so none is needed")
+            return
         sink.add("gpu", "gpu.nvml", "fail", f"NVML could not be loaded: {type(exc).__name__}: {exc}",
                  expected="an NVIDIA driver with NVML",
                  hint="install the NVIDIA RTX Enterprise driver (the same build on both machines); "
@@ -877,10 +886,13 @@ def _check_gpus(sink: _Sink, ctx: _Ctx) -> None:
         "gpu.cuda_driver": cuda_text,
         "gpu.cuda_runtime": runtime,
     })
-    sink.add("gpu", "gpu.cards", "pass" if cards else "fail",
-             f"{len(cards)} NVIDIA GPU(s) in PCI bus order ({source}): " + ", ".join(c["name"] for c in cards),
-             value=len(cards), expected="GPU count is per machine (A: 2, B: 1)",
-             hint="" if cards else "NVML sees no GPU; check the card and the driver")
+    if not cards and _no_card_needed(ctx):
+        sink.add("gpu", "gpu.cards", "info", "no NVIDIA GPU was found; GPU use is switched off, so none is needed", value=0)
+    else:
+        sink.add("gpu", "gpu.cards", "pass" if cards else "fail",
+                 f"{len(cards)} NVIDIA GPU(s) in PCI bus order ({source}): " + ", ".join(c["name"] for c in cards),
+                 value=len(cards), expected="at least 1 NVIDIA GPU",
+                 hint="" if cards else "NVML sees no GPU; check the card and the driver")
     for c in cards:
         cc = tuple(c["compute_capability"])
         role = "drives a display" if c["display_active"] else ("display attached" if c["drives_display"] else "no display")
@@ -977,7 +989,7 @@ def _check_compute_device(sink: _Sink, ctx: _Ctx) -> None:
                  f"GPU work in this process falls back to {fallback}"
                  + (", and the engine does not start with it" if ctx.settings.gpu_lanes is None and ctx.settings.gpu_device_set else ""),
                  value=idx, expected=f"0..{len(cards) - 1}",
-                 hint="set gpu_device in machine.toml (or FEA_GPU_DEVICE) to a card that exists; on a one-GPU machine use 0")
+                 hint="set gpu_device in machine.toml (or FEA_GPU_DEVICE) to a card that exists, or remove it and the engine chooses one")
         return
     card = cards[idx]
     sink.facts.update({
@@ -989,6 +1001,8 @@ def _check_compute_device(sink: _Sink, ctx: _Ctx) -> None:
         "gpu.compute.driver_model": card["driver_model"],
     })
     msg = f"compute device {idx} is {card['name']} on bus {_short_bus(card['bus_id'])}"
+    if not ctx.settings.gpu_device_set:
+        msg += " (chosen by the engine: gpu_device is not set)"
     if card["drives_display"]:
         sink.add("gpu", "gpu.compute_device", "warn", msg + ", which also drives a display", value=idx,
                  expected="a card that drives no display",
@@ -1034,7 +1048,7 @@ def _check_interpreter(sink: _Sink, ctx: _Ctx) -> None:
     pinned_file = ctx.root / ".python-version"
     if not want and pinned_file.is_file():
         want = pinned_file.read_text(encoding="utf-8").strip()
-    uv_dir = os.environ.get("UV_PYTHON_INSTALL_DIR") or ctx.tools_lock.get("python", {}).get("dir") or ""
+    uv_dir = os.environ.get("UV_PYTHON_INSTALL_DIR") or str(Path.home() / ".local" / "uv" / "python")  # as scripts/env.ps1 sets it
     sink.facts["python.version"] = version
     sink.facts["python.executable"] = str(sys.executable)
     problems, hints = [], []
@@ -1044,13 +1058,13 @@ def _check_interpreter(sink: _Sink, ctx: _Ctx) -> None:
     if want and version != want:
         problems.append(f"the plan pins {want}")
         hints.append(f"'uv python install {want}' and 'uv sync --locked'")
-    from_uv = bool(uv_dir) and _is_under(base, Path(uv_dir))
+    from_uv = _is_under(base, Path(uv_dir))
     where = f"from uv's directory {uv_dir}" if from_uv else f"base interpreter {base}"
     msg = f"Python {version} at {sys.executable} ({where})"
     if problems:
         sink.add("python", "python.interpreter", "fail", msg + ": " + "; ".join(problems), value=version,
                  expected=f"CPython {want} from uv", hint="; ".join(hints))
-    elif uv_dir and not from_uv:
+    elif not from_uv:
         sink.add("python", "python.interpreter", "warn", msg, value=version, expected=f"CPython {want} under {uv_dir}",
                  hint="the interpreter is not uv's managed CPython; recreate .venv with 'uv sync --locked'")
     else:
@@ -1480,8 +1494,10 @@ def _version_probe(name: str, label: str, exe: Path, want: str) -> Probe:
 _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".conda", ".whl")
 
 
-def _archive_checks(root: Path, lock: dict[str, Any]) -> ProbeOutcome:
-    """Hashes of the downloaded tool archives still on disk against tools.lock.json."""
+def _archive_checks(root: Path, lock: dict[str, Any], programs: dict[str, Path]) -> ProbeOutcome:
+    """Hashes of the downloaded tool archives still on disk against tools.lock.json.
+
+    ``programs``: where the installed copy of an entry is that is not unpacked into the project folder (no ``unpacked_to``)."""
     tools = root / "tools"
     archives = [p for p in tools.rglob("*") if p.is_file() and p.suffix.lower() in _ARCHIVE_SUFFIXES] if tools.is_dir() else []
     hashes: dict[Path, str] = {}
@@ -1500,9 +1516,7 @@ def _archive_checks(root: Path, lock: dict[str, Any]) -> ProbeOutcome:
             if hashes[p] == want:
                 matched = p
                 break
-        installed = entry.get("installed_to") or entry.get("unpacked_to") or ""
-        if installed and not Path(installed).is_absolute():
-            installed = str(root / installed)
+        installed = root / entry["unpacked_to"] if entry.get("unpacked_to") else programs.get(key)
         version = entry.get("version", "")
         if matched:
             size_ok = not entry.get("bytes") or matched.stat().st_size == int(entry["bytes"])
@@ -1521,7 +1535,7 @@ def _archive_checks(root: Path, lock: dict[str, Any]) -> ProbeOutcome:
                                       hint="the archive is not the locked download; fetch it again from the URL in "
                                            "tools.lock.json and compare the hash before unpacking"))
         else:
-            present = bool(installed) and Path(installed).exists()
+            present = installed is not None and installed.exists()
             checks.append(DoctorCheck(area="tools", name=f"tools.archive.{key}", status="info",
                                       message=f"{key} {version}: archive not kept, so its hash cannot be re-checked; "
                                               f"installed copy {'present' if present else 'missing'} at {installed or '?'}",
@@ -1588,10 +1602,11 @@ def _tool_tasks(ctx: _Ctx) -> list[Callable[[], ProbeOutcome]]:
         tasks.append(_missing("tools.ccx_conda", f"conda-forge CalculiX was not found at {s.ccx_conda}", _ORACLE_HINT))
     tasks.append(lambda: run_probe(_gmsh_probe()))
     tasks.append(lambda: run_probe(_ocp_probe()))
-    tasks.append(lambda: _archive_checks(root, lock))
+    pixi_home = Path.home() / ".local" / "bin" / "pixi.exe"  # where scripts/setup.ps1 puts it
+    pixi = _find_exe("pixi", pixi_home)
+    tasks.append(lambda: _archive_checks(root, lock, {"pixi": pixi or pixi_home}))
     tasks.append(lambda: _exe_hashes(s))
     pixi_entry = lock.get("pixi", {})
-    pixi = _find_exe("pixi", pixi_entry.get("installed_to"), Path.home() / ".local" / "bin" / "pixi.exe")
     if pixi:
         tasks.append(lambda: run_probe(_version_probe("pixi", "pixi", pixi, str(pixi_entry.get("version", "")))))
     else:
@@ -2074,14 +2089,14 @@ COMPARE_EXPECTED = {
     "machine.host": "different computers",
     "machine.windows": "Windows builds may differ; recheck if a GPU result differs",
     "machine.cpu": "different processors",
-    "machine.physical_cores": "core counts differ (A: 64, B: 32); lanes follow the hardware",
+    "machine.physical_cores": "core counts differ; lanes follow the hardware",
     "machine.logical_cores": "core counts differ; lanes follow the hardware",
     "machine.processor_groups": "processor groups follow the core count",
     "machine.memory_gib": "installed memory differs",
     "machine.volumes": "disk layout differs",
     "machine.project_drive": "disk layout differs",
     "machine.power_plan": "the power plan is a per-machine choice",
-    "gpu.count": "GPU counts differ (A: 2, B: 1)",
+    "gpu.count": "GPU counts differ; which cards compute follows from it",
     "gpu.names": "GPU counts differ",
     "gpu.display": "which card drives the display follows the GPU count",
     "settings.": "per-machine settings (machine.toml)",

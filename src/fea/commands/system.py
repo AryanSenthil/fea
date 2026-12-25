@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 import fea
-from fea.core.config import RUNTIME_ENV, Settings, project_root, settings
+from fea.core.config import RUNTIME_ENV, Settings, project_root, read_toml, settings
 from fea.core.errors import FeaError, InputError
 from fea.engine.doctor import AREAS, DoctorReport, run_doctor
 from fea.engine.registry import REGISTRY, Context, command
@@ -234,7 +234,8 @@ class SettingsOutput(BaseModel):
     lane_threads: int | None = Field(description="Threads of a CPU lane. null: cpu_threads.")
     lane_memory_gb: float | None = Field(description="Memory cap of a job. null or 0: no cap.")
     sources: dict[str, str] = Field(description=(
-        "setting -> 'environment FEA_...', 'machine.toml' or 'default'; for the workspace also 'given when the engine was started', "
+        "setting -> 'environment FEA_...', 'machine.toml' or 'default'; for gpu_device 'chosen by the engine' in place of 'default'; "
+        "for the workspace also 'given when the engine was started', "
         "when it serves another folder than the settings name"))
     machine_toml: str | None = Field(description="path of machine.toml, None when there is none")
     runtime_env: dict[str, str | None] = Field(description="the variables apply_runtime_env sets, as this process has them")
@@ -272,8 +273,8 @@ def _cards_for_jobs(s: Settings, lanes: tuple[LaneSpec, ...] | None, sources: di
               "compute cards": "the cards that drive no display, or all when each drives one (neither gpu_lanes nor gpu_device is set)"}[rule]
     if used != ([s.gpu_device] if s.gpu_device is not None else []):
         jobs = f"jobs use {', '.join(f'card {g}' for g in used)}" if used else "jobs get no card"
-        if sources["gpu_device"] == "default":
-            notes.append(f"gpu_device {s.gpu_device} is only the default; {jobs}")
+        if not s.gpu_device_set:
+            notes.append(f"gpu_device {s.gpu_device} was chosen by the engine, for GPU work in its own process; {jobs}")
         else:
             notes.append(f"gpu_device ({sources['gpu_device']}) does not choose the card of the jobs, because gpu_lanes is set too; {jobs}")
     return used, chosen, notes
@@ -283,7 +284,7 @@ def _changed_since_start(s: Settings, sources: dict[str, str]) -> list[str]:
     """What machine.toml says now and this process does not use, because it read the file when it started."""
     try:
         now = settings.__wrapped__()
-    except (OSError, ValueError, TypeError) as exc:
+    except (FeaError, OSError, ValueError, TypeError) as exc:
         return [f"machine.toml or an FEA_ variable cannot be read as it is now, and the next start will fail: {exc}"]
     return [f"machine.toml now gives {key} = {getattr(now, key)}, but this engine started with {getattr(s, key)}: restart it to use the new value"
             for key in sources if getattr(now, key, None) != getattr(s, key, None)]
@@ -305,16 +306,16 @@ def show_settings(ctx: Context, args: NoArgs) -> SettingsOutput:
     job_gpus says which cards jobs really use: those of gpu_lanes, else gpu_device when it was given, else the cards
     that drive no display. The engine reads its settings once, when it starts; notes say what has changed since.
     'workspace' is the folder this engine serves, also when it was started with another one than the settings name."""
-    import tomllib
-
     s = settings()
     toml_path = s.root / "machine.toml"
     machine: dict[str, Any] = {}
     notes: list[str] = []
     if toml_path.is_file():
         try:
-            machine = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            machine = read_toml(toml_path)
+        except FeaError as exc:
+            notes.append(exc.message)
+        except OSError as exc:
             notes.append(f"machine.toml could not be read: {exc}")
     sources = {}
     for key, env in SETTING_SOURCES.items():
@@ -326,6 +327,10 @@ def show_settings(ctx: Context, args: NoArgs) -> SettingsOutput:
             sources[key] = "default"
             if key in machine:
                 notes.append(f"machine.toml sets {key} = {machine[key]!r}, which is ignored because it is empty")
+    if not s.gpu_device_set:  # there is no fixed default: the settings chose it from the cards of the machine
+        sources["gpu_device"] = "chosen by the engine"
+    elif sources["gpu_device"] == "default":  # machine.toml named it when the engine started and does not any more
+        sources["gpu_device"] = "given when the engine was started"
     notes += [f"machine.toml sets {key}, which is not a setting this engine knows: it has no effect"
               for key in machine if key not in SETTING_SOURCES and key not in _OTHER_TOML_KEYS]
     notes += _changed_since_start(s, sources)

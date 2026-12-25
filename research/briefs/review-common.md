@@ -4,7 +4,7 @@
 Tomorrow (2026-12-19, daytime) the owner starts the actual build of a local, AI-first FEA platform. Before construction, every tool the plan has chosen must be challenged. The owner's criteria, in their words: **best in class, open source, highly customizable.** Also: **check all the work**. Prior research may hold stale facts, wrong versions, licenses or Windows claims, and items that contradict the owner's decisions.
 
 ## Project root (new location)
-`C:\Users\hello\Documents\FEA_draft` (moved out of OneDrive on 2026-12-19). Read from here, not from the old OneDrive path.
+`<project folder>` (moved out of OneDrive on 2026-12-19). Read from here, not from the old OneDrive path.
 - `research\synthesis\owner-decisions.md`: **The owner's decisions. They override everything else.** Read it first and in full.
 - `research\synthesis\synthesis.md`: the reconciled plan from 11 research reports (2026-12-18).
 - `research\raw\*.md`: the source reports. The newest are opus-11 (mesh and geometry speed), opus-12 (fast solve methods) and opus-13 (engine toolchain, which may still be arriving).

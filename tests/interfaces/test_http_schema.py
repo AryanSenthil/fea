@@ -3,7 +3,6 @@
 import importlib
 import pkgutil
 
-import pytest
 import test_http_commands as shared
 from pydantic import BaseModel, Field
 from test_http_commands import TOKEN
@@ -82,25 +81,24 @@ def test_titles_stripped_by_fastmcp_do_not_change_the_hash():
     assert schema_hash(raw_in, raw_out) == schema_hash(stripped_in, stripped_out)
 
 
+#: Commands the engine had when the build was finished (2026-12-23). More may come; fewer means some were lost.
+FEWEST_COMMANDS = 61
+
+
 def _load_real_commands() -> list[str]:
+    """Import every public module of ``fea.commands``; one that does not import fails the test."""
     import fea.commands as pkg
 
-    loaded = []
-    for mod in pkgutil.iter_modules(pkg.__path__):
-        try:
-            importlib.import_module(f"{pkg.__name__}.{mod.name}")
-            loaded.append(mod.name)
-        except Exception:  # noqa: BLE001 - another builder's module may be unfinished
-            continue
-    return loaded
+    names = [mod.name for mod in pkgutil.iter_modules(pkg.__path__) if not mod.name.startswith("_")]
+    return [importlib.import_module(f"{pkg.__name__}.{name}").__name__ for name in names]
 
 
 def test_real_commands_are_served_with_identical_schemas(engine):
-    """Every command the other builders registered gets a route whose OpenAPI schemas equal the registry's."""
-    _load_real_commands()
+    """Every command of the engine gets a route whose OpenAPI schemas equal the registry's."""
+    modules = _load_real_commands()
     real = sorted(n for n in REGISTRY if not n.startswith(("testhttp.", "test.")))
-    if not real:
-        pytest.skip("no real commands are registered yet")
+    assert set(modules) <= {REGISTRY[n].handler.__module__ for n in real}, "a command module registered no command"
+    assert len(real) >= FEWEST_COMMANDS, real
     real_app = create_app(engine, token=TOKEN)
     assert not real_app.state.skipped_commands, real_app.state.skipped_commands
     fp = schema_fingerprint(real_app)

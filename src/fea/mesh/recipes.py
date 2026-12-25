@@ -259,13 +259,8 @@ def _face_ids(model: GeometryModel, selector: Any) -> list[int]:
     if getattr(selector, "by", None) == "id":
         ids = sorted(set(selector.ids))
     else:
-        try:
-            from fea.geometry.select import resolve_faces
-        except ImportError as exc:
-            raise InputError(
-                f"cannot resolve a '{getattr(selector, 'by', '?')}' face selector here",
-                hint="resolve the study first (fea.core.study.resolve_study) or give face ids",
-            ) from exc
+        from fea.geometry.select import resolve_faces
+
         ids = sorted(set(resolve_faces(model, selector)))
     known = {f.id for f in model.faces}
     missing = [i for i in ids if i not in known]

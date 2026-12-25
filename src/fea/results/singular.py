@@ -7,7 +7,8 @@ J. Appl. Mech. 19, 526-528). The edges named here, each with a code:
   that share their nodes meet (a block on a plate): the stress does not ask which body a face belongs to;
 * ``support_edge``: the rim of a sticking support (fixed, or a prescribed displacement that holds a
   tangential direction) where it meets a free or loaded face, at any angle met in practice, and where it
-  meets a sliding support at more than a right angle inside;
+  meets a sliding support at more than a right angle inside; and every edge that an edge support holds in a
+  direction in which no support holds a face beside it: a line has no width, so the stress at it has no limit;
 * ``sliding_support_edge``: the rim of a sliding support only where the part meets the support plane at
   more than a right angle inside. A sliding support acts as a mirror, and the mirrored part then has a
   re-entrant edge;
@@ -32,8 +33,9 @@ field (``fea.fem.error.singularity_suspects``), not from the edges of the model.
 Angles are measured on the curved TRI6 surface at the middle of each edge, as
 ``fea.fem.error.reentrant_edge_nodes`` does, so a coarse mesh of a round bore is neither a row of sharp
 edges nor wider than a right angle where it meets a symmetry plane. This is a screen on the mesh and the
-study: it cannot tell a fillet the elements do not resolve from a sharp edge, it does not see point loads
-or point supports, and a peak that it does not name can still depend on the mesh.
+study: it cannot tell a fillet the elements do not resolve from a sharp edge, an edge support whose edge cannot be
+found in the mesh is not seen (``edge_support_nodes`` says why), and a peak that it does not name can still
+depend on the mesh. A study has no load or support on a single node, so there is no rule for one.
 """
 
 from __future__ import annotations
@@ -41,11 +43,12 @@ from __future__ import annotations
 import math
 import weakref
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from fea.core.errors import FeaError, InputError
 from fea.core.mesh import Mesh
 from fea.fem.elemgeom import tri_geometry
 from fea.fem.error import SHARP_EDGE_ANGLE_DEG, outer_triangles
@@ -55,7 +58,7 @@ __all__ = [
     "ADVICE", "CONTACT_EDGE", "GEOMETRY", "KIND", "LOAD", "LOAD_EDGE", "NORMAL_ALIGNMENT_DEG", "POINT", "REENTRANT_EDGE",
     "SHARP_EDGE_ANGLE_DEG", "SHEAR_JUMP_SHARE", "SMOOTH_SURFACE_ANGLE_DEG",
     "SLIDING_SUPPORT_EDGE", "SLIDING_SUPPORT_SAFE_ANGLE_DEG", "SUPPORT", "SUPPORT_EDGE", "BoundaryEdges",
-    "SingularEdges", "boundary_edges", "singular_edges", "singular_reasons", "support_faces",
+    "SingularEdges", "boundary_edges", "edge_support_nodes", "singular_edges", "singular_reasons", "support_faces",
 ]
 
 # ``SHARP_EDGE_ANGLE_DEG``: a concave edge whose two surface normals differ by at least this angle is a sharp
@@ -126,6 +129,8 @@ class SingularEdges:
     faces: np.ndarray  # (n, 2) CAD face ids of the two triangles, smaller first
     interior_angle: np.ndarray  # (n,) degrees
     code: np.ndarray  # (n,) str: one of the codes of this module
+    #: (n,) bool: a ``support_edge`` that an edge support holds and that is not the rim of a held face.
+    held_line: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
 
     def node_codes(self, *, corners_only: bool = False) -> dict[int, str]:
         """Node -> the strongest code of the singular edges through it."""
@@ -223,6 +228,59 @@ def support_faces(mesh: Mesh, study: Any) -> tuple[dict[int, str], set[int]]:
     return {face: "sliding" if r == _SLIDING else "sticking" for face, r in rank.items()}, contact
 
 
+def edge_support_nodes(mesh: Mesh, support: Any) -> np.ndarray:
+    """The nodes that an edge support holds, corner and mid-edge nodes, sorted: those the solvers hold.
+
+    ``support`` is an ``EdgeDisplacement`` or its JSON form. Raises a ``FeaError`` when its faces are not resolved to
+    ids or the edge cannot be found in this mesh.
+    """
+    from fea.fem.constraints import edge_nodes
+
+    edges = _get(support, "edges")
+    sides = [_ids(_get(edges, key)) if edges is not None else [] for key in ("faces_a", "faces_b")]
+    if not all(sides):
+        raise InputError("the faces of its edge are not resolved to ids", code="unresolved_selector",
+                         hint="run fea.core.study.resolve_study on the study first")
+    return edge_nodes(mesh, *sides, near=_get(edges, "near"))
+
+
+def _given(support: Any) -> np.ndarray:
+    """(3,) bool: the directions x, y, z in which a prescribed displacement holds."""
+    return np.array([_get(support, name) is not None for name in ("ux", "uy", "uz")])
+
+
+def _held_lines(mesh: Mesh, study: Any, edges: BoundaryEdges) -> np.ndarray:
+    """(n,) bool: an edge support holds the edge in a direction in which neither face beside it is held.
+
+    A line that only repeats what a support of a face does there (the border of a fixed face, or uy = 0 on the border
+    of a symmetry plane y = 0) adds nothing.
+    """
+    out = np.zeros(len(edges.nodes), dtype=bool)
+    lines = [s for s in _get(study, "supports") or [] if _get(s, "kind") == "edge_displacement"]
+    if not lines:
+        return out
+    holds = np.zeros((int(mesh.tri_face.max(initial=0)) + 1, 3), dtype=bool)
+    for support in _get(study, "supports") or []:
+        kind = _get(support, "kind")
+        for face in _ids(_get(support, "faces")):
+            if not 0 <= face < len(holds):
+                continue
+            if kind == "frictionless":
+                _, normal = mesh.tri_areas_normals(mesh.face_tris([face]))
+                holds[face] |= np.all(np.abs(normal) >= math.cos(math.radians(NORMAL_ALIGNMENT_DEG)), axis=0)
+            else:
+                holds[face] |= True if kind == "fixed" else _given(support)
+    beside = holds[mesh.tri_face[edges.tri_a]] | holds[mesh.tri_face[edges.tri_b]]
+    for support in lines:
+        try:
+            nodes = edge_support_nodes(mesh, support)
+        except FeaError:  # the note at a node says so (fea.results.query.stress_at_singularity_note)
+            continue
+        # a mid-edge node belongs to one edge, so it tells the held edges from those that only end on them
+        out |= np.isin(edges.nodes[:, 2], nodes) & (_given(support) & ~beside).any(axis=1)
+    return out
+
+
 def _shear_steps(mesh: Mesh, study: Any, edges: BoundaryEdges) -> np.ndarray:
     """(n,) bool: the study's loads change across the edge by a traction with a tangential part.
 
@@ -269,6 +327,7 @@ def singular_edges(mesh: Mesh, study: Any = None, *, sharp_edge_angle_deg: float
     edges = boundary_edges(mesh)
     face_a, face_b = mesh.tri_face[edges.tri_a], mesh.tri_face[edges.tri_b]
     masks = {REENTRANT_EDGE: edges.concave & (edges.cos_turn <= math.cos(math.radians(sharp_edge_angle_deg)))}
+    line = np.zeros(len(edges.nodes), dtype=bool)
     if study is not None:
         kinds, contact = support_faces(mesh, study)
         rank = {"sliding": _SLIDING, "sticking": _STICKING}
@@ -283,7 +342,9 @@ def singular_edges(mesh: Mesh, study: Any = None, *, sharp_edge_angle_deg: float
         in_contact = np.isin(mesh.tri_face, sorted(contact))
         masks[CONTACT_EDGE] = in_contact[edges.tri_a] != in_contact[edges.tri_b]
         masks[SLIDING_SUPPORT_EDGE] = differ & (high == _SLIDING) & wide
-        masks[SUPPORT_EDGE] = differ & (high == _STICKING) & ((low == _FREE) | ((low == _SLIDING) & wide))
+        rim = differ & (high == _STICKING) & ((low == _FREE) | ((low == _SLIDING) & wide))
+        line = _held_lines(mesh, study, edges) & ~rim
+        masks[SUPPORT_EDGE] = rim | line
         smooth = differ & (low != _STICKING) & (edges.interior_angle >= SMOOTH_SURFACE_ANGLE_DEG)
         masks[LOAD_EDGE] = smooth & _shear_steps(mesh, study, edges) if smooth.any() else smooth
     code = np.full(len(edges.nodes), "", dtype=object)
@@ -293,10 +354,10 @@ def singular_edges(mesh: Mesh, study: Any = None, *, sharp_edge_angle_deg: float
     keep = np.flatnonzero(code != "")
     faces = np.sort(np.column_stack([face_a[keep], face_b[keep]]), axis=1).astype(np.int64)
     return SingularEdges(nodes=edges.nodes[keep], faces=faces, interior_angle=edges.interior_angle[keep],
-                         code=code[keep].astype(str))
+                         code=code[keep].astype(str), held_line=line[keep] & (code[keep] == SUPPORT_EDGE))
 
 
-def _text(code: str, faces: Iterable[int], interior: float) -> tuple[str, str]:
+def _text(code: str, faces: Iterable[int], interior: float, held_line: bool = False) -> tuple[str, str]:
     """(short name of the edge, sentence saying why the stress there is singular)."""
     a, b = (int(f) for f in faces)
     between = f"faces {a} and {b}" if a != b else f"two parts of face {a}"
@@ -304,6 +365,10 @@ def _text(code: str, faces: Iterable[int], interior: float) -> tuple[str, str]:
         return (f"sharp re-entrant edge between {between}",
                 f"on a sharp re-entrant edge between {between} (about {interior:.0f} deg inside); elastic stress there "
                 "grows without limit as the mesh is refined")
+    if code == SUPPORT_EDGE and held_line:
+        return ("edge held by an edge support",
+                f"on an edge that an edge support holds (between {between}); a line has no width, so the stress at it grows "
+                "without limit as the mesh is refined")
     if code == SUPPORT_EDGE:
         return ("edge of a fixed support",
                 f"on the edge of a fixed support (between {between}); an ideal support is infinitely stiff, so the "
@@ -350,7 +415,7 @@ def singular_reasons(mesh: Mesh, node: int, study: Any = None, *, edges: Singula
     out = []
     for (code, a, b), row in best.items():
         interior = float(edges.interior_angle[row])
-        name, text = _text(code, (a, b), interior)
+        name, text = _text(code, (a, b), interior, bool(edges.held_line[row]) if len(edges.held_line) else False)
         if beside:
             text = text.replace("on the edge of", "in an element at the edge of", 1)
         out.append({"code": code, "kind": KIND[code], "faces": [a, b], "angle_deg": abs(180.0 - interior),

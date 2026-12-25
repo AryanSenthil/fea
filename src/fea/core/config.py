@@ -1,25 +1,31 @@
 """Where things are on this machine, and the process environment every engine process needs.
 
 Values come from, in order: environment variables (``FEA_*``), ``machine.toml`` in the project root
-(untracked, per machine), then defaults found relative to the project root.
+(untracked, per machine), then defaults found relative to the project root. The card for GPU work has no fixed
+default: when neither place names one, it is chosen from the cards of the machine (``_default_card``).
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from fea.core.errors import InputError, ToolMissingError
+
+log = logging.getLogger(__name__)
 
 #: OpenCascade's reader and writer settings (``Interface_Static``) are global to the process: every block that
 #: sets or depends on them (STEP read, STEP write) holds this lock.
 OCCT_STATIC_LOCK = threading.RLock()
 
-#: Set before any CUDA library loads. PCI order makes device 1 the non-display card on machine A.
+#: Set before any CUDA library loads. In PCI order a CUDA card number names the same card as in NVML.
 RUNTIME_ENV = {
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
     "MKL_THREADING_LAYER": "INTEL",
@@ -56,6 +62,73 @@ def project_root() -> Path:
     return Path.cwd()
 
 
+def read_toml(path: Path) -> dict[str, Any]:
+    """A TOML file as a dict, in UTF-8, UTF-16 or UTF-32, with or without a byte-order mark.
+
+    Windows PowerShell 5.1 saves text with a mark: ``Set-Content -Encoding utf8`` as UTF-8, ``Out-File`` and ``>`` as
+    UTF-16. ``tomllib`` alone stops at the mark with "Invalid statement". Without a mark the zero bytes of the first
+    characters tell the encoding, as in a JSON file. A file that is no TOML text is an ``InputError`` that names it.
+    """
+    raw = path.read_bytes()
+    try:
+        return tomllib.loads(raw.decode(json.detect_encoding(raw)))
+    except ValueError as exc:  # UnicodeDecodeError or TOMLDecodeError
+        raise InputError(f"{path.name} could not be read: {exc}", code="bad_toml", details={"path": str(path)},
+                         hint=f"correct {path} at the place named; if the text looks right, save it as UTF-8") from exc
+
+
+@lru_cache(maxsize=1)
+def _nvml_cards() -> tuple[bool, ...]:
+    """For every NVIDIA card, in PCI bus order: does it drive a display? Empty without an NVIDIA driver.
+
+    The same rule as ``fea.engine.gpus.list_gpus``, which also starts the CUDA driver; this asks NVML alone, because
+    the settings are read by processes that never use a card. Asked once per process, so a monitor that is switched
+    off later changes no setting. Raises when the cards cannot be listed.
+    """
+    import pynvml
+
+    def yes(ask, handle) -> bool:
+        try:
+            return bool(ask(handle))
+        except pynvml.NVMLError:
+            return False
+
+    try:
+        pynvml.nvmlInit()
+    except (pynvml.NVMLError_LibraryNotFound, pynvml.NVMLError_DriverNotLoaded):
+        return ()
+    try:
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(pynvml.nvmlDeviceGetCount())]
+        cards = []
+        for h in handles:
+            pci = pynvml.nvmlDeviceGetPciInfo(h)
+            display = yes(pynvml.nvmlDeviceGetDisplayActive, h) or yes(pynvml.nvmlDeviceGetDisplayMode, h)
+            cards.append(((pci.domain, pci.bus, pci.device), display))
+        return tuple(display for _, display in sorted(cards))
+    finally:
+        pynvml.nvmlShutdown()
+
+
+def _default_card() -> int:
+    """The card for GPU work when no setting names one: a card without a display, else a card that has one.
+
+    Where that leaves card 1 among several, it is card 1: the fixed default before the cards were asked, so a machine
+    with two cards keeps its compute card, also while its monitor is off. A machine with one card gets that card.
+    The answer is a number on a machine without a card, too: None would mean that the owner switched the GPU off.
+    """
+    try:
+        displays = _nvml_cards()
+    except Exception as exc:  # noqa: BLE001 - no card can be chosen; the settings must still load
+        log.warning("the NVIDIA cards could not be listed (%s); using card 0. Set gpu_device in machine.toml, or "
+                    "FEA_GPU_DEVICE, to name the card", exc)
+        return 0
+    if not displays:
+        log.info("no NVIDIA card was found; gpu_device is 0 until a setting names a card")
+    free = [i for i, display in enumerate(displays) if not display]
+    usable = free or list(range(len(displays)))
+    return 1 if 1 in usable else next(iter(usable), 0)
+
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
@@ -68,7 +141,7 @@ class Settings:
     lane_threads: int | None = None  # threads per CPU lane; None = cpu_threads
     gpu_lanes: tuple[int, ...] | None = None  # cards that get a job lane; None = gpu_device if given, else the compute cards; () = none
     lane_memory_gb: float | None = None  # memory cap per lane; None or 0 = no cap
-    gpu_device_set: bool = False  # gpu_device was given (FEA_GPU_DEVICE, machine.toml); False = it is the default
+    gpu_device_set: bool = False  # gpu_device was given (FEA_GPU_DEVICE, machine.toml); False = the engine chose it
 
     @property
     def oracle_python(self) -> Path:
@@ -106,7 +179,7 @@ def settings() -> Settings:
     machine: dict = {}
     toml_path = root / "machine.toml"
     if toml_path.is_file():
-        machine = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        machine = read_toml(toml_path)
 
     def pick(env_name: str, key: str, default):
         # an explicit 0 (for example gpu_device = 0 on a one-GPU machine) is a value, not "unset"
@@ -148,16 +221,18 @@ def settings() -> Settings:
             value = [value]
         return tuple(int(v) for v in value)
 
+    card_given = pick("FEA_GPU_DEVICE", "gpu_device", None) is not None
     return Settings(
         root=root,
         workspace=path("FEA_WORKSPACE", "workspace", root / "runs" / "workspace"),
         ccx_multisolver=path("FEA_CCX_EXE", "ccx_multisolver", root / "tools" / "ccx-2.24-ms0.2" / "ccx.exe"),
         oracle_env=path("FEA_ORACLE_ENV", "oracle_env", root / "oracle" / ".pixi" / "envs" / "default"),
-        gpu_device=number("FEA_GPU_DEVICE", "gpu_device", 1, device_or_none, "a card number (0, 1, ...) or none"),
+        gpu_device=(number("FEA_GPU_DEVICE", "gpu_device", None, device_or_none, "a card number (0, 1, ...) or none")
+                    if card_given else _default_card()),
         cpu_threads=number("FEA_CPU_THREADS", "cpu_threads", 16),
         cpu_lanes=number("FEA_CPU_LANES", "cpu_lanes", None),
         lane_threads=number("FEA_LANE_THREADS", "lane_threads", None),
         gpu_lanes=number("FEA_GPU_LANES", "gpu_lanes", None, device_list, "a list of card numbers (0,1) or none"),
         lane_memory_gb=number("FEA_LANE_MEMORY_GB", "lane_memory_gb", None, float, "a number of GB"),
-        gpu_device_set=pick("FEA_GPU_DEVICE", "gpu_device", None) is not None,
+        gpu_device_set=card_given,
     )

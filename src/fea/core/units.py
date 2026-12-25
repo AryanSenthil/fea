@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from fractions import Fraction
 from functools import lru_cache
 from typing import Annotated, Any
 
@@ -22,7 +23,37 @@ from pydantic import BeforeValidator, WithJsonSchema
 
 from fea.core.errors import UnitError
 
-ureg = pint.UnitRegistry(autoconvert_offset_to_baseunit=True)
+#: Whole powers up to this size are worked out exactly. No real unit has a larger one, and a text may ask for any.
+_EXACT_POWER_MAX = 16
+
+
+class _Scale(float):
+    """The size of one unit in another (a yard is 0.9144 m), with whole powers rounded once from the exact value.
+
+    ``float ** n`` is the C library's ``pow``, which may be one unit in the last place off and is so on some systems
+    only: 0.9144**-3 ends in ...922 with one library and in ...924, the nearest float, with another. '0.284 lb/in^3'
+    then gave two densities on two machines, and a study two ids.
+    """
+
+    __slots__ = ()
+
+    def __pow__(self, power: Any, mod: None = None) -> float:
+        if not self or not math.isfinite(self) or abs(power) > _EXACT_POWER_MAX or power != int(power):
+            return float(self) ** power
+        return float(Fraction(float(self)) ** int(power))
+
+
+class _Registry(pint.UnitRegistry):
+    """pint's registry with conversion factors that are the same on every system (``_Scale``)."""
+
+    def _get_root_units_recurse(self, ref: Any, exp: Any, accumulators: Any, fraction: dict[str, dict[Any, Any]]) -> None:
+        # pint collects the sizes and their powers here and multiplies them in this order afterwards
+        super()._get_root_units_recurse(ref, exp, accumulators, fraction)
+        for part, sizes in fraction.items():
+            fraction[part] = {_Scale(size) if isinstance(size, (int, float)) else size: power for size, power in sizes.items()}
+
+
+ureg = _Registry(autoconvert_offset_to_baseunit=True)
 ureg.define("micron = micrometer")
 
 _NUM_UNIT = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*?)\s*$")

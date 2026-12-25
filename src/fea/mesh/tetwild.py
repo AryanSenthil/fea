@@ -177,7 +177,8 @@ def generate_mesh_tetwild(
     worker's memory and ``lane`` pins it to a CPU lane, whose thread count is used unless the recipe sets one.
 
     Raises ``MeshError`` (``tetwild_failed``, ``tetwild_empty``, ``mesh_timeout``, ``mesh_out_of_memory``,
-    ``worker_crashed``), ``InputError``, ``ToolMissingError`` or ``JobCancelled``.
+    ``worker_crashed``), ``InputError``, ``ToolMissingError`` or ``JobCancelled``. Nothing is tried again here:
+    ``mesh.generate`` runs a crashed worker once more (``fea.commands._meshmake``), see ``worker_crashed``.
     """
     recipe = recipe or MeshRecipe()
     report = progress or (lambda fraction, message: None)
@@ -251,6 +252,14 @@ def generate_mesh_tetwild(
 
 
 # ------------------------------------------------------------------- the worker process
+def worker_crashed(exc: FeaError) -> bool:
+    """True when the fTetWild process died without a word, which a second run seldom does.
+
+    False for a failure the worker reported, a time or memory limit, and a process that had to be killed because it did
+    not end (that error has the code ``worker_crashed`` too, but no exit code)."""
+    return exc.code == "worker_crashed" and "exit_code" in exc.details
+
+
 def _is_cancelled(cancel: Any) -> bool:
     """True when the caller asked to stop: an event that is set, or a callable that returns true or raises ``JobCancelled``."""
     if cancel is None:

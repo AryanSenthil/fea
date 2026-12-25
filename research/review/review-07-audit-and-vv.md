@@ -49,7 +49,7 @@ Reviewer: review-07 (Claude), 2026-12-19. Scope: (A) audit of synthesis.md, owne
 | File | Claim | Problem | Fix | Source |
 |---|---|---|---|---|
 | synthesis s3.4 | "Project folder (may be in OneDrive)" | The project moved to `Documents\FEA_draft`. opus-13 bans OneDrive for the repo, venvs, caches and scratch. | Say "local folder chosen by the owner". | brief; opus-13 pitfall 8 |
-| opus-13 recipe steps 3, 9 | Repo at `D:\fea` on a Dev Drive | The owner chose `C:\Users\hello\Documents\FEA_draft`. Dev Drive is a speed suggestion. | The owner decides: the repo in Documents, with run scratch and caches optionally on a Dev Drive. | owner, 2026-12-19 |
+| opus-13 recipe steps 3, 9 | Repo at `D:\fea` on a Dev Drive | The owner chose `<project folder>`. Dev Drive is a speed suggestion. | The owner decides: the repo in Documents, with run scratch and caches optionally on a Dev Drive. | owner, 2026-12-19 |
 | synthesis C1; s14 exp. 8; deck next | NSIS installer and 10 install/kill cycles in week 2 | A private tool needs reproducible environments (`uv sync --locked`), not an installer. | Keep only the orphan-process test (opus-13 S14). Move the installer to "if shared". | need 5a |
 | deck licensing | FluidX3D, "Never ... non-commercial" | Under need 5a, FluidX3D is barred only for paid work. Its license also bans paid services built on it, military use and AI training on its source. | Change to "excluded if used for paid work; check its AI-training clause before Claude edits its code". | need 5a; [12] |
 | synthesis s13 decision 5; deck decisions 5 | "Closed app ... Gmsh quote before release" | There is no release. | Delete it, or mark it "only if shared". | need 5a |

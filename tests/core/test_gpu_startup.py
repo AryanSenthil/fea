@@ -269,6 +269,7 @@ def test_gpu_device_is_a_card_or_none(monkeypatch, tmp_path):
     """The environment wins over machine.toml, which wins over the default, for a card number and for "none"."""
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
     monkeypatch.setenv("FEA_ROOT", str(tmp_path))
+    monkeypatch.setattr("fea.core.config._nvml_cards", lambda: (True, False))  # nothing set: card 1, without a display
     monkeypatch.delenv("FEA_GPU_DEVICE", raising=False)
     cases = [  # machine.toml, FEA_GPU_DEVICE, the setting
         ("", None, 1), ("", "", 1), ("", "0", 0), ("", "3", 3), ("", "none", None), ("", " None ", None),

@@ -11,12 +11,12 @@ import logging
 import math
 import weakref
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
 
-from fea.core.errors import InputError
+from fea.core.errors import FeaError, InputError
 from fea.core.materials import Material
 from fea.core.mesh import TET_EDGES, Mesh
 from fea.core.results import FIELD_UNITS, ResultSet, ResultStep
@@ -24,7 +24,12 @@ from fea.fem.elemgeom import tet_jacobian_det, tri_geometry
 from fea.fem.shape import tet10_grad, tet10_shape, tet_rule_degree, tri_rule_degree
 from fea.results import derive
 from fea.results.loads import critical_load
-from fea.results.singular import SHARP_EDGE_ANGLE_DEG, SLIDING_SUPPORT_SAFE_ANGLE_DEG, singular_reasons
+from fea.results.singular import (
+    SHARP_EDGE_ANGLE_DEG,
+    SLIDING_SUPPORT_SAFE_ANGLE_DEG,
+    edge_support_nodes,
+    singular_reasons,
+)
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +56,7 @@ LOCATOR_CHUNK = 32768
 FACE_QUAD_DEGREE = 4
 #: Elements per batch in volume quadrature.
 VOLUME_CHUNK = 20000
-#: Load balance: relative imbalance above this is reported as a warning in the summary.
+#: Load balance, of forces and of moments: relative imbalance above this is reported as a warning in the summary.
 LOAD_BALANCE_WARN = 1.0e-3
 #: Net forces below this share of what the supports carry count as none: a part that is only heated pushes its supports
 #: against each other, and a relative balance of what is left would only compare round-off.
@@ -633,18 +638,24 @@ def stress_at_singularity_note(mesh: Mesh, node: int, *, study: Mapping[str, Any
 
     The rule is ``fea.results.singular``, the one the confidence card uses: a sharp re-entrant edge, the rim of
     a sticking support, the rim of a sliding support that the part meets at more than a right angle, the rim of a
-    contact face, and the edge of a tangential load where the surface runs on smoothly. The inside of a supported
-    face and the edge of a pressure are not singular. Limits: it
-    cannot tell a small fillet that the mesh is too coarse to resolve from a true sharp edge, it does not see
-    point loads or point supports, and a peak that is not flagged can still be mesh-dependent; only a refinement
-    study proves convergence. Without a ``study`` the supports are not known; ``reaction_force`` is then only
-    used to say so at a node that is held.
+    contact face, an edge that an edge support holds, and the edge of a tangential load where the surface runs on
+    smoothly. The inside of a supported face and the edge of a pressure are not singular. Limits: it
+    cannot tell a small fillet that the mesh is too coarse to resolve from a true sharp edge, and a peak that is not
+    flagged can still be mesh-dependent; only a refinement study proves convergence. ``limits`` names an edge support
+    whose edge cannot be found in the mesh. Without a ``study`` the supports are not known; ``reaction_force`` is then
+    only used to say so at a node that is held.
     """
     node = int(node)
     reasons = singular_reasons(mesh, node, study)
     likely = bool(reasons)
-    limits = ("a screen on the mesh and the study: cannot tell an unresolved small fillet from a sharp edge, does not see "
-              "point loads or point supports, and an unflagged peak may still be mesh-dependent")
+    limits = ("a screen on the mesh and the study: cannot tell an unresolved small fillet from a sharp edge, "
+              "and an unflagged peak may still be mesh-dependent")
+    for i, support in enumerate((study or {}).get("supports") or []):
+        if support.get("kind") == "edge_displacement":
+            try:
+                edge_support_nodes(mesh, support)
+            except FeaError as exc:
+                limits += f"; the edge of support {i} is not screened: {exc.message}"
     if study is None and reaction_force is not None:
         r = np.asarray(reaction_force, dtype=np.float64)
         if r.shape == (mesh.n_nodes, 3) and np.any(r[node] != 0.0):
@@ -755,6 +766,39 @@ def _applied_force(mesh: Mesh, study: Mapping[str, Any], materials, notes: list[
     return total if any_load else np.zeros(3)
 
 
+@dataclass(frozen=True)
+class _AppliedNodal:
+    """The study's loads at load factor 1 in the form a balance of moments needs."""
+
+    dead: np.ndarray  # (n_nodes, 3) N: forces that keep their direction and size
+    couple: np.ndarray  # (3,) N*m: the moment loads, the same about every point
+    follower: list[tuple[list[int], float]]  # pressures (faces, Pa) that stay normal to the deformed faces
+
+
+def _applied_nodal(mesh: Mesh, study: Mapping[str, Any], materials, *, follower: bool) -> _AppliedNodal:
+    """The nodal forces that the solvers make of the study's loads. Raises a ``FeaError`` when a load cannot be evaluated."""
+    from fea.fem.loads import force_vector, gravity_vector, pressure_vector
+
+    dead, couple, turning = np.zeros(mesh.n_dof), np.zeros(3), []
+    for i, ld in enumerate(study.get("loads", []) or []):
+        kind = ld.get("kind")
+        if kind == "moment":
+            couple += np.asarray(ld["vector"], dtype=np.float64)
+        elif kind == "gravity":
+            dead += gravity_vector(mesh, materials, ld.get("acceleration", (0.0, 0.0, -9.80665)))
+        elif kind in ("force", "pressure"):
+            ids = sorted(_ids(ld.get("faces")))
+            if not ids:
+                raise InputError(f"load {i} ({kind}) has unresolved faces", code="unresolved_selector")
+            if kind == "force":
+                dead += force_vector(mesh, ids, ld["vector"])
+            elif follower:
+                turning.append((ids, float(ld["magnitude"])))
+            else:
+                dead += pressure_vector(mesh, ids, float(ld["magnitude"]))
+    return _AppliedNodal(dead.reshape(-1, 3), couple, turning)
+
+
 def run_numbers(stored: Mapping[str, Any]) -> dict[str, Any]:
     """Headline numbers that the run wrote down and that cannot be read back from the fields, from the ``summary`` stored with it.
 
@@ -793,6 +837,10 @@ def result_summary(result: ResultSet, mesh: Mesh, materials: Mapping[int, Materi
     Each row of ``heat_balance["outflow_by_face"]`` names its ``source`` (``heat_balance["outflow_note"]``); the faces that
     have only the recovered flux are listed with their common error under ``heat_balance["recovered_flux_faces"]``.
 
+    ``load_balance`` compares the forces of the loads with the reactions, ``moment_balance`` their moments about the
+    point ``about``; both are given for static steps and load increments. With large deformation a pressure that follows
+    the part is taken on the deformed faces in both.
+
     A buckling result also has ``critical_load``: the applied load times the lowest positive factor
     (``fea.results.loads.critical_load``). ``run_numbers`` adds what the run wrote down besides its fields.
 
@@ -800,6 +848,7 @@ def result_summary(result: ResultSet, mesh: Mesh, materials: Mapping[int, Materi
     row per energy under ``energy_history``, whatever its length; ``energy_history(result)`` returns all of it.
     """
     study = result.study or {}
+    moments = _MomentBalance(mesh, study, materials, result.summary or {})
     notes: list[str] = []
     undefined_heat: list[int] = []  # steps with NaN in reaction_heat
     out: dict[str, Any] = {"study": {"name": study.get("name"), "type": study.get("type")}, "units": "SI",
@@ -871,9 +920,19 @@ def result_summary(result: ResultSet, mesh: Mesh, materials: Mapping[int, Materi
             if st.kind in ("static", "increment"):
                 applied = _applied_force(mesh, study, materials, notes)
                 if applied is not None:
-                    # the step value is the load factor for static steps and increments
-                    row["load_balance"] = _balance(float(st.value) * applied, row["reactions"]["total"]["value"],
-                                                   carried=float(np.nansum(np.linalg.norm(nf["reaction_force"], axis=1))))
+                    placed, why_not = moments.nodal(st)
+                    if placed is not None:
+                        row["moment_balance"] = moments.row(st, *placed)
+                    elif f"moment balance skipped: {why_not}" not in notes:
+                        notes.append(f"moment balance skipped: {why_not}")
+                    if moments.turning:  # the net force of a pressure changes with the faces it follows
+                        applied = None if placed is None else placed[1].sum(axis=0)
+                    if applied is not None:
+                        # the step value is the load factor for static steps and increments
+                        row["load_balance"] = _balance(float(st.value) * applied, row["reactions"]["total"]["value"], follower=moments.turning,
+                                                       carried=float(np.nansum(np.linalg.norm(nf["reaction_force"], axis=1))))
+                    elif f"load balance skipped: {why_not}" not in notes:
+                        notes.append(f"load balance skipped: {why_not}")
         if "temperature" in nf and ("heat_flux" in nf or "reaction_heat" in nf):
             balance, why_not = _heat_balance(mesh, study, st, result.provenance.backend)
             if balance is not None:
@@ -893,11 +952,14 @@ def result_summary(result: ResultSet, mesh: Mesh, materials: Mapping[int, Materi
         out["von_mises_max"]["singularity"] = with_card_verdict(note, card_peak_verdict(result.confidence))
     if per_step:
         last = per_step[-1]
-        for key in ("reactions", "load_balance", "heat_balance", "strain_energy"):
+        for key in ("reactions", "load_balance", "moment_balance", "heat_balance", "strain_energy"):
             if key in last:
                 out[key] = last[key] if key != "strain_energy" else {"value": last[key], "unit": "J", "step": last["index"]}
         if "load_balance" in out and out["load_balance"]["imbalance"] is not None and out["load_balance"]["imbalance"] > LOAD_BALANCE_WARN:
             notes.append(f"reactions do not balance the applied loads (relative imbalance {out['load_balance']['imbalance']:.2e})")
+        if "moment_balance" in out and (out["moment_balance"]["imbalance"] or 0.0) > LOAD_BALANCE_WARN:
+            notes.append("the moments of the reactions do not balance those of the applied loads "
+                         f"(relative imbalance {out['moment_balance']['imbalance']:.2e})")
         if "heat_balance" in out:
             if out["heat_balance"]["outflow_by_face"]:  # said once here, not in the balance of every step
                 out["heat_balance"] = {**out["heat_balance"], "outflow_note": FACE_SOURCE_NOTE}
@@ -1033,9 +1095,33 @@ def _mode_entry(mesh: Mesh, st: ResultStep) -> dict[str, Any]:
 
 
 def _reactions(mesh: Mesh, study: Mapping[str, Any], reaction_force: np.ndarray, notes: list[str]) -> dict[str, Any]:
+    """Reaction force and moment of each support, and of all nodes together.
+
+    The row of an edge support sums over the nodes of its edge and names the edge by its faces (``edges``; ``faces`` is
+    empty, because no face is held). A node that two supports hold counts in the rows of both, so the rows can add up
+    to more than ``total``; an edge support names those supports in ``shared_with_supports``.
+    """
     r = np.asarray(reaction_force, dtype=np.float64)
     supports = []
-    for i, s in enumerate(study.get("supports", []) or []):
+    given = study.get("supports", []) or []
+    for i, s in enumerate(given):
+        if s.get("kind") == "edge_displacement":
+            try:
+                nodes = edge_support_nodes(mesh, s)
+            except FeaError as exc:
+                note = f"support {i} holds an edge, and its own reaction is not reported: {exc.message}; the total reaction includes it"
+                if note not in notes:
+                    notes.append(note)
+                continue
+            force, moment = r[nodes].sum(axis=0), np.cross(mesh.nodes[nodes], r[nodes]).sum(axis=0)
+            row = {"support": i, "kind": s["kind"], "faces": [],
+                   "edges": {"faces_a": sorted(_ids(s["edges"]["faces_a"])), "faces_b": sorted(_ids(s["edges"]["faces_b"])),
+                             "near": s["edges"].get("near"), "n_nodes": int(nodes.size)},
+                   "force": {"value": force.tolist(), "unit": "N"},
+                   "moment": {"value": moment.tolist(), "unit": "N*m", "about": [0.0, 0.0, 0.0]}}
+            shared = [k for k, other in enumerate(given) if k != i and np.isin(nodes, _support_nodes(mesh, other)).any()]
+            supports.append({**row, "shared_with_supports": shared} if shared else row)
+            continue
         ids = sorted(_ids(s.get("faces")))
         if not ids:
             notes.append(f"support {i} has unresolved faces; its reaction is not reported")
@@ -1050,14 +1136,90 @@ def _reactions(mesh: Mesh, study: Mapping[str, Any], reaction_force: np.ndarray,
             "total_moment": {"value": moment.tolist(), "unit": "N*m", "about": [0.0, 0.0, 0.0]}}
 
 
-def _balance(applied: np.ndarray, reaction: Sequence[float], *, carried: float = 0.0) -> dict[str, Any]:
-    """Loads against reactions; ``carried`` is the sum of the sizes of the reactions at every node."""
+def _support_nodes(mesh: Mesh, support: Mapping[str, Any]) -> np.ndarray:
+    """Nodes that a support holds; none when its faces or its edge are not known."""
+    try:
+        if support.get("kind") == "edge_displacement":
+            return edge_support_nodes(mesh, support)
+        ids = sorted(_ids(support.get("faces")))
+        return mesh.face_nodes(ids) if ids else np.zeros(0, dtype=np.int64)
+    except FeaError:
+        return np.zeros(0, dtype=np.int64)
+
+
+class _MomentBalance:
+    """Moments of the loads against those of the reactions, step by step, about the centre of the undeformed part's box.
+
+    With large deformation the balance holds on the deformed shape only: there the lever arms, and the faces a follower
+    pressure acts on, are taken from the step's displacement. Every other step is solved on the undeformed shape.
+    """
+
+    def __init__(self, mesh: Mesh, study: Mapping[str, Any], materials, summary: Mapping[str, Any]):
+        self.mesh, self.study, self.materials = mesh, study, materials
+        options = study.get("nonlinear") or {}
+        # what the run wrote down comes first: a material model for small strains keeps the first shape whatever the study says,
+        # and a dead pressure can also be asked for by its older name in solver.extra
+        large = summary.get("large_deformation")
+        large = options.get("large_deformation", True) if large is None else large
+        self.deformed = study.get("type") == "nonlinear_static" and bool(large)
+        self.follower = self.deformed and (summary.get("pressure") or options.get("pressure", "auto")) != "dead"
+        #: a pressure of the study follows the deformed faces
+        self.turning = self.follower and any(ld.get("kind") == "pressure" for ld in study.get("loads", []) or [])
+        lo, hi = mesh.bbox()
+        self.about, self.size = 0.5 * (lo + hi), float(np.linalg.norm(hi - lo))
+        self.applied: _AppliedNodal | None = None  # made for the first step that needs it, and the same for all
+
+    def nodal(self, step: ResultStep) -> tuple[tuple[np.ndarray, np.ndarray] | None, str | None]:
+        """The node positions the balance holds on with the loads' nodal forces (N) at load factor 1, or None and why not."""
+        x = self.mesh.nodes
+        if self.deformed:
+            if "displacement" not in step.node_fields:
+                return None, "with large deformation it is taken on the deformed shape, and the step holds no displacement"
+            x = x + np.asarray(step.node_fields["displacement"], dtype=np.float64)
+        try:
+            if self.applied is None:
+                self.applied = _applied_nodal(self.mesh, self.study, self.materials, follower=self.follower)
+            force = self.applied.dead
+            if self.applied.follower:
+                from fea.fem.loads import pressure_vector
+
+                shape = replace(self.mesh, nodes=x)
+                force = force + sum(pressure_vector(shape, ids, p) for ids, p in self.applied.follower).reshape(-1, 3)
+        except FeaError as exc:
+            return None, exc.message
+        return (x, force), None
+
+    def row(self, step: ResultStep, x: np.ndarray, force: np.ndarray) -> dict[str, Any]:
+        """The step's row, from what ``nodal`` gave for the step."""
+        arm, factor = x - self.about, float(step.value)  # the step value is the load factor
+        r = np.asarray(step.node_fields["reaction_force"], dtype=np.float64)
+        applied = factor * (np.cross(arm, force).sum(axis=0) + self.applied.couple)
+        reaction = np.cross(arm, r).sum(axis=0)
+        residual = applied + reaction
+        net = max(float(np.linalg.norm(factor * force.sum(axis=0))), float(np.linalg.norm(r.sum(axis=0))))
+        scale = max(float(np.linalg.norm(applied)), float(np.linalg.norm(reaction)), net * self.size)
+        carried = float(np.nansum(np.linalg.norm(r, axis=1))) * self.size
+        return {"applied": applied.tolist(), "reaction": reaction.tolist(), "residual": residual.tolist(), "unit": "N*m",
+                "about": self.about.tolist(), "about_unit": "m", "positions": "deformed" if self.deformed else "undeformed",
+                "imbalance": float(np.linalg.norm(residual) / scale) if scale > NET_FORCE_FLOOR * carried else None,
+                "scale": scale,
+                "note": ("moments about 'about', the centre of the undeformed part's bounding box, with the lever arms on the "
+                         f"{'deformed' if self.deformed else 'undeformed'} node positions; applied = the study's loads times the step's load "
+                         "factor, moment loads included; contact is not counted; imbalance = residual over 'scale', the largest of the "
+                         "applied moment, the reaction moment and the net force times the diagonal of that box")}
+
+
+def _balance(applied: np.ndarray, reaction: Sequence[float], *, carried: float = 0.0, follower: bool = False) -> dict[str, Any]:
+    """Loads against reactions; ``carried`` is the sum of the sizes of the reactions at every node.
+
+    ``follower``: ``applied`` holds a pressure taken on the deformed faces, which the note then says."""
     r = np.asarray(reaction, dtype=np.float64)
     resid = applied + r
     scale = max(float(np.linalg.norm(applied)), float(np.linalg.norm(r)))
     return {"applied": applied.tolist(), "reaction": r.tolist(), "residual": resid.tolist(), "unit": "N",
             "imbalance": float(np.linalg.norm(resid) / scale) if scale > NET_FORCE_FLOOR * carried else None,
-            "note": "applied = the study's loads times the step's load factor; contact and springs are not counted"}
+            "note": ("applied = the study's loads times the step's load factor" + (", pressures on the deformed faces" if follower else "")
+                     + "; contact and springs are not counted")}
 
 
 def _heat_balance(mesh: Mesh, study: Mapping[str, Any], step: ResultStep, backend: str) -> tuple[dict[str, Any] | None, str | None]:

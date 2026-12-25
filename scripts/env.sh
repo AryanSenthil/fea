@@ -1,9 +1,10 @@
 # Source this in Git Bash before using uv or pixi:  source scripts/env.sh
-export PATH="/c/Users/hello/AppData/Local/Microsoft/WinGet/Links:/c/Users/hello/.local/bin:$PATH"
-export UV_PYTHON_INSTALL_DIR='C:\Users\hello\.local\uv\python'
-export UV_CACHE_DIR='C:\Users\hello\.cache\uv'
-export UV_TOOL_DIR='C:\Users\hello\.local\uv\tools'
-export UV_TOOL_BIN_DIR='C:\Users\hello\.local\bin'
-export PIXI_HOME='C:\Users\hello\.local\pixi'
-export PIXI_CACHE_DIR='C:\Users\hello\.cache\pixi'
-export RATTLER_CACHE_DIR='C:\Users\hello\.cache\rattler'
+# The same places as env.ps1, in your user profile. Windows programs read these variables, so they stay Windows paths.
+export PATH="$(cygpath -u "$LOCALAPPDATA")/Microsoft/WinGet/Links:$(cygpath -u "$USERPROFILE")/.local/bin:$PATH"
+export UV_PYTHON_INSTALL_DIR="$USERPROFILE\\.local\\uv\\python"
+export UV_CACHE_DIR="$USERPROFILE\\.cache\\uv"
+export UV_TOOL_DIR="$USERPROFILE\\.local\\uv\\tools"
+export UV_TOOL_BIN_DIR="$USERPROFILE\\.local\\bin"
+export PIXI_HOME="$USERPROFILE\\.local\\pixi"
+export PIXI_CACHE_DIR="$USERPROFILE\\.cache\\pixi"
+export RATTLER_CACHE_DIR="$USERPROFILE\\.cache\\rattler"

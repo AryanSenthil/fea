@@ -1,8 +1,10 @@
 """NVIDIA GPUs on this machine through NVML: which cards exist, which drive a display, what runs on them.
 
 ``GpuInfo.index`` is the card's position in PCI bus order, which is the CUDA device index once
-``CUDA_DEVICE_ORDER=PCI_BUS_ID`` is set and ``CUDA_VISIBLE_DEVICES`` is not (the engine sets the first
-and puts ``CUDA_VISIBLE_DEVICES=<index>`` in each GPU worker's environment).
+``CUDA_DEVICE_ORDER=PCI_BUS_ID`` is set and ``CUDA_VISIBLE_DEVICES`` is not. The engine sets the first and
+leaves the second alone, because masking would renumber the cards. A worker is told its card by
+``FEA_GPU_DEVICE=<index>`` (``none`` in a CPU lane), which ``fea.core.gpu`` obeys; the driver does not enforce
+it, so code that opens a card without ``fea.core.gpu`` is not held to it.
 
 A card that drives the display runs under the Windows display driver's timeout detection (TDR): a
 kernel that keeps the GPU busy longer than ``tdr_delay()`` seconds gets the driver reset. On a machine

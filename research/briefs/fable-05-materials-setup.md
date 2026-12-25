@@ -12,4 +12,4 @@ Key questions:
 
 Suggested sources: solver manuals (CalculiX, Code_Aster, Ansys), Fusion Simulation documentation, material database terms pages, NAFEMS and textbook guidance on idealization and contact, open material datasets on GitHub.
 
-Save your report to C:\Users\hello\OneDrive\fea\research\raw\fable-05-materials-setup.md
+Save your report to <user folder>\OneDrive\fea\research\raw\fable-05-materials-setup.md

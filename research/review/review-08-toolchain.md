@@ -8,7 +8,7 @@ Reviewer: Claude (review swarm), 2026-12-19. Scope: the machine and toolchain un
   - The `nvidia-cuda-nvcc==13.5.79` wheel is **yanked**; use 13.5.79.post1.
   - The Windows MultiSolver zip lists **only MUMPS**, so smoke test S8 cannot rely on SPOOLES in it.
   - Machine A has **no D: drive** (one 5.5 TB C: RAID volume, no unallocated space), so the `D:\fea` paths do not exist.
-  - The owner moved the project to `C:\Users\hello\Documents\FEA_draft`, which **cannot be a Dev Drive** (C: is excluded).
+  - The owner moved the project to `<project folder>`, which **cannot be a Dev Drive** (C: is excluded).
   - No R620 driver "621.40" could be confirmed; the latest confirmed is **621.24** (R620 U2, 18 Nov 2026).
 - **A driver update is not a day-1 blocker.** Machine A's 597.06 (R595, CUDA 13.2) meets the R580+ floor for minor-version compatibility, which all the CUDA 13.x wheels need [2]. Run the GPU smoke tests on 597.06 first to get a baseline. Then update both machines to the same R620 Production Branch build, which needs the owner's approval, and run the tests again.
 - **Keep uv, and add pixi only as a sidecar.** conda-forge has **no win-64 builds** of PETSc, petsc4py, SLEPc or mumps-mpi, and has no `mmg` package at all [9]. It also lags PyPI on gmsh (4.15.2), build123d (0.9.1) and warp (1.20.0), and has no nanocct. Its real Windows value is the plain `calculix` 2.24 build (SPOOLES/ARPACK), `mumps-seq` + `python-mumps`, and `fenics-dolfinx`. Use a locked pixi environment for those in place of opus-13's unlocked micromamba step. Keep nvcc on MSVC: CUDA 13.5 supports only MSVC as the host compiler on Windows, so clang-cl is not an option [3].
@@ -138,7 +138,7 @@ Reviewer: Claude (review swarm), 2026-12-19. Scope: the machine and toolchain un
 | opus-13 sec. 1, step 5 | "Update the driver first" | Not a blocker: R595 meets R580+ minor-version compatibility. Take a baseline on 597.06, then update with the owner's approval | [2] |
 | opus-13 table row 2 | "621.40 per Chocolatey (U)" | Not confirmed; the latest confirmed is R620 U2 621.24 (2026-11-18), with U1 621.14 on 2026-11-04 | [4] |
 | opus-13 step 7 | Alternative pip wheel `nvidia-cuda-nvcc==13.5.79` | Yanked; use 13.5.79.post1 (it still needs cl.exe) | [1] |
-| opus-13 steps 3, 6, 9-14 | `D:\fea`, `D:\caches`, `Format-Volume -DriveLetter D -DevDrive` | A has only C: (5,587 GB RAID, 4,328 GB free, no unallocated space). Format-Volume would erase a volume. The repo is `C:\Users\hello\Documents\FEA_draft` (the owner's decision); a Dev Drive is possible only as a VHDX | local check; [11] |
+| opus-13 steps 3, 6, 9-14 | `D:\fea`, `D:\caches`, `Format-Volume -DriveLetter D -DevDrive` | A has only C: (5,587 GB RAID, 4,328 GB free, no unallocated space). Format-Volume would erase a volume. The repo is `<project folder>` (the owner's decision); a Dev Drive is possible only as a VHDX | local check; [11] |
 | opus-13 S8 | MUMPS then SPOOLES in the MultiSolver binary, agreeing to 1e-6 | Windows `solvers.txt` lists only "MUMPS" (twice). Run the second-solver comparison against conda-forge calculix (SPOOLES). MultiSolver also changes `calcstabletimeincvol.f` (explicit dynamics only), so results differ from 2.24 for `*DYNAMIC, EXPLICIT` | [8] |
 | opus-13 step 13 | Gmsh zip "path U" | Verified: `https://gmsh.info/bin/Windows/gmsh-5.0.0-Windows64.zip`, 44,935,303 bytes, Last-Modified 18 Dec 2026 | [10] |
 | opus-13 sec. 6 Q2; synthesis C-licensing | Gmsh license open | gmsh.info LICENSE.txt says GPL-2+ with exception; the wheel ships `share/doc/gmsh/LICENSE.txt` but its PyPI metadata says AGPLv3+. For a private tool that is never distributed, neither license triggers a duty (AGPL s.13 needs modified software and remote users). Not a blocker | [1][10] |
@@ -150,7 +150,7 @@ Reviewer: Claude (review swarm), 2026-12-19. Scope: the machine and toolchain un
 | opus-13 step 7 | `setup.exe modify` on Build Tools 17.7.4 | 17.7 is old (2023). Run `setup.exe update` to 17.14 first, then add VCTools (U whether modify updates by itself) | local vswhere |
 | opus-13 dev group | `pytest` unpinned | Pin the dev tools (section 5) | [1] |
 | opus-13 table | Windows 11 build 26300 | A runs 26H2 (26300.10253), not an Insider build. The CUDA 13.5 guide lists Windows 11 up to 25H2 only (U for 26H2; likely fine) | [3]; local check |
-| synthesis line 77 | Project folder "may be in OneDrive" | The project is now in plain local Documents (`C:\Users\hello\Documents\FEA_draft`). Windows' Documents known folder on A points to `OneDrive\Documents`, so Explorer's "Documents" is a different folder | local check |
+| synthesis line 77 | Project folder "may be in OneDrive" | The project is now in plain local Documents (`<project folder>`). Windows' Documents known folder on A points to `OneDrive\Documents`, so Explorer's "Documents" is a different folder | local check |
 | synthesis C3 | "Python 3.12" | 3.14.11 recommended (section 3) | [7] |
 
 ## 5. Day-1 checklist for machine A (and repeating it on B)
@@ -170,7 +170,7 @@ Reviewer: Claude (review swarm), 2026-12-19. Scope: the machine and toolchain un
 
 2. [OK] Update Git with `winget upgrade --id Git.Git -e` (2.55.0 -> 2.56.1), then install gh with `winget install --id GitHub.cli -e`.
    - Verify: `git --version`; `gh --version` (2.108.0).
-3. In `C:\Users\hello\Documents\FEA_draft`:
+3. In `<project folder>`:
    - run `git init`, `git config core.longpaths true` and `git lfs install`;
    - add `.gitignore` (`.venv/`, `runs/`, `tools/`, `*.frd`, `*.dat`, `.env`);
    - add `.gitattributes` (`* text=auto`, `*.inp text eol=lf`, `*.step filter=lfs diff=lfs merge=lfs -text`);

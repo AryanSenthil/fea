@@ -1,6 +1,6 @@
 # Integration brief: rules for wiring finished engines together (2026-12-21)
 
-You are one of several integrators working in parallel in `C:\Users\hello\Documents\FEA_draft`. Wave 1 (39 engine builders) is partly finished; about 17 builders are still running and editing their own files. Your job is to connect finished engines, not to rebuild them.
+You are one of several integrators working in parallel in `<project folder>`. Wave 1 (39 engine builders) is partly finished; about 17 builders are still running and editing their own files. Your job is to connect finished engines, not to rebuild them.
 
 Read, in this order:
 

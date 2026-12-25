@@ -22,26 +22,23 @@ pytest.importorskip("OCP")
 from OCP.Bnd import Bnd_Box  # noqa: E402
 from OCP.BOPAlgo import BOPAlgo_Builder  # noqa: E402
 from OCP.BRep import BRep_Builder, BRep_Tool  # noqa: E402
-from OCP.BRepAdaptor import BRepAdaptor_Surface  # noqa: E402
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse  # noqa: E402
 from OCP.BRepBndLib import BRepBndLib  # noqa: E402
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet  # noqa: E402
-from OCP.BRepGProp import BRepGProp  # noqa: E402
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder  # noqa: E402
 from OCP.BRepTools import BRepTools  # noqa: E402
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher  # noqa: E402
-from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus  # noqa: E402
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt  # noqa: E402
-from OCP.GProp import GProp_GProps  # noqa: E402
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain  # noqa: E402
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX  # noqa: E402
-from OCP.TopExp import TopExp, TopExp_Explorer  # noqa: E402
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX  # noqa: E402
+from OCP.TopExp import TopExp_Explorer  # noqa: E402
 from OCP.TopoDS import TopoDS, TopoDS_Compound  # noqa: E402
 
-from fea.core.geometry import BodyInfo, FaceInfo, GateReport, GeometryModel  # noqa: E402
+from fea.core.geometry import FaceInfo, GateReport, GeometryModel  # noqa: E402
 from fea.core.mesh import TET_FACES, Mesh  # noqa: E402
 from fea.fem.elemgeom import tet_geometry, tri_geometry  # noqa: E402
 from fea.fem.shape import tet_rule_degree, tri_rule_degree  # noqa: E402
+from fea.geometry.inspect import describe_shape  # noqa: E402
 
 MM = 1e-3
 TET_FACE_CORNERS = TET_FACES[:, :3]  # corner nodes of the four faces of a tetrahedron
@@ -151,58 +148,11 @@ def box_on_box():
 
 
 # ------------------------------------------------------------- GeometryModel
-def _index_map(shape, kind):
-    m = IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher()
-    TopExp.MapShapes_s(shape, kind, m)
-    return m
-
-
 def _bbox(shape, s: float):
     box = Bnd_Box()
     BRepBndLib.AddOptimal_s(shape, box, False, False)
     lo, hi = box.CornerMin(), box.CornerMax()
     return tuple(v * s for v in (lo.X(), lo.Y(), lo.Z(), hi.X(), hi.Y(), hi.Z()))
-
-
-_TYPES = {GeomAbs_Plane: "plane", GeomAbs_Cylinder: "cylinder", GeomAbs_Cone: "cone", GeomAbs_Sphere: "sphere",
-          GeomAbs_Torus: "torus"}
-
-
-def describe_fallback(shape, s: float) -> tuple[list[BodyInfo], list[FaceInfo]]:
-    """Area, centroid and bounding box per face and body with BRepGProp, in MapShapes order (metres)."""
-    fmap, smap = _index_map(shape, TopAbs_FACE), _index_map(shape, TopAbs_SOLID)
-    owner = [0] * fmap.Size()
-    bodies = []
-    for b in range(1, smap.Size() + 1):
-        solid = smap.FindKey(b)
-        sub = _index_map(solid, TopAbs_FACE)
-        ids = sorted({fmap.FindIndex(sub.FindKey(k)) for k in range(1, sub.Size() + 1)})
-        for i in ids:
-            owner[i - 1] = owner[i - 1] or b
-        props = GProp_GProps()
-        BRepGProp.VolumeProperties_s(solid, props)
-        c = props.CentreOfMass()
-        bodies.append(BodyInfo(id=b, volume=abs(props.Mass()) * s**3, centroid=(c.X() * s, c.Y() * s, c.Z() * s),
-                               bbox=_bbox(solid, s), face_ids=ids))
-    faces = []
-    for i in range(1, fmap.Size() + 1):
-        face = TopoDS.Face(fmap.FindKey(i))
-        props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(face, props)
-        c = props.CentreOfMass()
-        kind = _TYPES.get(BRepAdaptor_Surface(face).GetType(), "other")
-        faces.append(FaceInfo(id=i, body=owner[i - 1], surface_type=kind, area=props.Mass() * s**2,
-                              centroid=(c.X() * s, c.Y() * s, c.Z() * s), bbox=_bbox(face, s)))
-    return bodies, faces
-
-
-def describe(shape, s: float) -> tuple[list[BodyInfo], list[FaceInfo]]:
-    """Use the geometry engine's ``describe_shape`` when it is there, else the small fallback above."""
-    try:
-        from fea.geometry.inspect import describe_shape
-    except ImportError:
-        return describe_fallback(shape, s)
-    return describe_shape(shape, s)
 
 
 def make_model(shape, folder: Path, name: str, unit_scale_to_m: float = MM) -> GeometryModel:
@@ -211,7 +161,7 @@ def make_model(shape, folder: Path, name: str, unit_scale_to_m: float = MM) -> G
     path = folder / f"{name}.brep"
     assert BRepTools.Write_s(shape, str(path))
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    bodies, faces = describe(shape, unit_scale_to_m)
+    bodies, faces = describe_shape(shape, unit_scale_to_m)
     return GeometryModel(
         id=f"geo_{sha[:12]}", name=name, source_path=str(path), source_sha256=sha,
         length_unit="mm" if unit_scale_to_m == MM else "m", unit_scale_to_m=unit_scale_to_m,

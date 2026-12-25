@@ -11286,7 +11286,7 @@
   ]
  },
  "paths": {
-  "json": "C:\\Users\\hello\\Documents\\FEA_draft\\scratch\\coord\\verify_last\\impact\\report.json",
-  "markdown": "C:\\Users\\hello\\Documents\\FEA_draft\\scratch\\coord\\verify_last\\impact\\report.md"
+  "json": "<project folder>\\scratch\\coord\\verify_last\\impact\\report.json",
+  "markdown": "<project folder>\\scratch\\coord\\verify_last\\impact\\report.md"
  }
 }

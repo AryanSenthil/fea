@@ -30166,7 +30166,7 @@
   ]
  },
  "paths": {
-  "json": "C:\\Users\\hello\\Documents\\FEA_draft\\scratch\\coord\\verify_last\\main\\report.json",
-  "markdown": "C:\\Users\\hello\\Documents\\FEA_draft\\scratch\\coord\\verify_last\\main\\report.md"
+  "json": "<project folder>\\scratch\\coord\\verify_last\\main\\report.json",
+  "markdown": "<project folder>\\scratch\\coord\\verify_last\\main\\report.md"
  }
 }

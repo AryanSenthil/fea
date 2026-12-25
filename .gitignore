@@ -5,6 +5,8 @@ __pycache__/
 .pixi/
 .pytest_cache/
 .ruff_cache/
+# Compiled GPU kernels (Warp)
+.cache/
 # Build and run output
 build/
 dist/
@@ -15,6 +17,7 @@ scratch/
 deck/preview.html
 # Per-machine settings and secrets
 machine.toml
+.mcp.json
 .env
 *.token
 # Large solver and mesh outputs (use git-lfs if any must be kept)

@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import importlib.util
-
 import pytest
 
 pytest.importorskip("OCP")
 
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Check  # noqa: E402
 
+from fea.geometry import importer  # noqa: E402
 from fea.geometry.fixtures import _occ as o  # noqa: E402
 from fea.geometry.fixtures import build, catalog, read_step  # noqa: E402
 from fea.geometry.fixtures.catalog import _resolve_params  # noqa: E402
 
 BROKEN = [name for name, s in catalog().items() if s.kind == "broken"]
-HAS_IMPORTER = importlib.util.find_spec("fea.geometry.importer") is not None
 
 
 def _built(name, **params):
@@ -135,10 +133,8 @@ def test_non_manifold_edge(written):
     assert len(o.non_manifold_edges(rb.shape)) == 1
 
 
-@pytest.mark.skipif(not HAS_IMPORTER, reason="fea.geometry.importer not built yet")
 def test_raw_import_keeps_every_defect(written):
     """The engine's raw reader (no ShapeFix) sees each defect as written."""
-    importer = pytest.importorskip("fea.geometry.importer")
     raw = {name: importer.read_step(written[name].step_path) for name in BROKEN}
     assert not o.is_valid(raw["open_shell"].shape) and len(o.free_edges(raw["open_shell"].shape)) == 4
     assert len(o.solids(raw["open_shell"].shape)) == 1  # the file claims a solid

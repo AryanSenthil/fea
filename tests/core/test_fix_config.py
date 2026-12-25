@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from fea.core.config import project_root, settings
+from fea.core.config import project_root, read_toml, settings
 from fea.core.errors import InputError
 
 PATH_VARS = ("FEA_WORKSPACE", "FEA_CCX_EXE", "FEA_ORACLE_ENV")
@@ -98,6 +98,7 @@ def test_a_word_where_a_number_belongs_is_an_error_that_names_the_setting(machin
 def test_the_values_that_are_numbers_or_none_are_read_as_before(machine, monkeypatch):
     for name in ("FEA_GPU_DEVICE", "FEA_CPU_THREADS", "FEA_CPU_LANES", "FEA_LANE_THREADS", "FEA_GPU_LANES", "FEA_LANE_MEMORY_GB"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("fea.core.config._nvml_cards", lambda: (True, False))  # card 1 drives no display
     s = machine()
     assert (s.gpu_device, s.gpu_device_set, s.cpu_threads, s.cpu_lanes, s.lane_threads, s.gpu_lanes, s.lane_memory_gb) == (1, False, 16, None, None, None, None)
     s = machine("gpu_device = 0\ncpu_threads = 8\ngpu_lanes = [0, 1]\nlane_memory_gb = 1.5\n")
@@ -106,3 +107,24 @@ def test_the_values_that_are_numbers_or_none_are_read_as_before(machine, monkeyp
     assert (s.gpu_device, s.gpu_lanes) == (None, ())
     monkeypatch.setenv("FEA_GPU_DEVICE", " None ")
     assert machine("gpu_device = 0\n").gpu_device is None
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"])
+def test_a_toml_file_is_read_in_every_encoding_an_editor_writes(tmp_path, encoding):
+    """With a byte-order mark (utf-8-sig, utf-16, utf-32) and without one."""
+    path = tmp_path / "machine.toml"
+    path.write_bytes("# Pr\u00fcfstand\ncpu_threads = 8\n".encode(encoding))
+    assert read_toml(path) == {"cpu_threads": 8}
+    path.write_bytes(b"")
+    assert read_toml(path) == {}
+
+
+@pytest.mark.parametrize("raw", [b"cpu_threads = \n", "# Pr\u00fcfstand\n".encode("cp1252")])
+def test_a_machine_toml_that_cannot_be_read_is_an_error_that_names_it(machine, raw):
+    """The command ended with a bare TOMLDecodeError or UnicodeDecodeError."""
+    machine()
+    (machine.root / "machine.toml").write_bytes(raw)
+    settings.cache_clear()
+    with pytest.raises(InputError) as seen:
+        settings()
+    assert seen.value.code == "bad_toml" and "machine.toml could not be read" in seen.value.message and "UTF-8" in seen.value.hint

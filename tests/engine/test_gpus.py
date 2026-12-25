@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -82,8 +83,10 @@ def test_index_is_the_cuda_device_index_in_pci_order():
 
 
 @pytest.mark.gpu
-def test_compute_gpus_prefers_cards_without_a_display():
+def test_compute_gpus_prefers_cards_without_a_display(monkeypatch):
     found = gpus.list_gpus()
+    # One reading for every call: the memory in use, the load and the temperature move between two of them.
+    monkeypatch.setattr(gpus, "list_gpus", lambda: list(found))
     chosen = gpus.compute_gpus()
     if any(not g.drives_display for g in found):
         assert chosen and all(not g.drives_display for g in chosen)
@@ -92,6 +95,25 @@ def test_compute_gpus_prefers_cards_without_a_display():
     every = gpus.compute_gpus(include_display=True)
     assert sorted(g.index for g in every) == [g.index for g in found]
     assert [g.drives_display for g in every] == sorted(g.drives_display for g in every)
+
+
+CARD = gpus.GpuInfo(
+    index=0, nvml_index=0, name="Card", pci_bus_id="00000000:01:00.0", uuid="GPU-0", memory_total_bytes=48 * 2**30,
+    memory_used_bytes=0, memory_reserved_bytes=0, driver_version="597.06", drives_display=False, display_active=False,
+    driver_model="WDDM", compute_capability=(8, 6), temperature_c=40, utilization_gpu_percent=0,
+    utilization_memory_percent=0, kernel_timeout=False,
+) if sys.platform == "win32" else None
+
+
+@pytest.mark.parametrize(("displays", "chosen", "every"), [
+    ([], [], []), ([True], [0], [0]), ([False], [0], [0]), ([True, False], [1], [1, 0]), ([False, True], [0], [0, 1]),
+    ([True, True], [0, 1], [0, 1]), ([True, False, False], [1, 2], [1, 2, 0])])
+def test_compute_gpus_on_other_machines(monkeypatch, displays, chosen, every):
+    """The same rule on cards this machine does not have; no card is asked."""
+    cards = [replace(CARD, index=i, drives_display=d) for i, d in enumerate(displays)]
+    monkeypatch.setattr(gpus, "list_gpus", lambda: list(cards))
+    assert [g.index for g in gpus.compute_gpus()] == chosen
+    assert [g.index for g in gpus.compute_gpus(include_display=True)] == every
 
 
 @pytest.mark.gpu

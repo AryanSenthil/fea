@@ -1,0 +1,100 @@
+"""The short test sets: smoke (every package once), smoke_gpu (the card) and T0 (the per-commit verification tier).
+
+One list for the whole suite, so no test file has to carry a marker. ``tests/conftest.py`` puts the markers
+``smoke`` and ``t0`` on the listed tests at collection, except on tests that need a CUDA device: both sets run
+without the card. ``smoke_gpu`` goes only on tests that need one, and when that set is asked for, a test of it that
+skips is a failure. ``tests/test_suite_rules.py`` fails when a listed test no longer exists.
+
+An entry is a file or ``file::function``, relative to the project folder. Run a set with::
+
+    scripts/test.ps1 -Smoke
+    scripts/test.ps1 -Card
+    scripts/test.ps1 -T0
+
+``python tests/suite_sets.py smoke t0`` prints the entries, one per line: the script hands them to pytest, because
+collecting only these files is much faster than collecting the whole suite and dropping most of it.
+"""
+
+import sys
+
+#: At least one entry per package under src/fea.
+SMOKE_BY_PACKAGE: dict[str, tuple[str, ...]] = {
+    "ccx": ("tests/ccx/test_solve_linear.py",),
+    "commands": ("tests/commands/test_materials_commands.py",
+                 "tests/commands/test_pipeline_cases.py::test_static_cantilever_from_a_step_file_to_a_checked_result"),
+    "cooling": ("tests/cooling/test_cooling_correlations.py", "tests/cooling/test_cooling_study.py"),
+    "core": ("tests/core/test_contracts.py", "tests/core/test_exports.py", "tests/core/test_seams.py"),
+    "engine": ("tests/engine/test_registry.py", "tests/engine/test_local_engine.py"),
+    "explicit": ("tests/explicit/test_explicit_setup.py", "tests/explicit/test_contact_search.py"),
+    "fem": ("tests/fem/test_elasticity.py", "tests/fem/test_constraints_patch.py"),
+    "geometry": ("tests/geometry/test_importer.py",),
+    "interfaces": ("tests/interfaces/test_http_schema.py", "tests/interfaces/test_mcp_support.py"),
+    "mesh": ("tests/mesh/test_gmsh_mesh.py",),
+    "nonlinear": ("tests/nonlinear/test_linear_limit.py",),
+    "results": ("tests/results/test_store.py",),
+    "solvers": ("tests/solvers/test_cpu_solvers.py::test_contract_types",
+                "tests/solvers/test_cpu_solvers.py::test_superlu_and_amg_reach_tolerance_and_agree"),
+    "studies": ("tests/studies/test_run_static.py",),
+    "verify": ("tests/verify/test_convergence.py",),
+    "viz": ("tests/viz/test_render.py", "tests/viz/test_units.py"),
+}
+
+SMOKE: tuple[str, ...] = (
+    "tests/test_suite_rules.py::test_a_library_the_project_uses_can_be_imported",
+    *(entry for entries in SMOKE_BY_PACKAGE.values() for entry in entries),
+)
+
+#: For a new machine: the card starts, and one small solve on it per engine.
+SMOKE_GPU: tuple[str, ...] = (
+    "tests/core/test_gpu_startup.py::test_engine_runs_on_the_configured_card",
+    "tests/solvers_gpu/test_gpu_double.py::test_plate_deflection_matches_plate_theory",
+    "tests/studies/test_run_static.py::test_gpu_assembly_and_solver_match_cpu",
+    "tests/fem_matfree/test_matfree_cantilever.py::test_cantilever_cg_matches_direct",
+    "tests/nonlinear/test_gpu_element.py::test_a_run_gives_the_cpu_answer_with_either_linear_solver",
+    "tests/explicit/test_explicit_study.py::test_a_slow_event_gives_the_static_answer_and_says_what_it_did_to_the_mass",
+)
+
+#: The benchmark cases that ``fea.verify`` assigns to tier T0. Written out, so that collecting the tests does not load
+#: the CAD kernel; test_suite_rules.py compares it with the registry.
+T0_CASES: tuple[str, ...] = (
+    "patch_uniaxial", "cantilever_static", "lame_cylinder", "euler_column", "free_free_block", "cantilever_modal",
+    "slab_1d_convection", "slab_1d_generation", "free_expansion", "restrained_bar",
+)
+
+#: What the plan puts in T0: patch tests, manufactured solutions on coarse meshes, a small CalculiX set, the ten
+#: analytic cases, the schema and contract tests, and the invariants (rigid motion, symmetry, balance).
+T0: tuple[str, ...] = (
+    "tests/test_suite_rules.py::test_a_t0_case_meets_its_targets",
+    "tests/verify/test_cases.py",
+    "tests/verify/test_targets.py",
+    "tests/verify/test_convergence.py",
+    "tests/verify/test_mms.py",
+    "tests/verify/test_verify_harness_logic.py",
+    "tests/fem/test_constraints_patch.py",
+    "tests/fem/test_elasticity.py",
+    "tests/fem/test_error_fe.py",
+    "tests/fem/test_rigid.py",
+    "tests/fem/test_thermal.py",
+    "tests/nonlinear/test_linear_limit.py",
+    "tests/ccx/test_solve_linear.py",
+    "tests/core/test_contracts.py",
+    "tests/core/test_exports.py",
+    "tests/interfaces/test_http_schema.py",
+    "tests/interfaces/test_mcp.py",
+)
+
+SETS: dict[str, tuple[str, ...]] = {"smoke": SMOKE, "smoke_gpu": SMOKE_GPU, "t0": T0}
+
+
+def sets_of(nodeid: str) -> list[str]:
+    """Names of the sets that hold the test with this id (``file::function[parameters]``)."""
+    parts = nodeid.split("[", 1)[0].split("::")
+    ids = {"::".join(parts[:n]) for n in range(1, len(parts) + 1)}
+    return [name for name, entries in SETS.items() if ids.intersection(entries)]
+
+
+if __name__ == "__main__":
+    unknown = [name for name in sys.argv[1:] if name not in SETS]
+    if unknown or not sys.argv[1:]:
+        sys.exit(f"give one or more of: {', '.join(SETS)}")
+    print("\n".join(dict.fromkeys(entry for name in sys.argv[1:] for entry in SETS[name])))

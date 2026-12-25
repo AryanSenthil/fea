@@ -268,8 +268,9 @@ def _open_card(wp: Any, ordinal: int) -> None:
 def resolve_device(device: int | str | None = None) -> int:
     """CUDA ordinal (PCI bus order) from ``None`` or ``"cuda"`` (the configured card), an integer or ``"cuda:N"``.
 
-    The configured card is ``settings().gpu_device``. If the machine does not have it, a warning is logged and card
-    0 is used (``fea doctor`` reports the same thing as a failed check); a card named in the call must exist.
+    The configured card is ``settings().gpu_device``: the one that was given, else the one the settings chose from the
+    cards of the machine. If CUDA does not have it, a warning is logged and card 0 is used (``fea doctor`` reports the
+    same thing as a failed check); a card named in the call must exist.
     """
     ordinal = _card_number(device)
     wp = warp()

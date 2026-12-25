@@ -13,4 +13,4 @@ Key questions:
 
 Suggested sources: Anthropic Claude Code documentation, MCP documentation, arXiv papers on LLM agents for CAE and scientific computing (2024-2026), engineering practice references for safety factors and verification, vendor documentation of AI simulation assistants.
 
-Save your report to C:\Users\hello\OneDrive\fea\research\raw\fable-04-ai-workflows.md
+Save your report to <user folder>\OneDrive\fea\research\raw\fable-04-ai-workflows.md

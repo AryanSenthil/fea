@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,11 +43,33 @@ def fresh_settings():
     settings.cache_clear()
 
 
+def _absent() -> set[str]:
+    """The checks that must fail here because what they look for is not on this machine: a fresh clone has neither
+    CalculiX nor the oracle environment (both are git-ignored), and a machine may have no NVIDIA card."""
+    s, absent = settings(), set()
+    if not s.ccx_multisolver.is_file():
+        absent.add("tools.ccx_multisolver")
+    if not s.oracle_python.is_file():
+        absent.add("tools.oracle_imports")
+    if not (s.oracle_python.is_file() and s.ccx_conda.is_file()):
+        absent.add("tools.ccx_conda")
+    try:
+        if not doctor._nvml_cards()[2]:
+            absent.add("gpu.cards")
+    except Exception:  # noqa: BLE001 - no NVIDIA driver
+        absent.add("gpu.nvml")
+    if s.gpu_device is None and not s.gpu_lanes:  # GPU use is switched off: neither is needed
+        absent -= {"gpu.cards", "gpu.nvml"}
+    return absent
+
+
 def test_report_covers_every_area_without_failures(report):
+    """What is installed passes, and what is not is reported: a failed check for each missing tool, and no other."""
     assert set(report.by_area()) == set(AREAS) - {"deep"}
-    fails = [f"{c.name}: {c.message}" for c in report.checks if c.status == "fail"]
-    assert not fails, fails
-    assert report.status in ("pass", "warn")
+    absent = _absent()
+    fails = {c.name: c.message for c in report.checks if c.status == "fail"}
+    assert set(fails) == absent, fails
+    assert report.status == "fail" if absent else report.status in ("pass", "warn")
     for c in report.checks:
         if c.status in ("warn", "fail"):
             assert c.hint, f"{c.name} has no hint"
@@ -153,6 +180,8 @@ def test_deep_run_with_a_hanging_check_is_cut_off(monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.ccx
 def test_deep_checks_pass_on_this_machine():
+    if absent := _absent():
+        pytest.skip(f"not installed on this machine: {', '.join(sorted(absent))}")
     t0 = time.perf_counter()
     rep = run_doctor(deep=True, areas=["gpu", "tools"])
     took = time.perf_counter() - t0
@@ -222,6 +251,30 @@ def test_compare_real_report_with_itself(report):
     assert compare(report, report) == []
 
 
+def test_no_text_names_the_machines_of_the_plan(report):
+    """The texts gave the core and card counts of two machines by letter, which are not the machines in use."""
+    texts = [c.message + c.expected + c.hint for c in report.checks]
+    texts += [*doctor.COMPARE_EXPECTED.values(), *doctor.COMPARE_MATTERS.values()]
+    named = [t for t in texts if re.search(r"\b[AB]: \d", t)]
+    assert not named, named
+
+
+def test_the_processor_groups_are_described_as_windows_11_uses_them(report):
+    """The text said that a worker sees one group unless its affinity is set (``fea.engine.affinity`` measured otherwise)."""
+    check = report.check("machine.processor_groups")
+    if check is None or check.value < 2:
+        pytest.skip("this machine has one processor group")
+    assert "may run on all of them" in check.message and "sees one group" not in check.message
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_the_doctor_reads_machine_toml_with_a_byte_order_mark(tmp_path, encoding):
+    """The doctor took such a file for an empty one, so what it expects of this machine was not checked."""
+    path = tmp_path / "machine.toml"
+    path.write_text("[doctor]\ngpu_count = 2\n", encoding=encoding)
+    assert doctor._read_toml(path) == {"doctor": {"gpu_count": 2}}
+
+
 def test_machine_toml_gpu_device_zero_is_honoured(monkeypatch, tmp_path):
     """``gpu_device = 0`` in machine.toml (the one-GPU machine) reaches the settings and the doctor agrees.
 
@@ -248,3 +301,68 @@ def test_machine_toml_gpu_device_zero_is_honoured(monkeypatch, tmp_path):
     chk = rep.check("gpu.compute_device")
     assert chk.status != "fail" and chk.value == 0, chk
     assert "ignores" not in (chk.hint or "")
+
+
+def _gpu_check(monkeypatch, found, *, machine=None, **setting) -> DoctorCheck:
+    """The first GPU check for these settings; ``found`` is what NVML answers, or the error it raises."""
+    def cards():
+        if isinstance(found, Exception):
+            raise found
+        return "610.10", 13050, found, "NVML"
+
+    monkeypatch.setattr(doctor, "_nvml_cards", cards)
+    sink = doctor._Sink()
+    chosen = SimpleNamespace(**{"gpu_device": None, "gpu_lanes": None, **setting})
+    doctor._check_gpus(sink, doctor._Ctx(settings=chosen, tools_lock={}, machine=machine or {}))
+    return sink.checks[0]
+
+
+@pytest.mark.parametrize(("found", "name"), [(OSError("no driver"), "gpu.nvml"), ([], "gpu.cards")])
+def test_a_machine_that_uses_no_gpu_needs_no_driver_and_no_card(monkeypatch, found, name):
+    """``gpu_device = "none"`` is how a machine without a card is set up, and the doctor failed on it."""
+    for lanes in (None, ()):
+        check = _gpu_check(monkeypatch, found, gpu_lanes=lanes)
+        assert (check.name, check.status, check.hint) == (name, "info", "") and "switched off" in check.message
+    for asked in ({"gpu_device": 0}, {"gpu_lanes": (0,)}, {"machine": {"doctor": {"gpu_count": 1}}}, {"machine": {"doctor": {"driver": "610.10"}}}):
+        check = _gpu_check(monkeypatch, found, **asked)
+        assert (check.name, check.status) == (name, "fail") and check.hint, asked
+
+
+def test_the_lock_of_the_tools_names_no_folder_of_a_machine():
+    text = (Path(doctor.__file__).parents[3] / "tools.lock.json").read_text(encoding="utf-8")
+    assert not re.search(r"\b[A-Za-z]:[\\/]", text)
+    assert set(json.loads(text)["python"]) == {"version", "source"} and "installed_to" not in text
+
+
+def test_a_program_outside_the_project_folder_is_found_without_the_lock(tmp_path):
+    """The lock held one machine's path of pixi.exe; the doctor now says where it found the program itself."""
+    lock = {"pixi": {"version": "1", "url": "https://x/pixi.zip", "sha256": "ab" * 32},
+            "ccx": {"version": "2", "url": "https://x/ccx.zip", "sha256": "cd" * 32, "unpacked_to": "tools/ccx"}}
+    exe = tmp_path / "home" / "pixi.exe"
+    pixi, ccx = doctor._archive_checks(tmp_path, lock, {"pixi": exe}).checks
+    assert pixi.status == "info" and f"installed copy missing at {exe}" in pixi.message
+    assert f"installed copy missing at {tmp_path / 'tools' / 'ccx'}" in ccx.message
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+    (tmp_path / "tools" / "ccx").mkdir(parents=True)
+    pixi, ccx = doctor._archive_checks(tmp_path, lock, {"pixi": exe}).checks
+    assert f"installed copy present at {exe}" in pixi.message and "installed copy present" in ccx.message
+    (tmp_path / "tools" / "pixi.zip").write_bytes(b"archive")
+    lock["pixi"]["sha256"] = hashlib.sha256(b"archive").hexdigest()
+    assert doctor._archive_checks(tmp_path, lock, {"pixi": exe}).checks[0].status == "pass"
+
+
+def test_the_folder_of_uv_is_that_of_the_user_when_no_variable_names_it(monkeypatch, tmp_path):
+    ctx = doctor._Ctx(settings=SimpleNamespace(root=tmp_path), tools_lock={}, machine={})
+
+    def checked() -> DoctorCheck:
+        sink = doctor._Sink()
+        doctor._check_interpreter(sink, ctx)
+        return next(c for c in sink.checks if c.name == "python.interpreter")
+
+    monkeypatch.delenv("UV_PYTHON_INSTALL_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "_base_executable", str(tmp_path / ".local" / "uv" / "python" / "cpython" / "python.exe"))
+    assert checked().status == "pass" and "from uv's directory" in checked().message
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(tmp_path / "other"))
+    assert checked().status == "warn"

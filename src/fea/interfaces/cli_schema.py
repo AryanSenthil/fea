@@ -11,7 +11,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 #: Arguments whose schema only says "an object", and the model of what goes in: (command, argument) -> "module:name".
-OPEN_OBJECTS = {("study.create", "study"): "fea.core.study:StudySpec", ("materials.check", "material"): "fea.core.materials:Material"}
+OPEN_OBJECTS = {("study.create", "study"): "fea.core.study:StudySpec", ("materials.check", "material"): "fea.core.materials:Material",
+                ("results.face", "faces"): "fea.core.geometry:FaceSelector"}
 #: How a kind of value (``schema_kind``) is named in the list of fields.
 _TAKES = {"bool": "true | false", "int": "whole number", "number": "number", "string": "text", "quantity": "number or text with units"}
 #: A longer choice of words than this (characters) is listed in the meaning of a field, not beside its name.
@@ -88,8 +89,10 @@ def _kind(node: Mapping[str, Any]) -> str | None:
 
 
 def _open_schema(command: str, argument: str) -> dict[str, Any]:
+    from pydantic import TypeAdapter  # reads a model and a choice of models (FaceSelector) alike
+
     module, _, name = OPEN_OBJECTS[command, argument].partition(":")
-    return getattr(importlib.import_module(module), name).model_json_schema()
+    return TypeAdapter(getattr(importlib.import_module(module), name)).json_schema()
 
 
 def _find(schema: Mapping[str, Any], path: Sequence[str]) -> tuple[dict[str, Any], Mapping[str, Any]] | list[str]:

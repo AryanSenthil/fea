@@ -89,7 +89,7 @@ ALIASES = {"doctor": "system.doctor"}
 #: Commands built in here, beside the registry's, with their sub-commands. A registry command or group cannot have one of
 #: these names; a registry group "job" shares the built-in one.
 BUILTINS: dict[str, frozenset[str]] = {
-    "serve": frozenset(), "stop": frozenset(), "mcp-headers": frozenset(), "commands": frozenset(), "schema": frozenset(),
+    "serve": frozenset(), "stop": frozenset(), "mcp-headers": frozenset(), "mcp-stdio": frozenset(), "commands": frozenset(), "schema": frozenset(),
     "version": frozenset(), "job": frozenset({"get", "list", "cancel", "wait", "events"}),
 }
 #: The address Claude Code is connecting to, which it gives to a ``headersHelper`` command.
@@ -1222,12 +1222,13 @@ def _full_app() -> App:
 def app_for(tokens: Sequence[str], index: Sequence[IndexEntry] | None) -> App:
     """The app for one command line, with only the command modules it needs imported.
 
-    Help on the root or a group, ``stop`` and ``job ...`` need none and a registry command needs its own; ``serve`` (which
-    serves every command), ``commands``, ``schema``, a mistyped name or an unreadable index load them all.
+    Help on the root or a group, ``stop`` and ``job ...`` need none (``mcp-stdio`` loads them itself) and a registry
+    command needs its own; ``serve`` (which serves every command), ``commands``, ``schema``, a mistyped name or an
+    unreadable index load them all.
     """
     if index is None:
         return _full_app()
-    if help_only(tokens, index) or tokens[0] in ("job", "stop", "mcp-headers"):
+    if help_only(tokens, index) or tokens[0] in ("job", "stop", "mcp-headers", "mcp-stdio"):
         return build_index_app(index)
     entries = {tuple(cli_segment(s) for s in e.name.split(".")): e for e in index}
     for alias, target in ALIASES.items():
@@ -1313,6 +1314,35 @@ def print_mcp_headers() -> int:
         logging.disable(previous)
     _write_output(json.dumps(headers))
     return EXIT_OK
+
+
+def serve_mcp_stdio(workspace: str | None, *, local: bool = False) -> int:
+    """``fea mcp-stdio``: an engine of this process, served over MCP on standard input and output until the client closes them.
+
+    Standard output carries protocol messages only, so everything else that is said, errors included, goes to standard error.
+    """
+    from fea.core.errors import FeaError
+
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    engine = None
+    try:
+        with contextlib.redirect_stdout(sys.stderr):  # loading the commands and the engine must not print there either
+            from fea.core.config import apply_runtime_env
+            from fea.interfaces.mcp import run_stdio
+            from fea.interfaces.server import load_command_modules, make_engine
+
+            apply_runtime_env()
+            load_command_modules()
+            engine = make_engine(workspace, local=local)
+        return run_stdio(engine)
+    except (FeaError, OSError, ValueError) as exc:
+        hint = getattr(exc, "hint", None)
+        _write(sys.stderr, f"the engine did not start: {getattr(exc, 'message', exc)}" + (f"\nhint: {hint}" if hint else ""))
+        return getattr(exc, "exit_code", EXIT_ERROR)
+    finally:
+        if engine is not None:
+            with contextlib.redirect_stdout(sys.stderr):
+                _close_engine(engine)
 
 
 def _add_builtins(app: App, get_specs: Callable[[], Mapping[str, Any]], load_errors: Callable[[], Mapping[str, str]]) -> None:
@@ -1411,7 +1441,8 @@ def _add_builtins(app: App, get_specs: Callable[[], Mapping[str, Any]], load_err
         target = getattr(server, "serve", None)
         if not callable(target):
             raise NotSupportedError("fea.interfaces.server has no serve() to start", hint="use --local")
-        kwargs = {k: v for k, v in values.items() if v is not None and k not in ("no_mcp",)}
+        renamed = {"allow_origin": "allowed_origins", "allow_host": "allowed_hosts"}
+        kwargs = {renamed.get(k, k): v for k, v in values.items() if v is not None and k != "no_mcp"}
         kwargs["local"] = g.local  # --local here: serve with the in-process LocalEngine
         if values.get("no_mcp"):
             kwargs["mcp"] = None
@@ -1426,6 +1457,12 @@ def _add_builtins(app: App, get_specs: Callable[[], Mapping[str, Any]], load_err
         _p("workspace", Annotated[str | None, Parameter(help="Workspace folder (default: the machine settings' workspace).")]),
         _p("state_dir", Annotated[str | None, Parameter(help="Folder for the token and discovery files (default FEA_STATE_DIR, or .fea in your user profile folder).")]),
         _p("no_mcp", Annotated[bool, Parameter(help="Do not mount the MCP server at /mcp.", negative=())], default=False),
+        _p("allow_origin", Annotated[list[str] | None, Parameter(negative=(), help=(
+            "A browser or webview origin that may call the engine, exactly as the browser sends it, e.g. http://tauri.localhost (repeatable; "
+            "no wildcards). It still needs the token. Default: none."))]),
+        _p("allow_non_loopback", Annotated[bool, Parameter(help="Allow --host to be an address beyond this machine (not recommended: the token is then the only protection).",
+                                                           negative=())], default=False),
+        _p("allow_host", Annotated[list[str] | None, Parameter(help="An extra Host header value to accept, for --allow-non-loopback (repeatable).", negative=())]),
         _p("log_level", Annotated[Literal["debug", "info", "warning", "error"] | None, Parameter(help="Server log level (default info).")]),
     ], serve), name="serve",
         help="Start the engine in the foreground: the HTTP API and MCP on a loopback port, announced in the discovery file. "
@@ -1445,6 +1482,13 @@ def _add_builtins(app: App, get_specs: Callable[[], Mapping[str, Any]], load_err
     app.command(_cli_function("mcp-headers", [], lambda g, values: print_mcp_headers()), name="mcp-headers",
                 help="For Claude Code's headersHelper: print the request headers for the engine's MCP server as one JSON object. "
                      f"They hold the engine's token only when {ENV_MCP_URL} is the running engine's own MCP address; otherwise this prints {{}}.")
+
+    # mcp-stdio
+    app.command(_cli_function("mcp-stdio", [_p("workspace", Annotated[str | None, Parameter(help="Workspace folder (default: the machine settings' workspace).")])],
+                              lambda g, values: serve_mcp_stdio(values.get("workspace"), local=g.local)), name="mcp-stdio",
+                help="Serve MCP on standard input and output, for a client that starts the engine as its child process. This is an engine of its own, not a bridge to "
+                     "the one `fea serve` runs: a workspace belongs to one engine at a time, so it is refused while another engine has the same one. "
+                     "With the global option --local nothing checks that.")
 
     # job group
     job_app = App(name="job", help="Inspect, follow and cancel the engine's jobs.")

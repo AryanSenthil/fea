@@ -138,3 +138,15 @@ def test_a_value_without_its_option_is_told_which_one_takes_it(capsys, line, sai
 def test_a_value_for_a_command_that_takes_none(capsys):
     code, _, err = fea(capsys, "version", "now")
     assert code == 2 and "`fea version` does not take 'now'" in err
+
+
+def test_the_face_rule_of_a_result_lists_its_kinds(capsys):
+    """``results.face`` said that 'faces' has no fields of its own."""
+    kinds = [row["name"] for row in field(capsys, "results.face", "faces")["fields"]]
+    assert kinds == ["id", "name", "plane", "extreme", "cylinder", "box", "nearest"]
+    assert {"normal", "offset", "tolerance"} <= {row["name"] for row in field(capsys, "results.face", "faces.plane")["fields"]}
+
+
+def test_the_help_of_mcp_stdio_says_what_guards_the_workspace(capsys):
+    text = " ".join(fea(capsys, "mcp-stdio", "--help")[1].split())
+    assert "refused while another engine has the same one" in text and "--local nothing checks that" in text

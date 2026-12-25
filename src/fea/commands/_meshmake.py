@@ -91,6 +91,54 @@ def run_gmsh(ctx: Context, model: GeometryModel, recipe: MeshRecipe, *, timeout:
 
 
 # --------------------------------------------------------------------------------------------- fTetWild
+def _generate_with_one_retry(ctx: Context, model: GeometryModel, asked: MeshRecipe, *, envelope: float | None, timeout: float | None, start: float) -> Mesh:
+    """Run fTetWild, and once more when its process crashed: that is rare and differs from run to run.
+
+    ``mesh.meta["crashed_attempts"]`` then tells of the crash. No other failure is tried again. The second run gets the time
+    that is left; its error is raised as it is, with the first crash in its details. Only a time limit is told in other words:
+    the seconds of the second run are not the ones that were asked for."""
+    from fea.mesh.tetwild import generate_mesh_tetwild, worker_crashed
+
+    runs = ctx.workspace.root / "runs"
+    runs.mkdir(exist_ok=True)
+    began, end, reached = time.perf_counter(), 0.85, start
+
+    def progress(fraction: float | None, message: str) -> None:
+        nonlocal reached
+        if fraction is not None:
+            reached = max(reached, start + (end - start) * fraction)
+        ctx.progress(None if fraction is None else reached, message)
+
+    try:
+        return generate_mesh_tetwild(model, asked, envelope=envelope, progress=progress, timeout=timeout, cancel=ctx.check_cancelled, workdir=runs)
+    except MeshError as exc:
+        if not worker_crashed(exc):
+            raise
+        left = None if timeout is None else timeout - (time.perf_counter() - began)
+        crash = {"message": exc.message, "exit_code": exc.details["exit_code"], "log_end": _log_end(exc)}
+        if left is not None and left < MIN_FALLBACK_SECONDS:
+            log.warning("%s; no time is left to run it again", exc.message)
+            raise
+        log.warning("%s; running it once more. Its last output: %s", exc.message, crash["log_end"])
+    ctx.check_cancelled()
+    ctx.progress(reached, "fTetWild crashed; running it once more")
+    try:
+        mesh = generate_mesh_tetwild(model, asked, envelope=envelope, progress=_scaled(ctx, reached, end), timeout=left, cancel=ctx.check_cancelled, workdir=runs)
+    except MeshError as exc:
+        exc.details["crashed_attempts"] = [crash]
+        if exc.code != "mesh_timeout" or left is None:
+            raise
+        raise MeshError(f"meshing did not finish within {timeout:g} s: the first run of fTetWild crashed after {timeout - left:.1f} s, and the second had only the "
+                        f"remaining {left:.1f} s (stopped during '{exc.details.get('stage')}')", code=exc.code, hint=exc.hint, details=exc.details) from exc
+    mesh.meta["crashed_attempts"] = [crash]
+    return mesh
+
+
+def _log_end(exc: MeshError) -> str:
+    """The last lines a mesher wrote before it failed."""
+    return clip("\n".join(str(x) for x in exc.details.get("log", [])[-LOG_LINES:]), LOG_CHARS)
+
+
 def run_tetwild(ctx: Context, model: GeometryModel, recipe: MeshRecipe, resolved: ResolvedRecipe, *, envelope: float | None, timeout: float | None, reuse: bool,
                 start: float) -> tuple[Mesh, bool]:
     """A stored fTetWild mesh at the same element sizes, with the same kind of record as a Gmsh mesh."""
@@ -144,12 +192,10 @@ def _tetwild_stored_or_new(ctx: Context, model: GeometryModel, recipe: MeshRecip
 
     began = time.perf_counter()
     try:
-        from fea.mesh.tetwild import generate_mesh_tetwild
+        import fea.mesh.tetwild  # noqa: F401 - only to say what is wrong when it cannot be loaded
     except ImportError as exc:
         raise ToolMissingError(f"the mesher fTetWild cannot be loaded: {exc}", code="tool_missing", hint="run system.doctor; mesher='gmsh' does not need it") from exc
-    runs = ctx.workspace.root / "runs"
-    runs.mkdir(exist_ok=True)
-    mesh = generate_mesh_tetwild(model, asked, envelope=envelope, progress=_scaled(ctx, start, 0.85), timeout=timeout, cancel=ctx.check_cancelled, workdir=runs)
+    mesh = _generate_with_one_retry(ctx, model, asked, envelope=envelope, timeout=timeout, start=start)
     ctx.check_cancelled()
     ctx.progress(0.88, "checking every element")
     mesh.meta = _as_record(mesh, model, recipe, resolved, mesh_id)
@@ -181,9 +227,10 @@ def _as_record(mesh: Mesh, model: GeometryModel, recipe: MeshRecipe, resolved: R
     agreement, warnings = _compare_with_cad(mesh, model, volume_told=(raw.get("volume") or {}).get("within_bound") is False)
     # what fTetWild did with the recipe, so that no answer claims curved or repeatable elements
     settings = resolved.model_dump(mode="json") | {"curved": False, "deterministic": False}
-    settings["notes"] = [*settings["notes"], *(f"fTetWild ignored {x}" for x in raw.get("ignored_options") or [])]
+    crashed = [f"{c['message']}, so it was run once more; this mesh is of the second run" for c in raw.get("crashed_attempts") or []]
+    settings["notes"] = [*crashed, *settings["notes"], *(f"fTetWild ignored {x}" for x in raw.get("ignored_options") or [])]
     seconds = {k: v for k, v in (raw.get("timings_s") or {}).items() if k != "total"}
-    keep = ("envelope_m", "hausdorff", "face_tagging", "volume", "bodies", "tessellation", "ignored_options", "assumptions", "threads")
+    keep = ("envelope_m", "hausdorff", "face_tagging", "volume", "bodies", "tessellation", "ignored_options", "assumptions", "threads", "crashed_attempts")
     return js({
         "mesher": FTETWILD, "mesh_id": mesh_id, "geometry_id": model.id, "geometry_name": model.name, "unit_scale_to_m": model.unit_scale_to_m,
         "curved": False, "deterministic": False, "recipe": recipe.model_dump(mode="json"), "resolved": settings,
@@ -249,11 +296,11 @@ def explain(exc: MeshError, model: GeometryModel, resolved: ResolvedRecipe, *, m
     if spots:
         details["places"] = spots
     details["used"] = {"size_m": digits(resolved.size), "min_size_m": digits(resolved.min_size), "elements_per_circle": resolved.elements_per_circle, "curved": resolved.curved and mesher == GMSH}
-    for key in ("stage", "n_invalid", "log_path"):
+    for key in ("stage", "n_invalid", "log_path", "crashed_attempts"):
         if exc.details.get(key) is not None:
             details[key] = js(exc.details[key])
     if exc.details.get("log"):
-        details["log_end"] = clip("\n".join(str(x) for x in exc.details["log"][-LOG_LINES:]), LOG_CHARS)
+        details["log_end"] = _log_end(exc)
     return MeshError(message, code=exc.code, hint=_hint(exc, model, resolved, mesher, timeout, recipe), details=details)
 
 
@@ -326,6 +373,7 @@ def _next_step(exc: MeshError, model: GeometryModel, resolved: ResolvedRecipe, m
 
 def both_failed(first: MeshError, second: FeaError) -> MeshError:
     """Gmsh and then fTetWild failed: one error with both reasons, under the code of the first."""
-    details = {"mesher": "gmsh, then ftetwild", **{k: v for k, v in first.details.items() if k != "mesher"}, "ftetwild_error": {"code": second.code, "message": clip(second.message, 400)}}
+    told = {"code": second.code, "message": clip(second.message, 400), **{k: v for k, v in second.details.items() if k == "crashed_attempts"}}
+    details = {"mesher": "gmsh, then ftetwild", **{k: v for k, v in first.details.items() if k != "mesher"}, "ftetwild_error": told}
     return MeshError(f"both meshers failed. Gmsh: {first.message}. fTetWild: {second.message}", code=first.code,
                      hint=(first.hint or "").split(". mesher='auto'")[0] + ". If that does not help, repair the part in CAD near the place named above", details=details)

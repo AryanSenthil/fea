@@ -278,7 +278,8 @@ def default_lanes() -> list[LaneSpec]:
     GPU lanes: ``gpu_lanes``, else ``gpu_device`` when it was given, else one per compute card (see ``card_rule``);
     a named card that does not exist is refused. A GPU lane gets ``GPU_LANE_THREADS`` threads at most.
     Memory cap: none, unless ``lane_memory_gb`` is above zero; then every lane gets that cap.
-    The 64-core, two-card machine gets four lanes of 16 threads and one GPU lane on the card without a display.
+    For example, 64 cores and two cards of which one drives the display, with nothing set: four CPU lanes of 16
+    threads and one GPU lane, on the card without a display.
     """
     from fea.core.config import settings
 

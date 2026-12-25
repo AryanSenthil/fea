@@ -5,7 +5,6 @@ Runs the app in process (``fea.cli.main`` and the cyclopts app itself) and as a 
 when present, the real ``fea.interfaces.http`` app).
 """
 
-import importlib.util
 import io
 import json
 import os
@@ -525,7 +524,6 @@ def test_cold_start_time():
     assert all(t < COLD_START_LIMIT_S for t in times.values()), times
 
 
-@pytest.mark.skipif(importlib.util.find_spec("fea.interfaces.server") is None, reason="no engine server in this build")
 def test_fea_serve_then_commands_find_it_through_discovery(tmp_path):
     state = tmp_path / "state"
     env = _sub_env(FEA_STATE_DIR=str(state), FEA_WORKSPACE=str(tmp_path / "ws"))

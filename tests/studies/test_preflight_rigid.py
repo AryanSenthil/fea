@@ -26,6 +26,8 @@ from fea.core.study import (
     StudySpec,
 )
 from fea.core.testing import box_mesh
+from fea.fem.constraints import build_constraints
+from fea.fem.rigid import constrained_rigid_modes
 from fea.studies.preflight import check_study, rigid_body_modes
 
 
@@ -78,9 +80,6 @@ def test_single_prescribed_component_names_all_four_motions():
 
 def test_crosscheck_against_fem_rigid():
     """Same counts as fea.fem.rigid.constrained_rigid_modes (axis-aligned supports only)."""
-    rigid_mod = pytest.importorskip("fea.fem.rigid")
-    if not hasattr(rigid_mod, "constrained_rigid_modes"):
-        pytest.skip("fea.fem.rigid.constrained_rigid_modes is not there yet")
 
     def dofs(face, comps):
         nodes = MESH.face_nodes([face])
@@ -97,13 +96,12 @@ def test_crosscheck_against_fem_rigid():
     ]
     for supports, fixed in cases:
         ours = n_free(check_study(study(supports), mesh=MESH))
-        theirs = rigid_mod.constrained_rigid_modes(MESH, fixed)
+        theirs = constrained_rigid_modes(MESH, fixed)
         assert ours == theirs, (supports, ours, theirs)
 
 
 def test_crosscheck_against_the_solver_constraints():
     """Same count as fea.fem.constraints.build_constraints, which the solver uses, and the same verdict on conflicts."""
-    constraints = pytest.importorskip("fea.fem.constraints")
     cases = [
         [Fixed(faces=F(1))], [Frictionless(faces=F(1))], [Frictionless(faces=F(1)), Frictionless(faces=F(3))],
         [Frictionless(faces=F(1)), Frictionless(faces=F(3)), Frictionless(faces=F(5))],
@@ -111,13 +109,13 @@ def test_crosscheck_against_the_solver_constraints():
         [Displacement(faces=F(1), ux=0.0), Frictionless(faces=F(6))],
     ]
     for supports in cases:
-        theirs = constraints.build_constraints(MESH, study(supports), require_restraint=False)
+        theirs = build_constraints(MESH, study(supports), require_restraint=False)
         assert n_free(check_study(study(supports), mesh=MESH)) == theirs.rigid_body_modes, supports
         assert theirs.rigid_body_modes == len(theirs.free_motions)
     clash = study([Fixed(faces=F(1)), Displacement(faces=F(3), ux="1 mm")])
     assert [c.status for c in check_study(clash, mesh=MESH) if c.name == "support_conflict"] == ["fail"]
     with pytest.raises(InputError) as err:
-        constraints.build_constraints(MESH, clash)
+        build_constraints(MESH, clash)
     assert err.value.code == "conflicting_constraints"
 
 

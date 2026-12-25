@@ -3,12 +3,16 @@
 There is no app window yet. You use the app by talking to Claude, or from the command line. Both talk to the same
 engine, a program that runs on this machine only.
 
-## Once: tell Claude where the engine is
+In this guide `<project folder>` is the folder that holds `README.md`. Every command is written for a PowerShell window
+in that folder: open **Windows PowerShell** from the Start menu and run `cd "<project folder>"` first.
 
-1. Open **Windows PowerShell** from the Start menu and run:
+## Once: set the project up
+
+1. Follow "Set up a fresh clone" in [README.md](../README.md). The set-up script there also writes `.mcp.json`, which
+   tells Claude where the engine is. If only that file is missing, run:
 
    ```powershell
-   Copy-Item C:\Users\hello\Documents\FEA_draft\docs\mcp.json.example C:\Users\hello\Documents\FEA_draft\.mcp.json
+   Copy-Item docs\mcp.json.example .mcp.json
    ```
 
 ## Every time
@@ -16,13 +20,13 @@ engine, a program that runs on this machine only.
 2. Start the engine, in a PowerShell window that can stay open:
 
    ```powershell
-   C:\Users\hello\Documents\FEA_draft\scripts\start-engine.ps1
+   .\scripts\start-engine.ps1
    ```
 
    After about 5 seconds a line says `engine listening on http://127.0.0.1:47815`. Leave the window open.
 
-3. In the Claude desktop app, open the **Code** tab and start a **new** session: **Local**, folder `FEA_draft`,
-   **Worktree** off. If Claude asks whether to trust the folder or use the `fea` server, say yes.
+3. In the Claude desktop app, open the **Code** tab and start a **new** session: **Local**, folder
+   `<project folder>`, **Worktree** off. If Claude asks whether to trust the folder or use the `fea` server, say yes.
 
 4. Type this as a first test:
 
@@ -65,48 +69,58 @@ is named in the answer.
 
 ## Choose the graphics card
 
-The engine uses the card that drives no display. For another one, make a file
-`C:\Users\hello\Documents\FEA_draft\machine.toml` with this line, and restart the engine. Cards count from 0, as in
-`nvidia-smi`; `"none"` means no card.
+The file `machine.toml` in the project folder names the card; the set-up script writes it. When nothing names a card, it
+is chosen by the engine. To use another card, change this line (or make the file with it) and restart the engine. Cards
+count from 0, as in `nvidia-smi`; `"none"` means no card.
 
 ```toml
 gpu_device = 0
 ```
+
+**On a machine with one card** use `gpu_device = 0`. That card also drives the display, so the screen can stall during a
+large solve, and Windows resets a card whose work runs too long without a break, which ends the run with an error. The
+machine check (`doctor`, below) says whether your card drives a display and what the time limit is.
 
 For one start only, run `$env:FEA_GPU_DEVICE = '0'` in the engine window before step 2 instead. `fea system settings`
 (below) shows the card as `job_gpus`. Small models are solved on the CPU; the answer names the device of each run.
 
 ## Stop the engine
 
-Press **Ctrl+C** in the engine window. If you cannot find the window, run this in any PowerShell window:
+Press **Ctrl+C** in the engine window. If you cannot find the window, run this in another one:
 
 ```powershell
-C:\Users\hello\Documents\FEA_draft\scripts\start-engine.ps1 -Stop
+.\.venv\Scripts\fea.exe stop
 ```
+
+`.\scripts\start-engine.ps1 -Stop` does the same.
 
 A study that is still running is cut off and marked `interrupted`. Finished results stay.
 
 ## Where results are kept
 
-In `C:\Users\hello\Documents\FEA_draft\runs\workspace`: `geometry` (imported parts), `meshes`, `studies` (loads, supports,
+In `runs\workspace` in the project folder: `geometry` (imported parts), `meshes`, `studies` (loads, supports,
 materials), `results` (one folder each, pictures in its `renders` folder), `runs` (one folder for each job, holding its
 log `worker.log`; a solver's own working files are temporary and are removed after the run) and `verify` (see below).
 
 ## Without Claude
 
-With the engine running: check that it answers, show its settings, list every command, explain a setting; then one
-command without the engine, and the check of the solvers (its cases, the ten quick ones, the last run again).
+With the engine running: check that it answers, show its settings, check the machine, list every command, explain a
+setting; then one command without the engine, and the check of the solvers (its cases, the ten quick ones, the last run
+again).
 
 ```powershell
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe system ping
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe system settings
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe commands
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe schema study.update solver.extra
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe --local materials list
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe verify list
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe verify run --tiers "['T0']"
-C:\Users\hello\Documents\FEA_draft\.venv\Scripts\fea.exe verify report
+.\.venv\Scripts\fea.exe system ping
+.\.venv\Scripts\fea.exe system settings
+.\.venv\Scripts\fea.exe doctor
+.\.venv\Scripts\fea.exe commands
+.\.venv\Scripts\fea.exe schema study.update solver.extra
+.\.venv\Scripts\fea.exe --local materials list
+.\.venv\Scripts\fea.exe verify list
+.\.venv\Scripts\fea.exe verify run --tiers "['T0']"
+.\.venv\Scripts\fea.exe verify report
 ```
+
+[commands.md](commands.md) lists every command, and [settings.md](settings.md) every setting.
 
 Add `--help` to a command to see its options. `schema`, a command and a field (`solver`, `add.loads.force`) list what goes
 inside that field: name, default and meaning. Where an option takes JSON, write single quotes inside double ones, such as
@@ -116,7 +130,9 @@ inside that field: name, default and meaning. Where an option takes JSON, write 
 engine is stopped or busy. It works in the same workspace; a study started this way ends when the window closes.
 
 `verify` runs cases with known answers through the built-in solvers and CalculiX and says which targets were missed.
-Tier T0 is the ten quick cases (minutes, on the graphics card); all 32 take hours. Its reports are kept in `verify`.
+Tier T0 is the ten quick cases (minutes, on the graphics card). All 32 on three meshes take about an hour with the
+built-in solvers alone (`--backends "['inhouse']"`) and several hours with CalculiX too, most of it for its contact
+cases. `verify list` gives an estimate for each tier, from runs on a 64-core machine. The reports are kept in `verify`.
 
 ## If it does not work
 
@@ -125,6 +141,8 @@ Tier T0 is the ten quick cases (minutes, on the graphics card); all 32 take hour
 | Claude has no `fea` tools, or "unable to connect" | The engine was not running when the session began. Start it, then open a new session. |
 | "401" or "a valid engine token is required" | Stop the engine, start it as in step 2, open a new session. |
 | "an engine is already running" or "another engine process is already serving the workspace" | Nothing: use that one, or stop it first. |
+| "running scripts is disabled on this system" | Run `powershell -ExecutionPolicy Bypass -File scripts\start-engine.ps1`. It allows this one start only. |
+| "Not found:" and a path that ends in `fea.exe` | The project is not set up yet: see [README.md](../README.md). |
 | "the engine did not start" and another reason | The line below it, `hint:`, names the setting to correct. |
 | Claude lost the tools after you restarted the engine | Open a new session. |
 

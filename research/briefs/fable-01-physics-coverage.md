@@ -11,4 +11,4 @@ Key questions:
 
 Suggested sources: solver documentation and theory manuals, NAFEMS publications, textbooks and university course notes, Fusion Simulation documentation, OpenRadioss and Code_Aster validation manuals.
 
-Save your report to C:\Users\hello\OneDrive\fea\research\raw\fable-01-physics-coverage.md
+Save your report to <user folder>\OneDrive\fea\research\raw\fable-01-physics-coverage.md

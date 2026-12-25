@@ -27,6 +27,8 @@ dependencies = [
   # post-processing and rendering
   "vtk==9.7.2",
   "pyvista==0.49.3",
+  "pillow==13.0.0",
+  "matplotlib==3.11.2",
   # engine and interfaces
   "fastmcp[tasks]==4.2.10",
   "fastapi==0.168.3",
@@ -82,12 +84,13 @@ default-groups = ["dev"]
 testpaths = ["tests"]
 addopts = "-q -p no:cacheprovider --timeout=600"
 markers = [
-  "smoke: fast install and GPU smoke tests",
+  "smoke: a short check of every package, without the card (tests/suite_sets.py)",
+  "smoke_gpu: start of the card and one solve per GPU engine (tests/suite_sets.py)",
   "gpu: needs a CUDA device",
   "ccx: needs the CalculiX executable",
   "slow: longer than about 30 s",
-  "t0: per-commit verification tier",
-  "t1: nightly verification tier",
+  "t0: per-commit verification tier, without the card (tests/suite_sets.py)",
+  "t1: nightly verification tier; no test carries it yet",
 ]
 
 [tool.ruff]

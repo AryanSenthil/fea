@@ -149,7 +149,7 @@ Ranked by reliability on machine A:
 - Optional, installed by the owner: ParaView 6.2.1 MSI.
 
 **Smoke tests (in order, about half a day):**
-1. **V1, GPU in the real shell.** A blank Tauri window logs the WebGL2 `UNMASKED_RENDERER` and `navigator.gpu.requestAdapter()`. Pass: the string contains "RTX A6000" and an adapter is returned. My probe page is at `C:\Users\hello\AppData\Local\Temp\claude\s\892516406354\scratchpad\gputest\t.html`; reuse it.
+1. **V1, GPU in the real shell.** A blank Tauri window logs the WebGL2 `UNMASKED_RENDERER` and `navigator.gpu.requestAdapter()`. Pass: the string contains "RTX A6000" and an adapter is returned. My probe page is at `<user folder>\AppData\Local\Temp\claude\s\892516406354\scratchpad\gputest\t.html`; reuse it.
 2. **V2, VTK post-processing.** Load a Gmsh TET10 cantilever into PyVista and write VTKHDF. Then:
    - extract the surface (NonlinearSubdivisionLevel 1);
    - slice it with `vtkPlaneCutter`;

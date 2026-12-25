@@ -64,7 +64,7 @@ def test_commands_lists_the_surface(ctx):
     assert sleep.long_running and sleep.tool_name == "system_sleep" and "seconds" in sleep.input_schema["properties"]
     _round_trip(out)
     everything = call("system.commands", {}, ctx)
-    assert isinstance(everything.load_errors, dict)  # other modules may be mid-build; errors are listed, not raised
+    assert everything.load_errors == {}
 
 
 def test_doctor_command(ctx):

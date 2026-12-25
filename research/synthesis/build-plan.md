@@ -114,7 +114,7 @@ Options with costs, Claude's recommendation, and the deadline.
 
 ## 5. Day-1 build checklist for machine A
 
-[APPROVAL] = the owner approves first (system installs, driver, Windows settings, accounts, remotes). [admin] = elevated PowerShell. Commands run in `C:\Users\hello\Documents\FEA_draft`. No step formats or erases a volume.
+[APPROVAL] = the owner approves first (system installs, driver, Windows settings, accounts, remotes). [admin] = elevated PowerShell. Commands run in `<project folder>`. No step formats or erases a volume.
 
 **Phase 0: baseline (read-only)**
 1. `nvidia-smi --query-gpu=index,name,pci.bus_id,driver_version,display_active,compute_cap,driver_model.current --format=csv`; `Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers -Name TdrDelay`; `Get-Volume`. Verify: 2x A6000, 597.06, GPU 0 display-active, WDDM, TdrDelay 10, C: only; save as `runs/machine-A.txt`.

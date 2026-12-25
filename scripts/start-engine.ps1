@@ -9,6 +9,7 @@ param([switch]$Stop)
 $fea = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\fea.exe'
 if (-not (Test-Path $fea)) {
     Write-Host "Not found: $fea" -ForegroundColor Red
+    Write-Host 'hint: a fresh clone is set up once with scripts\setup.ps1; README.md has the steps'
     exit 1
 }
 if ($Stop) {

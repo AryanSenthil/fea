@@ -4,8 +4,8 @@
 # its report. Final reports land in research/raw/codex-0N-<topic>.md; logs in *.resume.log.
 # Usage (Git Bash):  bash research/_tools/resume-codex.sh
 set -u
-export PATH="/c/Program Files/nodejs:/c/Users/hello/AppData/Roaming/npm:$PATH"
-R="C:/Users/hello/OneDrive/fea/research/raw"
+export PATH="/c/Program Files/nodejs:$HOME/AppData/Roaming/npm:$PATH"
+R="$HOME/OneDrive/fea/research/raw"
 
 # Stop early if there are still no credits.
 probe=$(echo "" | codex exec --skip-git-repo-check -m gpt-6.3-astra -c 'model_reasoning_effort="low"' \

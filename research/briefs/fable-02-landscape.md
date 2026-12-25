@@ -11,4 +11,4 @@ Key questions:
 
 Suggested sources: vendor documentation and pricing pages, user forums and reviews, open-source repositories and release notes, arXiv and conference papers from 2024-2026, startup websites and technical blog posts.
 
-Save your report to C:\Users\hello\OneDrive\fea\research\raw\fable-02-landscape.md
+Save your report to <user folder>\OneDrive\fea\research\raw\fable-02-landscape.md

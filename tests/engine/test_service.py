@@ -284,9 +284,6 @@ def test_the_lane_is_chosen_per_job_from_its_arguments(engine):
 def test_gpu_code_in_a_gpu_lane_uses_the_lane_card_and_a_cpu_lane_gets_none(workspace):
     """The worker of a GPU lane uses the lane's card without being told again; a CPU-lane worker cannot load a GPU library."""
     pytest.importorskip("cupy")
-    gpu = pytest.importorskip("fea.core.gpu")
-    if not hasattr(gpu, "gpu_allowed"):
-        pytest.skip("fea.core.gpu has no GPU switch yet")
     import pynvml
 
     pynvml.nvmlInit()
