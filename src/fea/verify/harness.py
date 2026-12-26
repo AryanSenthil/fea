@@ -41,6 +41,7 @@ import numpy as np
 
 from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError
 from fea.core.results import ResultSet
+from fea.core.study import StudyType
 from fea.verify.harness_extensions import NotRun, describe, has_extensions, prepare_inhouse, run_ccx_extended
 from fea.verify.harness_extract import (
     SHAPE_STEP_KINDS,
@@ -504,6 +505,7 @@ def _run_variant(report: CaseReport, case: Any, targets: Sequence[Any], level: s
         if reached is None:
             states = [s for s in result.steps if s.kind not in SHAPE_STEP_KINDS]
             reached = num(states[-1].value) if states else None
+    of_time = case.study.type in (StudyType.DYNAMIC, StudyType.QUASI_STATIC)
     prov = result.provenance
     extra = prov.model_extra or {}
     run = RunRecord(
@@ -511,6 +513,7 @@ def _run_variant(report: CaseReport, case: Any, targets: Sequence[Any], level: s
         status="ran" if complete else "partial", n_nodes=mesh_record.n_nodes, n_elements=mesh_record.n_elements,
         wall_time=wall, solver=prov.linear_solver, precision=prov.precision, device=prov.device,
         threads=extra.get("threads") if isinstance(extra.get("threads"), int) else opts.threads, reached=reached,
+        reached_quantity=str(result.summary.get("reached_quantity") or ("time" if of_time else "load factor")),
         failed_checks=[_short(f"{c.name}: {c.message}") for c in result.checks if c.status == "fail"],
         extensions=how, notes=[_short(n) for n in prov.notes],
     )

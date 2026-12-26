@@ -285,6 +285,18 @@ def test_a_stored_mesh_compared_with_cad_by_other_limits_says_so(shop, monkeypat
     assert go(shop.ws, "mesh.info", **ask).notes == []
 
 
+def test_a_mesh_of_the_other_mesher_keeps_the_same_two_limits(shop):
+    """What the record of an fTetWild mesh is made with, on a stored mesh: that mesher itself need not run for it."""
+    from fea.commands._geometryio import open_geometry
+    from fea.commands._meshmake import _compare_with_cad
+    from fea.core.mesh import Mesh
+    from fea.mesh.generate import agreement_limits
+
+    mesh = Mesh.load(shop.ws.mesh_dir(shop.meshes["l_bracket"]) / "mesh.h5")
+    made, _ = _compare_with_cad(mesh, open_geometry(shop.ws, shop.ids["l_bracket"]).model, volume_told=False)
+    assert made["limits"] == agreement_limits() and made["volume_rel_error"] < 1e-3
+
+
 def test_refinements_make_smaller_elements_where_they_were_asked_for(shop):
     gid, holes = shop.ids["l_bracket"], {"by": "cylinder", "radius": "4 mm", "holes_only": True}
     faces = [f.id for f in go(shop.ws, "geometry.faces", geometry_id=gid, select=holes).faces]

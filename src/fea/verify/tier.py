@@ -46,7 +46,7 @@ from typing import Any
 
 import psutil
 
-from fea.verify.harness_model import BROKEN_CODES, VerificationReport, count, headline_results
+from fea.verify.harness_model import BROKEN_CODES, RunRecord, VerificationReport, count, headline_results
 
 log = logging.getLogger(__name__)
 
@@ -100,10 +100,20 @@ def _failures(report: VerificationReport, levels: Sequence[str]) -> dict[str, st
     return out
 
 
+def _how_far(run: RunRecord) -> str:
+    """How far a run came that stopped: the load factor, or the time of an event. A load factor below 1 is never rounded up to 1."""
+    if run.reached is None:
+        return ""
+    if run.reached_quantity == "time":
+        return f"reached {run.reached:.6g} s; "
+    digits = next((n for n in range(4, 17) if run.reached >= 1.0 or float(f"{run.reached:.{n}g}") < 1.0), 17)
+    return f"reached {run.reached_quantity} {run.reached:.{digits}g}; "
+
+
 def _partial(report: VerificationReport) -> list[str]:
     """Every solve that stopped before the full load or the end time, how far it came, and why. It is no fault by itself (a
     limit load is read from such a run); a target it leaves without a value is in ``_failures``."""
-    return [f"{case.id} [{r.variant}, {r.level}]: " + ("" if r.reached is None else f"reached {r.reached:.4g} of the load; ") + (r.reason or "no reason was given")
+    return [f"{case.id} [{r.variant}, {r.level}]: " + _how_far(r) + (r.reason or "no reason was given")
             for case in report.cases for r in case.runs if r.status == "partial"]
 
 

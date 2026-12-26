@@ -128,6 +128,9 @@ NON_FINITE_STRESS = "non_finite_stress"
 #: Entry of ``ResultStep.meta`` of an in-house step loaded by the temperatures of another result: the sum of the magnitudes of the
 #: nodal forces of the thermal strain (N), which the reactions of a part that expands freely are rounding errors of.
 THERMAL_FORCE_SUM = "thermal_force_sum"
+#: Entry of ``ResultStep.meta`` of a linear static step: how many points of each element its ``stress_ip`` holds. These are the points of the
+#: stiffness, so the forces of that stress balance the loads and reactions at every node.
+INTEGRATION_POINTS = "integration_points"
 
 ProgressFn = Callable[[float, str], None]
 

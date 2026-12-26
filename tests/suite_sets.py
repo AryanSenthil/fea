@@ -98,6 +98,7 @@ T0: tuple[str, ...] = (
     "tests/verify/test_tier.py",
     "tests/studies/test_card_measured_gates.py",
     "tests/studies/test_card_zero_stress.py",
+    "tests/studies/test_card_solver_error.py",
     "tests/commands/test_study_mesh_series.py::test_three_meshes_give_the_finest_result_the_bands_of_a_series_that_hold_the_truth",
     "tests/commands/test_study_mesh_series.py::test_meshes_that_come_out_too_alike_are_refused_before_a_solve",
     "tests/commands/test_study_mesh_series.py::test_a_run_that_fails_on_a_finer_mesh_keeps_and_names_the_results_before_it",

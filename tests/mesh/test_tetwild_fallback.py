@@ -178,6 +178,50 @@ def test_a_sliver_at_the_rim_gets_the_face_its_corners_are_on():
     assert tag((0.99, 0.50, 0.89), **corners)[0] == face_of["end"]
 
 
+def tagged(tess, eps, nodes, normal):
+    """Face id and normal of one triangle, turned so that it faces ``normal``."""
+    from fea.mesh.tetwild import _tag_faces
+
+    nodes = np.asarray(nodes, dtype=float)
+    own = np.cross(nodes[1] - nodes[0], nodes[2] - nodes[0])
+    order = [0, 1, 2] if own @ normal > 0 else [0, 2, 1]
+    chosen, _ = _tag_faces(nodes, np.array([order]), tess, SurfaceLocator(tess.vertices, tess.triangles), eps, tess.deflection)
+    return int(chosen[0]), own * np.sign(own @ normal) / np.linalg.norm(own)
+
+
+@pytest.mark.parametrize(("size", "envelope"), [((100, 60, 0.15), 0.1166), ((60, 40, 0.0933), 0.0721)])
+def test_no_triangle_of_a_thin_sheet_gets_the_face_it_points_against(size, envelope):
+    """The sheet is 1.29 envelopes thick. A sliver that spans it has corners 1.286, 0.643 and 1.286 envelopes from the top and 0, 0.643 and 0 from the
+    bottom, so the corners name the bottom while the triangle faces up."""
+    tess, eps, t = tessellate(box(*size), MM), envelope * MM, size[2] * MM
+    _, normals = tess.areas_normals()
+    middle, up = np.array([size[0] / 2, size[1] / 2, 0.0]) * MM, np.array([0.0, 0.0, 1.0])
+    rng = np.random.default_rng(1)
+    slivers = [[(0, 0, 0), (0.3 * eps, 1.2 * eps, t / 2), (2 * eps, 0, 0)]]
+    slivers += [np.column_stack([rng.uniform(-3, 3, (3, 2)) * eps, rng.uniform(0, t, 3)]) for _ in range(300)]
+    for shape in slivers:
+        height = np.mean([corner[2] for corner in shape])
+        for facing in [side for side, off in ((up, t - height), (-up, height)) if off <= 1.08 * eps]:  # no farther off than in a real mesh
+            face, normal = tagged(tess, eps, middle + np.asarray(shape), facing)
+            assert normals[tess.face_triangles(face)[0]] @ normal > 0.0
+
+
+@pytest.mark.parametrize("height", [0.3, 0.6, 0.9])
+def test_a_flat_sliver_across_two_faces_in_one_plane_stays_on_that_plane(height):
+    """The top of a block is split at x = 20 mm. A sliver that lies in it along the rim, from x = 10 to 30 mm, has a corner far from each half, and all
+    three near the wall that it stands across."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+
+    whole = tessellate(BRepAlgoAPI_Fuse(box(20, 30, 20), box(20, 30, 20, origin=(20, 0, 0))).Shape(), MM)  # joined, its flat sides stay split
+    assert whole.n_faces == 10
+    _, normals = whole.areas_normals()
+    wall = np.unique(whole.tri_face[normals[:, 1] < -0.9])
+    whole.tri_face[whole.tri_face == wall[1]] = wall[0]  # the wall below the rim is one face
+    eps = 0.1 * MM
+    face, normal = tagged(whole, eps, np.array([(10, 0, 20), (30, 0, 20), (20, height * 0.1, 20)]) * MM, (0, 0, 1))
+    assert np.allclose(normals[whole.face_triangles(face)[0]], normal) and normal[2] == pytest.approx(1.0)
+
+
 def test_progress_and_timings_are_reported(meshed):
     item = meshed("box")
     fractions = [f for f, _ in item["progress"]]

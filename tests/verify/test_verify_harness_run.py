@@ -275,11 +275,28 @@ def test_a_run_that_stops_early_gives_the_limit_load(workdir):
     good = run_case("epp_thick_cylinder", backends=("inhouse",), levels=("coarse",), workdir=workdir,
                     integration="standard", runners={"inhouse": stops_at(exact / reference)})
     run, limit = good.runs[0], good.results[0]
-    assert run.status == "partial" and run.reached == pytest.approx(exact / reference) and "below the minimum" in run.reason
+    assert run.status == "partial" and run.reached == pytest.approx(exact / reference) and run.reached_quantity == "load factor" and "below the minimum" in run.reason
     assert limit.verdict == "pass" and limit.value == pytest.approx(exact, rel=1e-12)
     early = run_case("epp_thick_cylinder", backends=("inhouse",), levels=("coarse",), workdir=workdir,
                      integration="standard", runners={"inhouse": stops_at(0.8 * exact / reference)})
     assert early.results[0].verdict == "miss" and early.results[0].relative_error == pytest.approx(-0.2)
+
+
+def test_a_stopped_event_says_the_time_it_reached(workdir):
+    """An event ends at a time and not at a load: 5.2e-05 is that many seconds."""
+    from fea.core.study import StudyType
+    from fea.verify.cases.registry import all_cases
+
+    event = next(c for c in all_cases().values() if c.study.type == StudyType.DYNAMIC)
+
+    def stops(mesh, study, materials, **kwargs):
+        error = ConvergenceError("the time step fell too low", details={"time_reached": 5.2e-5})
+        error.partial = ResultSet(study={}, steps=[ResultStep(index=0, kind="time", value=5.2e-5, node_fields={"displacement": np.zeros((mesh.n_nodes, 3))})],
+                                  provenance=Provenance(backend="test"), summary={"completed": False, "reached": 5.2e-5})
+        raise error
+
+    run = run_case(event, backends=("inhouse",), levels=("coarse",), workdir=workdir, integration="standard", runners={"inhouse": stops}).runs[0]
+    assert run.status == "partial" and (run.reached, run.reached_quantity) == (5.2e-5, "time")
 
 
 def test_parity_and_convergence_records(workdir):

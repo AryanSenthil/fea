@@ -24,6 +24,7 @@ from fea.studies.inhouse import (
     CHECK_EIGEN,
     CHECK_HEAT_BALANCE,
     DEGREE_FOR_POINTS,
+    INTEGRATION_POINTS,
     NON_FINITE_STRESS,
     THERMAL_FORCE_SUM,
     Output,
@@ -41,6 +42,7 @@ from fea.studies.inhouse import (
     stress_error_failed,
     used_nodes,
 )
+from fea.studies.stress_error import CHANGE_RANGE
 
 log = logging.getLogger(__name__)
 
@@ -261,9 +263,12 @@ def run_static(run: Run) -> Output:
     elem_fields = {"stress_ip": stress_ip, "strain_ip": strain_ip}
     if error is not None:
         elem_fields["stress_error"] = error
-    meta = {"strain_energy": energy, "stress_error_relative": relative_error, "integration_points": points}
+    meta = {"strain_energy": energy, "stress_error_relative": relative_error, INTEGRATION_POINTS: points}
     if any(isinstance(load, TemperatureFromResult) for load in run.study.loads):  # the card cannot work it out: those temperatures are not in the study
         meta[THERMAL_FORCE_SUM] = float(np.linalg.norm(static.load.reshape(-1, 3), axis=1).sum())
+        if run.field_change is not None:
+            nodal = run.field_change[used_nodes(mesh)]
+            meta[CHANGE_RANGE] = [float(nodal.min()), float(nodal.max())]
     step = ResultStep(
         index=0, kind="static", value=1.0, label="static",
         node_fields={"displacement": u.reshape(-1, 3), "stress": stress, "strain": strain, "reaction_force": reaction},

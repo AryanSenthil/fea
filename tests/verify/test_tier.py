@@ -111,7 +111,11 @@ def test_a_run_that_stopped_on_its_way_is_listed_and_no_fault_by_itself():
     run.status, run.reached, run.reason = "partial", 0.75, "the increment fell below the minimum"
     said = tier.judge_report(whole)
     assert said["exit_code"] == 0 and said["not_checked"] == []
-    assert said["partial_runs"] == ["demo [ccx, medium]: reached 0.75 of the load; the increment fell below the minimum"]
+    assert said["partial_runs"] == ["demo [ccx, medium]: reached load factor 0.75; the increment fell below the minimum"]
+    for reached, quantity, words in ((0.99996, "load factor", "reached load factor 0.99996;"), (0.9999999, "load factor", "reached load factor 0.9999999;"),
+                                     (1.25, "load factor", "reached load factor 1.25;"), (5.2e-5, "time", "reached 5.2e-05 s;")):
+        run.reached, run.reached_quantity = reached, quantity
+        assert words in tier.judge_report(whole)["partial_runs"][0]
     run.reached = run.reason = None
     assert tier.judge_report(whole)["partial_runs"] == ["demo [ccx, medium]: no reason was given"]
 

@@ -12,11 +12,13 @@ from types import SimpleNamespace
 import pytest
 from test_assumptions_run import ALU, F, bar, make, meshed, model, said
 
-from fea.core.geometry import GateCheck, GateReport
+from fea.core.geometry import BodyInfo, FaceInfo, GateCheck, GateReport, GeometryModel
 from fea.core.materials import get_material
 from fea.core.results import Provenance, ResultSet
 from fea.core.study import (
+    Contact,
     Convection,
+    CoolingEnvironment,
     FixedTemperature,
     ForceLoad,
     Frictionless,
@@ -25,6 +27,7 @@ from fea.core.study import (
     MeshRecipe,
     PointSize,
     PressureLoad,
+    RigidWall,
     SolverOptions,
     TransientOptions,
 )
@@ -210,7 +213,7 @@ def test_every_given_text_is_well_formed():
     for d in (*DEFAULT_ASSUMPTIONS, *GIVEN_ONLY):
         assert not d.given or ("{how}" in d.given and "default" not in d.given), d.key
     assert all(d.given and not d.text for d in GIVEN_ONLY)
-    assert not {d.path for d in GIVEN_ONLY if d.key != "event_first_increment"} & {d.path for d in DEFAULT_ASSUMPTIONS}
+    assert not {d.path for d in GIVEN_ONLY if d.key not in ("event_first_increment", "event_max_increments")} & {d.path for d in DEFAULT_ASSUMPTIONS}
 
 
 def test_an_option_named_inside_a_longer_one_still_has_its_row():
@@ -261,12 +264,18 @@ def test_the_settings_of_a_line_search_that_is_switched_off_are_not_used():
 
 
 #: Rows that give the value of the key in other words and do not name it.
-IN_OTHER_WORDS = {"ccx_residual_tolerance": "An increment is accepted when", "ccx_correction_tolerance": "An increment is accepted when"}
+IN_OTHER_WORDS = {"ccx_residual_tolerance": "An increment is accepted when", "ccx_correction_tolerance": "An increment is accepted when",
+                  "critical_reynolds": "The flow along flat faces turns turbulent at Re = 1e+05."}
 
 
 def away_from(default, key):
     named = {"nl_pressure": "dead", "ccx_contact_type": "mortar", "ccx_contact_bonded_method": "tied_contact", "ccx_contact_dependent": "a", "ccx_hht_alpha": -0.1,
-             "nl_model": "svk", "nl_load_stiffness": "none", "nl_arc_branch": "switch", "nl_element_device": "cpu", "nl_load_points": [0.5], "nl_rule_points": 15}
+             "nl_model": "svk", "nl_load_stiffness": "none", "nl_arc_branch": "switch", "nl_element_device": "cpu", "nl_load_points": [0.5], "nl_rule_points": 15,
+             "nl_growth_factor": 1.2, "critical_reynolds": 1.0e5, "explicit_initial_velocity": [0, 0, -1.0], "explicit_pressure": "dead",
+             "explicit_rigid_walls": [{"point": [0, 0, -1.0], "normal": [0, 0, 1.0]}], "explicit_general_contact": True, "explicit_material_model": "linear",
+             "explicit_body_acceleration": [{"acceleration": [0, 0, -5.0]}], "explicit_bulk_viscosity": [0.05, 1.0], "explicit_mass_scaling_dt": 1e-8,
+             "explicit_quasi_static_steps": 3000, "explicit_contact_scheme": "points", "explicit_contact_initial_penetration": "allow",
+             "explicit_contact_frequency_floor": 0.1}
     if key in named:
         return named[key]
     return not default if isinstance(default, bool) else 0.5 * default if isinstance(default, float) else 18
@@ -293,6 +302,229 @@ def test_every_key_of_every_table_has_one_row_in_a_nonlinear_study(backend, curv
             if len(rows) != 1:
                 wrong[key] = rows
     assert wrong == {}
+
+
+WALL = RigidWall(point=(0, 0, -1.0), normal=(0, 0, 1.0), friction=0.2)
+SMALL_PUSH = {"loads": [ForceLoad(faces=F(2), vector=(0, 0, -10))]}
+FAN = CoolingEnvironment(emissivity=0.8, velocity=(0, 2.0, 0))
+HEAT = {"loads": [], "supports": [], "thermal": [HELD, HeatFlow(faces=F(2), power=1.0)]}
+#: One small real study of every study type on every backend that runs it.
+EVERY_STUDY = {
+    ("static", "inhouse"): {}, ("static", "ccx"): {}, ("modal", "inhouse"): {"loads": []}, ("modal", "ccx"): {"loads": []},
+    ("buckling", "inhouse"): {"loads": [ForceLoad(faces=F(2), vector=(-100, 0, 0))]}, ("buckling", "ccx"): {"loads": [ForceLoad(faces=F(2), vector=(-100, 0, 0))]},
+    ("thermal", "inhouse"): HEAT, ("thermal", "ccx"): HEAT,
+    ("thermal_stress", "inhouse"): {"loads": [], "thermal": [HELD]}, ("thermal_stress", "ccx"): {"loads": [], "thermal": [HELD]},
+    ("nonlinear_static", "inhouse"): {"loads": PRESSED}, ("nonlinear_static", "ccx"): {"loads": PRESSED},
+    ("dynamic", "inhouse"): {**SMALL_PUSH, "transient": TransientOptions(duration=2.0e-6, scheme="explicit")},
+    ("dynamic", "ccx"): {**SMALL_PUSH, "transient": TransientOptions(duration=1.0e-4, initial_increment=2.0e-5)},
+    ("quasi_static", "inhouse"): {**SMALL_PUSH, "transient": TransientOptions(duration=1.0e-4, scheme="explicit")},
+    ("quasi_static", "ccx"): {**SMALL_PUSH, "transient": TransientOptions(duration=1.0)},
+    ("electronics_cooling", "inhouse"): {"loads": [], "supports": [], "thermal": [HeatFlow(faces=F(2), power=1.0)], "environment": FAN},
+}
+ARC_KEYS = ("nl_arc_length_initial", "nl_arc_length_max", "nl_arc_full_load_stop", "nl_arc_increments", "nl_arc_stop_displacement", "nl_arc_branch")
+#: Keys that the engine of the run refuses in these studies, with words of the refusal: they never reach a result.
+REFUSED = {
+    ("nonlinear_static", "inhouse"): dict.fromkeys(ARC_KEYS, "only apply to arc-length continuation: set nonlinear.arc_length to true"),
+    ("quasi_static", "inhouse"): {"explicit_initial_velocity": "a quasi-static event has no initial velocity"},
+    ("quasi_static", "ccx"): {"ccx_direct": "fixed increments (direct) cannot be combined with output time points"},
+}
+
+
+def cooled_bar() -> GeometryModel:
+    """The six faces of the bar, as the cooling study asks for them."""
+    size, faces = (0.2, 0.02, 0.02), []
+    for i in range(6):
+        axis, high = i // 2, i % 2
+        lo, hi, normal = [0.0] * 3, list(size), [0.0] * 3
+        lo[axis] = hi[axis] = size[axis] if high else 0.0
+        normal[axis] = 1.0 if high else -1.0
+        area = size[0] * size[1] * size[2] / size[axis]
+        faces.append(FaceInfo(id=i + 1, body=1, surface_type="plane", area=area, centroid=tuple(0.5 * (a + b) for a, b in zip(lo, hi, strict=True)),
+                              bbox=(*lo, *hi), normal=tuple(normal)))
+    box = (0.0, 0.0, 0.0, *size)
+    body = BodyInfo(id=1, volume=size[0] * size[1] * size[2], centroid=(0.1, 0.01, 0.01), bbox=box, face_ids=[1, 2, 3, 4, 5, 6])
+    return GeometryModel(id="g", name="bar", source_path="bar.step", source_sha256="0", length_unit="mm", unit_scale_to_m=1e-3, bodies=[body], faces=faces,
+                         gate=GateReport(passed=True, checks=[]), brep_path="g.brep", bbox=box)
+
+
+def run_of(kind: str, backend: str, extra=None, **more):
+    study = make(kind, **{"solver": inhouse(backend=backend, extra=extra or {}), **EVERY_STUDY[kind, backend], **more})
+    return study, run(study, confidence=False, **({"geometry": cooled_bar()} if kind == "electronics_cooling" else {}))
+
+
+def rows_on(key: str, rows) -> list[str]:
+    """The rows that say what became of a key; one that names it only in the reason, or in what another key does, is not on it."""
+    def about(row) -> str:
+        front, unused_, _ = row.text.partition(" not used: ")
+        own = re.match(r"solver\.extra\['(\w+)'\] is ", row.text)
+        return front if unused_ else own[1] if own else row.text if row.source == "owner" else ""
+
+    found = [a.text for a in rows if re.search(rf"\b{key}\b", about(a))]
+    return found or [a.text for a in rows if key in IN_OTHER_WORDS and a.source == "owner" and a.text.startswith(IN_OTHER_WORDS[key])]
+
+
+@pytest.mark.parametrize("kind, backend", list(EVERY_STUDY), ids=[" on ".join(k) for k in EVERY_STUDY])
+def test_every_key_of_every_table_has_one_row_or_is_refused_in_every_study(kind, backend):
+    """The keys of the engine that runs the study are given in real runs, one at a time; the others beside the record of a plain one."""
+    from fea.core.errors import FeaError
+    from fea.studies.extras import engine_of, keys_read, option_tables
+
+    study, plain = run_of(kind, backend)
+    assert plain.provenance.backend.startswith(backend)
+    own, refused, wrong = engine_of(kind, backend), {}, {}
+    for engine, table in option_tables().items():
+        for key, (default, _) in table.items():
+            value = away_from(default, key)
+            if engine != own and not (backend == "inhouse" and key in keys_read(own, kind)):
+                given = study.model_copy(update={"solver": study.solver.model_copy(update={"extra": {key: value}})})
+                rows = collect_assumptions(given, provenance=plain.provenance)
+                assert backend == "ccx" or f"solver.extra['{key}'] = {value!r}" in settings_not_used(given, plain.provenance) or key == "error_estimate", key
+            else:
+                touching = {"rigid_walls": [WALL]} if key.startswith("explicit_contact_") else {}
+                try:
+                    result = run_of(kind, backend, {key: value}, **touching)[1]
+                except FeaError as exc:
+                    refused[key] = str(exc)
+                    continue
+                rows = result.assumptions
+                named = any(f"['{key}']" in name for name in unused(result))
+                assert named == any("not used: " in text for text in rows_on(key, rows)), key
+            if len(rows_on(key, rows)) != 1:
+                wrong[key] = rows_on(key, rows)
+    assert wrong == {}
+    expected = REFUSED.get((kind, backend), {})
+    assert set(refused) == set(expected) and all(words in refused[key] for key, words in expected.items()), refused
+
+
+def test_the_study_types_of_that_test_are_all_there_are():
+    from fea.core.study import StudyType
+
+    runs = {(kind, backend) for kind, cells in supported().items() for backend, cell in cells.items() if cell.status == "yes"}
+    assert runs == set(EVERY_STUDY) and {kind for kind, _ in EVERY_STUDY} == {t.value for t in StudyType}
+
+
+# ------------------------------------------------------------------------------------------ settings that another setting leaves without effect
+def bent(extra: dict, **more):
+    """A bar bent far enough to need the line search when one is made; the first arc already reaches the full load."""
+    return run(make("nonlinear_static", loads=[ForceLoad(faces=F(2), vector=(0, 0, -2.0e5))], solver=inhouse(extra=extra),
+                    nonlinear={"plasticity": False, "large_deformation": True, "initial_increment": 0.9, "max_increment": 1.0, "arc_length": True, **more}),
+               confidence=False)
+
+
+def test_the_line_search_is_not_used_on_a_path_followed_by_arc_length(monkeypatch):
+    from fea.nonlinear.driver import _Solver
+
+    searched, search = [], _Solver.line_search
+    monkeypatch.setattr(_Solver, "line_search", lambda self, *a: searched.append(1) or search(self, *a))
+    keys = {"nl_line_search_tolerance": 1e-3, "nl_line_search_steps": 1}
+    trace = {"nl_arc_full_load_stop": False, "nl_arc_increments": 3}
+    for given in (keys, {**keys, "nl_line_search": False}):
+        result = bent({**given, **trace})
+        why = "the load path is followed by arc length, which makes no line search"
+        assert unused(result) == {f"solver.extra['{k}'] = {v!r}": why for k, v in given.items()} and not searched
+        assert all(len(rows_on(k, result.assumptions)) == 1 for k in given)
+    # a run that ends on the full load gets there by one increment of load control, and that one searches: the settings act
+    result = bent(keys)
+    assert unused(result) == {} and searched and all(len(rows_on(k, result.assumptions)) == 1 for k in keys)
+    assert "makes no line search; only an increment that ends on the full load can make one." in said(result.assumptions, "solver")
+    assert "arc length" not in said(bent({}).assumptions, "solver").replace("The load path is followed by arc length (as given).", "")
+
+
+@pytest.mark.parametrize("extra, names", [
+    ({"nl_growth_factor": 1.0, "nl_grow_iterations": 2}, {"nl_grow_iterations": "solver.extra['nl_growth_factor'] = 1.0 makes no increment larger"}),
+    ({"nl_shrink_factor": 1.0, "nl_shrink_iterations": 2}, {"nl_shrink_iterations": "solver.extra['nl_shrink_factor'] = 1.0 makes no increment smaller"}),
+    ({"nl_growth_factor": 1.0, "nl_grow_iterations": 12}, {}),  # an increment of 11 or 12 iterations then counts as easy and is not followed by a smaller one
+    ({"nl_shrink_factor": 1.0, "nl_shrink_iterations": 2, "nl_load_points": [0.25]}, {}),  # the size of an increment cut short at a load point is kept
+    ({"nl_grow_iterations": 2, "nl_shrink_iterations": 4}, {}),
+])
+def test_a_limit_on_iterations_whose_factor_changes_nothing_is_not_used(extra, names):
+    study = make("nonlinear_static", loads=[ForceLoad(faces=F(2), vector=(0, 0, -5.0e3))], solver=inhouse(extra=extra),
+                 nonlinear={"plasticity": False, "large_deformation": True, "initial_increment": 0.2, "max_increment": 1.0})
+    result = run(study, confidence=False)
+    assert unused(result) == {f"solver.extra['{k}'] = {extra[k]!r}": why for k, why in names.items()}
+    assert all(len(rows_on(k, result.assumptions)) == 1 for k in extra)
+    if names:  # and it is so: the same increments without it
+        (key,) = names
+        other = run(study.model_copy(update={"solver": inhouse(extra={k: v for k, v in extra.items() if k != key})}), confidence=False)
+        assert [s.value for s in result.steps] == [s.value for s in other.steps]
+
+
+STEPS_KEY, STICK_KEY = "explicit_quasi_static_steps", "explicit_contact_friction_stiffness"
+
+
+@pytest.mark.parametrize("kind, extra, more, names", [
+    ("dynamic", {STEPS_KEY: 3000}, {}, {STEPS_KEY: "only a quasi-static event raises the mass to get down to a number of steps"}),
+    ("quasi_static", {STEPS_KEY: 3000, "explicit_mass_scaling_dt": 1e-7}, {}, {STEPS_KEY: "solver.extra['explicit_mass_scaling_dt'] gives the time step itself"}),
+    ("quasi_static", {STEPS_KEY: 3000}, {}, {}),
+    ("dynamic", {STICK_KEY: 0.5}, {}, {STICK_KEY: "nothing can touch in this study"}),
+    ("dynamic", {STICK_KEY: 0.5}, {"rigid_walls": [WALL.model_copy(update={"friction": 0.0})]}, {STICK_KEY: "no contact and no wall has friction"}),
+    ("dynamic", {STICK_KEY: 0.5}, {"rigid_walls": [WALL]}, {}),
+    ("dynamic", {STICK_KEY: 0.5, "explicit_general_contact": True}, {}, {STICK_KEY: "no contact and no wall has friction"}),
+    ("dynamic", {STICK_KEY: 0.5, "explicit_general_contact": {"friction": 0.1}}, {}, {}),
+    ("dynamic", {STICK_KEY: 0.5, "explicit_rigid_walls": {"point": [0, 0, -1.0], "normal": [0, 0, 1.0], "friction": 0.1}}, {}, {}),
+])
+def test_a_setting_of_an_event_that_another_one_leaves_without_effect_is_named(kind, extra, more, names):
+    result = run_of(kind, "inhouse", extra, **more)[1]
+    assert unused(result) == {f"solver.extra['{k}'] = {extra[k]!r}": why for k, why in names.items()}
+    assert all(len(rows_on(k, result.assumptions)) == 1 for k in extra)
+
+
+def test_friction_is_looked_for_in_the_contacts_too():
+    from fea.studies.assumptions import _has_friction
+
+    for kind, mu, expect in (("frictional", 0.2, True), ("frictional", 0.0, False), ("frictionless", 0.2, False)):
+        assert _has_friction(make("static", contacts=[Contact(kind=kind, friction=mu, faces_a=F(1), faces_b=F(2))])) is expect
+
+
+def test_the_reynolds_number_is_stated_where_air_moves_and_named_where_it_does_not():
+    key = "solver.extra['critical_reynolds']"
+    for extra, given, how in (({}, 1e5, "as given"), ({"critical_reynolds": 1e5}, None, f"as given by {key}")):
+        fan = FAN if given is None else FAN.model_copy(update={"critical_reynolds": given})
+        study, result = run_of("electronics_cooling", "inhouse", extra, environment=fan)
+        assert unused(result) == {}
+        about = [(a.source, a.text) for a in result.assumptions if "turns turbulent at" in a.text or "to turn turbulent at" in a.text]
+        assert about == [("owner", "The flow along flat faces turns turbulent at Re = 1e+05.")]
+        before = [(a.source, a.text) for a in collect_assumptions(study) if "to turn turbulent at" in a.text]
+        assert before == [("owner", f"Flow along a flat face is taken to turn turbulent at a Reynolds number of 100000 ({how}).")]
+        still = run_of("electronics_cooling", "inhouse", extra, environment=fan.model_copy(update={"velocity": None}))[1]
+        name = "environment.critical_reynolds = 100000" if given else f"{key} = 100000.0"
+        assert unused(still) == {name: "the air is still, and only a flow along a face turns turbulent"}
+        assert len(rows_on("critical_reynolds", still.assumptions)) == 1
+
+
+def test_the_buckling_accuracy_that_calculix_was_given_is_the_one_stated():
+    from fea.ccx.steps_linear import buckle_accuracy
+
+    accuracy = {"buckling": {"accuracy": 0.01}}
+    study, result = run_of("buckling", "ccx", {"ccx_buckle_accuracy": 1e-3}, **accuracy)
+    assert buckle_accuracy(study) == 1e-3
+    assert unused(result) == {"buckling.accuracy = 0.01": "solver.extra['ccx_buckle_accuracy'] gives it, and CalculiX takes that one"}
+    row = "Buckling factors are solved to a relative accuracy of 0.001 (as given by solver.extra['ccx_buckle_accuracy'])."
+    assert [a.text for a in result.assumptions if a.text.startswith("Buckling factors are solved")] == [row]
+    alone = run_of("buckling", "ccx", **accuracy)[1]
+    assert unused(alone) == {} and "to a relative accuracy of 0.01 (as given)." in said(alone.assumptions)
+    # the in-house solver does not read the key: there the field acts
+    ours = run_of("buckling", "inhouse", {"ccx_buckle_accuracy": 1e-3}, buckling={"accuracy": 1e-12})[1]
+    assert set(unused(ours)) == {"solver.extra['ccx_buckle_accuracy'] = 0.001"} and "to a relative accuracy of 1e-12 (as given)." in said(ours.assumptions)
+
+
+@pytest.mark.parametrize("kind, backend", [k for k in EVERY_STUDY if k[0] in ("nonlinear_static", "dynamic", "quasi_static")])
+def test_the_direction_of_a_pressure_that_is_not_there_is_named(kind, backend):
+    result = run_of(kind, backend, loads=SMALL_PUSH["loads"], nonlinear={"pressure": "dead"})[1]
+    assert unused(result) == {"nonlinear.pressure = 'dead'": "the study has no pressure load"}
+    assert len([a for a in result.assumptions if "nonlinear.pressure" in a.text]) == 1
+
+
+def test_a_limit_on_the_increments_of_an_event_is_stated_where_it_limits():
+    from fea.ccx.steps_nonlinear import increments_always_allowed
+
+    study, result = run_of("dynamic", "ccx", nonlinear={"max_increments": 600})
+    allowed = increments_always_allowed(study)
+    assert allowed < 600 and unused(result) == {}
+    assert [a.source for a in result.assumptions if a.text == "At most 600 increments are taken (as given)."] == ["owner"]
+    few = run_of("dynamic", "ccx", nonlinear={"max_increments": allowed - 1})[1]
+    assert set(unused(few)) == {f"nonlinear.max_increments = {allowed - 1}"} and "increments are taken" not in said(few.assumptions)
+    assert "increments are taken" not in said(run_of("dynamic", "ccx")[1].assumptions)
 
 
 # ------------------------------------------------------------------------------------------ the file's unit

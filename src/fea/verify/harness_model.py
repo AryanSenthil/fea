@@ -110,7 +110,8 @@ class RunRecord(_Record):
     precision: str | None = None
     device: str | None = None
     threads: int | None = None
-    reached: float | None = None  # last converged load factor of a partial run
+    reached: float | None = None  # how far a partial run came: ``reached_quantity`` says of what
+    reached_quantity: str = "load factor"  # or "time", in s, for an event
     failed_checks: list[str] = Field(default_factory=list)  # the runner's own checks that failed
     extensions: list[str] = Field(default_factory=list)  # how each case extension was applied
     notes: list[str] = Field(default_factory=list)

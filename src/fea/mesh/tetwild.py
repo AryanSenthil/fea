@@ -691,11 +691,17 @@ def _coincident_copies(tess: Tessellation, tol: float) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------ face tags
+#: The corners of a triangle choose only among faces whose normal agrees with its own nearly as well as the best one does: the cosine may be this much
+#: lower. A sliver tilted by 40 degrees at an edge has 0.77 and 0.64 with the two faces, one lying flat on a face has 1 and 0.
+CORNER_COS_MARGIN = 0.5
+
+
 def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: float,
                deflection: float) -> tuple[np.ndarray, dict[str, Any]]:
     """CAD face id of every boundary triangle: the nearest face; where several are within the envelope, one that no corner is
     farther from than the envelope, then the one with the closest normal. A sliver at an edge can be tilted by 40 degrees, and its
-    normal alone then names the face on the other side."""
+    normal alone then names the face on the other side. The corners do not choose a face that the triangle points against or stands across
+    (``CORNER_COS_MARGIN``): in a sheet as thin as the envelope both sides are near, and so is the wall beside a triangle at the rim."""
     x = nodes[tris[:, :3]]
     centroid = x.mean(axis=1)
     normal = np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0])
@@ -723,8 +729,11 @@ def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: f
         row = np.full(len(tris), -1, dtype=np.int64)
         row[several] = np.arange(len(several))
         away = (row[q] >= 0) & ~np.isin(row[q] * stride + f, within[count == 3])
-    # choose: all corners near, best normal alignment, then smaller distance, then lower face id
-    order = np.lexsort((f, d, -a, away, q))
+    best = np.full(len(tris), -np.inf)
+    np.maximum.at(best, q, a)
+    unlike = (a < best[q] - CORNER_COS_MARGIN) | ((a <= 0.0) & (best[q] > 0.0))
+    # choose: a normal that agrees, all corners near, best normal alignment, then smaller distance, then lower face id
+    order = np.lexsort((f, d, -a, away, unlike, q))
     q, f = q[order], f[order]
     pick = np.r_[True, q[1:] != q[:-1]]
     chosen = np.empty(len(tris), dtype=np.int64)
@@ -737,7 +746,7 @@ def _tag_faces(nodes, tris, tess: Tessellation, cad: SurfaceLocator, envelope: f
         "method": "nearest CAD face of the centroid; faces within the tolerance decided by the distance of the corners, then by normal",
         "ambiguity_tolerance_m": tol,
         "ambiguous_fraction": float((n_faces_near > 1).sum() / n),
-        "retagged_by_normal_fraction": float((chosen != nearest_face).sum() / n),
+        "not_the_nearest_face_fraction": float((chosen != nearest_face).sum() / n),
         "outside_envelope_fraction": float(outside.sum() / n),
         "max_centroid_distance_m": float(pairs.dmin.max()) if len(tris) else 0.0,
         "faces_without_triangles": (np.flatnonzero((present == 0) & has_cad) + 1).tolist(),
@@ -893,6 +902,6 @@ def _assumptions(envelope, deflection, hausdorff, tagging) -> list[str]:
         "tessellation chord error). This changes the geometry and needs the owner's OK.",
         "Elements are straight-sided TET10; curved faces are faceted.",
         f"Face tags were recovered by projection; {100 * tagging['ambiguous_fraction']:.2g}% of boundary "
-        "triangles were near two faces and were decided by their normal.",
+        "triangles were near two faces and were decided by the distance of their corners and by their normal.",
         "The fTetWild mesh is not reproducible run to run.",
     ]

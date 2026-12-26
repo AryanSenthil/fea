@@ -358,7 +358,8 @@ DEFAULT_ASSUMPTIONS: tuple[DefaultAssumption, ...] = (
       when="cooling_weightless"),
     D("cooling_turbulence", "physics", "environment.critical_reynolds", None, COOLING,
       "Flow along a flat face is taken to turn turbulent at a Reynolds number of {v} (the default). A rough edge or a fan's own "
-      "turbulence brings that forward, and the part then runs cooler.", when="moving_air"),
+      "turbulence brings that forward, and the part then runs cooler.", when="moving_air",
+      given="Flow along a flat face is taken to turn turbulent at a Reynolds number of {v} ({how})."),
     D("cooling_no_radiation", "physics", "environment.emissivity", None, COOLING,
       "Radiation from the cooled faces is left out (no emissivity given). In still air it often carries as much heat as "
       "convection, so the temperatures come out too high.", unless=("water_cooled", "own_radiation")),
@@ -385,6 +386,9 @@ GIVEN_ONLY: tuple[DefaultAssumption, ...] = (
     D("modal_min_frequency", "solver", "modal.min_frequency", "frequency", frozenset({_S.MODAL}), "", given="Modes below {v} are left out ({how})."),
     D("event_first_increment", "solver", "transient.initial_increment", "time", frozenset({_S.QUASI_STATIC}), "", unless="explicit",
       given="The first time increment is {v} ({how})."),
+    # its default limits nothing: an event may always take the increments its duration and its output times need
+    D("event_max_increments", "solver", "nonlinear.max_increments", None, frozenset({_S.DYNAMIC}), "", unless="explicit",
+      given="At most {v} increments are taken ({how})."),
 )
 
 
@@ -873,6 +877,63 @@ def _can_touch(study: StudySpec) -> bool:
     return bool(study.contacts or study.general_contact is not None or study.rigid_walls or extra.get("explicit_rigid_walls") or extra.get("explicit_general_contact"))
 
 
+def _has_friction(study: StudySpec) -> bool:
+    """Whether any contact or wall of an explicit run of the study has friction: named pairs, general contact and rigid walls, by either name."""
+    extra, asked = study.solver.extra, study.general_contact
+    walls = extra.get("explicit_rigid_walls") or ()
+    given = [extra.get("explicit_general_contact"), *([walls] if isinstance(walls, Mapping) else walls)]
+    return any(c.kind == "frictional" and c.friction > 0.0 for c in study.contacts) or (asked is not None and asked.friction > 0.0) \
+        or any(w.friction > 0.0 for w in study.rigid_walls) or any(isinstance(g, Mapping) and g.get("friction", 0.0) > 0.0 for g in given)
+
+
+def _changed_keys(study: StudySpec, table: Mapping[str, tuple[Any, str]], *keys: str) -> tuple[str, ...]:
+    """Those of these keys of ``solver.extra`` that the study gives away from their defaults."""
+    extra = study.solver.extra
+    return tuple(k for k in keys if extra.get(k) is not None and extra[k] != table[k][0])
+
+
+def _idle_event_keys(study: StudySpec) -> dict[str, str]:
+    """Keys of the explicit engine that this event has no use for, given its other settings: key -> why."""
+    from fea.explicit.extras import EXTRA_OPTIONS as table
+
+    out: dict[str, str] = {}
+    if StudyType(study.type) != _S.QUASI_STATIC:
+        out.update(dict.fromkeys(_changed_keys(study, table, "explicit_quasi_static_steps"), "only a quasi-static event raises the mass to get down to a number of steps"))
+    elif study.solver.extra.get("explicit_mass_scaling_dt") is not None:
+        out.update(dict.fromkeys(_changed_keys(study, table, "explicit_quasi_static_steps"), "solver.extra['explicit_mass_scaling_dt'] gives the time step itself"))
+    if not _can_touch(study):
+        out.update({k: "nothing can touch in this study" for k in study.solver.extra if k.startswith("explicit_contact_")})
+    elif not _has_friction(study):
+        out.update(dict.fromkeys(_changed_keys(study, table, "explicit_contact_friction_stiffness"), "no contact and no wall has friction"))
+    return out
+
+
+def _idle_newton_keys(study: StudySpec) -> dict[str, str]:
+    """Keys of the nonlinear solver that this run has no use for, given its other settings: key -> why."""
+    from fea.nonlinear.extras import EXTRA_OPTIONS as table
+
+    out: dict[str, str] = {}
+    value = {k: study.solver.extra.get(k, default) for k, (default, _) in table.items()}
+    if _follows_arc(study) and value["nl_arc_full_load_stop"] is False:  # with it, the increment that ends on the full load is one of load control
+        out.update(dict.fromkeys(_changed_keys(study, table, "nl_line_search", "nl_line_search_tolerance", "nl_line_search_steps"),
+                                 "the load path is followed by arc length, which makes no line search"))
+    elif value["nl_line_search"] is False:
+        out.update(dict.fromkeys(_changed_keys(study, table, "nl_line_search_tolerance", "nl_line_search_steps"),
+                                 "solver.extra['nl_line_search'] = False switches the line search off"))
+    # an increment that was cut short to end on a load point is followed by one of its own size when it was hard, whatever the factor
+    never_smaller = value["nl_shrink_factor"] == 1.0 and not value["nl_load_points"]
+    if never_smaller:
+        out.update(dict.fromkeys(_changed_keys(study, table, "nl_shrink_iterations"), "solver.extra['nl_shrink_factor'] = 1.0 makes no increment smaller"))
+    # an increment that is easy and hard at once counts as easy, so the limit for easy ones then still decides
+    if value["nl_growth_factor"] == 1.0 and (never_smaller or value["nl_grow_iterations"] <= value["nl_shrink_iterations"]):
+        out.update(dict.fromkeys(_changed_keys(study, table, "nl_grow_iterations"), "solver.extra['nl_growth_factor'] = 1.0 makes no increment larger"))
+    return out
+
+
+def _follows_arc(study: StudySpec) -> bool:
+    return bool(study.nonlinear.arc_length or study.solver.extra.get("nl_arc_length"))
+
+
 def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list[Assumption], dict[str, str]]:
     """What computed an in-house result: ``(default rows replaced, rows, settings that had no part in it)``.
 
@@ -909,8 +970,7 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
                 not_used["solver.precision = 'emulated'"] = "an explicit run computes in single precision with it, the same as with 'mixed'"
             if s.extra.get("explicit_pressure") is not None and not any(isinstance(x, PressureLoad) for x in study.loads):
                 unused_keys({"explicit_pressure": "the study has no pressure load"})
-            if not _can_touch(study):
-                unused_keys(dict.fromkeys((k for k in s.extra if k.startswith("explicit_contact_")), "nothing can touch in this study"))
+            unused_keys(_idle_event_keys(study))
         return set(), out, not_used
     replaced = {"solver_precision", "solver_precision_eigen", "solver_precision_nonlinear", "solver_precision_event", "linear_solver"}
     ran, label = more.get("solve_device") or provenance.device or "cpu", str(provenance.precision or "fp64")
@@ -935,16 +995,16 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
     if t == _S.NONLINEAR_STATIC:
         pressed = any(isinstance(x, PressureLoad) for x in study.loads)
         if not pressed:
-            unused(study.nonlinear, "nonlinear", ("pressure", "load_stiffness"), "the study has no pressure load")
+            unused(study.nonlinear, "nonlinear", ("load_stiffness",), "the study has no pressure load")  # its direction: _without_effect
             unused_keys({k: "the study has no pressure load" for k in ("nl_pressure", "nl_load_stiffness") if s.extra.get(k) is not None})
         elif more.get("options", {}).get("pressure") == "dead":
             unused(study.nonlinear, "nonlinear", ("load_stiffness",), "the pressure does not follow the deformed faces")
             unused_keys({k: "the pressure does not follow the deformed faces" for k in ("nl_load_stiffness",) if s.extra.get(k) is not None})
-        if s.extra.get("nl_line_search") is False:
-            from fea.nonlinear.extras import default_of
-
-            unused_keys({k: "solver.extra['nl_line_search'] = False switches the line search off" for k in ("nl_line_search_tolerance", "nl_line_search_steps")
-                         if s.extra.get(k, default_of(k)) != default_of(k)})
+        if s.extra:
+            idle = _idle_newton_keys(study)
+            unused_keys(idle)
+            if _follows_arc(study) and any(k.startswith("nl_line_search") and k not in idle for k in s.extra):
+                add("The load path is followed by arc length, which makes no line search; only an increment that ends on the full load can make one.")
         if "nl_rule_points" in s.extra and s.integration == "full":  # "calculix" also sets the rule of the loads, so it still acts
             unused(s, "solver", ("integration",), "solver.extra['nl_rule_points'] gives the number of points itself")
         replaced.add("solver_tolerance")
@@ -981,8 +1041,9 @@ def _run_facts(study: StudySpec, provenance: Provenance) -> tuple[set[str], list
     return replaced, out, not_used
 
 
-def _without_effect(study: StudySpec) -> dict[str, str]:
-    """Options that belong to other study types, and temperatures that nothing in the study depends on: setting -> why. True of every engine."""
+def _without_effect(study: StudySpec, engine: str | None = None) -> dict[str, str]:
+    """Settings that the study itself leaves without effect: options of other study types, the direction of a pressure that is not there,
+    temperatures and flows that nothing depends on: setting -> why. True of every engine but for what ``engine`` ("ccx" or "inhouse") adds."""
     t, out = StudyType(study.type), {}
     a_study = f"{'an' if t.value[0] in 'aeiou' else 'a'} {t.value} study"
 
@@ -993,10 +1054,19 @@ def _without_effect(study: StudySpec) -> dict[str, str]:
 
     if t not in NONLINEAR:
         given(study.nonlinear, "nonlinear", f"{a_study} follows no load path and changes neither shape nor material as it goes")
+    elif not any(isinstance(x, PressureLoad) for x in study.loads):
+        given(study.nonlinear, "nonlinear", "the study has no pressure load", ("pressure",))
     if t != _S.MODAL:
         given(study.modal, "modal", f"{a_study} looks for no vibration modes")
     if t != _S.BUCKLING:
         given(study.buckling, "buckling", f"{a_study} looks for no buckling loads")
+    elif engine == "ccx" and study.solver.extra.get("ccx_buckle_accuracy") is not None:
+        given(study.buckling, "buckling", "solver.extra['ccx_buckle_accuracy'] gives it, and CalculiX takes that one", ("accuracy",))
+    if t in COOLING and study.environment is not None and not moving_air(study.environment):
+        why = f"the {study.environment.fluid} is still, and only a flow along a face turns turbulent"
+        given(study.environment, "environment", why, ("critical_reynolds",))
+        if study.solver.extra.get("critical_reynolds") is not None:
+            out[f"solver.extra['critical_reynolds'] = {study.solver.extra['critical_reynolds']!r}"] = why
     timed = t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient)
     if study.transient is not None and not timed:
         out[f"transient (duration {format_quantity(study.transient.duration, 'time')})"] = f"{a_study} has no time steps" + (
@@ -1021,8 +1091,9 @@ def settings_not_used(study: StudySpec, provenance: Provenance, *, mesh_meta: Ma
     belong to other study types. ``mesh_meta``: the record of the mesh, to name the mesh settings it was not made with.
     ``mesh_written``: the mesh settings the owner wrote, also at their defaults (``mesh_settings_not_used``)."""
     more = provenance.model_extra or {}
-    out = dict(more.get("settings_not_used") or {}) if engine_of(provenance.backend) == "ccx" else _run_facts(study, provenance)[2]
-    return {**out, **_without_effect(study), **mesh_settings_not_used(study.mesh, mesh_meta or {}, written=mesh_written)}
+    engine = engine_of(provenance.backend)
+    out = dict(more.get("settings_not_used") or {}) if engine == "ccx" else _run_facts(study, provenance)[2]
+    return {**out, **_without_effect(study, engine), **mesh_settings_not_used(study.mesh, mesh_meta or {}, written=mesh_written)}
 
 
 def _older_names(study: StudySpec, engine: str) -> dict[str, tuple[str, Any]]:
@@ -1067,7 +1138,7 @@ def given_options(study: StudySpec, engine: str, said: list[Assumption]) -> list
     return out
 
 
-def _unused_inputs(study: StudySpec, t: StudyType, f: dict[str, bool]) -> list[Assumption]:
+def _unused_inputs(study: StudySpec, t: StudyType, f: dict[str, bool], engine: str | None) -> list[Assumption]:
     """Loads, conditions and curves the study holds that its type does not use."""
     kind, out = f"{t.value} study", []
     if study.thermal and not f["heat_conduction"]:
@@ -1082,7 +1153,7 @@ def _unused_inputs(study: StudySpec, t: StudyType, f: dict[str, bool]) -> list[A
             out.append(f"Amplitude(s) {', '.join(names)} have no effect: a {kind} without time steps applies the full value.")
     rows = [Assumption(text=text, source="engine", topic="load") for text in out]
     by_why: dict[str, list[str]] = {}
-    for setting, why in _without_effect(study).items():
+    for setting, why in _without_effect(study, engine).items():
         by_why.setdefault(why, []).append(setting)
     return rows + [Assumption(text=f"{', '.join(names)} {'was' if len(names) == 1 else 'were'} given and {'is' if len(names) == 1 else 'are'} not used: {why}.",
                               source="engine", topic="solver") for why, names in by_why.items()]
@@ -1138,6 +1209,8 @@ def collect_assumptions(
         replaced, own, unused = _run_facts(study, provenance)
         drop, rows = drop | replaced, rows + own
     idle = {setting.partition(" = ")[0] for setting in unused}  # a row says already that these were not used
+    if provenance is not None and t in COOLING:  # the cooling solver states the Reynolds number it took itself
+        idle.add("environment.critical_reynolds")
     runs_on = _engine_for(study, engine)
     older = _older_names(study, runs_on)
     for d in (*DEFAULT_ASSUMPTIONS, *GIVEN_ONLY):
@@ -1148,12 +1221,12 @@ def collect_assumptions(
             continue
         obj, name = where
         v, how, by_key = getattr(obj, name), "as given", ""
-        if v == _field_default(obj, name):
-            if d.path in older:  # the same setting by its older name: it was given
-                key, v = older[d.path]
-                by_key = f"solver.extra['{key}']"
-                how = f"as given by {by_key}"
-            elif not d.text:
+        if d.path in older:  # the same setting by its older name: it was given, and where a study may give both the key is the one that acts
+            key, v = older[d.path]
+            by_key = f"solver.extra['{key}']"
+            how = f"as given by {by_key}"
+        elif v == _field_default(obj, name):
+            if not d.text:
                 continue
             else:
                 text = d.text.format(v=_words(v, d.kind), fluid=fluid)
@@ -1170,7 +1243,7 @@ def collect_assumptions(
             rows.append(Assumption(text=text, source="owner", topic=d.topic))
     rows += _item_defaults(study, facts, f)
     rows += _thermal_conditions(study, facts, f)
-    rows += _unused_inputs(study, t, f)
+    rows += _unused_inputs(study, t, f, engine)
     rows += _geometry_record(geometry)
     rows += _mesh_record(meta)
     rows += [Assumption(text=e.text, source=e.source, topic=e.topic) for e in ENGINE_ASSUMPTIONS

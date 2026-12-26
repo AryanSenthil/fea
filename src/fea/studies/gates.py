@@ -525,7 +525,7 @@ def residual_gate(relative_residual: float | None, limit: float | None = None, *
 # --------------------------------------------------------------------------- equilibrium
 def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, limit: float | None = None, *,
                      reference_magnitude: float | None = None, length_scale: float | None = None, round_off: float = 0.0,
-                     defaults: GateDefaults | None = None) -> Check:
+                     loaded: bool = False, defaults: GateDefaults | None = None) -> Check:
     """Grade applied loads against support reactions, force and moment, as a fraction of the applied magnitude.
 
     Both resultants are 3 (force) or 6 (force, then moment about one common point) components.
@@ -538,7 +538,9 @@ def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, lim
     ``max(|applied moment|, force scale * length_scale)``; give the part's size as ``length_scale``.
 
     ``round_off``: the sum of nodal force magnitudes that rounding alone can leave (N). When neither the loads nor the
-    reference are larger, no force is real: a part that is heated and free to expand has nothing to balance.
+    reference are larger, no force is real: a part that is heated and free to expand has nothing to balance. Where a load acts, however
+    small (``loaded``, or an applied resultant above it), it is the imbalance that is compared: one no larger than ``round_off`` (its moment: times ``length_scale``) can be the solver's, so the balance
+    is not known any more finely, which is a warning and no failure.
     """
     d = _d(defaults)
     lo, hi = _limits(limit, d.equilibrium_pass, d.equilibrium_fail)
@@ -567,9 +569,10 @@ def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, lim
     imb_m = float(np.linalg.norm(a[3:] + r[3:])) if a.size == 6 else 0.0
     scale_m = max(ma, scale_f * float(length_scale)) if length_scale is not None else ma
 
-    if 0.0 < scale_f <= round_off:
+    if 0.0 < scale_f <= round_off and not loaded:
         return Check(name=EQUILIBRIUM, unit=RATIO, status="pass", value=0.0, limit=lo,
-                     message=f"No load is applied and the supports carry nothing. What is left ({scale_f:.2g} N) is rounding error.")
+                     message=f"No load is applied, and what the supports carry ({scale_f:.2g} N together) is too small to be told from the "
+                             f"rounding error of the thermal forces and of the solver (up to {round_off:.2g} N).")
     if scale_f == 0.0:
         if imb_f == 0.0 and imb_m == 0.0:
             return Check(name=EQUILIBRIUM, unit=RATIO, status="pass", value=0.0, limit=lo,
@@ -585,6 +588,11 @@ def equilibrium_gate(applied_resultant: Any, reaction_resultant: Any | None, lim
     rm = imb_m / scale_m if scale_m > 0.0 else 0.0
     ratio = max(rf, rm)
     status = _grade(ratio, lo, hi)
+    if status != "pass" and imb_f <= round_off and imb_m <= round_off * (float(length_scale) if length_scale is not None else 0.0):
+        return Check(name=EQUILIBRIUM, unit=RATIO, status="warn", value=_num(ratio), limit=lo,
+                     message=f"The balance of loads and reactions cannot be judged more finely than {round_off:.2g} N: the solver leaves that much of the "
+                             f"thermal forces, which are far larger than the load ({scale_f:.2g} N in all). The imbalance, {imb_f:.2g} N, is within it. "
+                             "A direct solver in double precision leaves less.")
     of = "of the reference load (sum of nodal force magnitudes)" if ref > fa else "of the applied load"
     parts = f"force imbalance {percent_text(rf)}" + (f", moment imbalance {percent_text(rm)}" if a.size == 6 else "")
     if status == "pass":
@@ -1188,7 +1196,8 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      singular_kind: Literal["geometry", "support", "load", "point"] = "geometry", unusable: str = "",
                      at_yield: bool = False, plastic_strain: float | None = None, cut_from: float | None = None,
                      zero_within: Literal["", "mesh", "rounding"] = "", largest_component: float | None = None,
-                     hidden_by: float | None = None, defaults: GateDefaults | None = None) -> Check:
+                     hidden_by: float | None = None, stress_free: bool = False, unsolved: float | None = None,
+                     defaults: GateDefaults | None = None) -> Check:
     """Say whether the headline stress can be trusted, or sits on a suspected singularity.
 
     The check's ``value`` is the relative error at the peak (``None`` when unknown or singular); the peak
@@ -1223,6 +1232,10 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
     ``hidden_by`` is the pressure (Pa) at the peak when the peak is a very small share of it and the error estimate cannot tell it
     from zero (``fea.studies.evidence.HIDDEN_STRESS``). A warning without an error; at a suspected singularity the grade stays
     what it is, and the message says that the peak may be error.
+
+    ``stress_free``: with ``zero_within``, the study itself shows that the true stress is zero, so the largest value is the error of the
+    calculation, however large. ``unsolved`` is the relative error that the solve left in the peak, estimated
+    from the forces out of balance at the nodes, when it is above ``fea.studies.evidence.SOLVE_LIMIT``: the value can be the error of the solve alone, and nobody can tell. A warning without an error, as above.
     """
     d = _d(defaults)
     _check_fidelity(fidelity)
@@ -1258,6 +1271,11 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                              f"the number that grows there.{corner}")
     if zero_within:
         left = ("is no more than the estimated error of the stress on this mesh" if zero_within == "mesh" else "is what rounding leaves")
+        if stress_free:
+            return Check(name=STRESS_PEAK, unit=RATIO, status="info", value=None, limit=None,
+                         message=f"The {label} is zero: no load acts, and the supports and temperatures let the part take its shape without any stress. "
+                                 f"The largest value of this result, {_stress_text(peak)}{where}, is what rounding and the solver leave. There is no "
+                                 "peak to judge, and no stress band is given.")
         carried = "" if largest_component is None or not largest_component > 0.0 or zero_within == "rounding" and largest_component <= 1e3 * peak else (
             f" The part is not free of stress: its largest stress component is {_stress_text(largest_component)}, and the stress is the "
             f"same in all directions, which the {label} does not show.")
@@ -1268,6 +1286,10 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
         f" It is only {percent_text(peak / hidden_by)} of the pressure in the material there ({_stress_text(hidden_by)}). The error of the pressure on this "
         "mesh is as large as that, so the mesh is too coarse to tell this stress from zero, as happens in a nearly incompressible material that is "
         "held or pressed on all sides.")
+    if unsolved is not None:
+        hidden += (" The forces of this stress do not balance at the nodes: what is left over can change it by "
+                   f"{percent_text(unsolved) if unsolved < 1.0 else 'as much as the value itself'}, so it can be the error of the solve alone, and this result cannot tell whether there is a stress. It happens where a part moves far as a whole or expands freely "
+                   "beside a small load, and most with an iterative solver.")
     if is_singular_suspect:
         if singular_kind not in SINGULAR_ADVICE:
             raise InputError(f"unknown kind of singularity '{singular_kind}'", code="bad_singular_kind",
@@ -1289,7 +1311,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                              f"{STILL_HOLDS}{hidden}")
     if hidden:
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
-                     message=f"{head} is unverified.{hidden} No stress band is given. If the peak falls on a finer mesh, it was error.")
+                     message=f"{head} is unverified.{hidden} No stress band is given. {'Use a direct solver in double precision, or move the part by less.' if unsolved is not None else 'If the peak falls on a finer mesh, it was error.'}")
     if discretisation_error_at_peak is None:
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
                      message=f"{head}: its discretisation error is unknown, so the peak is unverified.")
