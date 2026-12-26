@@ -30,7 +30,7 @@ from fea.core.study import (
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.fem import thermal
 from fea.studies import extras, inhouse, inhouse_thermal
-from fea.studies.run import run_study
+from fea.studies.run import run_study, supported
 
 ALL = ("x0", "x1", "y0", "y1", "z0", "z1")
 BDF2_NOTE = "integrated in time with BDF2, second order"
@@ -176,6 +176,57 @@ def test_a_scheme_that_is_not_built_is_refused_by_name(block, kind):
         run_study(block, spec, {1: COPPER}, confidence=False, backend="inhouse")
     assert explicit.value.code == "explicit_thermal"
     assert explicit.value.message == "transient heat conduction is integrated with an implicit scheme only (backward Euler or BDF2)"
+    # and the check before the run says the same of what is built
+    from fea.studies.preflight import check_study
+
+    said = [c.message for c in check_study(spec, mesh=block) if c.status == "fail" and c.subject == "transient.scheme"]
+    assert said == ["The transient thermal study asks for the explicit scheme. Heat conduction is stepped with an implicit scheme only "
+                    "(backward Euler, or BDF2 in-house), so both solvers refuse it."]
+
+
+@pytest.mark.parametrize("kind", ["thermal", "thermal_stress"])
+def test_a_scheme_the_run_would_refuse_is_refused_when_the_engines_are_asked(block, kind):
+    """``supported`` is what the check before a run and the study command ask: it has to say no where the run says no.
+
+    It said yes to a name that is not built and to a value that is no name, and the run then stopped. A study that is
+    not in time does not read the option, and neither does a thermal stress study that is given its temperatures.
+    """
+    more = {"supports": [Frictionless(faces=faces(*ALL))]} if kind == "thermal_stress" else {}
+    conditions = [Convection(faces=faces(*ALL), coefficient=H_FILM, ambient_temperature=T_AIR)]
+
+    def cell(value, **changes):
+        spec = study(kind, COPPER, duration=TAU, first=TAU / 10, start=T_HOT, thermal=conditions, extra={"heat_time_scheme": value}, **more)
+        if changes:
+            spec = spec.model_copy(update=changes)
+        return spec, supported(spec, block, {1: COPPER})[kind]["inhouse"]
+
+    for name in thermal.TIME_SCHEMES:
+        assert cell(name)[1].status == "yes"
+    for name in ("crank_nicolson", "BDF2", ""):
+        spec, found = cell(name)
+        assert found.status == "no" and found.code == "heat_time_scheme" and not found.setup_error
+        assert found.reason == f"the time scheme '{name}' is not built for heat conduction"
+        assert found.hint == "the schemes are 'backward_euler' (first order) and 'bdf2' (second order)"
+        with pytest.raises(NotSupportedError) as refused:  # the run says no in the same words
+            run_study(block, spec, {1: COPPER}, confidence=False)
+        assert refused.value.code == found.code and found.reason in refused.value.message and refused.value.hint == found.hint
+    for value in (2, None, True):
+        spec, found = cell(value)
+        assert found.status == "no" and found.code == "bad_option" and found.setup_error
+        assert found.reason == inhouse.option_problem("heat_time_scheme", value) != ""
+        with pytest.raises(InputError) as bad:
+            run_study(block, spec, {1: COPPER}, confidence=False)
+        assert bad.value.code == "bad_option" and found.reason in bad.value.message
+    # a study that is not in time does not read the option: the run takes it, and so does the answer
+    spec, found = cell("crank_nicolson", thermal_options=ThermalOptions(transient=False, initial_temperature=T_HOT), transient=None)
+    assert found.status == "yes"
+    assert run_study(block, spec.model_copy(update={"thermal": [*conditions, FixedTemperature(faces=faces("x0"), temperature=T_HOT)]}),
+                     {1: COPPER}, confidence=False).steps
+    assert supported()[kind]["inhouse"].status == "yes"  # asked without a study
+    if kind == "thermal_stress":  # given its temperatures the study is one static solve, whatever the option names
+        spec, _ = cell("crank_nicolson")
+        given = run_study(block, spec, {1: COPPER}, confidence=False, temperature=np.full(block.n_nodes, 350.0))
+        assert given.summary["temperature_source"] == "given" and len(given.steps) == 1
 
 
 def test_the_check_before_a_run_names_the_option_where_it_does_nothing(block):
