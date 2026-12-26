@@ -157,8 +157,50 @@ def test_points_of_the_part_are_where_the_targets_read():
     # the reading that must show no plastic strain: half a coarse element beyond the plastic radius, inside the wall
     assert points["elastic"] == pytest.approx((C * 1e3 + 10.0, 0.0, 5.0)) and points["elastic"][0] < 200.0
     assert CASE.mesh.sizes[0] / 2 == ring.ELASTIC_PROBE == 0.010
-    (probe,) = [t.extraction.point for t in CASE.targets if t.name == "plastic_strain_elastic_zone"]
-    assert probe == pytest.approx((C + 0.010, 0.0, 0.005))
+    (guard,) = [t for t in CASE.targets if t.name == "plastic_strain_elastic_zone"]
+    assert guard.extraction.point == pytest.approx((C + 0.010, 0.0, 0.005))
+    # its own text says what it is: a guard against yield far beyond the plastic radius, not a check of that radius
+    assert "A guard against yield far beyond that radius, not a check" in guard.quantity
+    # and the two displacement targets say that they read one point
+    assert all("read at one point" in t.quantity for t in CASE.targets if t.extraction.field == "displacement")
+
+
+def test_plastic_radius_and_growth_follow_the_pressure_as_the_case_says():
+    """The closed-form figures in the texts on the reading beyond the plastic radius.
+
+    With 1 % more pressure the outside grows 2.3 % more. With 5 % more the plastic radius lies 9.6 mm further out,
+    0.4 mm short of that reading, and the outside grows 13 % more; with 6 % more it lies 1.8 mm beyond the reading.
+    """
+    def ring_at(share: float):
+        return analytic.elastic_plastic_cylinder(A, B, Y, pressure=P * share, criterion="mises", youngs_modulus=E,
+                                                 poisson_ratio=NU, ends="plane_stress")
+
+    assert ring_at(1.01)["outer_displacement"] / REF["outer_displacement"] - 1.0 == pytest.approx(0.0232, abs=0.0001)
+    more = ring_at(1.05)
+    assert more["plastic_radius"] - C == pytest.approx(9.56e-3, abs=0.01e-3)
+    assert C + ring.ELASTIC_PROBE - more["plastic_radius"] == pytest.approx(0.44e-3, abs=0.01e-3)
+    assert more["outer_displacement"] / REF["outer_displacement"] - 1.0 == pytest.approx(0.129, abs=0.001)
+    assert ring_at(1.06)["plastic_radius"] - (C + ring.ELASTIC_PROBE) == pytest.approx(1.79e-3, abs=0.01e-3)
+    assert C - ring_at(0.95)["plastic_radius"] == pytest.approx(7.81e-3, abs=0.01e-3)
+
+
+def test_no_trap_or_note_is_cut_where_a_reader_lists_the_case():
+    """A listing of the case cuts each trap at 240 characters, the report at 300: nothing of this case is longer."""
+    from fea.commands.verify import TEXT_LIMIT
+    from fea.verify.harness_report import CELL_LIMIT
+
+    assert TEXT_LIMIT == 240 <= CELL_LIMIT
+    for text in [*CASE.traps, *CASE.notes]:
+        assert len(" ".join(text.split())) <= TEXT_LIMIT, text
+    # the one reading that passes with a warning is told first, in the words of the harness (outside the warn band)
+    (warning,) = [t for t in CASE.traps if "warning" in t]
+    assert warning.startswith("On the medium mesh residual_hoop_plastic_radius passes with a warning: 5.6 % low, outside the "
+                              "5 % warn band, inside the 10 % fail band.")
+    (stays,) = [t for t in CASE.targets if t.name == "residual_hoop_plastic_radius"]
+    assert {tol.kind: tol.relative for tol in stays.tolerances} == {"warn": 0.05, "fail": 0.10}
+    # the trap on the reading beyond the plastic radius names the test that holds that radius, and the test is here
+    assert any(test_plastic_zone_ends_at_the_plastic_radius.__name__ in t and "tests/verify/test_autofrettage_case.py" in t
+               for t in CASE.traps)
 
 
 def test_points_of_another_ring_follow_its_radii():
@@ -176,6 +218,33 @@ def test_points_of_another_ring_follow_its_radii():
     # a ring that cannot carry the peak pressure has no plastic radius to point at, and says so
     with pytest.raises(InputError, match="limit pressure"):
         CASE.expected_geometry(inner_radius=120.0)
+
+
+@pytest.mark.parametrize(("radii", "plastic_radius"), [({"outer_radius": 183.0}, 175.02), ({"inner_radius": 109.45}, 198.93),
+                                                       ({"outer_radius": 182.75}, 180.44), ({"inner_radius": 109.25}, 190.30)])
+def test_ring_yielded_almost_through_is_refused(radii, plastic_radius):
+    """Within half a percent of its limit pressure a ring has no elastic wall left for the reading beyond the plastic radius.
+
+    Without the refusal that point would be returned outside the part: 2.0 mm and 8.9 mm outside for the first two rings.
+    """
+    full = {"inner_radius": 100.0, "outer_radius": 200.0} | radii
+    ref = analytic.elastic_plastic_cylinder(full["inner_radius"] * 1e-3, full["outer_radius"] * 1e-3, Y, pressure=P, criterion="mises",
+                                            youngs_modulus=E, poisson_ratio=NU, ends="plane_stress")
+    assert 0.995 * ref["limit_pressure"] < P <= ref["limit_pressure"]
+    assert ref["plastic_radius"] * 1e3 == pytest.approx(plastic_radius, abs=0.01)
+    assert ref["plastic_radius"] * 1e3 + 10.0 >= full["outer_radius"]
+    with pytest.raises(InputError, match="would lie outside the ring") as refusal:
+        CASE.expected_geometry(**radii)
+    assert f"({ref['plastic_radius'] * 1e3:.2f} mm)" in str(refusal.value) and refusal.value.code == "bad_value"
+
+
+def test_ring_with_room_for_the_reading_is_not_refused():
+    """A ring 0.05 mm thicker than the thickest one refused (outer radius 183.15 mm): the reading lies 0.45 mm inside it."""
+    with pytest.raises(InputError, match="would lie outside the ring"):
+        CASE.expected_geometry(outer_radius=183.15)
+    points = CASE.expected_geometry(outer_radius=183.2).points
+    assert points["plastic_radius"][0] + 10.0 == pytest.approx(points["elastic"][0])
+    assert 183.2 - points["elastic"][0] == pytest.approx(0.45, abs=0.01)
 
 
 # ------------------------------------------------------------------------------------ the study
@@ -249,7 +318,7 @@ def test_case_passes_the_check_before_a_run(tmp_path):
 # ------------------------------------------------------------------------------------ runs through the harness
 LOADED = ring.RAMP + ring.HOLD
 LEVELS = ("coarse", "medium", "fine")
-_KEPT: dict[tuple[str, str, int], tuple] = {}
+_KEPT: dict[tuple[str, str, int, float], tuple] = {}
 
 
 def _slower(case, times: int):
@@ -270,11 +339,14 @@ def _slower(case, times: int):
     return case.model_copy(update={"study": study, "targets": [t for t in case.targets if t.extraction.at == "last"]})
 
 
-def _run(level: str, tmp_path_factory, pressure: str = "dead", times: int = 1):
-    """The case on the explicit engine, once per mesh level, kind of pressure and length of the event: (report, mesh, result)."""
+def _run(level: str, tmp_path_factory, pressure: str = "dead", times: int = 1, overload: float = 1.0):
+    """The case on the explicit engine: (report, mesh, result), kept per mesh level, kind of pressure and length of the event.
+
+    ``overload`` multiplies the peak pressure in the study only: the targets keep the closed form of the case's own.
+    """
     from fea.verify import harness
 
-    key = (level, pressure, times)
+    key = (level, pressure, times, overload)
     if key not in _KEPT:
         seen = {}
 
@@ -284,9 +356,11 @@ def _run(level: str, tmp_path_factory, pressure: str = "dead", times: int = 1):
             return seen["result"]
 
         case = CASE if times == 1 else _slower(CASE, times)
-        study = case.study.model_copy(update={"nonlinear": case.study.nonlinear.model_copy(update={"pressure": pressure})})
+        (load,) = case.study.loads
+        study = case.study.model_copy(update={"nonlinear": case.study.nonlinear.model_copy(update={"pressure": pressure}),
+                                              "loads": [load.model_copy(update={"magnitude": P * overload})]})
         report = harness.run_case(case.model_copy(update={"study": study}),
-                                  workdir=tmp_path_factory.mktemp(f"{level}_{pressure}_{times}"), backends=("inhouse",),
+                                  workdir=tmp_path_factory.mktemp(f"{level}_{pressure}_{times}_{overload:g}"), backends=("inhouse",),
                                   levels=(level,), integration=("standard",), runners={"inhouse": runner})
         assert [m.status for m in report.meshes] == ["meshed"], report.meshes[0].reason
         assert [r.status for r in report.runs] == ["ran"], report.runs[0].reason
@@ -300,13 +374,32 @@ def _step(result, time: float):
     return step
 
 
-def _radial(mesh, step, radius: float) -> float:
-    """Mean radial displacement of the nodes on the cylinder of a radius (the bore or the outside)."""
+def _around(mesh, step, radius: float) -> np.ndarray:
+    """Radial displacement of every node on the cylinder of a radius (the bore or the outside)."""
     x, y = mesh.nodes[:, 0], mesh.nodes[:, 1]
     r = np.hypot(x, y)
     on = np.abs(r - radius) < 1e-6
     u = np.asarray(step.node_fields["displacement"])
-    return float(((u[on, 0] * x[on] + u[on, 1] * y[on]) / r[on]).mean())
+    return (u[on, 0] * x[on] + u[on, 1] * y[on]) / r[on]
+
+
+def _radial(mesh, step, radius: float) -> float:
+    """Mean radial displacement of the nodes on the cylinder of a radius."""
+    return float(_around(mesh, step, radius).mean())
+
+
+#: Limits per mesh level on the explicit engine, each one near what was measured on that mesh.
+#: Share of the ring's mass that is added to hold the time step: measured 0.141, 0.545 and 8.389 %. The limit is 1.56
+#: times that on the coarse and the medium mesh; the fine mesh keeps the 9 % it had, 1.07 times its share.
+MASS_ADDED_LIMIT = {"coarse": 0.0022, "medium": 0.0085, "fine": 0.09}
+#: Kinetic energy as a share of the internal energy: measured 6.23e-5, 6.25e-5 and 6.76e-5; one and a half times each.
+#: Ramps a fifth shorter (12.8 ms) trip each of the three: 9.85e-5, 9.88e-5 and 1.064e-4 measured.
+KINETIC_SHARE_LIMIT = {"coarse": 9.4e-5, "medium": 9.4e-5, "fine": 1.0e-4}
+#: Growth of the outside around the ring in % above the closed form, measured on the explicit engine: the mean over
+#: its nodes, the least and the largest, at the end of the hold at the peak and after unloading.
+AROUND = {"coarse": {"loaded": (0.164, 0.126, 0.195), "last": (0.122, -0.073, 0.318)},
+          "medium": {"loaded": (0.170, 0.148, 0.191), "last": (0.142, 0.042, 0.224)},
+          "fine": {"loaded": (0.160, 0.152, 0.171), "last": (0.087, 0.051, 0.119)}}
 
 
 @pytest.mark.gpu
@@ -317,19 +410,19 @@ def test_case_meets_its_targets_on_the_explicit_engine(level, tmp_path_factory):
     bad = {r.target: (r.value, r.reference, r.fail_band, r.reason) for r in report.results if r.verdict != "pass"}
     assert not bad
     assert len(report.results) == len(CASE.targets) == 9
-    # the reading at the kink of the hoop stress is the one that comes near its band (measured: -1.0, -5.6 and -3.6 %)
-    assert {r.target for r in report.results if r.warn} <= {"residual_hoop_plastic_radius"}
+    # One reading passes with a warning, on the medium mesh only: the hoop stress that stays at the plastic radius is
+    # 5.6 % low there, outside its 5 % warn band and inside its 10 % fail band. Coarse and fine: 1.0 % and 3.6 % low
+    assert {r.target for r in report.results if r.warn} == ({"residual_hoop_plastic_radius"} if level == "medium" else set())
     # half a coarse element beyond the plastic radius no node has yielded: the reading is 0 to the last digit on all three
     assert {r.target: r.value for r in report.results}["plastic_strain_elastic_zone"] == 0.0
     summary = result.summary
     assert summary["pressure"] == "dead"
-    # the time step is the one asked for, and holding it adds little mass: 0.14, 0.55 and 8.4 % measured
+    # the time step is the one asked for, and holding it adds little mass: each mesh has its own limit, near its own share
     assert ring.STEPS <= summary["time_steps"] < 1.01 * ring.STEPS
-    assert summary["mass_added"] < 0.09 * summary["mass"]
+    assert summary["mass_added"] < MASS_ADDED_LIMIT[level] * summary["mass"]
     # The share of kinetic energy says how fast the event is; it goes with 1 / ramp^2. Whether that is slow enough for
-    # a target is another question, which the test with doubled ramps answers. Measured 6.2e-5, 6.3e-5 and 6.8e-5; the
-    # limit is one and a half times the largest, so ramps a fifth shorter trip it
-    assert summary["kinetic_energy_share"] < 1.0e-4
+    # a target is another question, which the test with doubled ramps answers
+    assert summary["kinetic_energy_share"] < KINETIC_SHARE_LIMIT[level]
     assert summary["energy_balance_error"] < 0.001  # measured: 0.038 % on all three
     assert [round(float(s.value) / CASE.study.transient.output_interval) for s in result.steps] == list(range(ring.OUTPUTS + 1))
     # the nodes carry no more than the material can (240.02 MPa measured), and what stays is highest at the bore, where
@@ -356,13 +449,107 @@ def test_plastic_zone_ends_at_the_plastic_radius(level, tmp_path_factory):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("level", LEVELS)
+def test_growth_of_the_outside_all_around_the_ring(level, tmp_path_factory):
+    """The two displacement targets read one point of the outside: this holds what the case says of the rest of it.
+
+    On these meshes the outside does not grow by the same amount all around the ring. The mean over its nodes, the
+    least and the largest are held to 0.02 % of the closed form beside what was measured (2 % of the target's band),
+    and the reading of the target lies between the least and the largest.
+    """
+    report, mesh, result = _run(level, tmp_path_factory)
+    got = {r.target: r for r in report.results}
+    for when, step, target in (("loaded", _step(result, LOADED), "ur_outer_loaded"), ("last", result.steps[-1], "residual_ur_outer")):
+        growth = 100.0 * (_around(mesh, step, B) / got[target].reference - 1.0)
+        mean, least, largest = AROUND[level][when]
+        assert (float(growth.mean()), float(growth.min()), float(growth.max())) == pytest.approx((mean, least, largest), abs=0.02)
+        assert float(growth.min()) - 1e-3 <= 100.0 * got[target].relative_error <= float(growth.max()) + 1e-3
+    # after unloading the point of the target is nearly the largest of the outside on the coarse mesh (0.313 %), nearly
+    # the least on the medium one (0.045 %), and near the mean on the fine one (0.070 %): no order of the meshes in it
+    stays = 100.0 * got["residual_ur_outer"].relative_error
+    assert stays == pytest.approx({"coarse": 0.313, "medium": 0.045, "fine": 0.070}[level], abs=0.02)
+    spread = float(growth.max() - growth.min())
+    assert spread == pytest.approx({"coarse": 0.39, "medium": 0.18, "fine": 0.07}[level], abs=0.02)  # the figures of the trap
+
+
+@pytest.mark.gpu
+def test_reading_at_the_kink_of_the_hoop_stress_is_low(tmp_path_factory):
+    """The figures the case gives for the hoop stress at the plastic radius on the medium mesh, and its one warning."""
+    report, _, _ = _run("medium", tmp_path_factory)
+    got = {r.target: r for r in report.results}
+    loaded, stays = got["hoop_plastic_radius_loaded"], got["residual_hoop_plastic_radius"]
+    assert loaded.reference - loaded.value == pytest.approx(1.76e6, abs=0.1e6)  # measured 1.761 MPa: 0.887 % of 198.4
+    assert stays.reference - stays.value == pytest.approx(2.00e6, abs=0.1e6)  # measured 1.997 MPa: 5.576 % of 35.8
+    # the harness's words: it passes, outside the warn band (5 % of 35.8 MPa) and inside the fail band (10 %)
+    assert stays.verdict == "pass" and stays.warn
+    assert stays.warn_band == pytest.approx(0.05 * stays.reference) and stays.fail_band == pytest.approx(0.10 * stays.reference)
+    assert stays.warn_band < stays.reference - stays.value < stays.fail_band
+    assert loaded.verdict == "pass" and not loaded.warn
+    # unloading takes more off there than Lame's elastic step K (1 + b^2 / c^2) = 162.640 MPa: 0.145 % more (measured)
+    lame = LAME * (1.0 + B**2 / C**2)
+    assert lame == pytest.approx(162.640e6, rel=1e-5)
+    assert (loaded.value - stays.value) / lame - 1.0 == pytest.approx(0.00145, abs=0.0003)
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_reading_beyond_the_plastic_radius_is_a_coarse_guard(tmp_path_factory):
+    """What the target plastic_strain_elastic_zone can show and what it cannot, as its own text says (medium mesh).
+
+    The bore pressure is changed in the study only. With 5 % too much the closed form puts the plastic radius 9.6 mm
+    further out, 0.4 mm short of the reading: the target still passes, while the growth of the outside is 13 times
+    its band off and the test of the nodes (the conditions of test_plastic_zone_ends_at_the_plastic_radius) fails. With
+    6 % too much the target misses. With 5 % too little it reads 0 like the case itself: it cannot see too small a
+    zone. Nor does the test of the nodes on this mesh, whose half element is 6.65 mm: the growth of the outside does.
+    """
+    size = CASE.mesh.sizes[LEVELS.index("medium")]
+    band = ring.TOL_NO_PLASTIC_STRAIN * Y / E
+    seen = {}
+    for overload in (1.05, 1.06, 0.95):
+        report, mesh, result = _run("medium", tmp_path_factory, overload=overload)
+        plastic = np.asarray(_step(result, LOADED).node_fields["plastic_strain"])
+        r = np.hypot(mesh.nodes[:, 0], mesh.nodes[:, 1])
+        seen[overload] = ({x.target: x for x in report.results}, float(r[plastic > band].max() - C),
+                          int(((plastic > 0) & (r > C + ring.ELASTIC_PROBE)).sum()))
+    got, yielded_beyond, nodes_beyond = seen[1.05]
+    guard = got["plastic_strain_elastic_zone"]
+    assert guard.fail_band == pytest.approx(band) == pytest.approx(1.143e-5, rel=1e-3)
+    assert guard.verdict == "pass" and guard.value == pytest.approx(4.1e-6, rel=0.1)  # measured 4.10e-6: 36 % of its band
+    assert got["ur_outer_loaded"].verdict == "miss"
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(0.131, abs=0.002)  # measured +13.07 %: 13 bands
+    assert got["residual_ur_outer"].relative_error == pytest.approx(0.488, abs=0.005)  # measured +48.8 %
+    # the test of the nodes would fail on this run: yield 12.1 mm beyond the plastic radius of the case (limit 6.65 mm),
+    # and 53 nodes with plastic strain beyond the reading
+    assert yielded_beyond == pytest.approx(12.1e-3, abs=0.3e-3) and yielded_beyond > 0.5 * size
+    assert nodes_beyond > 0
+    got, yielded_beyond, nodes_beyond = seen[1.06]
+    guard = got["plastic_strain_elastic_zone"]
+    assert guard.verdict == "miss" and guard.value == pytest.approx(1.65e-5, rel=0.1)  # measured 1.649e-5
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(0.162, abs=0.002)  # measured +16.17 %
+    got, yielded_beyond, nodes_beyond = seen[0.95]
+    guard = got["plastic_strain_elastic_zone"]
+    assert guard.verdict == "pass" and guard.value == 0.0 and nodes_beyond == 0
+    assert got["ur_outer_loaded"].verdict == "miss"
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(-0.100, abs=0.002)  # measured -10.03 %
+    # The closed form puts the plastic radius 7.8 mm further in; the nodes yield to 5.5 mm short of the case's plastic
+    # radius. That is inside half an element of this mesh (6.65 mm), so the test of the nodes would pass here: it holds
+    # the radius to half an element and no better (3.3 mm on the fine mesh)
+    assert yielded_beyond == pytest.approx(-5.5e-3, abs=0.3e-3) and abs(yielded_beyond) < 0.5 * size
+
+
+@pytest.mark.gpu
 def test_ring_is_at_rest_at_the_end_of_each_hold(tmp_path_factory):
-    """No ringing: over the second half of each hold the outside moves by less than 0.001 % of its growth under load."""
+    """No ringing: over the second half of each hold the outside moves by less than 0.00015 % of its growth under load.
+
+    Measured 7.3e-7 of that growth at the end of the hold at the peak and 3.0e-7 at the end of the event; each limit is
+    twice its measurement. Rougher events fail both: ramps of 4 ms give 3.7e-6 and 1.1e-6, ramps of 16 ms in 16 pieces
+    2.6e-6 and 1.5e-6 (measured).
+    """
     _, mesh, result = _run("medium", tmp_path_factory)
     half = CASE.study.transient.output_interval
     peak = _radial(mesh, _step(result, LOADED), B)
-    for end in (LOADED, ring.DURATION):  # measured: 7.3e-7 and 3.0e-7 of the growth under load
-        assert abs(_radial(mesh, _step(result, end), B) - _radial(mesh, _step(result, end - half), B)) < 1e-5 * peak
+    for end, limit in ((LOADED, 1.5e-6), (ring.DURATION, 6.0e-7)):
+        assert abs(_radial(mesh, _step(result, end), B) - _radial(mesh, _step(result, end - half), B)) < limit * peak
 
 
 @pytest.mark.gpu
@@ -371,7 +558,8 @@ def test_event_twice_as_slow_leaves_the_same_growth(tmp_path_factory):
     """Slow enough for its most sensitive target: every time of the event doubled, at the same time step.
 
     The growth of the outside that stays is the target that feels the speed of the event most (see the traps of the
-    case). It may change by a twentieth of its band; the growth under load by a hundredth of the same share (1 %).
+    case). It may change by a twentieth of its band, at the point the target reads and in the mean over the outside;
+    the growth under load by a hundredth of the same share (1 %).
     """
     report, mesh, result = _run("medium", tmp_path_factory)
     slower_report, slower_mesh, slower = _run("medium", tmp_path_factory, times=2)
@@ -383,6 +571,12 @@ def test_event_twice_as_slow_leaves_the_same_growth(tmp_path_factory):
     # measured: 0.045 % above the closed form with the case's event, 0.034 % with the doubled one: 1.1 % of the band
     stays = "residual_ur_outer"
     assert abs(now[stays].value - was[stays].value) < 0.05 * was[stays].fail_band
+    # The mean over the outside feels the speed of the event more than that one point: 0.142 % above the closed form
+    # with the case's event, 0.121 % with the doubled one, 2.1 % of the band (measured). Ramps of 8 ms against the case's
+    # 16 would pass the line above and fail this one: 0.020 % at the point, 0.081 % in the mean
+    stays_mean, slower_stays_mean = _radial(mesh, result.steps[-1], B), _radial(slower_mesh, slower.steps[-1], B)
+    assert abs(slower_stays_mean - stays_mean) < 0.05 * was[stays].fail_band
+    assert abs(slower_stays_mean - stays_mean) == pytest.approx(0.021 * was[stays].fail_band, abs=0.005 * was[stays].fail_band)
     # the other three that stay, hoop stresses, move by less than 0.01 % of their closed forms (measured); held to 0.05 %
     for name in set(now) - {stays}:
         assert abs(now[name].value - was[name].value) < 5e-4 * abs(was[name].reference), name
@@ -395,6 +589,7 @@ def test_event_twice_as_slow_leaves_the_same_growth(tmp_path_factory):
 
 
 @pytest.mark.gpu
+@pytest.mark.slow
 def test_pressure_that_follows_the_bore_loads_the_ring_more(tmp_path_factory):
     """What large deformation does to the comparison, and why the case states a dead pressure.
 
@@ -402,8 +597,13 @@ def test_pressure_that_follows_the_bore_loads_the_ring_more(tmp_path_factory):
     closed form at that larger pressure says how much more the outside then grows, and how much more of it stays.
     """
     _, mesh, dead = _run("medium", tmp_path_factory)
-    _, _, follower = _run("medium", tmp_path_factory, pressure="follower")
+    report, _, follower = _run("medium", tmp_path_factory, pressure="follower")
     assert follower.summary["pressure"] == "follower"
+    # the reading of the two displacement targets with this pressure, above the closed form: 0.604 % and 1.661 % measured
+    got = {r.target: r for r in report.results}
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(0.0060, abs=0.0003)
+    assert got["residual_ur_outer"].relative_error == pytest.approx(0.0166, abs=0.0005)
+    assert got["ur_outer_loaded"].verdict == "pass" and got["residual_ur_outer"].verdict == "miss"
     h = ring.PARAMS["height"] * 1e-3
     step = _step(follower, LOADED)
     top_of_bore = (np.abs(np.hypot(mesh.nodes[:, 0], mesh.nodes[:, 1]) - A) < 1e-6) & (np.abs(mesh.nodes[:, 2] - h) < 1e-9)
@@ -420,17 +620,19 @@ def test_pressure_that_follows_the_bore_loads_the_ring_more(tmp_path_factory):
 
 
 # ------------------------------------------------------------------------------------ a second code
-_CALCULIX: dict[bool, dict] = {}
+_CALCULIX: dict[bool, tuple] = {}
 
 
 def _static_copy(*, large_deformation: bool):
     """The study as CalculiX can run it: solved statically, with small strains or with a pressure that follows.
 
     A static solve does not feel the speed of the event, so the copy keeps the loads and drops what only the explicit
-    run needs: 8 pieces per ramp for 64, and results at the two times the targets read for 68. CalculiX ends an
-    increment at every point of the history and at every result, so this is what its run time goes with: 12 s a run
-    here, against 32 s with 16 pieces and 20 results, which moved no figure of these tests by more than 0.03 % of the
-    closed form.
+    run needs: 8 pieces per ramp for 64, and results asked for at the two times the targets read for 68. CalculiX ends
+    an increment at every point of the history and at every result asked for, and stores a result at each: 18 here.
+    That is what its run time goes with. Measured, the run without the meshing: 10 to 11 s with this copy, 27 to 29 s
+    with 16 pieces and 20 results, 61 to 63 s with the case's 64 pieces and 68 results. Small strains: no figure of
+    these tests moves by more than 0.01 % of its closed form between the three. With a pressure that follows, the
+    growth that stays falls a little as the increments get smaller: 1.57, 1.55 and 1.54 % above the closed form.
     """
     study = CASE.study
     nonlinear = study.nonlinear.model_copy(
@@ -439,17 +641,24 @@ def _static_copy(*, large_deformation: bool):
     return study.model_copy(update={"amplitudes": [ring.load_history(pieces=8)], "transient": transient, "nonlinear": nonlinear})
 
 
-def _with_calculix(tmp_path_factory, *, large_deformation: bool) -> dict:
-    """The static copy on the medium mesh in CalculiX, once per kind: its results by target."""
+def _with_calculix(tmp_path_factory, *, large_deformation: bool, whole: bool = False):
+    """The static copy on the medium mesh in CalculiX, once per kind: its results by target (with ``whole``: and mesh, result)."""
     from fea.verify import harness
 
     if large_deformation not in _CALCULIX:
+        seen = {}
+
+        def runner(mesh, study, materials, **options):
+            seen["mesh"] = mesh
+            seen["result"] = harness.DEFAULT_RUNNERS["ccx"](mesh, study, materials, **options)
+            return seen["result"]
+
         case = CASE.model_copy(update={"study": _static_copy(large_deformation=large_deformation)})
         report = harness.run_case(case, workdir=tmp_path_factory.mktemp(f"ccx_{large_deformation}"), backends=("ccx",),
-                                  levels=("medium",))
+                                  levels=("medium",), runners={"ccx": runner})
         assert [r.status for r in report.runs] == ["ran"], report.runs[0].reason
-        _CALCULIX[large_deformation] = {r.target: r for r in report.results}
-    return _CALCULIX[large_deformation]
+        _CALCULIX[large_deformation] = ({r.target: r for r in report.results}, seen["mesh"], seen["result"])
+    return _CALCULIX[large_deformation] if whole else _CALCULIX[large_deformation][0]
 
 
 @pytest.mark.ccx
@@ -459,9 +668,35 @@ def test_calculix_with_small_strains_agrees_with_the_closed_form(tmp_path_factor
     assert not {name: (r.value, r.reference, r.fail_band, r.reason) for name, r in results.items() if r.verdict != "pass"}
     assert abs(results["ur_outer_loaded"].relative_error) < 1e-3  # measured: -0.010 %
     assert abs(results["residual_ur_outer"].relative_error) < 2e-3  # measured: -0.044 %
-    # the kink of the hoop stress reads low here as well (measured: -0.93 % under load, -5.4 % after unloading)
+    # the kink of the hoop stress reads low here as well (measured: -0.93 % under load, -5.4 % after unloading), and
+    # the reading after unloading passes with the same warning as on the explicit engine
     assert results["hoop_plastic_radius_loaded"].relative_error == pytest.approx(-0.0093, abs=0.002)
     assert results["residual_hoop_plastic_radius"].relative_error == pytest.approx(-0.054, abs=0.005)
+    assert {name for name, r in results.items() if r.warn} == {"residual_hoop_plastic_radius"}
+    # unloading takes 0.05 % more than Lame's step off there (the explicit engine: 0.15 %)
+    taken_off = results["hoop_plastic_radius_loaded"].value - results["residual_hoop_plastic_radius"].value
+    assert taken_off / (LAME * (1.0 + B**2 / C**2)) - 1.0 == pytest.approx(0.0005, abs=0.0002)
+    # 10 mm beyond the plastic radius it reads a plastic strain of 6e-8 where the explicit engine reads 0: far inside the band
+    assert results["plastic_strain_elastic_zone"].value == pytest.approx(5.9e-8, rel=0.2)
+
+
+@pytest.mark.ccx
+def test_calculix_has_the_same_pattern_around_the_ring(tmp_path_factory):
+    """The growth of the outside varies around the ring in a static solve as well: it is the mesh's, not the event's.
+
+    After unloading, in % above the closed form on the medium mesh: CalculiX with small strains has the mean at +0.043,
+    the least at -0.047 and the largest at +0.115, and its reading at the target's point (-0.044) is nearly the least,
+    as on the explicit engine (mean +0.142, least +0.042, largest +0.224, point +0.045).
+    """
+    results, mesh, result = _with_calculix(tmp_path_factory, large_deformation=False, whole=True)
+    assert len(result.steps) == 18  # one result at each point of the history of 8 pieces per ramp
+    growth = 100.0 * (_around(mesh, result.steps[-1], B) / results["residual_ur_outer"].reference - 1.0)
+    assert (float(growth.mean()), float(growth.min()), float(growth.max())) == pytest.approx((0.043, -0.047, 0.115), abs=0.01)
+    assert 100.0 * results["residual_ur_outer"].relative_error == pytest.approx(float(growth.min()), abs=0.01)
+    spread = float(growth.max() - growth.min())
+    assert spread == pytest.approx(AROUND["medium"]["last"][2] - AROUND["medium"]["last"][1], abs=0.03)  # 0.16 against 0.18
+    under_load = 100.0 * (_around(mesh, _step(result, LOADED), B) / results["ur_outer_loaded"].reference - 1.0)
+    assert float(under_load.mean()) == pytest.approx(0.007, abs=0.005)
 
 
 @pytest.mark.ccx
