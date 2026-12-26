@@ -30,8 +30,11 @@ own side, and the average does not depend on which side is called A.
 
 What counts as touching (``GAP_TOLERANCE``, ``OPPOSED_ANGLE_COSINE``, ``BEHIND_SHARE``). A piece conducts where the
 two sides face each other and the other side lies close in front of this one, measured along the normal, or behind it
-by no more than the meshes of two touching faces can overlap. Two faces that look away from each other (the outer
-faces of two thin sheets, or two faces of one thin body) therefore do not touch, however thin the sheets are. Where
+by no more than the meshes of two touching faces can overlap. Whether two curved faces face each other is judged at
+the points that are paired, with the normals of the curved surfaces there: the flat triangles through the corners of
+two coarse elements that lie on each other can be turned against each other by more than the rule allows. Two faces
+that look away from each other (the outer faces of two thin sheets, or two faces of one thin body) therefore do not
+touch, however thin the sheets are. Where
 two other surfaces lie in front of a point, the nearer one is its partner: a face does not touch another through a
 third part that lies between them. Area that faces the other side within reach of its triangles and is left out by
 these rules is counted and reported (``Interface.left_out``, ``Interface.screened``), as is the largest distance
@@ -72,9 +75,20 @@ log = logging.getLogger(__name__)
 #: (``Interface.largest_gap``). The limit is a share of the element size, so a real gap of a fixed width can count as
 #: touching on a coarse mesh and as open on a fine one. A suggestion for the owner to review.
 GAP_TOLERANCE = 0.1
-#: Two triangles face each other when the cosine of the angle between their outward normals is below minus this
-#: (within 60 degrees of opposed). Neighbouring triangles of a curved face differ by far less.
+#: Two surfaces face each other at a point when the cosine of the angle between their outward normals there is below
+#: minus this (within 60 degrees of opposed). The normals are those of the curved surfaces at the two points that are
+#: paired, not those of the flat triangles through the corners: with four or five elements round a circle the flat
+#: normals of two triangles that lie on each other differ by more than 60 degrees from opposed, and their curved
+#: normals by a few degrees (tests/fem/test_thermal_contact_rules.py holds rings that are turned against each other).
 OPPOSED_ANGLE_COSINE = 0.5
+#: Before anything is cut, pairs of triangles are sorted out by the normals of their flat corner triangles. A pair is
+#: kept when those are within the 60 degrees plus this many times the angle by which the curved normals of the two
+#: triangles turn away from their flat ones (``_Triangles.turn``, taken at the nodes and the middle), so that no pair
+#: is dropped of which some points face each other. More than 1 because the turn is taken at seven points only.
+TURN_MARGIN = 1.1
+#: A curved normal that differs from the flat one by less than this (1 minus the cosine) is the flat one: the triangle
+#: is flat, whatever its sides do in its plane, and its pairs are sorted out by the 60 degrees alone.
+FLAT_NORMAL = 1e-12
 #: A face that lies BEHIND the triangle that is cut (inside its body) still touches it when it is behind by no more
 #: than ``GAP_TOLERANCE`` of the triangle size and no more than this share of the depth of the elements behind the two
 #: triangles (the height of each tetrahedron over its surface triangle). Two meshes of one curved face overlap by a
@@ -82,6 +96,11 @@ OPPOSED_ANGLE_COSINE = 0.5
 BEHIND_SHARE = 0.5
 #: A distance between two faces below this share of the triangle size is round-off.
 GAP_ROUND_OFF = 1e-9
+#: Two meshes of one round face do not lie on each other between their nodes. What that explains of a distance
+#: between them is ``_off_the_arc`` of the two triangles, times this; the rest is a distance in the model, and is
+#: warned of. Measured on rings turned against each other, the largest distance was 0.50 to 0.79 of the formula with
+#: four to forty-eight elements round the circle, 0.99 with three against twelve and 1.72 with three against four.
+CURVED_SLACK = 2.0
 #: A side of a triangle whose mid-side node lies off the middle of its chord by less than this share of the triangle
 #: size is straight.
 STRAIGHT_SHARE = 1e-10
@@ -133,12 +152,18 @@ CHECK_PARTS = "separate_parts"
 MAX_PAIRS_IN_TEXT = 12
 
 _TINY = 1e-300
+#: The cosine below which the turn of a curved triangle is not followed further when a distance is judged.
+_STEEPEST = 0.1
+#: Reference coordinates farther than this from a triangle are no place to begin Newton's method on it.
+_FAR_START = 4.0
 #: The reference triangle as three half planes ``a r + b s + c >= 0``.
 _UNIT_TRIANGLE = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (-1.0, -1.0, 1.0))
 #: Columns of a corner of an outline that is being cut (``_half_planes`` with ``outline``), after its two coordinates:
 #: where on the outline the corner lies (0 to 3: the side of the triangle and how far along it), where the side that
 #: starts at the corner ends, whether the corner lies on the outline, whether that side follows the outline.
 _AT, _SIDE_ENDS, _ON, _FOLLOWS = 2, 3, 4, 5
+#: Where the normal of a curved triangle is compared with that of its flat corner triangle: the six nodes and the middle.
+_TURN_POINTS = np.array([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5), (1.0 / 3.0, 1.0 / 3.0)])
 
 
 def _outline(pieces: int) -> np.ndarray:
@@ -234,10 +259,23 @@ def _invert(target: np.ndarray, nodes: np.ndarray, start: np.ndarray, scale: np.
         slope = np.einsum("mknd,mni->mkid", tri6_grad(flat).reshape(m, k, 6, 2), nodes)  # d(point i) / d(coordinate d)
         det = slope[..., 0, 0] * slope[..., 1, 1] - slope[..., 0, 1] * slope[..., 1, 0]
         det = np.where(np.abs(det) < _TINY, _TINY, det)
-        move = np.stack([(slope[..., 1, 1] * miss[..., 0] - slope[..., 0, 1] * miss[..., 1]) / det,
-                         (slope[..., 0, 0] * miss[..., 1] - slope[..., 1, 0] * miss[..., 0]) / det], axis=-1)
-        ref = ref + np.clip(np.where(met[..., None], 0.0, move), -1.0, 1.0)
+        with np.errstate(over="ignore", invalid="ignore"):  # a map seen edge-on has no slope to divide by: such a point is not met
+            move = np.stack([(slope[..., 1, 1] * miss[..., 0] - slope[..., 0, 1] * miss[..., 1]) / det,
+                             (slope[..., 0, 0] * miss[..., 1] - slope[..., 1, 0] * miss[..., 0]) / det], axis=-1)
+        ref = ref + np.clip(np.where(met[..., None] | ~np.isfinite(move), 0.0, move), -1.0, 1.0)
     return ref, met
+
+
+def _off_the_arc(rise: np.ndarray, half_chord: np.ndarray) -> np.ndarray:
+    """How far a parabola through three points of a circular arc lies from the arc at most.
+
+    ``rise`` is how far the middle point lies from the chord of the two ends and ``half_chord`` half its length. A
+    side of a TRI6 triangle whose three nodes lie on a circle of radius R is such a parabola: at the parameter t (-1
+    to 1) it is at the radius R sqrt(1 - (rise / R)^2 t^2 (1 - t^2)), so it lies inside the circle by rise^2 / (8 R) at
+    most, and R = (half_chord^2 + rise^2) / (2 rise). Two meshes of one round face differ by no more than the sum of
+    this for their two triangles, measured along the normal of the face.
+    """
+    return rise**3 / (4.0 * np.maximum(half_chord**2 + rise**2, _TINY))
 
 
 @dataclass(eq=False)
@@ -253,8 +291,9 @@ class _Triangles:
     reach: np.ndarray  # (nt,) largest distance of a node from the middle
     size: np.ndarray  # (nt,) square root of twice the area
     depth: np.ndarray  # (nt,) height of the tetrahedron behind the triangle, normal to it
-    bulge: np.ndarray  # (nt,) how far the mid-side nodes lie out of the plane of the corners
+    bulge: np.ndarray  # (nt,) how far the curved triangle can lie from the round surface its nodes are on (``_off_the_arc``)
     bent: np.ndarray  # (nt,) True when a side is not straight (``STRAIGHT_SHARE``)
+    turn: np.ndarray  # (nt,) rad, the largest angle between the normal of the curved surface and ``normal``; flat: 0
     label: np.ndarray  # (nt,) one number per piece of solid: triangles with the same number are never compared
 
     @classmethod
@@ -272,12 +311,20 @@ class _Triangles:
         reach = np.linalg.norm(x - middle[:, None], axis=2).max(axis=1) if len(x) else np.zeros(0)
         off = x[:, 3:] - 0.5 * (x[:, :3] + x[:, [1, 2, 0]])  # mid-side nodes from the middles of their chords
         bent = np.linalg.norm(off, axis=2).max(axis=1, initial=0.0) > STRAIGHT_SHARE * size
-        bulge = np.abs(np.einsum("tki,ti->tk", off, normal)).max(axis=1, initial=0.0)
+        chord = 0.5 * np.linalg.norm(x[:, [1, 2, 0]] - x[:, :3], axis=2)
+        bulge = _off_the_arc(np.abs(np.einsum("tki,ti->tk", off, normal)), chord).max(axis=1, initial=0.0)
+        turn = np.zeros(len(index))
+        if bent.any():
+            slope = tri6_grad(_TURN_POINTS)  # (7, 6, 2)
+            curved = np.cross(np.einsum("qn,tni->tqi", slope[..., 0], x[bent]), np.einsum("qn,tni->tqi", slope[..., 1], x[bent]))
+            length = np.linalg.norm(curved, axis=2)
+            cosine = (np.einsum("tqi,ti->tq", curved, normal[bent]) / np.where(length > 0.0, length, 1.0)).min(axis=1)
+            turn[bent] = np.where(cosine >= 1.0 - FLAT_NORMAL, 0.0, np.arccos(np.clip(cosine, -1.0, 1.0)))
         tet = mesh.tri_tet[index].astype(np.int64)
         c = mesh.nodes[mesh.tets[tet, :4]]
         volume = np.abs(np.linalg.det(c[:, 1:] - c[:, :1])) / 6.0 if len(c) else np.zeros(0)
         depth = 3.0 * volume / np.where(area > 0.0, area, 1.0)
-        return cls(index, tris, x, normal, area, middle, reach, size, depth, bulge, bent, np.asarray(label)[tet])
+        return cls(index, tris, x, normal, area, middle, reach, size, depth, bulge, bent, turn, np.asarray(label)[tet])
 
     def __len__(self) -> int:
         return len(self.index)
@@ -301,7 +348,7 @@ class _Pieces:
     screened: np.ndarray  # (np,) m^2 of the piece that lies behind a nearer surface
     nearest_miss: np.ndarray  # (np,) m, the smallest distance between the two sides where area was left out; else infinite
     size: np.ndarray  # (np,) m, the size of the larger of the two triangles
-    slack: np.ndarray  # (np,) m, how far the two triangles bulge out of the planes of their corners
+    slack: np.ndarray  # (np,) m, the distance between the two that their curved shape explains (``_off_the_arc``)
 
 
 def _candidates(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -335,10 +382,19 @@ def _candidates(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.n
 
 
 def _near(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Pairs (i of a, j of b) of triangles that may touch: of different pieces of solid, close enough and facing each
-    other. One block of ``a`` at a time, sorted by i, so that all the pairs of a triangle come together."""
+    """Pairs (i of a, j of b) of triangles that may touch: of different pieces of solid, close enough and such that
+    some of their points can face each other. One block of ``a`` at a time, sorted by i, so that all the pairs of a
+    triangle come together.
+
+    Two flat triangles face each other or not as a whole, and are sorted out here by ``OPPOSED_ANGLE_COSINE``. Where a
+    triangle is curved the rule is applied at the points, after the cut (``_cut``); here such a pair is kept when the
+    flat normals are within the 60 degrees plus what the curved normals of the two can turn (``TURN_MARGIN``).
+    """
+    opposed = float(np.arccos(OPPOSED_ANGLE_COSINE))
     for i, j in _candidates(a, b):
-        keep = (a.label[i] != b.label[j]) & (np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -OPPOSED_ANGLE_COSINE)
+        turn = a.turn[i] + b.turn[j]
+        cosine = np.where(turn > 0.0, np.cos(np.minimum(opposed + TURN_MARGIN * turn, np.pi)), OPPOSED_ANGLE_COSINE)
+        keep = (a.label[i] != b.label[j]) & (np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -cosine)
         i, j = i[keep], j[keep]
         reach = a.reach[i] + b.reach[j] + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[i], b.area[j]))
         keep = np.linalg.norm(a.middle[i] - b.middle[j], axis=1) <= reach
@@ -489,23 +545,37 @@ def _cut(s: _Triangles, o: _Triangles, i: np.ndarray, j: np.ndarray, curved: boo
     at = np.einsum("pqn,pni->pqi", shape_s, s.x[si])  # the points on the surface of s
     in_plane, height_s = flat(at, pair)
     paired = np.ones((nf, nq), dtype=bool)
-    partner = _reference(in_plane, plane_o[pair, :3])
     if curved:
         slope = tri6_grad(ref.reshape(-1, 2)).reshape(nf, nq, 6, 2)
-        stretch = np.linalg.norm(np.cross(np.einsum("pqn,pni->pqi", slope[..., 0], s.x[si]),
-                                          np.einsum("pqn,pni->pqi", slope[..., 1], s.x[si])), axis=2)
-        partner, paired = _invert(in_plane, plane_o[pair], partner, o.size[oj])
+        out_s = np.cross(np.einsum("pqn,pni->pqi", slope[..., 0], s.x[si]), np.einsum("pqn,pni->pqi", slope[..., 1], s.x[si]))
+        stretch = np.linalg.norm(out_s, axis=2)
+        # where to begin on the other triangle: its flat answer, or its middle when it is seen edge-on from this one
+        with np.errstate(over="ignore", invalid="ignore"):
+            begin = _reference(in_plane, plane_o[pair, :3])
+        begin = np.where(np.isfinite(begin) & (np.abs(begin) <= _FAR_START), begin, 1.0 / 3.0)
+        partner, paired = _invert(in_plane, plane_o[pair], begin, o.size[oj])
         paired &= found[pair, None] & (np.minimum(partner.min(axis=2), 1.0 - partner.sum(axis=2)) >= -PARTNER_REACH)
+        # the two surfaces face each other at a point or not: their own normals there, not those of the flat triangles
+        slope = tri6_grad(partner.reshape(-1, 2)).reshape(nf, nq, 6, 2)
+        out_o = np.cross(np.einsum("pqn,pni->pqi", slope[..., 0], o.x[oj]), np.einsum("pqn,pni->pqi", slope[..., 1], o.x[oj]))
+        length = stretch * np.linalg.norm(out_o, axis=2)
+        facing = np.einsum("pqi,pqi->pq", out_s, out_o) < -OPPOSED_ANGLE_COSINE * np.where(length > 0.0, length, np.inf)
     else:
+        partner = _reference(in_plane, plane_o[pair, :3])
         stretch = (2.0 * s.area[si])[:, None]
+        facing = np.ones((nf, nq), dtype=bool)  # two flat triangles: settled before the cut (``_near``)
     shape_o = tri6_shape(partner.reshape(-1, 2)).reshape(nf, nq, 6)
-    full = (2.0 * share)[:, None] * weights[None, :] * stretch
+    # area that does not face the other side is not there for it; a point with no partner stays, and is counted as left out
+    full = np.where(facing | ~paired, (2.0 * share)[:, None] * weights[None, :] * stretch, 0.0)
     gap = np.einsum("pqn,pn->pq", shape_o, height_o[pair]) - height_s
     size = np.maximum(s.size[si], o.size[oj])
     front = GAP_TOLERANCE * size
     behind = np.minimum(front, BEHIND_SHARE * np.minimum(s.depth[si], o.depth[oj]))
-    touching = paired & (gap <= front[:, None]) & (gap >= -behind[:, None])
-    return _Cut(si, oj, pair, ref, full, touching, shape_s, shape_o, gap, size, s.bulge[si] + o.bulge[oj], i, j, polygon, count)
+    touching = paired & facing & (gap <= front[:, None]) & (gap >= -behind[:, None])
+    # what the curved shape of the two triangles explains of a distance: it is measured along the flat normal of s,
+    # which makes it longer where the surface is turned against that normal
+    slack = CURVED_SLACK * (s.bulge[si] + o.bulge[oj]) / np.maximum(np.cos(s.turn[si]), _STEEPEST)
+    return _Cut(si, oj, pair, ref, full, touching, shape_s, shape_o, gap, size, slack, i, j, polygon, count)
 
 
 def _inside(points: np.ndarray, polygon: np.ndarray, count: np.ndarray) -> np.ndarray:

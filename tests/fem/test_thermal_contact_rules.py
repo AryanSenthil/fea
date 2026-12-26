@@ -242,11 +242,13 @@ RING_LIMITS = {60.0: (4e-5, 1.6e-3, 1.1e-3), 90.0: (3.6e-4, 7.2e-3, 4.8e-3)}
 
 @pytest.mark.parametrize("degrees", sorted(RING_LIMITS))
 def test_coarse_rings_touch_over_all_of_both_faces(degrees):
-    """Six and four elements round a full circle. Both meshes have their nodes on the cylinder and differ between the
-    nodes by a share of the element size that grows with the angle of an element, so a distance measured from the
-    flat triangles would leave area out here. Measured along the normal of the curved faces, all of both sides has a
-    partner and nothing is left out; the distance found (0.2 and 0.8 % of the element size) is what the curved elements
-    explain, so the check does not warn. What remains is how well six or four parabolas round a circle."""
+    """An arc of three elements of 60 (and of 90) degrees each on the inner ring against four on the outer one, both
+    begun at the same angle. Both meshes have their nodes on the cylinder and differ between the nodes by a share of the
+    element size that grows with the angle of an element, so a distance measured from the flat triangles would leave
+    area out here. Measured along the normal of the curved faces, all of both sides has a partner and nothing is left
+    out; the distance found (0.2 and 0.8 % of the element size) is what the curved elements explain, so the check does
+    not warn. What remains is how well parabolas of 60 or 90 degrees follow a circle. Rings that do not begin at the
+    same angle are in ``test_coarse_rings_turned_against_each_other_touch_over_all_of_both_faces``."""
     mesh, radius, angle, (inner, outer) = ring(degrees)
     matched, area, heat = RING_LIMITS[degrees]
     face_ = between(mesh)
@@ -264,6 +266,85 @@ def test_coarse_rings_touch_over_all_of_both_faces(degrees):
                   + math.log((radius + outer) / radius) / (K_UPPER * span))
     assert system.contacts[0].heat(T) == pytest.approx((hot - cold) / resistance, rel=heat)
     assert tc.contact_check(system.contacts, T).status == "pass"
+
+
+RING_RADIUS = 4.0 * (WIDTH / 3.0) / (2.0 * math.pi)  # m: four elements of 16.7 mm round the circle on which the rings touch
+RING_INNER, RING_OUTER = 0.004, 0.008  # m, the two thicknesses
+
+
+def whole_rings(n_inner: int, n_outer: int, turned: float, clearance: float = 0.0, radius: float = RING_RADIUS):
+    """Two rings round a whole circle, meshed apart, with ``n_inner`` and ``n_outer`` elements round and three and four
+    along the axis. The outer one is turned by ``turned`` degrees against the inner one, as two meshers leave them, and
+    its bore is ``clearance`` wider than the inner ring. All nodes lie on their cylinders, which touch at ``radius``."""
+    flat = stack(WIDTH, (RING_INNER, RING_OUTER), [(n_inner, 3, 1), (n_outer, 4, 1)])
+    outer = np.isin(np.arange(flat.n_nodes), nodes_of(flat, 2))
+
+    def bend(x: np.ndarray) -> np.ndarray:
+        turn = 2.0 * math.pi * x[:, 0] / WIDTH + np.where(outer, math.radians(turned), 0.0)
+        r = radius - RING_INNER + x[:, 2] + np.where(outer, clearance, 0.0)
+        return np.column_stack([r * np.sin(turn), x[:, 1], r * np.cos(turn)])
+
+    return reshaped(flat, bend)
+
+
+#: Elements round the inner and the outer ring and the angle between the two meshes, with the limits of the area that
+#: found a partner over the whole area of each side, of the conducting area against the cylinder and of the heat
+#: against a thick tube: twice what was measured (given beside each). With the 60 degrees judged on the flat
+#: triangles, before the cut, the first case lost 22 % of its area and 11 % of its heat, with no warning.
+TURNED_RINGS = {
+    (4, 4, 20.0): (3.5e-4, 1.1e-2, 9.5e-3),  # measured 1.7e-4, 5.4e-3, 4.7e-3
+    (4, 4, 29.0): (3.7e-4, 1.1e-2, 9.1e-3),  # 1.8e-4, 5.3e-3, 4.5e-3
+    (4, 5, 0.0): (3.6e-4, 7.7e-3, 5.5e-3),  # 1.8e-4, 3.8e-3, 2.8e-3
+    (5, 5, 10.0): (1.0e-4, 4.7e-3, 5.0e-3),  # 5.0e-5, 2.3e-3, 2.5e-3
+    (6, 4, 10.0): (3.6e-4, 6.5e-3, 8.5e-3),  # 1.8e-4, 3.3e-3, 4.2e-3
+}
+
+
+@pytest.mark.parametrize("rings", sorted(TURNED_RINGS))
+def test_coarse_rings_turned_against_each_other_touch_over_all_of_both_faces(rings):
+    """Four to six elements round a whole circle, the outer ring turned against the inner one. Two triangles that lie
+    on each other then have flat normals up to 90 degrees from opposed, and the normals of their curved surfaces at the
+    points that are paired differ by a few degrees. The 60 degree rule is judged there, so all of both faces has a
+    partner, nothing is left out, a cooling study finds both faces covered, and the heat is that of a thick tube to what
+    four to six parabolas round a circle allow."""
+    mesh = whole_rings(*rings)
+    matched, area, heat = TURNED_RINGS[rings]
+    face_ = between(mesh)
+    assert abs(face_.matched_a / face_.area_a - 1.0) < matched and abs(face_.matched_b / face_.area_b - 1.0) < matched
+    assert face_.left_out == 0.0 and face_.screened == 0.0 and face_.open_share == 0.0
+    whole = 2.0 * math.pi * RING_RADIUS * WIDTH
+    assert abs(face_.area / whole - 1.0) < area
+    hot, cold = 350.0, 300.0
+    spec = study([{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": hot},
+                  {"kind": "fixed_temperature", "faces": faces(face(2, Z1)), "temperature": cold}], [contact(*JOINT, conductance=CONDUCTANCE)])
+    system = th.assemble_thermal(mesh, spec, MATERIALS)
+    T = th.solve_steady(system)
+    span = 2.0 * math.pi * WIDTH
+    resistance = (math.log(RING_RADIUS / (RING_RADIUS - RING_INNER)) / (K_LOWER * span) + 1.0 / (CONDUCTANCE * whole)
+                  + math.log((RING_RADIUS + RING_OUTER) / RING_RADIUS) / (K_UPPER * span))
+    assert abs(system.contacts[0].heat(T) * resistance / (hot - cold) - 1.0) < heat
+    assert tc.contact_check(system.contacts, T).status == "pass"
+    covered, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert sorted(pairs) == [JOINT] and covered[np.isin(mesh.tri_face, JOINT)].min() > 1.0 - matched  # measured 1 to 1e-6
+
+
+def test_a_clearance_between_round_faces_is_told_from_what_two_meshes_differ_by():
+    """Two meshes of one cylinder do not lie on each other between their nodes: a parabola through three points of an
+    arc stays inside it. That much distance is no gap (``_off_the_arc``): rings of 15 degrees per element that fit
+    are 3.5e-5 of the element size apart at most, and the check passes. With a bore 0.5 mm wider the faces still
+    count as touching, at 3 % of the element size, and the check warns, as it does on flat faces. With 90 degrees per
+    element the two meshes differ by 0.9 % of the element size, which passes, and a clearance of 1 mm is warned of.
+    Before, the whole rise of the mid-side nodes over their chords was taken off, and neither clearance was seen."""
+    cases = ((24, 0.5e-3, 3.51e-5, 0.0303, 0.0302), (4, 1.0e-3, 8.57e-3, 0.0890, 0.0639))  # the last three were measured
+    for elements, clearance, fitting, apart, unexplained in cases:
+        radius = elements / 4.0 * RING_RADIUS  # the triangles stay 16.7 mm round and along
+        fits = between(whole_rings(elements, elements + 1, 2.0, radius=radius))
+        assert fits.open_share == 0.0 and fits.left_out == 0.0 and abs(fits.gap_share / fitting - 1.0) < 0.01
+        system, T = through(whole_rings(elements, elements + 1, 2.0, clearance, radius), [contact(*JOINT, conductance=CONDUCTANCE)])
+        loose = system.contacts[0].interface
+        assert abs(loose.gap_share / apart - 1.0) < 0.01 and abs(loose.open_share / unexplained - 1.0) < 0.01
+        check = tc.contact_check(system.contacts, T)
+        assert check.status == "warn" and "The faces are apart where they count as touching: contacts[0]" in check.message
 
 
 WASHER_INNER, WASHER_OUTER = 0.02, 0.04  # m
