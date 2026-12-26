@@ -390,8 +390,8 @@ def test_a_part_that_touches_itself_is_named_and_the_force_from_the_other_part_i
     lost = (mass[block, None] * (velocity[block] - [0.0, 0.0, -speed])).sum(axis=0)
     assert impulse[2] < -0.02 and row["last_contact"] < 2.0e-5  # the block has left again: about 1.5 times the 0.020 N s it came with
     # measured: 4.5e-16 of the impulse at most
-    np.testing.assert_allclose(gained, impulse, rtol=0.0, atol=1.0e-14 * abs(impulse[2]))
-    np.testing.assert_allclose(lost, -impulse, rtol=0.0, atol=1.0e-14 * abs(impulse[2]))
+    np.testing.assert_allclose(gained, impulse, rtol=0.0, atol=4.5e-15 * abs(impulse[2]))
+    np.testing.assert_allclose(lost, -impulse, rtol=0.0, atol=4.5e-15 * abs(impulse[2]))
     said = [a.text for a in result.assumptions if "touched itself in general contact" in a.text]
     assert len(said) == 1 and said[0].startswith("Body 1 touched itself") and "in no force between two parts" in said[0]
     assert "A contact of a part with itself is in none of these forces" in summary["general"]["how_summed"]

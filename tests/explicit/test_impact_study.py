@@ -303,7 +303,7 @@ def test_the_force_between_two_parts_comes_from_a_named_pair_or_from_general_con
     assert got["name"] == "general contact: body 1 and body 2" and (got["bodies_a"], got["bodies_b"]) == ([1], [2]) and "why_no_force" not in got
     gained = mass[nodes] @ every.steps[-1].node_fields["velocity"][nodes, 2] + mass[nodes].sum() * 5.0
     # measured in single precision: 1.2e-8 of the momentum off (the named pair above: 9.3e-9)
-    assert got["impulse"][2] == pytest.approx(-gained, rel=2e-7) and got["peak_force"] > 1e4
+    assert got["impulse"][2] == pytest.approx(-gained, rel=1.2e-7) and got["peak_force"] > 1e4
     # the two blows are not the same: on these flush cubes general contact does not carry on the rim nodes (measured: 2.5 % apart)
     assert got["impulse"][2] == pytest.approx(pushed["impulse"][2], rel=0.05)
     assert got["first_contact"] == pytest.approx(pushed["first_contact"], abs=1e-6) and check(every, "contact_made").status == "pass"

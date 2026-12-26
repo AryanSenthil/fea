@@ -996,7 +996,9 @@ class ExplicitContact:
         return total
 
     def record(self) -> dict[str, Any]:
-        """Energy terms (J), forces (N) and counts at a record time; see INTERFACE.md for the keys."""
+        """Energy terms (J), forces (N) and counts at a record time; see INTERFACE.md for the keys. Where one surface against
+        itself is summed part by part there are ``part_force``, ``part_impulse``, ``part_active`` and ``within_force``,
+        ``within_impulse``, ``within_active`` as well: ``part_rows`` says what their rows stand for."""
         wp, k, dev = self.wp, self.k, self.dev
         stored = friction = wall_work = 0.0
         work = np.zeros(2)
