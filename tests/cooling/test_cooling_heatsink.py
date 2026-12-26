@@ -318,10 +318,77 @@ def test_the_pressure_drop_rises_without_a_step_from_laminar_to_turbulent(sink, 
 def test_the_pressure_drop_of_very_short_fins_falls_a_little_across_the_blend_and_says_so():
     """Fins 1.46 hydraulic diameters long: the turbulent formula at Re 4000 gives less friction than the laminar one at
     Re 2300, so no blend between them can rise. It is in the description of ``fin_channel_friction``; still no step."""
-    short = PlateFinHeatSink(base_width=0.05, length=0.02, fin_height=0.025, fin_thickness=5e-4, fin_count=6, conductivity=200.0)
+    short = short_sink()
     power = slopes(short)
     assert power.min() == pytest.approx(-0.243, abs=0.01) and power.max() < 2.0  # measured: -0.2427 at Re 2300, 1.90
     assert "falls across the range" in fin_channel_friction.__doc__
+
+
+def short_sink():
+    """Six fins of 0.5 mm on 50 mm, 25 mm high and 20 mm long: 1.46 hydraulic diameters."""
+    return PlateFinHeatSink(base_width=0.05, length=0.02, fin_height=0.025, fin_thickness=5e-4, fin_count=6, conductivity=200.0)
+
+
+def at_reynolds(sink, Re, entering):
+    """The flow [m^3/s] between the fins that has this Reynolds number on their hydraulic diameter."""
+    slender, _ = channel(sink)
+    return Re * entering.nu / (slender * sink.length) * sink.flow_area
+
+
+def test_an_estimate_where_the_friction_of_short_fins_falls_says_so():
+    """The answer itself has to say what the description of ``fin_channel_friction`` says: between Re 2300 and 4000 the
+    pressure drop of fins shorter than about 6 hydraulic diameters is not reliable. Measured for the short heat sink with
+    air at 20 degC: 1.5963 Pa at Re 2300 and 1.4421 Pa at Re 4000, 9.7 % less pressure for 74 % more air."""
+    short, entering = short_sink(), air(293.15, 101325.0)
+    ends = [heat_sink_pressure_drop(short, at_reynolds(short, Re, entering), entering) for Re in (2300, 4000)]
+    assert ends == pytest.approx([1.5963, 1.4421], rel=1e-4)
+    drop = {Re: heat_sink_estimate(short, flow_rate=at_reynolds(short, Re, entering), fluid=entering) for Re in (2000, 2299, 2301, 2700, 3100, 3500, 3999, 4001, 4500)}
+    for Re, found in drop.items():
+        said = [flag for flag in found.flags if "not reliable" in flag]
+        assert len(said) == (1 if 2300 < Re < 4000 else 0), Re  # each formula alone, at and beyond the ends, is as it was
+        if said:
+            assert said[0].startswith(f"the flow is between laminar and turbulent (Re {Re}) and the fins are only 1.5 hydraulic diameters long")
+            assert "the loss to friction falls as the flow rises, and the pressure drop is not reliable here" in said[0]
+    assert drop[2700].flags == (drop[2700].flags[0],) and "not reliable" in drop[2700].flags[0]  # the only caution there
+    # fins 3.8 hydraulic diameters long: the pressure drop still rises with the flow (by 38.5 % from Re 2300 to 4000, measured),
+    # but the friction part of it falls, so the same is said
+    stub = PlateFinHeatSink(base_width=0.06, length=0.04, fin_height=0.03, fin_thickness=1e-3, fin_count=9, base_thickness=0.004, conductivity=200.0)
+    rising = [heat_sink_pressure_drop(stub, at_reynolds(stub, Re, entering), entering) for Re in (2300, 4000)]
+    assert rising[1] / rising[0] - 1.0 == pytest.approx(0.385, abs=0.005)
+    assert "only 3.8 hydraulic diameters long" in heat_sink_estimate(stub, flow_rate=at_reynolds(stub, 3000, entering), fluid=entering).flags[0]
+    # fins long enough for the two formulas to be in order say nothing: 6.0 and 10.7 hydraulic diameters
+    for sink in (simons(10, 0.025), plain_sink()):
+        assert heat_sink_estimate(sink, flow_rate=at_reynolds(sink, 3000, entering), fluid=entering).flags == ()
+    # with air around the fins it is the Reynolds number of the air between them that counts
+    ducted = heat_sink_estimate(short, flow_rate=0.007, fluid=entering, duct_width=0.07, duct_height=0.03)  # Re 5402 if all of it passed between the fins
+    assert ducted.reynolds == pytest.approx(2998, rel=1e-3) and ducted.bypass_fraction == pytest.approx(0.445, rel=1e-3)
+    assert [flag[:52] for flag in ducted.flags if "not reliable" in flag] == ["the flow is between laminar and turbulent (Re 2998) "]
+
+
+def test_a_fan_that_meets_falling_fins_more_than_once_is_not_blamed_for_a_stall():
+    """A fan curve that only falls, with a flat stretch (1.56 Pa at 0.0029 m^3/s, 1.47 Pa at 0.0053 m^3/s), against the short
+    heat sink, whose pressure drop falls from 1.5963 Pa at 0.002980 m^3/s (Re 2300) to 1.4421 Pa at 0.005183 m^3/s (Re 4000):
+    they cross three times. Before, the only caution was the one for a fan that stalls."""
+    short, entering = short_sink(), air(293.15, 101325.0)
+    flat = [(0.0, 4.0), (0.0029, 1.56), (0.0053, 1.47), (0.0064, 0.0)]
+    point = fan_operating_point(flat, lambda flow: heat_sink_pressure_drop(short, flow, entering))
+    assert point.flow_rate == pytest.approx(0.005246, rel=1e-3) and len(point.flags) == 2 and "more than once" in point.flags[0]
+    assert point.flags[1] == ("between the crossings the system loses less pressure as the flow rises (0.002982 to 0.005181 m^3/s): "
+                              "the curves can cross more than once because of that, without a stall of the fan")
+    # the flows named are those of the search grid (steps of 0.0000032 m^3/s) next to Re 2300 and Re 4000
+    assert at_reynolds(short, 2300, entering) == pytest.approx(0.002982, abs=3.2e-6) and at_reynolds(short, 4000, entering) == pytest.approx(0.005181, abs=3.2e-6)
+    # the estimate at that flow is at Re 4049 with air as it enters, past the range. With 5 W on it the air between the fins is
+    # warmer and at Re 3830 (measured), and the estimate then says that its pressure drop is not reliable
+    assert heat_sink_estimate(short, flow_rate=point.flow_rate, fluid=entering).reynolds == pytest.approx(4049, rel=1e-3)
+    warm = heat_sink_estimate(short, power=5.0, flow_rate=point.flow_rate)
+    assert warm.reynolds == pytest.approx(3830, rel=2e-3) and any("not reliable" in flag for flag in warm.flags)
+    # a fan that does dip, on a system that rises, is told what it was told before: one caution
+    dip = [(0.0, 60.0), (0.002, 35.0), (0.004, 45.0), (0.006, 40.0), (0.01, 0.0)]
+    assert fan_operating_point(dip, lambda flow: 36.0 + 1000 * flow).flags == ("the curves cross more than once: the fan can settle at a lower flow (stall)",)
+    # and so is the same fan on fins whose pressure drop rises all the way
+    sink = plain_sink()
+    on_fins = fan_operating_point([(0.0, 60.0), (0.004, 1.0), (0.008, 30.0), (0.012, 25.0), (0.02, 0.0)], lambda flow: heat_sink_pressure_drop(sink, flow, entering))
+    assert on_fins.flags == ("the curves cross more than once: the fan can settle at a lower flow (stall)",)
 
 
 def test_a_fan_settles_at_a_flow_that_moves_smoothly_through_the_change():
@@ -551,6 +618,53 @@ def test_a_heat_source_off_the_middle_of_a_base_that_is_not_square_against_finit
     assert "over 20 x 10 mm, its middle 15 mm across the fins and -10 mm along them from the middle of the base" in small.assumptions[1].text
 
 
+def test_a_place_of_the_heat_source_that_is_no_number_is_refused():
+    """A NaN passes every comparison of a range check as false, so it has to be asked for by name: before, the estimate
+    answered a resistance of NaN for it."""
+    sink = plain_sink()
+    for place in ((float("nan"), 0.0), (0.0, float("nan")), (float("inf"), 0.0), (0.0, float("-inf"))):
+        with pytest.raises(InputError, match="source_offset must be two finite numbers") as wrong:
+            heat_sink_estimate(sink, flow_rate=0.006, source_width=0.03, source_offset=place)
+        assert type(wrong.value) is InputError and wrong.value.code == "bad_value"
+        with pytest.raises(InputError, match="source_offset must be two finite numbers"):
+            heat_sink_estimate(sink, flow_rate=0.006, source_offset=place)  # also where no heat source is given
+        with pytest.raises(InputError, match="offset must be two finite numbers"):
+            spreading_resistance(0.1, 0.1, 0.005, 209.0, 250.0, 0.03, 0.02, place)
+    for place in ((0.0, 0.0, 0.0), (0.01,), 0.01, ("across", 0.0)):
+        with pytest.raises(InputError, match="source_offset must be two numbers"):
+            heat_sink_estimate(sink, flow_rate=0.006, source_width=0.03, source_offset=place)
+
+
+def test_a_size_one_float_away_from_the_heat_sink_is_the_heat_sink():
+    """The same length written in another unit can be one float away: '10.16 cm' is 0.10160000000000001 m and '4 in' is
+    0.1016 m. A duct or a heat source within one part in 1e9 of the size of the heat sink is that size: no duct, no source.
+    Before, the larger float was a duct with a room of 7e-15 mm and a caution about it, or a heat source 'larger than the
+    base', and the smaller one a duct 'narrower than the base'."""
+    sink = plain_sink()
+    above, below = (lambda size: math.nextafter(size, math.inf)), (lambda size: math.nextafter(size, 0.0))
+    alone = heat_sink_estimate(sink, power=50.0, flow_rate=0.01)
+    for near in (above, below, lambda size: size * (1.0 + 5e-10), lambda size: size * (1.0 - 5e-10)):
+        assert near(0.1) != 0.1
+        for same in ({"duct_width": near(0.1), "duct_height": near(0.03)}, {"duct_width": near(0.1)}, {"duct_height": near(0.03)},
+                     {"source_width": near(0.1), "source_length": near(0.1)}, {"source_width": near(0.1)}, {"source_length": near(0.1)},
+                     {"duct_width": near(0.1), "duct_height": near(0.035), "base_in_duct": True}):
+            assert heat_sink_estimate(sink, power=50.0, flow_rate=0.01, **same) == alone, same  # every field, the words and the flags too
+        fitted = bypass_split(sink, 0.01, air(293.15, 101325.0), duct_width=near(0.1), duct_height=near(0.03))
+        assert fitted.fin_flow == 0.01 and fitted.bypass_velocity == 0.0
+        assert spreading_resistance(0.1, 0.1, 0.005, 209.0, 250.0, near(0.1), near(0.1)) == 0.0
+    still = heat_sink_estimate(sink, power=5.0)
+    assert heat_sink_estimate(sink, power=5.0, duct_width=above(0.1), duct_height=below(0.03), source_width=above(0.1)) == still  # no duct in still air either
+    # three parts in 1e9 away is another size: a sliver of room, and what does not fit is refused as before
+    sliver = heat_sink_estimate(sink, power=50.0, flow_rate=0.01, duct_width=0.1 * (1.0 + 3e-9))
+    assert sliver.bypass_fraction == pytest.approx(5.7e-9, rel=0.05) and len(sliver.flags) == 1 and "narrower than the gap" in sliver.flags[0]
+    speck = heat_sink_estimate(sink, power=50.0, flow_rate=0.01, source_width=0.1 * (1.0 - 3e-9))
+    assert 0.0 < speck.spreading_resistance < 1e-15 and "The heat enters the base over" in speck.assumptions[1].text  # measured: 1.1e-18 K/W
+    with pytest.raises(InputError, match="narrower than the base"):
+        heat_sink_estimate(sink, power=50.0, flow_rate=0.01, duct_width=0.1 * (1.0 - 3e-9))
+    with pytest.raises(InputError, match="larger than the base"):
+        heat_sink_estimate(sink, power=50.0, flow_rate=0.01, source_width=0.1 * (1.0 + 3e-9))
+
+
 # ------------------------------------------------------------------ a duct larger than the fins: air passes around them
 FT, LBF_PER_FT2, LB_PER_FT3 = 0.3048, 47.880259, 16.018463  # m, Pa, kg/m^3
 
@@ -597,6 +711,105 @@ def test_simons_bypass_table(n, duct_cfm, fin_cfm, resistance, alone_cfm, alone_
     for flow, printed in ((fin_cfm, resistance), (alone_cfm, alone_resistance)):
         r = heat_sink_estimate(sink, flow_rate=flow * CFM * (n - 1) / n, fluid=SIMONS_AIR, tip="adiabatic")
         assert r.resistance == pytest.approx(printed, rel=0.07)
+
+
+#: The same table through the inputs of ``bypass_split`` and of the estimate: (fins, flow between the fins in CFM, resistance
+#: in K/W without the base plate), as measured. Against the print: -8.9 %, -0.9 %, +2.3 % and -5.2 %, -3.3 %, -10.8 %.
+SIMONS_STANDING = [(10, 4.464, 1.4023), (20, 2.577, 0.8798), (30, 1.125, 1.5699)]
+
+
+@pytest.mark.parametrize("row, measured", list(zip(SIMONS_BYPASS, SIMONS_STANDING, strict=True)))
+def test_simons_bypass_table_with_the_heat_sink_standing_in_the_duct(row, measured):
+    """What a caller gives: the duct by its inside width and height, 70 x 32 mm, and ``base_in_duct``, because Table 1 of the
+    article (read for this test: electronics-cooling.com, February 2004) takes the bypass area as A_b = W_d H_d - W_hs (H_f + t_b),
+    the whole face of the heat sink with its base. The article does not print the thickness of the base; 7 mm is taken,
+    which fills the 32 mm of the duct under 25 mm fins, as "10 mm clearance on either side" and nothing above suggests.
+    The pressure drop is the library's own here, without the (N - 1) / N of the test above, which was worth 2 % of the flow
+    between the fins (measured: 4.557, 2.628 and 1.149 CFM with it)."""
+    n, duct_cfm, fin_cfm, resistance, _, _ = row
+    _, found_cfm, found_resistance = measured
+    sink, duct = simons(n, 0.025).model_copy(update={"base_thickness": 0.007}), {"duct_width": 0.070, "duct_height": 0.032, "base_in_duct": True}
+    split = bypass_split(sink, duct_cfm * CFM, SIMONS_AIR, **duct)
+    assert split.fin_flow / CFM == pytest.approx(found_cfm, rel=1e-3) and split.fin_flow / CFM == pytest.approx(fin_cfm, rel=0.09)
+    # the room is the printed one: the split with the areas of Table 1 worked out here. Measured: no difference.
+    room = 0.070 * 0.032 - 0.050 * (0.025 + 0.007)  # A_b; 640 mm^2
+    by_areas = split_duct_flow(duct_cfm * CFM, 0.025 * (0.050 - n * 0.0005), room, SIMONS_AIR.density, lambda flow: heat_sink_pressure_drop(sink, flow, SIMONS_AIR))
+    assert split.fin_flow == pytest.approx(by_areas.fin_flow, rel=1e-12) and room == pytest.approx(640e-6, rel=1e-12)
+    # The estimate with the same inputs: the same split, and the printed resistance. With 30 fins the resistance is within
+    # 1.4 % of what the heat capacity of the air allows (1 / (m c_p) = 1.592 K/W, measured), so it follows the flow: 1.125 CFM
+    # here against 1.1 x 29/30 = 1.063 CFM in the test above, which was 5.9 % under the print.
+    r = heat_sink_estimate(sink, flow_rate=duct_cfm * CFM, fluid=SIMONS_AIR, tip="adiabatic", **duct)
+    assert r.flow_rate == pytest.approx(split.fin_flow, rel=1e-12) and r.duct_flow_rate == duct_cfm * CFM
+    to_air = r.resistance - 0.007 / (200.0 * 0.05 * 0.05)  # "heat sink to air": without the 0.014 K/W of the base plate
+    assert to_air == pytest.approx(found_resistance, rel=1e-3) and to_air == pytest.approx(resistance, rel=0.11)
+    assert "(70 x 32 mm with the base in it)" in r.assumptions[1].text and "the heat sink stands on the floor of the duct, so the room beside its base counts too" in r.assumptions[1].text
+    # the base let into the floor is another duct: 500 mm^2 of room in place of 640, and more air between the fins than printed
+    flush = bypass_split(sink, duct_cfm * CFM, SIMONS_AIR, duct_width=0.070, duct_height=0.025)
+    assert flush.fin_flow / fin_cfm / CFM - 1.0 == pytest.approx({10: 0.020, 20: 0.177, 30: 0.350}[n], abs=0.002)
+
+
+def test_the_duct_velocity_of_simons_as_printed():
+    """Table 1 of the same article gives the duct velocity for a velocity between the fins in closed form, typed here from
+    the print: V_d = (-b + sqrt(b^2 - 4 a c)) / (2 a) with a = (A_d / A_b)^2, b = -2 A_d A_f V_f / A_b^2 and
+    c = -[(1 - (A_f / A_b)^2) V_f^2 + 2 dP / rho]; the duct flow is V_d A_d."""
+    for n, fin_cfm in ((10, 4.9), (20, 2.6), (30, 1.1)):
+        sink = simons(n, 0.025)
+        fins, room, duct = 0.025 * (0.050 - n * 0.0005), 0.070 * 0.032 - 0.050 * (0.025 + 0.007), 0.070 * 0.032
+        speed, lost = fin_cfm * CFM / fins, heat_sink_pressure_drop(sink, fin_cfm * CFM, SIMONS_AIR)
+        a, b = (duct / room) ** 2, -2.0 * duct * fins * speed / room**2
+        c = -((1.0 - (fins / room) ** 2) * speed**2 + 2.0 * lost / SIMONS_AIR.density)
+        printed = (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a) * duct
+        ours = split_duct_flow(0.0, fins, room, SIMONS_AIR.density, lambda flow, lost=lost: lost, fin_flow=fin_cfm * CFM)
+        assert ours.duct_flow == pytest.approx(printed, rel=1e-12)  # measured: 2e-16; 9.05, 6.65 and 5.12 CFM
+        assert sink.flow_area == pytest.approx(fins, rel=1e-12)  # his A_f = H_f (W_hs - N_f t_f) is the open area between N fins
+
+
+def test_a_heat_sink_that_stands_in_the_duct_with_its_base():
+    """``base_in_duct``: the duct is measured from under the base, and the room beside the base counts."""
+    sink, entering = plain_sink(), air(293.15, 101325.0)  # fins 100 x 30 mm on a base 5 mm thick
+    standing = heat_sink_estimate(sink, power=50.0, flow_rate=0.012, duct_width=0.14, duct_height=0.045, base_in_duct=True)
+    flush = heat_sink_estimate(sink, power=50.0, flow_rate=0.012, duct_width=0.14, duct_height=0.04)  # the same room above the fins, the base in the floor
+    assert standing.bypass_fraction == pytest.approx(0.67658, rel=1e-4) and flush.bypass_fraction == pytest.approx(0.65789, rel=1e-4)
+    room = 0.14 * 0.045 - 0.1 * 0.035  # 2800 mm^2; flush: 2600 mm^2
+    by_areas = split_duct_flow(0.012, sink.flow_area, room, entering.density, lambda flow: heat_sink_pressure_drop(sink, flow, entering))
+    assert bypass_split(sink, 0.012, entering, duct_width=0.14, duct_height=0.045, base_in_duct=True).fin_flow == pytest.approx(by_areas.fin_flow, rel=1e-12)
+    assert "(140 x 45 mm with the base in it)" in standing.assumptions[1].text and "(140 x 40 mm at the fins)" in flush.assumptions[1].text
+    assert "the base lies in the floor of the duct" in flush.assumptions[1].text and "stands on the floor" not in flush.assumptions[1].text
+    # the height left out is the fins and the base: room beside the heat sink only
+    beside = heat_sink_estimate(sink, power=50.0, flow_rate=0.012, duct_width=0.14, base_in_duct=True)
+    assert "(140 x 35 mm with the base in it)" in beside.assumptions[1].text and beside.bypass_fraction == pytest.approx(0.49272, rel=1e-4)
+    # a base without thickness stands in no duct: the two ways of measuring are one
+    thin = plain_sink(base_thickness=0.0)
+    assert heat_sink_estimate(thin, flow_rate=0.012, duct_width=0.14, duct_height=0.04, base_in_duct=True).bypass_fraction == \
+        heat_sink_estimate(thin, flow_rate=0.012, duct_width=0.14, duct_height=0.04).bypass_fraction
+    # no room: a duct that is the face of the heat sink with its base changes nothing when the flow is given, or the speed between the fins
+    for moving in ({"flow_rate": 0.006}, {"channel_velocity": 2.5}):
+        assert heat_sink_estimate(sink, power=50.0, duct_width=0.1, duct_height=0.035, base_in_duct=True, **moving) == heat_sink_estimate(sink, power=50.0, **moving)
+    # the speed in the duct is the speed in front of that whole face, so with no room all of it passes between the fins,
+    # and a sliver of room takes almost nothing away
+    filled = heat_sink_estimate(sink, power=50.0, approach_velocity=2.0, duct_width=0.1, duct_height=0.035, base_in_duct=True)
+    assert filled.flow_rate == pytest.approx(2.0 * 0.1 * 0.035, rel=1e-12) and filled.bypass_fraction is None and filled.duct_flow_rate is None
+    sliver = heat_sink_estimate(sink, power=50.0, approach_velocity=2.0, duct_width=0.1 + 2e-6, duct_height=0.035 + 1e-6, base_in_duct=True)
+    assert sliver.duct_flow_rate == pytest.approx(2.0 * (0.1 + 2e-6) * (0.035 + 1e-6), rel=1e-12) and sliver.flow_rate == pytest.approx(filled.flow_rate, rel=1e-4)
+    assert sliver.bypass_fraction == pytest.approx(1.16e-4, rel=0.01)
+    # the room above the fins is what is left over them: 2 mm here, less than the gap between two fins
+    tight = heat_sink_estimate(sink, base_temperature=320.0, flow_rate=0.006, duct_width=0.102, duct_height=0.037, base_in_duct=True)
+    assert tight.flags == ("the room of 1 mm beside the fins and 2 mm above the fins is narrower than the gap between two fins (5.54 mm): "
+                           "friction in it, which is left out, lets less air pass around the fins than estimated",)
+    # what is refused
+    for call in (lambda **given: heat_sink_estimate(sink, flow_rate=0.012, **given), lambda **given: bypass_split(sink, 0.012, entering, **given)):
+        with pytest.raises(InputError, match="base_in_duct is given without a duct") as alone:
+            call(base_in_duct=True)
+        assert alone.value.code == "missing_value" and "give duct_width or duct_height" in alone.value.hint
+        with pytest.raises(InputError, match="the duct is lower than the fins and the base together") as low:
+            call(duct_height=0.032, base_in_duct=True)  # 30 mm of fins on 5 mm of base
+        assert "at least fin_height + base_thickness" in low.value.hint
+        with pytest.raises(InputError, match="narrower than the base"):
+            call(duct_width=0.09, base_in_duct=True)
+    with pytest.raises(NotSupportedError) as still:
+        heat_sink_estimate(sink, power=5.0, duct_width=0.14, base_in_duct=True)
+    assert still.value.code == "duct_in_still_air_not_supported"
+    assert heat_sink_estimate(sink, power=5.0, duct_width=0.1, duct_height=0.035, base_in_duct=True) == heat_sink_estimate(sink, power=5.0)  # no room: no duct
 
 
 def test_a_duct_the_size_of_the_fins_changes_nothing_and_a_sliver_of_room_almost_nothing():

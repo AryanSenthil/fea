@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -39,6 +39,8 @@ SPREADING_MIN_WAVES, SPREADING_MAX_WAVES = 200, 2000
 SMALLEST_SOURCE_RATIO = 1.0 / 200.0
 #: A wave z of the spreading series is "short" when z times the thickness is above this: tanh of it is then 1 to the last digit.
 SHORT_WAVE = 20.0
+#: Two lengths this close, as a share of the longer, are one length: the same size written in another unit can be one float away.
+SAME_SIZE = 1e-9
 
 Tip = Literal["corrected", "adiabatic"]
 Curve = Callable[[float], float]
@@ -134,7 +136,7 @@ def fin_channel_friction(reynolds: float, diameter_over_length: float, aspect: f
 
     The two formulas are not in order for very short fins: below about 6 hydraulic diameters of length (5.9 for
     flat channels, 5.5 for square ones) the turbulent value at Re 4000 is less than the laminar one at 2300, and
-    the friction then falls across the range.
+    the friction then falls across the range. ``heat_sink_estimate`` flags an answer that lies there.
     """
     low, high = corr.LAMINAR_DUCT_LIMIT, corr.TURBULENT_DUCT_LIMIT
     if reynolds <= low:
@@ -142,9 +144,14 @@ def fin_channel_friction(reynolds: float, diameter_over_length: float, aspect: f
     if reynolds >= high:
         return corr.petukhov_friction(reynolds) / 4.0
     share = (reynolds - low) / (high - low)
-    laminar = corr.channel_apparent_friction(low, diameter_over_length, aspect) * low**2
-    turbulent = corr.petukhov_friction(high) / 4.0 * high**2
+    laminar, turbulent = _blend_ends(diameter_over_length, aspect)
     return ((1.0 - share) * laminar + share * turbulent) / reynolds**2
+
+
+def _blend_ends(diameter_over_length: float, aspect: float) -> tuple[float, float]:
+    """f Re^2 at the two ends of the blend of ``fin_channel_friction``: the laminar formula at Re 2300, the turbulent one at Re 4000."""
+    low, high = corr.LAMINAR_DUCT_LIMIT, corr.TURBULENT_DUCT_LIMIT
+    return corr.channel_apparent_friction(low, diameter_over_length, aspect) * low**2, corr.petukhov_friction(high) / 4.0 * high**2
 
 
 def heat_sink_pressure_drop(sink: PlateFinHeatSink, flow_rate: float, fluid: FluidState, *,
@@ -218,29 +225,59 @@ def split_duct_flow(duct_flow: float, fin_area: float, bypass_area: float, densi
     return BypassSplit(total, through, (total - through) / A_b, fin_pressure_drop(through))
 
 
-def _duct(sink: PlateFinHeatSink, duct_width: float | None, duct_height: float | None) -> tuple[float, float, float, float]:
-    """``(width, height, area, bypass area)`` of the duct at the fins. A size left out is that of the fins themselves."""
+def _same_size(one: float, other: float) -> bool:
+    return abs(one - other) <= SAME_SIZE * max(abs(one), abs(other))
+
+
+class _Duct(NamedTuple):
+    """The duct where the heat sink stands in it."""
+
+    wide: float  # m, inside
+    high: float  # m, inside, from the foot of the fins, or from under the base when the base stands in the duct
+    area: float  # m^2, the whole section
+    room: float  # m^2, the part of the section that is free around the heat sink
+    face: float  # m, the height of what stands in the duct: the fins, with the base under them when it stands in the duct too
+    base_inside: bool
+
+
+def _duct(sink: PlateFinHeatSink, duct_width: float | None, duct_height: float | None, base_in_duct: bool = False) -> _Duct:
+    """The duct at the heat sink. A size left out is that of the heat sink itself, and so is one within ``SAME_SIZE`` of it."""
+    if base_in_duct and duct_width is None and duct_height is None:
+        raise InputError("base_in_duct is given without a duct", code="missing_value",
+                         hint="give duct_width or duct_height, the inside size of the duct, or leave base_in_duct out")
+    face = sink.fin_height + (sink.base_thickness if base_in_duct else 0.0)
     wide = sink.base_width if duct_width is None else _positive("duct_width", duct_width)
-    high = sink.fin_height if duct_height is None else _positive("duct_height", duct_height)
-    if wide < sink.base_width or high < sink.fin_height:
-        raise InputError("the duct is " + ("narrower than the base" if wide < sink.base_width else "lower than the fins") + " of the heat sink",
+    high = face if duct_height is None else _positive("duct_height", duct_height)
+    if _same_size(wide, sink.base_width):
+        wide = sink.base_width
+    if _same_size(high, face):
+        high = face
+    if wide < sink.base_width or high < face:
+        lower = "lower than the fins and the base together" if base_in_duct else "lower than the fins"
+        raise InputError("the duct is " + ("narrower than the base" if wide < sink.base_width else lower) + " of the heat sink",
                          code="bad_value", hint="duct_width is the inside width across the fins, at least base_width; duct_height is the "
-                                                "inside height from the foot of the fins to the ceiling, at least fin_height")
-    return wide, high, wide * high, wide * high - sink.base_width * sink.fin_height
+                                                "inside height from the foot of the fins to the ceiling, at least fin_height"
+                                                + (", and with base_in_duct from under the base, at least fin_height + base_thickness" if base_in_duct else ""))
+    return _Duct(wide, high, wide * high, wide * high - sink.base_width * face, face, base_in_duct)
 
 
 def bypass_split(sink: PlateFinHeatSink, duct_flow: float, fluid: FluidState, *, duct_width: float | None = None,
-                 duct_height: float | None = None) -> BypassSplit:
+                 duct_height: float | None = None, base_in_duct: bool = False) -> BypassSplit:
     """How ``duct_flow`` [m^3/s] divides between the fins and the room around them in a duct larger than the fins.
 
     ``duct_width`` is the inside width of the duct across the fins and ``duct_height`` its inside height from the foot
-    of the fins to the ceiling; one left out is the size of the fins themselves. The base lies in the floor of the
-    duct, so room beside a base that stands free is not counted (Simons & Schmidt count it: for that give
-    ``split_duct_flow`` the areas). Where the heat sink stands across the duct does not matter: only the area of the
-    room does. The division is ``split_duct_flow`` with ``heat_sink_pressure_drop`` between the fins. With no room
-    around the fins all the air passes between them.
+    of the fins to the ceiling; one left out is the size of the fins themselves. The base then lies in the floor of the
+    duct, and the room is the section of the duct less the face of the fins, W_d H_d - W H.
+
+    With ``base_in_duct`` the heat sink stands on the floor of the duct, base and all: ``duct_height`` is then the
+    whole inside height, from under the base (left out: the fins and the base), and the room beside the base counts
+    too, W_d H_d - W (H + t_b), which is the bypass area of Simons & Schmidt.
+
+    Where the heat sink stands across the duct does not matter: only the area of the room does. The division is
+    ``split_duct_flow`` with ``heat_sink_pressure_drop`` between the fins. With no room around the heat sink all the
+    air passes between the fins.
     """
-    *_, room = _duct(sink, duct_width, duct_height)
+    room = _duct(sink, duct_width, duct_height, base_in_duct).room
     if room <= 0.0:
         return BypassSplit(duct_flow, duct_flow, 0.0, heat_sink_pressure_drop(sink, duct_flow, fluid))
     return split_duct_flow(duct_flow, sink.flow_area, room, fluid.density, lambda flow: heat_sink_pressure_drop(sink, flow, fluid))
@@ -301,8 +338,8 @@ def spreading_resistance(width: float, length: float, thickness: float, conducti
     W, L, t, k, h = (_positive(name, value, zero=name == "thickness") for name, value in (
         ("width", width), ("length", length), ("thickness", thickness), ("conductivity", conductivity), ("film_coefficient", film_coefficient)))
     w, l = _positive("source_width", source_width), _positive("source_length", source_length)
-    across, along = (float(v) for v in offset)
-    edge = 1e-9 * max(W, L)
+    across, along = _two_numbers("offset", offset)
+    edge = SAME_SIZE * max(W, L)
     if abs(across) + 0.5 * w > 0.5 * W + edge or abs(along) + 0.5 * l > 0.5 * L + edge:
         raise InputError("the heat source reaches beyond the base", code="bad_value",
                          hint="make the source smaller or move it: its offset is measured from the middle of the base to the middle of the source")
@@ -310,12 +347,23 @@ def spreading_resistance(width: float, length: float, thickness: float, conducti
         raise NotSupportedError(
             f"a heat source under 1/{1.0 / SMALLEST_SOURCE_RATIO:.0f} of the side of the base is not built: the spreading series is not summed that far",
             code="tiny_heat_source_not_supported", hint="use a conduction study of the base with the source as a heated face")
-    w, l = min(w, W), min(l, L)
+    w, l = W if w > W or _same_size(w, W) else w, L if l > L or _same_size(l, L) else l
     if w == W and l == L:
         return 0.0
     z, tanh, weight, rest = _spreading_waves(W, L, t, w, l, across, along)
     biot = h / k
     return (rest + float(weight @ ((z + biot * tanh) / (z * tanh + biot)))) / (k * W * L)
+
+
+def _two_numbers(name: str, pair: Sequence[float]) -> tuple[float, float]:
+    """``pair`` as two finite numbers. A comparison with a NaN is never true, so one would pass every check of a range."""
+    try:
+        first, second = (float(value) for value in pair)
+    except (TypeError, ValueError):
+        raise InputError(f"{name} must be two numbers, got {pair!r}", code="bad_value") from None
+    if not (math.isfinite(first) and math.isfinite(second)):
+        raise InputError(f"{name} must be two finite numbers, got {(first, second)}", code="bad_value")
+    return first, second
 
 
 def _positive(name: str, value: float, *, zero: bool = False) -> float:
@@ -345,6 +393,7 @@ def heat_sink_estimate(
     source_width: float | None = None,
     source_length: float | None = None,
     source_offset: tuple[float, float] = (0.0, 0.0),
+    base_in_duct: bool = False,
 ) -> HeatSinkEstimate:
     """Thermal resistance (and pressure drop) of a plate-fin heat sink.
 
@@ -356,12 +405,15 @@ def heat_sink_estimate(
     ``duct_width`` and ``duct_height`` [m] are a duct larger than the face of the fins, as ``bypass_split`` takes
     them. ``flow_rate`` and ``approach_velocity`` are then the air in the duct, and only part of it passes between
     the fins; ``channel_velocity`` stays the speed between the fins, and the duct flow it takes is worked out.
+    With ``base_in_duct`` the heat sink stands on the floor of the duct, base and all: ``duct_height`` is then
+    measured from under the base, the room beside the base counts, and ``approach_velocity`` is the speed over that
+    whole section. A duct within one part in 1e9 of the size of the heat sink is no duct.
 
     ``source_width`` (across the fins) and ``source_length`` (along them) [m] are a heat source smaller than the base,
     its centre ``source_offset`` (across, along) from the centre of the base; one left out is the whole side of the
-    base. ``spreading_resistance`` of the base plate is then part of ``resistance``, with the fins taken as an even
-    film on the plate, and the base temperature is the mean over the source. The formulas for the fins see the
-    temperature that the base would have without the spreading.
+    base, and so is one within one part in 1e9 of it. ``spreading_resistance`` of the base plate is then part of
+    ``resistance``, with the fins taken as an even film on the plate, and the base temperature is the mean over the
+    source. The formulas for the fins see the temperature that the base would have without the spreading.
 
     ``limits`` holds resistances to compare against: ``perfect_fins`` (efficiency 1, a lower bound),
     ``exact_convective_tip`` (the full straight-fin formula in place of the efficiency), ``bare_base`` (same film
@@ -383,15 +435,15 @@ def heat_sink_estimate(
         area = sink.flow_area
         flow = (flow_rate if flow_rate is not None else
                 approach_velocity * sink.base_width * sink.fin_height if approach_velocity is not None else channel_velocity * area)
-    duct = _duct(sink, duct_width, duct_height)
-    if duct[3] <= 0.0:
-        duct = None  # no room around the fins
+    duct = _duct(sink, duct_width, duct_height, base_in_duct)
+    if approach_velocity is not None and (duct.room > 0.0 or base_in_duct):
+        flow = approach_velocity * duct.area  # the speed in front of everything that stands in the duct
+    if duct.room <= 0.0:
+        duct = None  # no room around the heat sink
     elif not forced:
         raise NotSupportedError("a duct around the heat sink in still air is not built: the natural convection formula is for fins open to the room",
                                 code="duct_in_still_air_not_supported",
                                 hint="leave duct_width and duct_height out, or give a fan, which moves the air through the duct")
-    elif approach_velocity is not None:
-        flow = approach_velocity * duct[2]
     source = _source(sink, source_width, source_length, source_offset)
 
     def at(Tb: float) -> HeatSinkEstimate:
@@ -435,7 +487,7 @@ def _capacity(flow: float, fluid: FluidState) -> float:
 def _source(sink: PlateFinHeatSink, width: float | None, length: float | None,
             offset: tuple[float, float]) -> tuple[float, float, tuple[float, float]] | None:
     """The heat source as ``(width, length, offset)``, or None when the heat enters over the whole base."""
-    across, along = (float(v) for v in offset)
+    across, along = _two_numbers("source_offset", offset)
     if width is None and length is None:
         if across != 0.0 or along != 0.0:
             raise InputError("source_offset is given without a heat source", code="missing_value",
@@ -443,10 +495,14 @@ def _source(sink: PlateFinHeatSink, width: float | None, length: float | None,
         return None
     wide = sink.base_width if width is None else _positive("source_width", width)
     long = sink.length if length is None else _positive("source_length", length)
+    if _same_size(wide, sink.base_width):
+        wide = sink.base_width
+    if _same_size(long, sink.length):
+        long = sink.length
     if wide > sink.base_width or long > sink.length:
         raise InputError("the heat source is larger than the base", code="bad_value",
                          hint="source_width lies across the fins, along base_width; source_length lies along the fins, along length")
-    if wide == sink.base_width and long == sink.length and across == 0.0 and along == 0.0:
+    if wide == sink.base_width and long == sink.length and abs(across) <= SAME_SIZE * wide and abs(along) <= SAME_SIZE * long:
         return None
     if sink.base_thickness <= 0.0:
         raise InputError("a heat source smaller than the base needs base_thickness: the heat spreads sideways in the base plate",
@@ -474,7 +530,7 @@ def _under_the_spreading(at: Callable[[float], HeatSinkEstimate], fins: Callable
 
 def _estimate_at(sink: PlateFinHeatSink, Tb: float, flow: float | None, Ta: float, pressure: float,
                  emissivity: float | None, Ts: float, gravity: float, fluid: FluidState | None, tip: Tip,
-                 duct: tuple[float, float, float, float] | None = None, flow_is_in_duct: bool = True,
+                 duct: _Duct | None = None, flow_is_in_duct: bool = True,
                  source: tuple[float, float, tuple[float, float]] | None = None) -> HeatSinkEstimate:
     b, H, L, N = sink.spacing, sink.fin_height, sink.length, sink.fin_count
     state = fluid or air(0.5 * (Tb + Ta), pressure)
@@ -486,22 +542,29 @@ def _estimate_at(sink: PlateFinHeatSink, Tb: float, flow: float | None, Ta: floa
     around = ""
     if flow is not None:
         if duct is not None:  # only part of the air passes between the fins
-            wide, high, _, room = duct
-            split = split_duct_flow(flow, sink.flow_area, room, state.density, lambda q: heat_sink_pressure_drop(sink, q, state),
+            wide, high = duct.wide, duct.high
+            split = split_duct_flow(flow, sink.flow_area, duct.room, state.density, lambda q: heat_sink_pressure_drop(sink, q, state),
                                     fin_flow=None if flow_is_in_duct else flow)
             flow = split.fin_flow
             extra = {"duct_flow_rate": split.duct_flow, "bypass_fraction": split.bypass_fraction}
-            around = (f" Of the air in the duct ({1e3 * wide:.4g} x {1e3 * high:.4g} mm at the fins), {100 * split.bypass_fraction:.0f} % passes around "
+            measured, floor = (("with the base in it", "the heat sink stands on the floor of the duct, so the room beside its base counts too.")
+                               if duct.base_inside else ("at the fins", "the base lies in the floor of the duct."))
+            around = (f" Of the air in the duct ({1e3 * wide:.4g} x {1e3 * high:.4g} mm {measured}), {100 * split.bypass_fraction:.0f} % passes around "
                       "the fins: it leaves them at the pressure of the air between them and loses nothing on its way (Simons & Schmidt, "
-                      "Electronics Cooling, May 1997). Friction around the fins is left out, side and top room count alike, and the "
-                      "base lies in the floor of the duct.")
-            narrow = [f"{1e3 * gap:.3g} mm {where} the fins" for gap, where in ((0.5 * (wide - sink.base_width), "beside"), (high - H, "above")) if 0.0 < gap < b]
+                      f"Electronics Cooling, May 1997). Friction around the fins is left out, side and top room count alike, and {floor}")
+            narrow = [f"{1e3 * gap:.3g} mm {where} the fins" for gap, where in ((0.5 * (wide - sink.base_width), "beside"), (high - duct.face, "above")) if 0.0 < gap < b]
             if narrow:
                 flags.append(f"the room of {' and '.join(narrow)} is narrower than the gap between two fins ({1e3 * b:.3g} mm): friction in it, "
                              "which is left out, lets less air pass around the fins than estimated")
         V = flow / sink.flow_area
         Dh = 2.0 * b * H / (b + H)
         Re = corr.reynolds(V, Dh, state)
+        if corr.LAMINAR_DUCT_LIMIT < Re < corr.TURBULENT_DUCT_LIMIT:
+            laminar, turbulent = _blend_ends(Dh / L, min(b, H) / max(b, H))
+            if laminar > turbulent:  # see fin_channel_friction
+                flags.append(f"the flow is between laminar and turbulent (Re {Re:.0f}) and the fins are only {L / Dh:.2g} hydraulic diameters long: "
+                             "for fins this short the turbulent friction formula gives less pressure loss at Re 4000 than the laminar one at "
+                             "Re 2300, so between the two the loss to friction falls as the flow rises, and the pressure drop is not reliable here")
         if Re <= corr.LAMINAR_DUCT_LIMIT:
             result = corr.fin_channel_forced(corr.reynolds(V, b, state) * b / L, state.prandtl)
             h = result.nusselt * state.conductivity / b
@@ -627,6 +690,8 @@ def fan_operating_point(
 
     Curves are functions of flow or (flow, pressure) points, joined by a shape-preserving cubic. Where they
     cross more than once (a fan with a stall dip) the stable crossing at the highest flow is returned, with a flag.
+    A second flag says so when the system curve falls with rising flow between the crossings: the cause can then be
+    the system and not the fan (``fin_channel_friction`` of very short fins does that between Re 2300 and 4000).
     ``max_flow`` bounds the search and is needed only when both curves are functions.
     """
     fan, fan_end = _as_curve(fan_curve, "fan")
@@ -635,7 +700,8 @@ def fan_operating_point(
     if not ends:
         raise InputError("max_flow is needed when both curves are functions", code="missing_value")
     grid = np.linspace(0.0, min(ends), FAN_SEARCH_POINTS)
-    gap = np.array([fan(q) - load(q) for q in grid])
+    lost = np.array([load(q) for q in grid])
+    gap = np.array([fan(q) for q in grid]) - lost
     # a stable crossing goes from "fan stronger" to "system stronger" as the flow rises
     stable = [i for i in range(len(grid) - 1) if gap[i] > 0.0 >= gap[i + 1]]
     crossings = int(np.count_nonzero(np.sign(gap[:-1]) * np.sign(gap[1:]) < 0)) + int(np.count_nonzero(gap[1:-1] == 0.0))
@@ -651,6 +717,11 @@ def fan_operating_point(
     flags = []
     if crossings > 1:
         flags.append("the curves cross more than once: the fan can settle at a lower flow (stall)")
+        crossed = np.flatnonzero(np.sign(gap[:-1]) * np.sign(gap[1:]) <= 0)  # the steps of the grid with a crossing
+        falls = crossed[0] + np.flatnonzero(np.diff(lost[crossed[0]:crossed[-1] + 2]) < 0.0)
+        if len(falls):  # a real resistance loses more pressure at a higher flow
+            flags.append(f"between the crossings the system loses less pressure as the flow rises ({grid[falls[0]]:.4g} to {grid[falls[-1] + 1]:.4g} m^3/s): "
+                         "the curves can cross more than once because of that, without a stall of the fan")
     step = grid[1] - grid[0]
     if fan(min(q + step, grid[-1])) > fan(max(q - step, 0.0)):
         flags.append("the fan curve rises with flow here: the operating point is in the fan's unstable (stall) region")
