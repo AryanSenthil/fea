@@ -16,9 +16,11 @@ from fea.core.errors import InputError, JobCancelled, NotSupportedError
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.materials import Material
 from fea.core.study import (
+    Amplitude,
     Convection,
     FixedTemperature,
     Frictionless,
+    InternalHeat,
     MaterialAssignment,
     SolverOptions,
     StudySpec,
@@ -104,6 +106,11 @@ def test_a_cooling_block_with_bdf2_and_what_the_result_says(block):
                 assert result.summary["time_scheme"] == "bdf2" and timed["scheme"] == "bdf2" and timed["start_steps"] == 2
                 assert result.provenance.options["heat_time_scheme"] == "bdf2"
                 assert len(said) == 1 and "can pass the value it is heading for" in said[0] and "0.8 %" in said[0] and "2.2 %" in said[0]
+                # the order is not claimed across a jump of a power between two step ends, and the two figures are
+                # said to be those of one part, with what fields gave (tests/fem/test_thermal_bdf2.py measures them)
+                assert "falls by four when the time step is halved, as long as no power jumps between two step ends" in said[0]
+                assert "the error is first order there" in said[0] and "Those are the figures of one such part" in said[0]
+                assert all(figure in said[0] for figure in ("1.0 %", "1.2 %", "1.4 %"))
             else:  # the default: nothing new in the summary or the notes
                 assert "time_scheme" not in result.summary and timed["scheme"] == "backward_euler" and not said
                 assert result.provenance.options["heat_time_scheme"] == "backward_euler"
@@ -117,10 +124,15 @@ def test_a_cooling_block_with_bdf2_and_what_the_result_says(block):
     assert errors["bdf2", 20] < 1e-3 < errors[None, 20]
 
 
-def test_with_a_step_that_adapts_bdf2_takes_fewer_steps_and_the_notes_name_the_order(block):
+@pytest.mark.parametrize("kind", ["thermal", "thermal_stress"])
+def test_with_a_step_that_adapts_bdf2_takes_fewer_steps_and_the_notes_name_the_order(block, kind):
+    """Both kinds of study hand the scheme to the note of the step that adapts (each has its own call for it)."""
+    more = {"supports": [Frictionless(faces=faces(*ALL))]} if kind == "thermal_stress" else {}
     found = {}
     for scheme in ("backward_euler", "bdf2"):
-        spec = cooling(duration=6 * TAU, interval=TAU / 2, extra={"adaptive_time_step": True, "heat_time_scheme": scheme})
+        spec = study(kind, COPPER, duration=6 * TAU, first=TAU / 10, interval=TAU / 2, start=T_HOT,
+                     extra={"adaptive_time_step": True, "heat_time_scheme": scheme},
+                     thermal=[Convection(faces=faces(*ALL), coefficient=H_FILM, ambient_temperature=T_AIR)], **more)
         result = run_study(block, spec, {1: COPPER}, confidence=False)
         assert [s.value for s in result.steps] == pytest.approx([TAU / 2 * k for k in range(13)], rel=1e-12)
         worst = max(float(np.abs(s.node_fields["temperature"] - (T_AIR + (T_HOT - T_AIR) * np.exp(-s.value / TAU))).max())
@@ -131,11 +143,12 @@ def test_with_a_step_that_adapts_bdf2_takes_fewer_steps_and_the_notes_name_the_o
         if scheme == "bdf2":
             assert adapts[0].endswith("the scheme is BDF2, second order, so a tighter tolerance costs steps as the cube root does")
             assert result.summary["time_scheme"] == "bdf2" and result.provenance.model_extra["transient"]["scheme"] == "bdf2"
+            assert sum(BDF2_NOTE in note for note in result.provenance.notes) == 1
         else:
             assert adapts[0].endswith("the scheme is backward Euler, first order, so a tighter tolerance costs steps as the square root does")
             assert "time_scheme" not in result.summary
-    print(f"[measured] steps and worst error at the stored times: {found}")
-    # measured: backward Euler 117 steps with 4.7e-3, BDF2 42 steps with 1.2e-3
+    print(f"[measured] {kind}: steps and worst error at the stored times: {found}")
+    # measured, both kinds: backward Euler 117 steps with 4.7e-3, BDF2 42 steps with 1.2e-3
     assert found["bdf2"][0] < 0.6 * found["backward_euler"][0] and found["bdf2"][1] < 0.5 * found["backward_euler"][1]
     assert found["bdf2"][1] < 3e-3
 
@@ -225,6 +238,33 @@ def test_the_heat_balance_of_the_end_is_made_on_a_run_too_long_to_keep_every_ste
         assert long.summary[key] == pytest.approx(kept.summary[key], rel=1e-12)
     assert np.array_equal(long.steps[-1].node_fields["temperature"], kept.steps[-1].node_fields["temperature"])
     assert check(long, "thermal_balance").message == check(kept, "thermal_balance").message
+
+
+@pytest.mark.parametrize("scheme", ["backward_euler", "bdf2"])
+@pytest.mark.parametrize("kind", ["thermal", "thermal_stress"])
+def test_the_heat_balance_of_a_run_that_ends_on_a_jump_of_a_power_is_made_with_the_power_its_last_step_took(block, kind, scheme):
+    """A block in air is heated with 1 W, 2 W from half the run on, and the power is gone at the very end of the run.
+
+    Both jumps are step ends. A BDF2 step that ends on a jump takes the power from before it, so the heat balance of
+    the end is made with the 2 W, and closes. (Made with the power after the jump, none, it would be off by what the
+    2 W are of the flows.) Backward Euler takes the power after the jump, as it always did: nothing comes in at the end.
+    """
+    more = {"supports": [Frictionless(faces=faces(*ALL))]} if kind == "thermal_stress" else {}
+    spec = study(kind, COPPER, duration=TAU, first=TAU / 10, start=T_AIR, extra={"heat_time_scheme": scheme},
+                 thermal=[Convection(faces=faces(*ALL), coefficient=H_FILM, ambient_temperature=T_AIR),
+                          InternalHeat(bodies=BodiesById(ids=[1]), power=2.0, amplitude="on")],
+                 amplitudes=[Amplitude(name="on", points=[(0.0, 0.5), (TAU / 2, 0.5), (TAU / 2, 1.0), (TAU, 1.0), (TAU, 0.0)])], **more)
+    result = run_study(block, spec, {1: COPPER}, confidence=False)
+    summary, timed = result.summary, result.provenance.model_extra["transient"]
+    print(f"[measured] {kind}, {scheme}: heat in {summary['heat_in']:.6f} W, out {summary['heat_out']:.6f} W, stored "
+          f"{summary['heat_stored_rate']:.6f} W, balance closes to {summary['heat_imbalance_relative']:.1e}")
+    assert check(result, "thermal_balance").status == "pass" and summary["heat_imbalance_relative"] < 1.5e-10  # measured 7.7e-12, 1.2e-11
+    if scheme == "bdf2":
+        assert summary["heat_in"] == pytest.approx(2.0, rel=1e-9) and summary["heat_stored_rate"] > 0.5  # still warming
+        assert timed["restarts"] == 1  # after the jump at half the run; no step follows the one at the end
+    else:
+        assert summary["heat_in"] == pytest.approx(0.0, abs=1e-9) and summary["heat_stored_rate"] < -0.3  # the power is gone: it cools
+        assert "restarts" not in timed
 
 
 # ----------------------------------------------------------------- thermal stress

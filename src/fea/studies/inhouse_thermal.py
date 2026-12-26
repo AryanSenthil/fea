@@ -103,9 +103,15 @@ def _time_scheme(run: Run) -> str:
     scheme = thermal.check_time_scheme(run.option("heat_time_scheme"))
     if scheme == thermal.BDF2:
         run.note(f"the temperatures are integrated in time with BDF2, second order: the error falls by four when the time step is "
-                 f"halved; its first {thermal.BDF2_START_STEPS} steps are backward Euler. A part of the solution whose own time "
-                 "constant is near the time step can pass the value it is heading for, by up to 0.8 % of its change after a sudden "
-                 "start and 2.2 % after a jump of a power; backward Euler, the default, never does")
+                 "halved, as long as no power jumps between two step ends. A jump of a power on a step end keeps the order (the "
+                 "step that ends there takes the power from before the jump, and the scheme starts again after it); one between "
+                 "two step ends reaches the model as if it fell halfway between them, and with equal steps the error is first "
+                 f"order there. The first {thermal.BDF2_START_STEPS} steps, and those after such a jump, are backward Euler. A part "
+                 "of the solution whose own time constant is near the time step can pass the value it is heading for, by up to "
+                 "0.8 % of its change after a sudden start or a jump of a power on a step end, and 2.2 % after a jump between two "
+                 "step ends. Those are the figures of one such part: a temperature is a sum of parts, and with steps of two to "
+                 "three time constants of the slowest one the corner between hot walls went above them by 1.0 % of their jump "
+                 "(one wall), 1.2 % (two) and 1.4 % (three); backward Euler, the default, never does")
     return scheme
 
 
@@ -234,7 +240,8 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any, solver: Study
                                     meta={"time_step": float(own)}))
         last = result.temperatures[-1]
         # with the rate of the last step as the scheme has it, whatever was stored of the steps before
-        balance = thermal.heat_balance(system, last, capacity=capacity, rate=result.final_rate, time=float(result.times[-1]))
+        # and with the powers as that step took them (a BDF2 step that ends on a jump of a power: from before the jump)
+        balance = thermal.heat_balance(result.system_at(system), last, capacity=capacity, rate=result.final_rate)
         check = heat_balance_check(system, last, balance)
         extra = _balance_summary(balance)
     for text in result.notes:
@@ -371,8 +378,9 @@ def run_transient_thermal_stress(run: Run) -> Output:
     put_peak(summary, "max_temperature_over_time", temperatures, what="the temperature over the kept steps")
     put_peak(summary, "min_temperature_over_time", temperatures, what="the temperature over the kept steps", lowest=True)
     # with the rate of the last step as the scheme has it, whatever was stored of the steps before
-    balance = thermal.heat_balance(solution.thermal_system, last.temperature, capacity=solution.capacity, rate=heat.final_rate,
-                                   time=times[-1])
+    # and with the powers as that step took them (a BDF2 step that ends on a jump of a power: from before the jump)
+    balance = thermal.heat_balance(heat.system_at(solution.thermal_system), last.temperature, capacity=solution.capacity,
+                                   rate=heat.final_rate)
     checks.append(heat_balance_check(solution.thermal_system, last.temperature, balance))
     summary.update(_balance_summary(balance))
     run.info["transient"] = {
