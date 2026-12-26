@@ -1606,8 +1606,9 @@ def _transient_options(run: _Run, tr) -> None:
                     "Use scheme 'implicit' for quasi-static, or a dynamic study for an explicit run.", subject="transient.scheme")
     if thermal and tr.scheme == "explicit":
         run.add("transient_options", "fail",
-                "The transient thermal study asks for the explicit scheme. Heat conduction is stepped implicitly (backward "
-                "Euler) only, so both solvers refuse it.", "Set transient.scheme to 'implicit'.", subject="transient.scheme", final=True)
+                "The transient thermal study asks for the explicit scheme. Heat conduction is stepped with an implicit scheme "
+                "only (backward Euler, or BDF2 in-house), so both solvers refuse it.", "Set transient.scheme to 'implicit'.",
+                subject="transient.scheme", final=True)
 
 
 def _event_scale(run: _Run, tr) -> None:
