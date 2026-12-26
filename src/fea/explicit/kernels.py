@@ -296,7 +296,7 @@ def kernels(dtype: str) -> SimpleNamespace:
         v[i] = V(S(vh[0]), S(vh[1]), S(vh[2]))
         u[i] = ui
 
-    def element_kernel(heat: bool, damp: bool, peak: bool):
+    def element_kernel(heat: bool, damp: bool, peak: bool, wide: bool = False):
         """The element kernel, without or with thermal strain, without or with stiffness damping, and without or with
         the highest stress of every element. They are kernels from one text: where ``heat`` is false the lines for
         thermal strain are left out when the kernel is compiled, so a run without heat pays nothing for them (as one
@@ -306,9 +306,21 @@ def kernels(dtype: str) -> SimpleNamespace:
         6.6 % on 96,000 elements on one RTX A6000, linear and neo-Hookean material, single and double precision).
 
         Each of them is a module of its own, so that only the one a run uses is compiled: as kernels of the one module
-        of the other kernels, all eight were built at the first run on a machine, used or not."""
+        of the other kernels, all eight were built at the first run on a machine, used or not.
 
-        @wp.kernel(enable_backward=False, module=f"{mod}_element_{int(heat)}{int(damp)}{int(peak)}")
+        ``wide`` makes the kernel of a step of the material law with no time in it (``internal_forces`` with the plastic
+        model), which single precision needs. The kernels of the time loop read the velocity at the nodes in the working
+        precision and take its differences inside the element, which costs the small steps of a run nothing. In a step
+        with no time in it the velocity is the change of displacement of the whole step, and that may be a far turn
+        of the body: its differences inside an element are then a small share of it, the smaller the more elements the
+        body has across. The kernel made with ``wide`` reads it in double precision and takes the differences there, as
+        every kernel does with the displacement. Measured in single precision on a yielded steel bar of 1600 elements
+        along, turned by 137 degrees in one step: forces wrong by 6.1 % of their largest and stress by 4.1 % read in
+        single precision (less its mean over the bar), by 0.02 % and 0.04 % read in double."""
+
+        vel_type = wp.vec3d if wide else V  # the velocity array the kernel takes
+
+        @wp.kernel(enable_backward=False, module=f"{mod}_element_{int(heat)}{int(damp)}{int(peak)}" + ("_wide" if wide else ""))
         def element_forces(
             conn: wp.array2d(dtype=wp.int32),
             mat: wp.array(dtype=wp.int32),
@@ -323,7 +335,7 @@ def kernels(dtype: str) -> SimpleNamespace:
             wdet: wp.array(dtype=V4),
             gm: wp.array2d(dtype=V6),
             u: wp.array(dtype=wp.vec3d),
-            v: wp.array(dtype=V),
+            v: wp.array(dtype=vel_type),
             scal: wp.array(dtype=f64),
             b1: S,
             b2: S,
@@ -386,7 +398,10 @@ def kernels(dtype: str) -> SimpleNamespace:
             for a in range(10):
                 n = conn[e, a]
                 ue[a] = relative(u, n, u0)  # a rigid shift of the element changes no gradient
-                ve[a] = v[n] - v0
+                if wp.static(wide):
+                    ve[a] = relative(v, n, v0)  # the change of a whole step: its differences are taken in double precision
+                else:
+                    ve[a] = v[n] - v0
             w4 = wdet[e]
             moment = M()  # sum of w * wave * grad N_a (x) grad N_a / m_a, scaled: its largest eigenvalue bounds the frequency
             fwd = eye  # F^-1 at the integration point (the identity for the linear model)
@@ -582,6 +597,11 @@ def kernels(dtype: str) -> SimpleNamespace:
     #: the element kernel by (thermal strain, stiffness damping, highest stress of every element)
     element_kernels = {(heat, damp, peak): element_kernel(heat, damp, peak)
                        for heat in (False, True) for damp in (False, True) for peak in (False, True)}
+    #: the element kernel of a step of the material law with no time in it, by (thermal strain, highest stress of every
+    #: element): the one that reads the change of displacement of the step in double precision. In double precision
+    #: the kernels of the time loop do, so they are these.
+    wide_kernels = {(heat, peak): element_kernels[heat, False, peak] if S is wp.float64 else element_kernel(heat, False, peak, True)
+                    for heat in (False, True) for peak in (False, True)}
     element_forces = element_kernels[False, False, True]
     element_forces_heat = element_kernels[True, False, True]
 
@@ -1052,7 +1072,7 @@ def kernels(dtype: str) -> SimpleNamespace:
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, element_forces_heat=element_forces_heat,
-        element_kernels=element_kernels,
+        element_kernels=element_kernels, wide_kernels=wide_kernels,
         gather_update=gather_update, slide_project=slide_project,
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,

@@ -2,9 +2,10 @@
 
 The step against the closed form of the law in uniaxial stress (yield stress, hardening curve, plastic strain, elastic
 unloading and loading again, each with the nodal forces of its stress); a pure volume change; the elastic law the model
-has below yield; a rigid turn of yielded material, near and far, alone and beside a part that stays; and the same steps
-against the plasticity of the implicit solver (``fea.nonlinear``), point by point at small strain and on a bar twisted
-in steps at finite strain. Then heat, a mesh with an elastic and a plastic body, and what is refused.
+has below yield; a rigid turn of yielded material, near, far and of a long body, alone and beside a part that stays;
+and the same steps against the plasticity of the implicit solver (``fea.nonlinear``), point by point at small strain
+and on a bar twisted in steps at finite strain. Then heat, a mesh with an elastic and a plastic body, what is refused,
+and which states are taken.
 
 A limit states the value measured beside it (on one RTX A6000) and is ten times that value, or says why it is not.
 """
@@ -296,10 +297,10 @@ def test_a_pure_volume_change_stays_elastic(stretch, dtype):
 
 
 #: The elastic law at a large stretch with a turn: Cauchy stress over Young's modulus (measured: 2.4e-15 in double
-#: precision, 6.7e-7 in single).
-ELASTIC_TOL = {"float64": 2.4e-14, "float32": 6.7e-6}
+#: precision, 5.9e-7 in single).
+ELASTIC_TOL = {"float64": 2.4e-14, "float32": 5.9e-6}
 #: Nodal forces at strains of 1e-8 against K u with the stiffness matrix of scikit-fem (measured: 1.3e-8 in double
-#: precision, which is the size of the strain: the law is not linear; 4.3e-7 in single).
+#: precision, which is the size of the strain: the law is not linear; 4.6e-7 in single, of which the limit is 9.4 times).
 SMALL_STRAIN_TOL = {"float64": 1.3e-7, "float32": 4.3e-6}
 
 
@@ -329,11 +330,12 @@ def test_below_yield_at_small_strain_the_forces_are_stiffness_times_displacement
 
 
 #: The same displacement below yield in one step and in two, by way of another shape turned by 40 degrees: stress and
-#: forces over their largest. Steel at strains of 0.1 % (measured: 1.3e-12 and 1.1e-12 in double precision), and material
+#: forces over their largest. Steel at strains of 0.1 % (measured: 1.1e-12 and 1.1e-12 in double precision), and material
 #: that cannot yield at strains of 10 % (measured: 1.1e-6 and 1.1e-6: the elastic shape change is kept at unit volume to
 #: third order in its size). In single precision the step that turns the material by 40 degrees at once loses digits that
-#: the small steps of a run keep (measured: 1.6e-3 and 7.0e-4 for steel, 8.2e-6 and 7.4e-6 at the large strains).
-TWO_STEP_TOL = {("steel", "float64"): 1.3e-11, ("steel", "float32"): 1.6e-2, ("strong", "float64"): 1.1e-5, ("strong", "float32"): 8.2e-5}
+#: the small steps of a run keep (measured: 7.1e-4 and 2.9e-4 for steel; 9.3e-6 and 4.1e-6 at the large strains, of
+#: which the limit is 8.8 times).
+TWO_STEP_TOL = {("steel", "float64"): 1.1e-11, ("steel", "float32"): 7.1e-3, ("strong", "float64"): 1.1e-5, ("strong", "float32"): 8.2e-5}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -352,46 +354,61 @@ def test_steps_in_which_nothing_yields_do_not_depend_on_the_way(name, size, dtyp
 
 
 # ---------------------------------------------------------------------------------- a turn of yielded material
-#: Yielded material turned by 137 degrees and moved in a second step, by about the size of the body (near) and by 112 m
-#: (far): stress and forces against the turned ones of the first step, over their largest, what the state holds against
-#: its turned values, and the plastic strain the turn added.
-#: In single precision a turn this far in one step loses digits that the small steps of a run keep, the same near and
-#: far: the change of displacement is rounded at the nodes, less its mean over the part of the mesh. (With the mean left
-#: in, the forces of the far case were wrong by six times their size.) In double precision the far case loses the digits
-#: that 112 m take from a displacement. Measured, in that order: 4.1e-12, 1.3e-11, 3.0e-12 and 2.6e-15 near and 7.9e-9,
-#: 5.0e-8, 7.9e-9 and 6.8e-12 far in double precision; 1.4e-3, 3.7e-3, 1.4e-3 and 7.5e-7 in single, near and far.
-TURN_STRESS_TOL = {("near", "float64"): 4.1e-11, ("far", "float64"): 7.9e-8, ("near", "float32"): 1.4e-2, ("far", "float32"): 1.4e-2}
-TURN_FORCE_TOL = {("near", "float64"): 1.3e-10, ("far", "float64"): 5.0e-7, ("near", "float32"): 3.7e-2, ("far", "float32"): 3.7e-2}
-TURN_HELD_TOL = {("near", "float64"): 3.0e-11, ("far", "float64"): 7.9e-8, ("near", "float32"): 1.4e-2, ("far", "float32"): 1.4e-2}
-TURN_STRAIN_TOL = {("near", "float64"): 2.6e-14, ("far", "float64"): 6.8e-11, ("near", "float32"): 7.5e-6, ("far", "float32"): 7.5e-6}
+#: Yielded material turned by 137 degrees in a second step: moved with it by about the size of the body (near) or by
+#: 112 m (far), or a bar of the same elements that is 200 times as long, 4 m, turned about one end (long). Stress and
+#: forces against the turned ones of the first step, over their largest, what the state holds against its turned
+#: values, and the plastic strain the turn added.
+#: In single precision a turn this far in one step loses digits that the small steps of a run keep, and it loses the
+#: same ones near, far and long: the element kernel of such a step reads the change of displacement in double
+#: precision and takes its differences inside the element, so neither a move of the body nor the number of its
+#: elements enters, only their shape (these are four times as long as wide; cubes lose a fifth of it, see
+#: ``internal_forces``). Read at the nodes in single precision, as a time step reads its velocity, the forces of the
+#: long bar were wrong by 90 % of their size and those of the far one by 5.9 times it; with the mean of the change
+#: taken off first, which is what this step did before, the far one was as the near one and the forces of the long one
+#: were wrong by 43 % (stress 6.3 %, plastic strain added 7.5e-5).
+#: In double precision the far and the long case lose the digits that 112 m and 4 m take from a displacement.
+#: Measured, in that order: 4.0e-12, 1.3e-11, 2.9e-12 and 2.5e-15 near, 7.9e-9, 5.0e-8, 7.9e-9 and 6.8e-12 far and
+#: 1.3e-9, 6.3e-9, 1.1e-9 and 7.1e-13 long in double precision; 1.1e-3, 2.9e-3, 8.7e-4 and 5.7e-7 in single, the same
+#: near, far and long to the last digit.
+TURN_STRESS_TOL = {("near", "float64"): 4.1e-11, ("far", "float64"): 7.9e-8, ("long", "float64"): 1.3e-8, "float32": 1.1e-2}
+TURN_FORCE_TOL = {("near", "float64"): 1.3e-10, ("far", "float64"): 5.0e-7, ("long", "float64"): 6.3e-8, "float32": 2.9e-2}
+TURN_HELD_TOL = {("near", "float64"): 3.0e-11, ("far", "float64"): 7.9e-8, ("long", "float64"): 1.1e-8, "float32": 8.7e-3}
+TURN_STRAIN_TOL = {("near", "float64"): 2.6e-14, ("far", "float64"): 6.8e-11, ("long", "float64"): 7.1e-12, "float32": 5.7e-6}
+
+
+def turn_limit(limits: dict, where: str, dtype: str) -> float:
+    """One limit in single precision, wherever the body is and however long: that is what the test is for."""
+    return limits["float32"] if dtype == "float32" else limits[where, dtype]
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("where", ["near", "far"])
+@pytest.mark.parametrize("where", ["near", "far", "long"])
 def test_a_rigid_turn_of_yielded_material_turns_its_stress_and_adds_no_plastic_strain(where, dtype):
     """The second step is a turn and a shift of the body as the first step left it. The stress, the forces and the elastic
-    shape change the state holds turn with it, and nothing yields further."""
-    mesh = bar()
+    shape change the state holds turn with it, and nothing yields further. Neither how far the body moves nor how many
+    elements it has along enters what single precision loses in such a step."""
+    mesh = box_mesh((4.0, 0.005, 0.005), (400, 2, 2)) if where == "long" else bar()
     first = homogeneous(mesh, np.eye(3) + np.array([[0.02, 0.012, 0.0], [0.0, -0.008, 0.006], [0.004, 0.0, -0.011]]))
     forces, stress, state = internal_forces(mesh, {1: STEEL}, first, dtype=dtype, options=J2)
     assert state.plastic_strain.min() > 0.015  # all of it has yielded (measured: 0.020)
     turn = rotation((1.0, 2.0, -0.5), np.deg2rad(137.0))
-    turned = (mesh.nodes + first) @ turn.T - mesh.nodes + np.array([0.02, -0.01, 0.03]) * (3000.0 if where == "far" else 1.0)
+    shift = {"near": 1.0, "far": 3000.0, "long": 0.0}[where]
+    turned = (mesh.nodes + first) @ turn.T - mesh.nodes + np.array([0.02, -0.01, 0.03]) * shift
     forces_turned, stress_turned, state_turned = internal_forces(mesh, {1: STEEL}, turned, dtype=dtype, options=J2, state=state)
 
     def with_the_body(values):
         full = turn @ matrix(values) @ turn.T
         return np.stack([full[..., 0, 0], full[..., 1, 1], full[..., 2, 2], full[..., 0, 1], full[..., 1, 2], full[..., 0, 2]], -1)
 
-    check(np.abs(stress_turned - with_the_body(stress)).max() / np.abs(stress).max(), TURN_STRESS_TOL[where, dtype], "stress")
-    check(np.abs(forces_turned - forces @ turn.T).max() / np.abs(forces).max(), TURN_FORCE_TOL[where, dtype], "forces")
+    check(np.abs(stress_turned - with_the_body(stress)).max() / np.abs(stress).max(), turn_limit(TURN_STRESS_TOL, where, dtype), "stress")
+    check(np.abs(forces_turned - forces @ turn.T).max() / np.abs(forces).max(), turn_limit(TURN_FORCE_TOL, where, dtype), "forces")
     check(np.abs(state_turned.elastic_shape - with_the_body(state.elastic_shape)).max() / np.abs(state.elastic_shape).max(),
-          TURN_HELD_TOL[where, dtype], "elastic shape change")
-    check(np.abs(state_turned.plastic_strain - state.plastic_strain).max(), TURN_STRAIN_TOL[where, dtype], "plastic strain")
+          turn_limit(TURN_HELD_TOL, where, dtype), "elastic shape change")
+    check(np.abs(state_turned.plastic_strain - state.plastic_strain).max(), turn_limit(TURN_STRAIN_TOL, where, dtype), "plastic strain")
 
 
 #: Two bars that share no node, of which one stays where it is: its forces against those before, over the largest
-#: (measured: 1.5e-15 in double precision, 8.2e-7 in single).
+#: (measured: 1.5e-15 in double precision; 9.9e-7 in single, of which the limit is 8.3 times).
 STAYED_TOL = {"float64": 1.5e-14, "float32": 8.2e-6}
 
 
@@ -399,8 +416,9 @@ STAYED_TOL = {"float64": 1.5e-14, "float32": 8.2e-6}
 def test_a_part_that_moves_far_from_another_keeps_the_digits_of_its_step(dtype):
     """Two yielded bars in one mesh that share no node. In the second step one stays, and the other is turned by 137
     degrees and moved 112 m. The bar that stayed has the forces it had; the one that moved has the answer of the far
-    case of the test above, to its limits. (The mean of the change of displacement is taken off part by part. With one
-    mean over the mesh the forces of the bar that moved were wrong by 5.8 times their size in single precision.)"""
+    case of the test above, to its limits. (The change of displacement is read in double precision, element by
+    element. Read at the nodes in single precision, the forces of the bar that moved were wrong by 5.9 times their
+    size.)"""
     one = bar()
     mesh, n = join([one, one]), one.n_nodes
     first_one = homogeneous(one, np.eye(3) + np.array([[0.02, 0.012, 0.0], [0.0, -0.008, 0.006], [0.004, 0.0, -0.011]]))
@@ -413,8 +431,8 @@ def test_a_part_that_moves_far_from_another_keeps_the_digits_of_its_step(dtype):
     forces_moved, _, state_moved = internal_forces(mesh, mats, moved, dtype=dtype, options=J2, state=state)
     largest = np.abs(forces).max()
     check(np.abs(forces_moved[:n] - forces[:n]).max() / largest, STAYED_TOL[dtype], "forces of the bar that stayed")
-    check(np.abs(forces_moved[n:] - forces[n:] @ turn.T).max() / largest, TURN_FORCE_TOL["far", dtype], "forces of the bar that moved")
-    check(np.abs(state_moved.plastic_strain - state.plastic_strain).max(), TURN_STRAIN_TOL["far", dtype], "plastic strain")
+    check(np.abs(forces_moved[n:] - forces[n:] @ turn.T).max() / largest, turn_limit(TURN_FORCE_TOL, "far", dtype), "forces of the bar that moved")
+    check(np.abs(state_moved.plastic_strain - state.plastic_strain).max(), turn_limit(TURN_STRAIN_TOL, "far", dtype), "plastic strain")
 
 
 # ------------------------------------------------------------------------- against the implicit solver's plasticity
@@ -489,7 +507,8 @@ def twisted(mesh, rate: float, turn: float) -> np.ndarray:
 #: and not ten times: the same twist in one step is 2.8 % from the implicit answer, and would pass at ten times.
 TWIST_FORCE_TOL, TWIST_STRAIN_TOL = 1e-2, 1e-3
 #: No net force and no net moment of the internal forces of the twisted bar, over the largest force and over that times
-#: the length of the bar (measured: 2.3e-15 and 4.3e-16 in double precision, 6.6e-7 and 3.9e-7 in single).
+#: the length of the bar (measured: 2.4e-15 and 1.7e-15 in double precision; 8.4e-7 and 4.2e-7 in single, of which the
+#: limit is 7.8 times).
 BALANCE_TOL = {"float64": 2.3e-14, "float32": 6.6e-6}
 
 
@@ -660,9 +679,9 @@ def test_a_state_that_no_material_holds_is_refused():
 
 
 #: A step of no length from a state at large elastic strain, the state the kernel made and one made by hand at a
-#: determinant of exactly one: the stress against that of the call before, over its largest (measured: 5.6e-16 and
-#: 8.0e-15 in double precision; 2.5e-6 and 3.1e-6 where the state or the call is in single precision).
-SAME_STATE_TOL = {"float64": 8e-14, "float32": 3.1e-5}
+#: determinant of exactly one: the stress against that of the call before, over its largest (measured: 3.8e-16 and
+#: 8.1e-15 in double precision; 2.5e-6 and 2.4e-6 where the state or the call is in single precision).
+SAME_STATE_TOL = {"float64": 8e-14, "float32": 2.5e-5}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

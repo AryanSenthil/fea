@@ -43,7 +43,7 @@ from fea.explicit.options import (
     SlidingPlane,
     ThermalStrain,
 )
-from fea.explicit.setup import build_reference, part_labels
+from fea.explicit.setup import build_reference
 from fea.fem.shape import tet10_grad, tet_rule, tri6_grad, tri6_shape, tri_rule_degree
 from fea.results.yield_limit import limit_to_yield
 
@@ -628,12 +628,15 @@ class _Run:
         self.body_sums = _body_blocks(wp, mesh, materials, self.bodies, dev) if 1 < len(self.bodies) <= MAX_BODY_SERIES else None
 
     # ---------------------------------------------------------------- launches
-    def _launch_forces(self) -> None:
+    def _launch_forces(self, material_step: bool = False) -> None:
         wp, k, dev = self.wp, self.k, self.dev
+        kernel, v = k.element_kernels[self.n_therm > 0, self.beta > 0.0, self.follow_peak], self.v
+        if material_step:  # the change of displacement of a whole step is no small number: it is read in double precision
+            kernel, v = k.wide_kernels[self.n_therm > 0, self.follow_peak], self.vel
         wp.launch(
-            k.element_kernels[self.n_therm > 0, self.beta > 0.0, self.follow_peak], dim=self.ne, device=dev,
+            kernel, dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.hard_off, self.hard_eps, self.hard_sig,
-                    self.dnref, self.jit, self.wdet, self.gm, self.u, self.v, self.scal, self.b1, self.b2,
+                    self.dnref, self.jit, self.wdet, self.gm, self.u, v, self.scal, self.b1, self.b2,
                     self.ebar, self.alpha, self.dt_elem, self.floc, self.e_plast, self.e_visc, self.qv_ip,
                     self.cnt, self.amp_therm, self.therm, self.n_therm, self.x_ip, self.g_ip, self.e_heat,
                     self.beta, self.sd_ip, self.e_damp, self.vm_peak],
@@ -724,20 +727,19 @@ class _Run:
         that change. That velocity is no speed of the material: the bulk viscosity and the stiffness damping are off
         for this evaluation, and the forces are those of the material alone.
 
-        The kernel reads the velocity at the nodes in the working precision and takes its differences inside an
-        element. A shift of a part of the mesh that shares no node with the rest changes none of them, so the mean of
-        the change over every such part is taken off first: in single precision it would cost the digits of the rest
-        (measured on a yielded bar turned by 137 degrees and moved 100 m in one step: the forces were wrong by six
-        times their size with the shift in, and by 0.4 % without it, which is what the turn alone costs)."""
+        The kernels of the time loop read the velocity at the nodes in the working precision and take its differences
+        inside an element. The change of a whole step may be a far turn of the body or a far move of a part of it, of
+        which those differences are a small share, so this step runs the element kernel that reads the change in
+        double precision (``wide_kernels``; in double precision every element kernel does). Read in single precision
+        a turn cost the more digits the more elements the body has along (measured on a yielded steel bar turned by
+        137 degrees about one end in one step, the mean of the change over the bar taken off first: forces wrong by
+        0.37 % of their largest with 2 elements along and by 43 % with 400 of the same elements; read in double
+        precision 0.29 % with either), and a far move cost all of them (forces wrong by 5.9 times their size at 112 m,
+        with nothing taken off)."""
         change = displacement - start.displacement
-        count, part = part_labels(self.mesh)
-        in_part = part >= 0  # a node that no element uses is in none, and no element reads it
-        sums = np.zeros((count, 3))
-        np.add.at(sums, part[in_part], change[in_part])
-        change[in_part] -= (sums / np.bincount(part[in_part], minlength=count)[:, None])[part[in_part]]
         self.u.assign(displacement)
         self.vel.assign(change)
-        if self.vel is not self.v:
+        if self.vel is not self.v:  # its copy in the working precision, kept in step with it
             self.v.assign(change.astype(self.npf))
         self.ebar.assign(start.elastic_shape.astype(self.npf))
         self.alpha.assign(start.plastic_strain.astype(self.npf))
@@ -746,7 +748,7 @@ class _Run:
         self.cnt.assign(np.array([0], np.int32))
         viscous = self.b1, self.b2, self.beta
         self.b1 = self.b2 = self.beta = 0.0  # with no stiffness damping the kernel is the one compiled without it
-        self._launch_forces()
+        self._launch_forces(material_step=True)
         self.b1, self.b2, self.beta = viscous
 
     def capture(self) -> None:
@@ -1029,11 +1031,14 @@ def internal_forces(
       model at ``displacement``; it is the stress after that one step.
     * The stress is the nodal stress as a run stores it: where material has yielded it is cut back to what the
       material can carry (``fea.results.yield_limit``). ``state`` holds the values of the integration points.
-    * In single precision the change of displacement of the step is held at the nodes in single precision, as the
-      velocity of a time step is. The small steps of a run lose nothing by that, and a move of a body as a whole
-      costs nothing, however far. One call that turns a body far loses digits (measured on yielded steel turned by
-      137 degrees in one call: 0.4 % of the forces and 0.1 % of the stress, against 1e-11 in double precision, the
-      default).
+    * In single precision a run holds the velocity of a time step at the nodes in single precision, which costs its
+      small steps nothing. The change of displacement of one call is no small step, so this step reads it in double
+      precision and takes its differences inside each element: a move of a body as a whole costs nothing, however
+      far, and the number of elements of the body does not enter. One call that turns a body far still loses digits
+      in the arithmetic of the element, by the shape of the element (measured on yielded steel turned by 137 degrees
+      in one call: 0.29 % of the forces and 0.11 % of the stress with elements four times as long as wide, 0.04 % and
+      0.07 % with cubes, the same with 48 elements and with 384000; in double precision, the default, 1e-11 on a bar
+      of 2 cm and 6e-9 on one of 4 m).
 
     Elements of a body with an elastic model are evaluated as in any call, and hold zeros in the state.
 
