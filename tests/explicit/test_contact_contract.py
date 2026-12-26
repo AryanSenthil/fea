@@ -349,6 +349,44 @@ def test_step_lowers_the_bound_by_the_rule_of_the_contract_and_writes_no_other_s
     assert scal.numpy()[contract.SCAL_DT_LAST] <= after[contract.SCAL_DT_LAST]
 
 
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_step_of_the_contact_module_raises_the_bound_by_no_more_than_rounding(scheme):
+    """The one case in which ``step`` does not lower the bound: a frequency floor of zero by the options, and nothing in contact.
+    The rule then adds nothing, and the bound comes back from it a few units in the last place higher or lower."""
+    wp = warp(cpu_only=True)
+    mesh = box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, 1.0e-3))  # a millimetre above the wall: nothing touches
+    mass, stable = lumped_mass(mesh, {1: steel()}), stable_time_step(mesh, {1: steel()})
+    u = wp.zeros(mesh.n_nodes, dtype=wp.vec3d, device="cpu")
+    v = wp.zeros(mesh.n_nodes, dtype=wp.vec3d, device="cpu")
+
+    def changes(floor, damping):
+        """What 300 calls of ``step`` leave of bounds between 0.05 and 1 of the stable step, as shares of each less one."""
+        made = build_contact(mesh, {1: steel()}, walls=[RigidWall((0.0, 0.0, 0.0), (0.0, 0.0, 1.0))], device="cpu", dtype="float64",
+                             mass=mass, stable_dt=stable, step_factor=0.9, options=ContactOptions(scheme=scheme, frequency_floor=floor))
+        if damping:
+            made.set_stiffness_damping(damping * stable)
+        made.begin_chunk(u, v, 1.0e-8, 1)
+        rng, out = np.random.default_rng(3), []
+        for _ in range(300):
+            before = stable * rng.uniform(0.05, 1.0)
+            scal = wp.array(np.array([0.0, 1.0e-8, before, 1.0]), dtype=wp.float64, device="cpu")
+            made.step(u, v, scal)
+            out.append(scal.numpy()[contract.SCAL_DT_LAST] / before - 1.0)
+        return np.array(out)
+
+    # Measured in both schemes, the largest raise and the largest fall of 300 calls as shares of the bound: 2.2e-16 and 2.2e-16
+    # without stiffness damping, 4.4e-16 and 3.3e-16 with a damping of 0.3 stable steps, 6.7e-16 and 7.8e-16 with 30 (in 4000
+    # calls, not repeated here, up to 8.9e-16 up).
+    for damping in (0.0, 0.3, 30.0):
+        left = changes(0.0, damping)
+        assert left.max() < 8.0e-15 and left.min() > -8.0e-15
+        assert (left > 0.0).any()  # it does happen: "never raises" would not be true of this case
+    # With the floor the contact module sets itself every call lowers the bound, by far more than rounding. Measured, the
+    # least of 300 calls: 8.1e-5 of the bound with "nodes" and 1.3e-4 with "points" (1.6e-3 and 2.6e-3 with the damping).
+    for damping in (0.0, 0.3):
+        assert changes(None, damping).max() < -1.0e-5
+
+
 # ------------------------------------------------------------------------------- what the solver asks for, and when
 class Read(dict):
     """A record that notes which of its keys are read."""
@@ -527,6 +565,71 @@ def test_the_solver_reads_from_the_record_the_keys_the_contract_says_it_reads():
     assert any(f"{Marked.MARKS[RELEASED]} node(s) went deeper" in note for note in result.notes)  # the largest ``released`` is named
 
 
+class Asked:
+    """A report that is an object, and notes which of its attributes are read."""
+
+    def __init__(self, **values):
+        self.__dict__.update(_values=values, _asked=[])
+
+    def __getattr__(self, name):  # only what is not in ``__dict__`` comes here: every name of ``values``, and any other
+        if name.startswith("_"):
+            raise AttributeError(name)
+        self._asked.append(name)
+        if name not in self._values:
+            raise AttributeError(name)
+        return self._values[name]
+
+
+def reporting(cls, report):
+    """The stand-in ``cls`` with the given report."""
+    def start(self, *arguments, **keywords):
+        cls.__init__(self, *arguments, **keywords)
+        self.report = report
+
+    return type("Reporting", (cls,), {"__init__": start})
+
+
+@pytest.mark.parametrize("scheme, wording", [("points", "contact point(s)"), ("nodes", "node(s)"), (None, "node(s)")])
+def test_the_solver_reads_of_a_report_the_attributes_the_contract_names(scheme, wording):
+    assert "points" in SCHEMES
+    said = "a sentence of the contact object"
+    report = Asked(notes=[said]) if scheme is None else Asked(notes=[said], scheme=scheme)
+    result = run_explicit(block(), {1: MAT}, contact=noting([], reporting(Marked, report)), device="cpu", **COMMON)
+    assert set(report._asked) == set(contract.REPORT_ATTRIBUTES)
+    assert said in result.notes and result.contact["report"] is report
+    # the record of ``Marked`` has contacts deeper than the cut-off depth: the note on them takes its wording from the scheme
+    assert [note for note in result.notes if "went deeper" in note] == [
+        f"{Marked.MARKS[RELEASED]} {wording} went deeper than the contact's cut-off depth and got no force: they are passing through a surface."]
+    # without any such contact the scheme is not looked for
+    report = Asked(notes=[said], scheme="points")
+    result = run_explicit(block(), {1: MAT}, contact=noting([], reporting(Bare, report)), device="cpu", **COMMON)
+    assert report._asked == ["notes"] and said in result.notes and not any("went deeper" in note for note in result.notes)
+
+
+def test_of_a_report_that_is_a_dict_the_solver_reads_the_notes_alone():
+    said, read = "a sentence of the contact object", set()
+    report = Read({"notes": [said], "scheme": "points"}, read)
+    result = run_explicit(block(), {1: MAT}, contact=noting([], reporting(Marked, report)), device="cpu", **COMMON)
+    assert read == {"notes"} and said in result.notes and result.contact["report"] is report
+    assert any(f"{Marked.MARKS[RELEASED]} node(s) went deeper" in note for note in result.notes)  # the key ``scheme`` of a dict is not read
+
+
+def test_the_last_record_is_in_the_meta_of_every_stored_step_as_the_contract_says():
+    result = run_explicit(block(), {1: MAT}, contact=noting([], Marked), device="cpu", **COMMON)
+    energies = [row.goes_to.partition(": ")[2] for row in contract.RECORD_KEYS.values() if row.goes_to.startswith("energy: ")]
+    assert len(result.steps) == 3 and tuple(energies) == CONTACT_ENERGY_KEYS
+    for step in result.steps:
+        at = int(np.flatnonzero(result.energy["time"] == step.value)[0])  # a stored step is a record too
+        for name in energies:
+            assert step.meta[name] == result.energy[name][at], name
+        assert step.meta["contact_work"] != 0.0 or at == 0  # the springs of the stand-in have done work by then
+        assert tuple(step.meta["contact"]) == contract.STORED_STEP_KEYS
+        for key in contract.STORED_STEP_KEYS:
+            value = step.meta["contact"][key]
+            assert isinstance(value, list) == (contract.RECORD_KEYS[key].unit == "N"), key  # the forces as lists
+            assert np.array_equal(value, Marked.MARKS[key]), key
+
+
 def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what_the_contract_says():
     made = []
     result = run_explicit(block(), {1: MAT}, contact=noting(made, Bare), device="cpu", **COMMON)
@@ -571,6 +674,7 @@ def test_the_solver_takes_the_two_impulses_from_the_record_together_or_not_at_al
     result = run_explicit(block(), {1: MAT}, contact=noting([], type("Short", (Pushing,), {"left_out": left_out})), device="cpu", **COMMON)
     time = result.contact["time"]
     assert len(time) >= 3 and result.contact["impulse_every_step"] is (not left_out)
+    assert {key for key, row in contract.RECORD_KEYS.items() if row.without == contract.FROM_FORCES} == set(contract.IMPULSES)
     for key, force in contract.IMPULSES.items():
         seen, pushed = result.contact[key], result.contact[force]
         assert all(np.array_equal(pushed[i], (i + 1) * Pushing.FORCES[force]) for i in range(len(time)))  # the forces as they were given

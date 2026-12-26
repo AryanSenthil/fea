@@ -89,7 +89,11 @@ which is ``step_factor * 2 / sqrt(omega_e^2 + Omega^2)``: the contact stiffness 
 elements. The contact module and ``WallContact`` do this. With stiffness damping the factor depends on the
 frequency, and the contact module works the sum out as ``fold`` in ``fea.explicit.contact_kernels`` says.
 ``FakeContact`` leaves ``step_factor`` out (its springs have no damping), so with bulk viscosity its bound is longer
-than this rule gives. ``step`` never raises ``scal[2]`` and never writes the other slots. The solver reads
+than this rule gives. ``step`` never writes the other slots, and it lowers ``scal[2]`` or leaves it. It does not
+raise it, but for rounding in one case: when the options of the contact module set its frequency floor to zero and
+nothing is in contact, its rule adds nothing, and the bound comes back from the rule a few units in the last place
+higher or lower than it went in (measured: at most 2.2e-16 of it higher without stiffness damping and 8.9e-16 with).
+With the floor the contact module sets itself, and in the two stand-ins, every call lowers it. The solver reads
 ``scal[2]`` after the forces at t = 0 and after every chunk, and takes ``dt_safety`` times it as the next step
 (unless ``dt_fixed`` sets the step); ``scal[3]`` is the smallest value any step of the chunk started from, and a
 chunk whose step was above ``dt_safety + CHUNK_SAFETY_BLEND (1 - dt_safety)`` (``fea.explicit.solver``) times that
@@ -114,6 +118,11 @@ record of the run. If one of them is missing from any record, it sums both from 
 trapezoid rule, what the contact object gave for the other is not used, and
 ``ExplicitResult.contact["impulse_every_step"]`` is False. So a contact object that has walls and no pairs gives a
 ``pair_impulse`` without rows, shape (0, 3), to have its wall impulse taken.
+
+The stored steps. Besides the histories of ``ExplicitResult.energy`` and ``ExplicitResult.contact``, the solver puts
+the last record into the ``meta`` of every step it stores (``ExplicitResult.steps``): the five energies under their
+keys of the energy history (``meta["contact_work"]`` and so on), and the keys of ``STORED_STEP_KEYS`` as the dict
+``meta["contact"]``, the forces as lists.
 """
 
 from __future__ import annotations
@@ -142,8 +151,8 @@ class ContactObject(Protocol):
     #: List of the device arrays that are rolled back with a repeated chunk (see "Rollback" above).
     state: list
     #: What was set up and found at the start: a dict with the key ``notes``, or an object with the attribute
-    #: ``notes`` (a list of sentences; they go into the notes of the result). The solver also looks for an attribute
-    #: ``scheme`` ("points": it then speaks of contact points where it would say nodes). The result keeps the report
+    #: ``notes`` (a list of sentences; they go into the notes of the result). Of an object the solver reads the
+    #: attributes of ``REPORT_ATTRIBUTES`` below, of a dict the key ``notes`` alone. The result keeps the report
     #: as ``ExplicitResult.contact["report"]``, and the study layer takes it into the summary of a study: a dict as
     #: it is, an object through its ``to_dict()``.
     report: Any
@@ -184,6 +193,13 @@ class WithStepLimit(Protocol):
         """The stable step in s with contact, from the stable step ``dt_elements`` of the elements alone: the rule of
         ``step`` on the host, for the contact frequency the object allows for before anything touches."""
 
+
+#: What ``run_explicit`` reads of a ``report`` that is an object and not a dict: the attribute and what it is for.
+REPORT_ATTRIBUTES = {
+    "notes": "a list of sentences: they go into the notes of the result",
+    "scheme": "looked for only when a record had contacts deeper than the cut-off depth (``released``): the note on them speaks "
+              "of contact points when this is \"points\", and of nodes when it is anything else or not there",
+}
 
 #: The record says this for a key the run cannot do without.
 NEEDED = "needed"
@@ -254,6 +270,9 @@ RECORD_KEYS: dict[str, RecordKey] = {
                                  "The highest contact frequency squared of any step since the last record, over the highest element "
                                  "frequency squared at the start, (2 / stable_dt)^2."),
 }
+
+#: The keys of the record that the solver also puts into ``meta["contact"]`` of every stored step, in its order.
+STORED_STEP_KEYS = ("max_penetration", "active", "released", "wall_force", "pair_force")
 
 #: What the contact module's object (``fea.explicit.contact.ExplicitContact``) keeps in ``state``, in its order, for
 #: both schemes: the name of the array on the object and what a later step or a record reads from it. An entry is a
