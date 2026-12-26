@@ -5,6 +5,7 @@ state arrays and of the record keys are read from the contract and not written h
 the code or in the contract and not in both fails.
 """
 
+import dataclasses
 import functools
 import inspect
 import math
@@ -18,6 +19,7 @@ from test_contact_support import Particles, body_nodes, steel, two_boxes
 
 from fea.core.errors import NotSupportedError, SolverError
 from fea.core.gpu import warp
+from fea.core.mesh import Mesh
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.explicit import (
     CONTACT_ENERGY_KEYS,
@@ -57,14 +59,22 @@ def stacked():
     return two_boxes((SIDE,) * 3, (2, 2, 2), (0.0031, 0.0047, SIDE + GAP), (1.6 * SIDE, 1.6 * SIDE, SIDE), (3, 3, 2), (0.0, 0.0, 0.0))
 
 
-def falling(scheme: str, chunk: int = 8) -> Particles:
+def falling(scheme: str, chunk: int = 8, metre: float = 1.0, kilogram: float = 1.0, second: float = 1.0, held: int = 0) -> Particles:
     """The loose masses of ``stacked``: the upper ones fly into the lower ones at a slant, the lower ones are pressed on a wall
-    that moves sideways under them. One surface pair and one wall, both with friction."""
+    that moves sideways under them. One surface pair and one wall, both with friction.
+
+    ``metre``, ``kilogram`` and ``second``: the numbers that stand for the three in the units the scene is given in (1: SI units).
+    ``held``: the bits of the dofs in which the upper masses keep their start velocity, as on a support that moves."""
     mesh = stacked()
-    v0 = np.zeros((mesh.n_nodes, 3))
-    v0[body_nodes(mesh, 1)] = (40.0, -25.0, -90.0)
-    return Particles(mesh, pairs=[PAIR], walls=[BELT], velocity=v0, gravity=(0.0, 0.0, -GRAVITY), chunk=chunk,
-                     options=ContactOptions(scheme=scheme))
+    mesh = Mesh(nodes=mesh.nodes * metre, tets=mesh.tets, tet_body=mesh.tet_body, tris=mesh.tris, tri_face=mesh.tri_face,
+                tri_tet=mesh.tri_tet, tri_local=mesh.tri_local)
+    upper = body_nodes(mesh, 1)
+    v0, fixed = np.zeros((mesh.n_nodes, 3)), np.zeros(mesh.n_nodes, np.int32)
+    v0[upper], fixed[upper] = np.array((40.0, -25.0, -90.0)) * metre / second, held
+    one = steel(youngs_modulus=200e9 * kilogram / (metre * second**2), density=7800.0 * kilogram / metre**3)
+    belt = dataclasses.replace(BELT, velocity=tuple(c * metre / second for c in BELT.velocity))
+    return Particles(mesh, {1: one, 2: one}, pairs=[PAIR], walls=[belt], velocity=v0, gravity=(0.0, 0.0, -GRAVITY * metre / second**2),
+                     chunk=chunk, held=fixed, options=ContactOptions(scheme=scheme))
 
 
 def stand_in(kind: str):
@@ -139,6 +149,36 @@ def test_the_record_has_the_keys_of_the_contract(kind):
         else:
             assert np.ndim(value) == 0 and math.isfinite(value), key
             assert isinstance(value, int if row.unit == "count" else float), key
+
+
+#: Other units for one scene: the numbers that stand for a metre, a kilogram and a second when lengths are counted in quarter
+#: metres, masses in 1/1024 kg and times in eighths of a second. Powers of two, so that the two runs do the same arithmetic but
+#: for the exponents, and such that no two units of the contract change by the same factor (m 4, N 64, J 256, N s 512).
+METRE, KILOGRAM, SECOND = 4.0, 1024.0, 8.0
+
+
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_the_values_of_the_record_change_with_the_units_of_the_scene_as_the_units_of_the_contract_say(scheme):
+    """What holds the units of ``RECORD_KEYS``. A value in joules is a number of kg m^2 / s^2: when the same scene is given in
+    other units of length, mass and time, the number changes by the powers of the three that the contract writes for its unit.
+    A key with a wrong unit in the contract changes by another factor than the contract says."""
+    factor = {unit: METRE**m * KILOGRAM**kg * SECOND**s for unit, (m, kg, s) in contract.UNITS.items()}
+    with_dimension = [unit for unit, powers in contract.UNITS.items() if any(powers)]
+    assert len({factor[unit] for unit in with_dimension}) == len(with_dimension) and 1.0 not in {factor[unit] for unit in with_dimension}
+    assert {row.unit for row in contract.RECORD_KEYS.values()} == set(contract.UNITS)
+    steps, seen = 6, []  # after six steps pair and wall carry force, and friction and the moving wall have done work
+    for units in ((1.0, 1.0, 1.0), (METRE, KILOGRAM, SECOND)):
+        p = falling(scheme, 8, *units, held=1)  # the upper masses keep their speed along x: the friction on them does work on held dofs
+        dt = 0.9 * p.contact.limit_dt(p.stable_dt)
+        p.run(dt, steps)
+        seen.append((dt, p.contact.record()))
+    (dt_si, si), (dt_other, other) = seen
+    assert dt_other == SECOND * dt_si
+    for key, row in contract.RECORD_KEYS.items():
+        if row.unit != "count":  # a value of zero would hold no unit
+            assert np.abs(si[key]).max() > 0.0, key
+        # measured: the same bits in both schemes; the room is for a sum that is one day taken in another order
+        np.testing.assert_allclose(other[key], factor[row.unit] * np.asarray(si[key]), rtol=1e-9, atol=0.0, err_msg=key)
 
 
 # ------------------------------------------------------------------------------------------------ the rollback
@@ -495,14 +535,14 @@ def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what
         place, _, name = row.goes_to.partition(": ")
         if not place or row.without == contract.NEEDED:
             continue
-        got = {"energy": result.energy, "contact": result.contact}[place][name]
-        if row.without == "0":
-            assert not np.any(got), key
+        got, records = {"energy": result.energy, "contact": result.contact}[place][name], len(result.energy["time"])
+        if row.without == "0":  # one zero for every record
+            assert np.shape(got) == (records,) and not np.any(got), key
         elif row.without == "no rows":
-            assert got.shape == (len(result.energy["time"]), 0, 3), key
-        else:  # an impulse is then summed from the forces at the records, and the result says so
-            assert row.without == f"summed from {key.replace('impulse', 'force')} at the records"
-            assert got.shape == (len(result.energy["time"]), 0, 3) and result.contact["impulse_every_step"] is False
+            assert np.shape(got) == (records, 0, 3), key
+        else:  # an impulse: summed from forces that have no rows here, and the result says that it was not summed in every step
+            assert row.without == contract.FROM_FORCES and key in contract.IMPULSES, key
+            assert np.shape(got) == (records, 0, 3) and result.contact["impulse_every_step"] is False
 
     # and a key the contract calls needed is one the run does not do without: every other key is there, and it stops
     needed = [key for key, row in contract.RECORD_KEYS.items() if row.without == contract.NEEDED]
@@ -510,6 +550,51 @@ def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what
     for key in needed:
         with pytest.raises(KeyError, match=key):
             run_explicit(block(), {1: MAT}, contact=noting([], without(key)), device="cpu", **COMMON)
+
+
+class Pushing(FakeContact):
+    """The springs of ``FakeContact`` with a record of one wall and one pair: forces that grow from record to record, and
+    impulses that are not what those forces add up to. ``left_out`` names one key the record goes without."""
+
+    left_out = ""
+    FORCES = {key: np.array([[1.0 * n, -2.0 * n, 0.25]]) for n, key in enumerate(contract.IMPULSES.values(), start=1)}
+    GIVEN = {key: np.array([[10.0 * n, 0.5, -3.0]]) for n, key in enumerate(contract.IMPULSES, start=1)}
+
+    def record(self):
+        self.records = getattr(self, "records", 0) + 1
+        forces = {key: self.records * row for key, row in self.FORCES.items()}
+        return {key: value for key, value in (super().record() | forces | self.GIVEN).items() if key != self.left_out}
+
+
+@pytest.mark.parametrize("left_out", ["", *contract.IMPULSES])
+def test_the_solver_takes_the_two_impulses_from_the_record_together_or_not_at_all(left_out):
+    result = run_explicit(block(), {1: MAT}, contact=noting([], type("Short", (Pushing,), {"left_out": left_out})), device="cpu", **COMMON)
+    time = result.contact["time"]
+    assert len(time) >= 3 and result.contact["impulse_every_step"] is (not left_out)
+    for key, force in contract.IMPULSES.items():
+        seen, pushed = result.contact[key], result.contact[force]
+        assert all(np.array_equal(pushed[i], (i + 1) * Pushing.FORCES[force]) for i in range(len(time)))  # the forces as they were given
+        if not left_out:  # both impulses in every record: each as the contact object gave it
+            assert all(np.array_equal(value, Pushing.GIVEN[key]) for value in seen), key
+            continue
+        # one is missing: both are summed from the forces at the records by the trapezoid rule, also the one that was given
+        summed = np.zeros((1, 3))
+        assert np.array_equal(seen[0], summed), key
+        for i in range(1, len(time)):
+            summed = summed + 0.5 * (pushed[i] + pushed[i - 1]) * (time[i] - time[i - 1])
+            np.testing.assert_allclose(seen[i], summed, rtol=1e-12, err_msg=key)  # measured: the same bits
+        assert np.abs(seen[-1] - Pushing.GIVEN[key]).min() > 0.4  # N s: nowhere near what the contact object gave
+
+
+def test_a_wall_impulse_is_taken_from_a_record_whose_pair_impulse_has_no_rows():
+    class WallsOnly(Pushing):
+        def record(self):
+            return super().record() | dict.fromkeys(list(contract.IMPULSES.items())[1], np.zeros((0, 3)))
+
+    result = run_explicit(block(), {1: MAT}, contact=noting([], WallsOnly), device="cpu", **COMMON)
+    of_walls, of_pairs = contract.IMPULSES
+    assert result.contact["impulse_every_step"] is True and result.contact[of_pairs].shape == (len(result.contact["time"]), 0, 3)
+    assert all(np.array_equal(value, Pushing.GIVEN[of_walls]) for value in result.contact[of_walls])
 
 
 def test_stiffness_damping_brings_one_more_call_before_the_first_chunk():

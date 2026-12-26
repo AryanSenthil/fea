@@ -103,9 +103,17 @@ run with contact does not close. The work on held dofs is carried by the support
 forces, through ``force``) and is not in the balance.
 
 The record. ``record()`` returns a dict with the keys of ``RECORD_KEYS``, which says for each its unit, what the
-solver takes when a contact object leaves it out, where the solver puts it and what it means. A record with
-``missed`` above zero stops the run (``SolverError`` code ``contact_search``); the largest ``released`` of a run is
-named in the notes of the result.
+solver takes when a contact object leaves it out, where the solver puts it and what it means. The units are those
+of ``UNITS``. The test holds them for the contact module by a change of units: it describes one scene a second time
+with other numbers for the metre, the kilogram and the second, and every value of the record must change by the
+powers of the three that its unit has. A record with ``missed`` above zero stops the run (``SolverError`` code
+``contact_search``); the largest ``released`` of a run is named in the notes of the result.
+
+The two impulses go together. The solver takes them from the record only when both keys of ``IMPULSES`` are in every
+record of the run. If one of them is missing from any record, it sums both from the forces at the records by the
+trapezoid rule, what the contact object gave for the other is not used, and
+``ExplicitResult.contact["impulse_every_step"]`` is False. So a contact object that has walls and no pairs gives a
+``pair_impulse`` without rows, shape (0, 3), to have its wall impulse taken.
 """
 
 from __future__ import annotations
@@ -181,13 +189,22 @@ class WithStepLimit(Protocol):
 NEEDED = "needed"
 #: ... and this for a key the solver does not read: it is for the caller that drives the contact object itself.
 NOT_READ = "not read"
+#: ... and this for an impulse: without it in every record the solver sums both impulses itself (see "The record").
+FROM_FORCES = "both impulses summed from the forces at the records"
+#: The impulses that go together, each with the force it is then summed from.
+IMPULSES = {"wall_impulse": "wall_force", "pair_impulse": "pair_force"}
+
+
+#: The units of the record, each with its powers of the metre, the kilogram and the second. "count" is a whole number,
+#: "1" a ratio.
+UNITS = {"J": (2, 1, -2), "m": (1, 0, 0), "N": (1, 1, -2), "N s": (1, 1, -1), "count": (0, 0, 0), "1": (0, 0, 0)}
 
 
 class RecordKey(NamedTuple):
     """One key of the dict ``record()`` returns."""
 
-    unit: str  # "J", "m", "N", "N s", "count" for a whole number, or "1" for a ratio
-    without: str  # what the solver takes when the key is left out; ``NEEDED``; ``NOT_READ``
+    unit: str  # one of ``UNITS``
+    without: str  # what the solver takes when the key is left out: "0", "no rows", ``FROM_FORCES``; or ``NEEDED``; or ``NOT_READ``
     goes_to: str  # the key of ``ExplicitResult.energy`` ("energy: ...") or ``ExplicitResult.contact`` ("contact: ...") it becomes
     meaning: str
 
@@ -227,10 +244,12 @@ RECORD_KEYS: dict[str, RecordKey] = {
     "pair_force": RecordKey("N", "no rows", "contact: pair_force",
                             "Force on side a from side b of every surface pair now, (n_pairs, 3). One surface against itself has both "
                             "sides in one sum: they cancel."),
-    "wall_impulse": RecordKey("N s", "summed from wall_force at the records", "contact: wall_impulse",
-                              "Impulse on the model from every rigid wall since the start, summed in every step, (n_walls, 3)."),
-    "pair_impulse": RecordKey("N s", "summed from pair_force at the records", "contact: pair_impulse",
-                              "Impulse on side a from side b of every surface pair since the start, summed in every step, (n_pairs, 3)."),
+    "wall_impulse": RecordKey("N s", FROM_FORCES, "contact: wall_impulse",
+                              "Impulse on the model from every rigid wall since the start, summed in every step, (n_walls, 3). "
+                              "Taken only together with pair_impulse."),
+    "pair_impulse": RecordKey("N s", FROM_FORCES, "contact: pair_impulse",
+                              "Impulse on side a from side b of every surface pair since the start, summed in every step, (n_pairs, 3). "
+                              "Taken only together with wall_impulse."),
     "frequency_ratio": RecordKey("1", "0", "contact: frequency_ratio",
                                  "The highest contact frequency squared of any step since the last record, over the highest element "
                                  "frequency squared at the start, (2 / stable_dt)^2."),
