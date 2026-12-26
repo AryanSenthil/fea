@@ -524,6 +524,33 @@ def test_other_ways_of_giving_a_heat_source():
     assert tiny.value.code == "tiny_heat_source_not_supported"
 
 
+def test_a_heat_source_off_the_middle_of_a_base_that_is_not_square_against_finite_elements():
+    """Which side is which. A base 60 mm across the fins and 40 mm along them, 8 mm thick; 5 W enter over 20 mm (across) x
+    10 mm (along), the middle of that 15 mm across and -10 mm along from the middle of the base. The fins and the air are
+    the even film that has their resistance. The block of the tests above, with that film and the patch laid out by its
+    coordinates (x across, y along), is solved by finite elements: the series has no part in it.
+
+    Every other heat source of an estimate in these tests lies on a square base. On this one the series gives 4.8 % more
+    with the sides of the source swapped and 10.0 % more with the two numbers of its place swapped, and with the sides of
+    the base swapped the source no longer fits (measured)."""
+    sink = PlateFinHeatSink(base_width=0.06, length=0.04, fin_height=0.025, fin_thickness=0.001, fin_count=9, base_thickness=0.008, conductivity=200.0)
+    whole = heat_sink_estimate(sink, power=5.0, flow_rate=0.004)
+    small = heat_sink_estimate(sink, power=5.0, flow_rate=0.004, source_width=0.02, source_length=0.01, source_offset=(0.015, -0.01))
+    film = 1.0 / ((whole.resistance - 0.008 / (200.0 * 0.06 * 0.04)) * 0.06 * 0.04)  # 307.30 W/(m^2 K): everything above the base plate
+    block, patch, place = (0.06, 0.04, 0.008), (0.02, 0.01), (0.015, -0.01)
+    first = block_with_a_heated_patch(block, (12, 8, 2), 200.0, film, patch, place)
+    second = block_with_a_heated_patch(block, (24, 16, 4), 200.0, film, patch, place)
+    found = small.spreading_resistance
+    assert found == pytest.approx(0.215248, rel=1e-5)
+    assert first / found - 1.0 == pytest.approx(-0.01177, abs=2e-4) and second / found - 1.0 == pytest.approx(-0.00291, abs=1e-4)  # as for the blocks above
+    assert first < second < found
+    assert second + (second - first) / 3.0 == pytest.approx(found, rel=4e-4)  # the two meshes extrapolated; measured: 4.1e-5 above
+    # and the series called by hand with the sides in their places gives the estimate's number. Measured: no difference.
+    assert found == pytest.approx(spreading_resistance(0.06, 0.04, 0.008, 200.0, film, 0.02, 0.01, (0.015, -0.01)), rel=1e-12)
+    assert small.resistance == pytest.approx(whole.resistance + found, rel=1e-12) and small.base_temperature == pytest.approx(whole.base_temperature + 5.0 * found, rel=1e-12)
+    assert "over 20 x 10 mm, its middle 15 mm across the fins and -10 mm along them from the middle of the base" in small.assumptions[1].text
+
+
 # ------------------------------------------------------------------ a duct larger than the fins: air passes around them
 FT, LBF_PER_FT2, LB_PER_FT3 = 0.3048, 47.880259, 16.018463  # m, Pa, kg/m^3
 
