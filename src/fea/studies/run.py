@@ -645,18 +645,21 @@ def _run_cooling(mesh: Mesh, study: StudySpec, materials: dict[int, Material], g
                             cancel=cancel)
 
 
-def _note_field_change(result: ResultSet, mesh: Mesh, study: StudySpec, temperatures: Mapping[str, Any] | None) -> None:
-    """Leave the range of the temperature change that was passed to the solver in the last step (``CHANGE_RANGE``), where the runner did not.
+def _note_for_the_card(result: ResultSet, mesh: Mesh, study: StudySpec, temperatures: Mapping[str, Any] | None) -> None:
+    """Leave in the last step what the confidence card asks of the run and the study does not say, where the runner did not.
 
-    The confidence card asks whether the change was even. The temperatures of another result are not in the study, and those in the result of
+    ``BONDS_TIED``: CalculiX kept every bond as a ``*TIE``; its runner can have made them as tied contact by itself. ``CHANGE_RANGE``: the range of the
+    temperature change that was passed to the solver, which tells whether it was even. The temperatures of another result are not in the study, and those in the result of
     CalculiX were read back from its file with 6 digits."""
     from fea.fem.loads import temperature_change_field
-    from fea.studies.stress_error import CHANGE_RANGE
+    from fea.studies.stress_error import BONDS_TIED, CHANGE_RANGE, change_ranges
 
+    made = {row.get("method") for row in getattr(result.provenance, "contact_methods", None) or []}
+    if result.steps and "tie" in made and made <= {"tie", "shared_nodes"}:
+        result.steps[-1].meta[BONDS_TIED] = True
     if not result.steps or not temperatures or not any(isinstance(x, TemperatureFromResult) for x in study.loads) or CHANGE_RANGE in result.steps[-1].meta:
         return
-    change = temperature_change_field(mesh, study, stored=temperatures)[np.unique(mesh.tets)]
-    result.steps[-1].meta[CHANGE_RANGE] = [float(change.min()), float(change.max())]
+    result.steps[-1].meta[CHANGE_RANGE] = change_ranges(mesh, temperature_change_field(mesh, study, stored=temperatures))
 
 
 def _accepts(function: Any, name: str) -> bool:
@@ -1021,7 +1024,7 @@ def run_study(
         raise
     if study_type is StudyType.BUCKLING:
         _add_critical_load(result, study)
-    _note_field_change(result, mesh, study, temperatures)
+    _note_for_the_card(result, mesh, study, temperatures)
     if study_type in _WITH_TEMPERATURES:  # a later study that takes these temperatures can tell whether its mesh is this one
         result.provenance.mesh_fingerprint = mesh_fingerprint(mesh)
     for text in notes:  # the automatic choice, on results built by another piece

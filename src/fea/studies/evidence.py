@@ -56,6 +56,7 @@ from fea.core.study import (
     HeatFlow,
     HeatFluxLoad,
     InternalHeat,
+    MomentLoad,
     PressureLoad,
     Radiation,
     StudySpec,
@@ -122,7 +123,7 @@ from fea.studies.gates import (
     temperature_range_gate,
     thermal_balance_gate,
 )
-from fea.studies.stress_error import free_imbalance, free_of_stress, share_nodes, solve_error
+from fea.studies.stress_error import free_imbalance, free_of_stress, heat_stress, share_nodes, solve_error
 from fea.studies.symmetry import SymmetryEvidence, symmetry_evidence
 
 log = logging.getLogger(__name__)
@@ -205,13 +206,20 @@ SURFACE_PRESSURE = 2.0 / 3.0
 #: The same error of the pressure stands in a nearly incompressible part whose peak is under little pressure: the reading is also widened by the
 #: stiffness against a change of volume over the one against a change of shape (K / 3G, for the same strain), step by step in its logarithm from
 #: 1 at the first value (a Poisson ratio of 0.467) to ``PRESSED_SAFETY`` at the second (0.498).
+#: The price is high there. On 13 other shapes and meshes (holes, fillets, a thick cap, a curved beam, bars) 10 of 20 right results kept their pass
+#: at a ratio of 0.49 and 1 of 12 at 0.499, all others became a warning, and no wrong one passed any more (2 before). Widening only where the stress misses the load on
+#: the surface by more than 0.01, 0.02 or 0.03 of the peak would give back 3, 21 or 31 passes to 204 right results on rubber tubes, bars and plates, but
+#: also pass 1, 3 or 8 of 205 wrong ones, against none, and 9, 15 or 22 bands miss the truth, against 4. The share of the energy that is change of volume tells no better.
 VOLUME_STIFF = (5.0, 100.0)
 #: On a face without a support the stress across the surface is known: it is the load on it, or nothing. How far the stress found misses it at
 #: the peak, over the peak, times this, is a second reading of the error there. The larger one is stated, but
 #: only the energy can fail a peak. The energy of the elements at the peak is an average over them, and a stress at a curved surface is off by
 #: more: Lame's tubes and balls (3,400 cases, 1 to 5 elements through the wall, Poisson ratios 0.3 to 0.4999, pressed inside, outside or both)
 #: had an error above the band in 932 of 1,714 passes, and with this reading and ``VOLUME_STIFF`` in none of 1,404. The price is 110 of 1,514
-#: right results that passed and are now a warning. Where the miss set the reading, the true error was at most 2.15 times the miss.
+#: right results that passed and are now a warning; on the 13 other shapes above it was 33 of 92. Where the miss set the reading, the true error was at
+#: most 2.15 times the miss. A moment counts as a load too: it is spread as ``w x r``. In 420 round bars in torsion the band without that was below the
+#: true error in 209 of 307, by up to 2.07 times, and 111 of 344 results more than 5 percent wrong passed; with it 3 of 307, by up to 1.27 times, and 10,
+#: and none of 63 right passes was lost. So the band is an estimate and no bound: beside a hole it was exceeded in 5 of 283, by up to 1.27 times (1.58 in other runs).
 TRACTION_SAFETY = 1.8
 #: Error of the peak that the solve may have left, by ``fea.studies.stress_error.solve_error``: above it the value can be error alone. True zeros
 #: gave 0.34 and more, whatever the solver, the mesh and the size of the number, and so did every stress that was wrong by a quarter or more.
@@ -219,6 +227,9 @@ SOLVE_LIMIT = 0.2
 #: Why a result that the solve left out of balance has no band from one mesh.
 UNSOLVED_NO_BAND = ("the forces of the stress do not balance at the nodes, so the stress can be the error of the solve alone, which an error "
                     "estimate of the mesh does not see; to get a band, use a direct solver in double precision, or move the part by less")
+#: Why a stress that cannot be told from the rounding of a heated part has no band from one mesh, and neither has its displacement.
+LOST_NO_BAND = ("the stress is no more than what rounding leaves in a heated part, so the error estimate of one mesh compares rounding errors; to get a "
+                f"band, {FINER_MESH}")
 #: Why a result whose von Mises stress is zero has no band of it.
 ZERO_NO_BAND = "the von Mises stress is zero to within the error of this result, and a share of zero is no band"
 #: Why a part without any stress has no displacement band from one mesh: the estimate is a share of its stress.
@@ -490,6 +501,7 @@ class PeakStressEvidence:
     unsolved: float | None = None  # the estimated error that the solve left in the peak, when above ``SOLVE_LIMIT``: cannot tell
     largest_component: float | None = None  # Pa, the largest stress component, when ``zero_within``
     hidden_by: float | None = None  # Pa, the pressure at the peak when the von Mises stress may be error beside it (``HIDDEN_STRESS``)
+    lost_beside: float | None = None  # Pa, E alpha dT at the peak, when the peak is a ``round_off_band`` of it or less and nothing tells it from zero
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -511,12 +523,14 @@ class PeakStressEvidence:
                                  fidelity=fidelity, singular_kind=self.singular_kind or "geometry", at_yield=self.at_yield,
                                  plastic_strain=self.plastic_strain, cut_from=self.cut_from, zero_within=self.zero_within,
                                  largest_component=self.largest_component, hidden_by=self.hidden_by, stress_free=self.stress_free,
-                                 unsolved=self.unsolved, defaults=defaults)
+                                 unsolved=self.unsolved, lost_beside=self.lost_beside, defaults=defaults)
         zero = {"zero_within": self.zero_within, "largest_component": self.largest_component} if self.zero_within else {}
         if self.hidden_by is not None:
             zero = {"pressure_at_peak": self.hidden_by}
         if self.unsolved is not None:
             zero = {**zero, "unsolved": True}
+        if self.lost_beside is not None:
+            zero = {"heat_stress": self.lost_beside}
         more = ({PEAK_STRESS_SOURCE: self.peak_source or AT_INTEGRATION_POINTS, "max_plastic_strain": self.plastic_strain,
                  "capped_by_yield": True} if self.at_yield else {})
         return [_with(check, {"peak": self.peak, "error_at_peak": self.error_at_peak, **({"mesh_error_at_peak": self.mesh_error_at_peak} if by_solve else {}),
@@ -549,7 +563,9 @@ class PeakStressEvidence:
             refused = unknown_band("stress", HIDDEN_NO_BAND, method="estimator", convergence="unknown")
         elif self.unsolved is not None and not self.singular:
             refused = unknown_band("stress", UNSOLVED_NO_BAND, method="estimator", convergence="unknown")
-        no_band = bool(self.singular or self.at_yield or self.zero_within or self.hidden_by is not None or self.unsolved is not None)
+        elif self.lost_beside is not None:
+            refused = unknown_band("stress", LOST_NO_BAND, method="estimator", convergence="unknown")
+        no_band = bool(self.singular or self.at_yield or self.zero_within or self.hidden_by is not None or self.unsolved is not None or self.lost_beside is not None)
         eta = self.relative_error
         if eta is None or not math.isfinite(eta):
             return [refused] if no_band else []
@@ -1346,13 +1362,25 @@ def _error_at_peak(mesh: Mesh, materials: Mapping[int, Material], stress: np.nda
     return reading(widen, share), wide, pressure if hidden else None
 
 
+def _moment_traction(mesh: Mesh, load: MomentLoad, at: np.ndarray) -> np.ndarray:
+    """The traction (Pa) at the point ``at`` that a moment puts on its faces: ``w x (x - c)``, as ``fea.fem.loads.moment_vector`` spreads it."""
+    from fea.fem.elemgeom import tri_geometry
+    from fea.fem.shape import tri_rule_degree
+
+    _, area, _, x = tri_geometry(mesh.nodes, mesh.tris[mesh.face_tris(sorted(int(i) for i in load.faces.ids))], *tri_rule_degree(6))
+    centre = np.einsum("tq,tqi->i", area, x) / float(area.sum())
+    second = np.einsum("tq,tqi,tqj->ij", area, x - centre, x - centre)
+    return np.cross(np.linalg.solve(np.trace(second) * np.eye(3) - second, np.asarray(load.vector, dtype=np.float64)), at - centre)
+
+
 def _missed_traction(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep, stress: np.ndarray, node: int, around: np.ndarray,
                      ) -> float | None:
     """How far (Pa) the stress at a node misses the load on the faces it lies on; None where no such face tells it.
 
-    A face with a support or a contact has a traction that nobody gave, and so has one with a moment. Where two faces ask for tractions that no
+    A face with a support or a contact has a traction that nobody gave. Where two faces ask for tractions that no
     stress can give together (the edge of a pressed patch, or a shear that ends at an edge) the miss is no error of the mesh, and nor is it at a
-    node that two bodies share, whose stress is a mean of two. Where the loads of the study and the reactions do not add up to nothing, other loads
+    node that two bodies share, whose stress is a mean of two. Where it is the traction of a moment that does not fit (``w x r`` at the edge of a face that is
+    not round), the other faces are read without it. Where the loads of the study and the reactions do not add up to nothing, other loads
     act than the study names, and it cannot say what is on a face either.
     """
     from fea.fem.elemgeom import tri_geometry
@@ -1372,10 +1400,10 @@ def _missed_traction(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mater
     if np.any(reaction[node]) and not held & set(mesh.tri_face[rows].tolist()):
         return None  # an edge is held there
     corners = np.array([[0, 0], [1, 0], [0, 1], [0.5, 0], [0.5, 0.5], [0, 0.5]])  # the nodes of a triangle, in its own coordinates
-    found = []
+    found, facets = [], [np.zeros((0, 3))]
     for face in np.unique(mesh.tri_face[rows]):
         loads = [x for x in study.loads if hasattr(x, "faces") and int(face) in x.faces.ids]
-        if int(face) in held or any(not isinstance(x, (ForceLoad, PressureLoad)) for x in loads):
+        if int(face) in held or any(not isinstance(x, (ForceLoad, MomentLoad, PressureLoad)) for x in loads):
             continue
         own = mesh.tris[rows[mesh.tri_face[rows] == face]]
         _, area, normals, _ = tri_geometry(mesh.nodes, own, corners, np.full(6, 1.0 / 12.0))
@@ -1385,31 +1413,41 @@ def _missed_traction(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mater
         if not length > 0.0:
             continue
         normal = normal / length
+        facets.append(normals[at])
         load = np.zeros(3)
         for x in loads:
-            load += -float(x.magnitude) * normal if isinstance(x, PressureLoad) else np.asarray(x.vector, dtype=np.float64) / face_area(mesh, sorted(x.faces.ids))
-        found.append((normal, float(step.value) * load))
+            if isinstance(x, MomentLoad):
+                load += _moment_traction(mesh, x, mesh.nodes[node])
+            else:
+                load += -float(x.magnitude) * normal if isinstance(x, PressureLoad) else np.asarray(x.vector, dtype=np.float64) / face_area(mesh, sorted(x.faces.ids))
+        found.append((normal, float(step.value) * load, any(isinstance(x, MomentLoad) for x in loads)))
     if not found:
         return None
     acting = _mechanical_loads(mesh, study, materials, step)
     if float(np.linalg.norm((acting + reaction).sum(axis=0))) > 0.01 * float(np.linalg.norm(acting, axis=1).sum() + np.linalg.norm(reaction, axis=1).sum()):
         return None
-    size = max(float(np.linalg.norm(t)) for _, t in found)
-    for i, (n, t) in enumerate(found):
-        for m, s in found[:i]:
-            if abs(float(m @ t) - float(n @ s)) > 0.01 * size or float(n @ m) > 0.9 and float(np.linalg.norm(t - s)) > 0.01 * size:
-                return None
+    each = np.concatenate(facets)  # triangles meet at a small angle on a curved surface, whose true normal is between theirs
+    turn = np.linalg.norm(each[:, None] - each[None], axis=2)
+    off = 0.01 + 0.55 * float(turn[turn < 0.45].max())
     tensor = np.asarray(stress[node], dtype=np.float64)[[0, 3, 5, 3, 1, 4, 5, 4, 2]].reshape(3, 3)
-    return max(float(np.linalg.norm(tensor @ n - t)) for n, t in found)
+    for told in (found, [x for x in found if not x[2]]):
+        size = max((float(np.linalg.norm(t)) for _, t, _ in told), default=0.0)
+        if told and not any(abs(float(m @ t) - float(n @ s)) > off * size or float(n @ m) > 0.9 and float(np.linalg.norm(t - s)) > 0.01 * size
+                            for i, (n, t, _) in enumerate(told) for m, s, _ in told[:i]):
+            return max(float(np.linalg.norm(tensor @ n - t)) for n, t, _ in told)
+    return None
 
 
 def _forces_known(mesh: Mesh, step: ResultStep, study: StudySpec) -> str | None:
-    """Why the forces of an in-house linear static step cannot be balanced at the nodes; empty when they can. None: the step is not one of those.
+    """Why the forces of an in-house static step cannot be balanced at the nodes; empty when they can. None: the step is not one of those.
 
-    The step says how many points its stress has (``INTEGRATION_POINTS``), which CalculiX results do not. A bond between shared nodes adds no force.
+    A linear step says how many points its stress has (``INTEGRATION_POINTS``) and a nonlinear one the limit of its iterations, which CalculiX
+    results do not. A bond between shared nodes adds no force.
     """
     from fea.studies.inhouse import INTEGRATION_POINTS
 
+    if study.type == StudyType.NONLINEAR_STATIC and step.kind == "increment" and "iteration_limit" in step.meta:
+        return "the forces of a nonlinear step are not balanced here, and only the limit of its iteration says how far they may be off"
     if study.type not in (StudyType.STATIC, StudyType.THERMAL_STRESS, StudyType.BUCKLING) or step.kind != "static" or INTEGRATION_POINTS not in step.meta:
         return None
     if step.elem_fields.get("stress_ip") is None:
@@ -1497,6 +1535,7 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
     sits is chance, so the screen is not asked and the record says ``zero_within``. One that may be error alone beside a much
     larger pressure gets no band and says so (``hidden_by``), and so does one that may be the error of the solve (``unsolved``, above
     ``SOLVE_LIMIT``); below that, the error at the peak is at least the one that the solve left, and where that is the larger one the check names the solver.
+    One that is no more than what rounding leaves of the heat stress (``lost_beside``), where the forces were not balanced, is neither: a warning.
     """
     from fea.fem import error, recovery
     from fea.results import singular as rule
@@ -1547,6 +1586,10 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         unsolved = left if left is not None and not left <= SOLVE_LIMIT else None
         if left is not None:
             notes["solve_error"] = left
+        lost = None
+        if not zero and left is None and thermal and not capped:  # where the forces were balanced they tell a small stress from an error
+            held = heat_stress(mesh, study, materials, step, around)
+            lost = held if peak <= d.round_off_band * held else None
         unchecked = "" if zero else _forces_known(mesh, step, study) or ""
         if unchecked:
             notes["solve_not_checked"] = unchecked
@@ -1580,11 +1623,13 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         return PeakStressEvidence(reason=f"the stress could not be examined ({_why(exc)})")
 
     singular = kind = ""
-    if suspects.peak_in_zone and len(suspects.nodes) and not zero:
+    if suspects.peak_in_zone and len(suspects.nodes) and not zero and lost is None:
         gap = np.linalg.norm(mesh.nodes[suspects.nodes] - mesh.nodes[suspects.peak_node], axis=1)
         nearest = int(np.argmin(gap))
         near, bits = int(suspects.nodes[nearest]), int(suspects.reason[nearest])
         singular, kind = _suspect(mesh, study, edges, near, bits)
+        if singular == _STEEP_TEXT and unsolved is not None:  # nothing in the shape or the loads says so: it is read from the stress that may be error
+            singular = kind = ""
         growth = float(suspects.growth[nearest])
         notes.update(suspect_node=near, suspect_distance=float(gap[nearest]),
                      suspect_growth=growth if math.isfinite(growth) else None)
@@ -1597,8 +1642,8 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         notes["step"] = step.label or step.kind
     return PeakStressEvidence(peak=float(found["value"]), location=_location(found), error_at_peak=local, mesh_error_at_peak=of_mesh, energy_error_at_peak=by_energy,
                               solve_not_checked=unchecked,
-                              no_displacement_band=STRESS_FREE_NO_DISPLACEMENT if free else UNSOLVED_NO_BAND if unsolved is not None else "",
-                              stress_free=free, unsolved=unsolved,
+                              no_displacement_band=STRESS_FREE_NO_DISPLACEMENT if free else UNSOLVED_NO_BAND if unsolved is not None else LOST_NO_BAND if lost is not None else "",
+                              stress_free=free, unsolved=unsolved, lost_beside=lost,
                               relative_error=total, no_estimate=why_none, singular=singular, singular_kind=kind,
                               zero_within=zero, largest_component=top if zero else None, hidden_by=hidden, details=_plain(notes))
 

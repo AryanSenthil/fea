@@ -22,13 +22,14 @@ from test_card_solver_error import (
     stretched_z,
     tube,
 )
-from test_card_zero_stress import BOX, SLIDING, STEEL, of_two, ring, soft
+from test_card_zero_stress import BOX, SLIDING, SPOT, STEEL, card, of_two, ring, soft, with_patch
 
 from fea.core.geometry import BodiesById, FacesById
 from fea.core.mesh import Mesh
 from fea.core.study import (
     Amplitude,
     Contact,
+    Convection,
     Displacement,
     Fixed,
     FixedTemperature,
@@ -36,6 +37,7 @@ from fea.core.study import (
     Frictionless,
     Gravity,
     InternalHeat,
+    MomentLoad,
     PressureLoad,
     SolverOptions,
     StudySpec,
@@ -45,11 +47,12 @@ from fea.core.study import (
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.explicit.extras import EXTRA_OPTIONS
 from fea.results.derive import von_mises
+from fea.studies import evidence as ev
 from fea.studies.evidence import _missed_traction, collect_evidence, peak_stress_evidence
 from fea.studies.extras import ACTING_KEYS, TOUCHING_KEYS, acts_from_extra, can_touch
-from fea.studies.gates import stress_peak_gate
+from fea.studies.gates import percent_text, stress_peak_gate
 from fea.studies.run import run_study
-from fea.studies.stress_error import free_of_stress, share_nodes
+from fea.studies.stress_error import BONDS_TIED, _nearest_on, free_of_stress, share_nodes
 
 HOT = STEEL.model_copy(update={"conductivity": 50.0})
 BACKENDS = ["inhouse", pytest.param("ccx", marks=pytest.mark.ccx)]
@@ -82,8 +85,9 @@ def bonded_and_heated(*both) -> StudySpec:
 @pytest.mark.ccx
 @pytest.mark.parametrize(("gap", "least"), [(0.0, 0.0), (1e-6, 3e6), (1e-5, 3e7)])
 def test_a_bond_that_closes_a_gap_is_a_stress(gap, least):
-    """Quarter rings, 30 to 50 mm and from 50 mm plus the gap to 70 mm. The bond pulls the gap shut as the rings grow, which free expansion of
-    each does not do: 3.3 MPa for 1 micrometre, ten times that for ten. The card called all three zero."""
+    """Quarter rings, 30 to 50 mm and from 50 mm plus the gap to 70 mm. CalculiX first ties the nodes, which moves them and strains nothing; its
+    result then does not fit the mesh, and ``fea.ccx.solve`` runs the study again with the bond as tied contact. That one starts with the gap as an
+    overlap and pulls it shut: 3.3 MPa for 1 micrometre, ten times that for ten. The card called all three zero."""
     mesh = side_by_side(tube(0.05, 0.02, 0.02, (2, 4, 1)), tube(0.07, 0.02 - gap, 0.02, (2, 4, 1)))
     peak, free, told = run(mesh, bonded_and_heated("y0", "y1", "z0"), {1: STEEL, 2: STEEL}, "ccx")
     assert free == (gap == 0.0) and (told.status == "info") == (gap == 0.0)
@@ -95,6 +99,100 @@ def test_flat_bonded_faces_need_no_matching_nodes():
     mesh = side_by_side(box_mesh((0.05,) * 3, (3, 3, 3)), box_mesh((0.05,) * 3, (4, 4, 4), origin=(0.05, 0.0, 0.0)))
     peak, free, told = run(mesh, bonded_and_heated("y0", "z0"), {1: STEEL, 2: STEEL}, "ccx")
     assert free and peak < 1.0 and told.status == "info"
+
+
+def blocks(a, b, size_a=(0.05,) * 3, size_b=(0.05,) * 3, at=(0.0, 0.0), gap=0.0) -> Mesh:
+    """Two blocks along x, the second behind the first, moved by ``at`` across."""
+    return side_by_side(box_mesh(size_a, a), box_mesh(size_b, b, origin=(size_a[0] + gap, *at)))
+
+
+def sleeve(a, b, gap=0.0) -> Mesh:
+    return side_by_side(tube(0.05, 0.02, 0.02, a), tube(0.07, 0.02 - gap, 0.02, b))
+
+
+def tied(faces, dependent, supports=()) -> StudySpec:
+    """Two parts of one material, bonded (the side ``dependent`` is moved) and 50 K warmer, sliding on the faces ``faces``."""
+    return study("nonlinear_static", supports=[Frictionless(faces=FacesById(ids=list(faces))), *supports], loads=[heated((1, 2))],
+                 contacts=[Contact(kind="bonded", faces_a=F("x1"), faces_b=FacesById(ids=[7]))], extra={"ccx_contact_dependent": dependent})
+
+
+def run_tied(mesh, spec, materials=None):
+    """As ``run``, with the settings of the bond kept, and the step."""
+    materials = materials or {1: STEEL, 2: STEEL}
+    spec = of_two(spec, materials).model_copy(update={"solver": SolverOptions(backend="ccx", extra=spec.solver.extra)})
+    result = run_study(mesh, spec, materials, backend="ccx")
+    step = result.steps[-1]
+    return float(von_mises(step.node_fields["stress"]).max()), free_of_stress(mesh, spec, materials, step), result.confidence, (mesh, spec, materials, step)
+
+
+CUTS, SIDES = (3, 4, 5, 9, 10, 11), (1, 3, 5, 9, 11)
+
+
+@pytest.mark.ccx
+@pytest.mark.parametrize("dependent", ["a", "b"])
+@pytest.mark.parametrize(("mesh", "faces", "flat"), [
+    (blocks((2, 6, 6), (3, 2, 2), (0.02, 0.1, 0.1), (0.05, 0.03, 0.03), (0.03, 0.03)), (1, 3, 5), "b"),
+    (blocks((2, 5, 4), (2, 4, 3), (0.01, 0.06, 0.04), (0.01, 0.06, 0.04), (0.03, 0.0)), (1, 3, 5, 11), ""),
+    (blocks((2, 6, 6), (2, 3, 3), (0.01, 0.2, 0.2)), SIDES, "b"),
+    (sleeve((2, 4, 1), (2, 3, 1)), CUTS, ""),
+    (sleeve((2, 4, 2), (2, 8, 3)), CUTS, ""),
+    (blocks((3, 3, 3), (4, 4, 4), gap=3e-7), SIDES, ""),
+], ids=["boss", "lap joint", "wide plate", "sleeve", "sleeve on a finer one", "gap of 0.3 micrometres"])
+def test_a_tie_strains_nothing_whatever_the_meshes(mesh, faces, flat, dependent):
+    """One material, heated evenly: 1e-6 Pa. The card failed it or spoke of a singularity where a tied node was not on the other face. ``flat``: the
+    side whose nodes all lie on a flat part of the other one."""
+    peak, free, told, asked = run_tied(mesh, tied(faces, dependent))
+    assert peak < 1e-3 and free and check(told, "stress_peak").status == "info"
+    del asked[3].meta[BONDS_TIED]  # without the word of the run it is taken as tied contact, which does strain some of these
+    assert free_of_stress(*asked) == (dependent == flat)
+
+
+@pytest.mark.ccx
+def test_a_tie_that_moves_a_supported_node_can_strain_the_part():
+    """Block 2 is held at both ends in the way it grows, but the tie moves its near end by 0.3 micrometres first, and that much of its growth is
+    missing: E alpha dT gap / length = 2.1e11 * 6e-4 * 3e-7 / 0.05 = 756 Pa."""
+    gap, grows = 3e-7, 1.2e-5 * 50.0
+    mesh = blocks((3, 3, 3), (4, 4, 4), gap=gap)
+    ends = [Displacement(faces=FacesById(ids=[face]), ux=grows * x) for face, x in ((7, 0.05 + gap), (8, 0.1 + gap))]
+    peak, free, told, _ = run_tied(mesh, tied((3, 5, 9, 11), "b", ends))
+    assert 700.0 < peak < 1000.0 and not free and check(told, "stress_peak").status != "info"
+
+
+@pytest.mark.ccx
+def test_a_real_stress_of_a_tie_is_not_zero():
+    mesh = sleeve((2, 4, 1), (2, 6, 1))
+    other = STEEL.model_copy(update={"thermal_expansion": 2.4e-5})
+    one = tied(CUTS, "a").model_copy(update={"loads": [heated((1,))]})
+    for spec, materials in ((tied(CUTS, "a"), {1: STEEL, 2: other}), (one, None)):
+        peak, free, told, _ = run_tied(mesh, spec, materials)
+        assert peak > 1e8 and not free and check(told, "stress_peak").status != "info"
+
+
+@pytest.mark.ccx
+def test_what_rounding_leaves_where_nothing_is_shown_is_a_warning():
+    """The study asks for 0.18 nm less than block 2 grows, so it does not show a zero; the tie moves the node by just that much, and 6e-5 Pa are
+    left. The card failed it."""
+    ends = [Displacement(faces=FacesById(ids=[face]), ux=1.2e-5 * 50.0 * x) for face, x in ((7, 0.05), (8, 0.1 + 3e-7))]
+    peak, free, told, _ = run_tied(blocks((3, 3, 3), (4, 4, 4), gap=3e-7), tied((3, 5, 9, 11), "b", ends))
+    said = check(told, "stress_peak")
+    assert peak < 1e-2 and not free
+    assert said.status == "warn" and said.value is None and "cannot be told from zero" in said.message and "singularity" not in said.message
+    assert said.details["heat_stress"] == pytest.approx(2.1e11 * 1.2e-5 * 50.0)
+    assert told.error_band["stress"] is None and told.error_band["displacement"] is None
+
+
+def test_the_nearest_point_of_a_curved_face():
+    """Against 30,000 points of the face, 0.1 mm apart, from places up to 0.03 mm off it."""
+    mesh = tube(0.05, 0.02, 0.02, (2, 3, 1))
+    tris = mesh.nodes[mesh.tris[mesh.face_tris([2])]]
+    w = np.array([(i, j, 400 - i - j) for i in range(0, 401, 4) for j in range(0, 401 - i, 4)]) / 400.0
+    shape = np.column_stack([w * (2 * w - 1), 4 * w * w[:, [1, 2, 0]]])
+    points = np.einsum("qa,mai->mqi", shape, tris).reshape(-1, 3)
+    rng = np.random.default_rng(0)
+    x = points[rng.integers(0, len(points), 1000)] + rng.normal(size=(1000, 3)) * 1e-5
+    least = np.array([np.linalg.norm(points - p, axis=1).min() for p in x])
+    found = np.linalg.norm(_nearest_on(x, tris) - x, axis=1)
+    assert (found <= least + 1e-12).all() and np.abs(_nearest_on(points[::97], tris) - points[::97]).max() < 1e-12
 
 
 # ----------------------------------------------------------------------------- the proof: what stands in solver.extra
@@ -145,6 +243,30 @@ def test_temperatures_of_a_result_are_judged_as_they_were_given(backend):
     assert peak == pytest.approx(43.3, rel=0.02) and not free
     peak, free, _ = run(mesh, spec, {1: STEEL}, backend, temperatures={"heat": even})
     assert peak < 1.0 and free
+
+
+BARS = side_by_side(box_mesh((0.1, 0.02, 0.02), (5, 2, 2)), box_mesh((0.1, 0.02, 0.02), (5, 2, 2), origin=(0.0, 0.1, 0.0)))
+BARS_SLIDE = [Frictionless(faces=FacesById(ids=[1, 3, 5, 7, 9, 11]))]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_two_separate_parts_may_have_a_temperature_each(backend):
+    """Two bars that do not touch, at 343 and 363 K: free of stress. CalculiX leaves 1e-6 Pa, which failed. A little heat in one of them does count."""
+    warm = [FixedTemperature(faces=F("x0"), temperature=343.0), FixedTemperature(faces=FacesById(ids=[7]), temperature=363.0)]
+    heat = InternalHeat(bodies=BodiesById(ids=[2]), power=1e-3)
+    apart = Convection(faces=FacesById(ids=[8]), coefficient=100.0, ambient_temperature=343.0)
+    for more, zero in (([], True), ([heat], False), ([apart], False)):
+        peak, free, told = run(BARS, study("thermal_stress", supports=BARS_SLIDE, thermal=[*warm, *more]), {1: HOT, 2: HOT}, backend)
+        assert free == zero and (told.status == "info") == zero and (peak < 1e-3 if zero else peak > 100.0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_temperatures_of_a_result_may_act_on_one_of_two_parts(backend):
+    spec = study(supports=BARS_SLIDE, loads=[TemperatureFromResult(bodies=BodiesById(ids=[1]), result_id="heat")])
+    even = np.full(BARS.n_nodes, 343.15)
+    for values, zero in ((even, True), (even + 1e-3 * (BARS.nodes[:, 0] / 0.1) ** 2, False)):
+        peak, free, told = run(BARS, spec, {1: STEEL, 2: STEEL}, backend, temperatures={"heat": values})
+        assert free == zero and (told.status == "info") == zero and (peak < 1e-3 if zero else peak > 100.0)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -204,6 +326,47 @@ def test_a_right_result_of_a_rough_solve_is_a_warning_about_the_solver():
     assert card.error_band["stress"] > off
 
 
+def test_an_error_of_the_mesh_is_named_beside_one_of_the_solve():
+    """Above ``SOLVE_LIMIT`` it stays a warning: the estimate for the mesh is read from the stress that may be error, and in 62 of 62 parts under even
+    pressure, whose von Mises stress is zero, that ``pcg_amg`` left out of balance it said more than 10 percent. A failure there would be wrong."""
+    both = stress_peak_gate(1e4, "", 0.3, unsolved=0.4)
+    assert both.status == "warn" and "estimated error of the mesh is 30 percent" in both.message and "refine the mesh" in both.message
+    assert "error of the mesh" not in stress_peak_gate(1e4, "", 0.03, unsolved=0.4).message
+    two = stress_peak_gate(1e4, "", 0.09, solve_error=0.12)
+    assert two.status == "warn" and "does not help" not in two.message and "Both have to get better" in two.message and "refine the mesh" in two.message
+    assert "a finer mesh does not help" in stress_peak_gate(1e4, "", 0.03, solve_error=0.12).message
+
+
+def test_a_part_under_even_pressure_does_not_fail_after_a_rough_solve():
+    spec = study(supports=[Displacement(faces=F("x0"), ux=0.01), Frictionless(faces=F("y0", "z0"))], loads=[PressureLoad(faces=F("x1", "y1", "z1"), magnitude=1e6)])
+    peak = check(solved(box_mesh(BOX, (5, 3, 2)), spec, {1: STEEL}, ITERATIVE)[1].confidence, "stress_peak")
+    assert peak.details["mesh_error_at_peak" if "mesh_error_at_peak" in peak.details else "error_at_peak"] > 0.1
+    assert peak.status == "warn" and "cannot tell" in peak.message and "estimated error of the mesh" in peak.message
+
+
+def test_a_steep_peak_in_a_stress_that_may_be_error_is_no_singularity(monkeypatch):
+    mesh = with_patch(box_mesh((0.05,) * 3, (4, 4, 4)), "z1", 1)
+    before = check(card(mesh, SPOT), "stress_peak")
+    monkeypatch.setattr(ev, "_left_by_the_solve", lambda *_, **__: 5.0)
+    monkeypatch.setattr(ev, "_suspect", lambda *_: (ev._STEEP_TEXT, "point"))
+    after = check(card(mesh, SPOT), "stress_peak")
+    assert before.status == "fail" and after.status == "warn" and "cannot tell" in after.message
+
+
+def test_an_in_house_nonlinear_result_says_that_its_solve_was_not_checked():
+    spec = study("nonlinear_static", loads=[Gravity()], nonlinear={"large_deformation": False})
+    peak = check(solved(box_mesh((0.2, 0.02, 0.02), (8, 2, 2)), spec, {1: STEEL})[1].confidence, "stress_peak")
+    assert "could not be checked: the forces of a nonlinear step are not balanced here" in peak.message and "solve_error" not in peak.details
+
+
+def test_both_readings_are_given_whatever_the_grade():
+    for usual, wide, status in ((0.01, 0.04, "pass"), (0.03, 0.4, "warn"), (0.19, 1.0, "fail")):
+        told = stress_peak_gate(1e4, "", usual, cautious_error=wide)
+        assert told.status == status and told.value == wide and "wider of two readings" in told.message
+        assert f"the usual estimate is {percent_text(usual)}" in told.message and f"the wider one, {percent_text(wide)}," in told.message
+    assert "two readings" not in stress_peak_gate(1e4, "", 0.03).message and "two readings" not in stress_peak_gate(1e4, "", 0.03, cautious_error=0.03).message
+
+
 def test_the_words_for_an_error_of_the_solver_and_for_a_wider_reading():
     solver = stress_peak_gate(1e4, "", 0.03, solve_error=0.15)
     assert solver.status == "warn" and solver.value == 0.15 and "Refine" not in solver.message
@@ -240,6 +403,39 @@ def test_the_band_at_the_wall_of_a_pressed_tube_holds_lame(inner, divisions, nu,
     peak, band, truth = pressed_tube(inner, divisions, nu, *pressure)
     off = abs(peak.details["peak"] / truth - 1)
     assert band is not None and off < band and (peak.status != "pass" or off < 0.05)
+
+
+def round_bar(across, along, length=4.0) -> Mesh:
+    """Radius 1 m, mapped from a square: nearly flat corners at 45 degrees."""
+    box = box_mesh((2.0, 2.0, 1.0), (across, across, along), origin=(-1.0, -1.0, 0.0))
+    x, y, z = box.nodes.T
+    return dataclasses.replace(box, nodes=np.column_stack([x * np.sqrt(1 - y * y / 2), y * np.sqrt(1 - x * x / 2), length * z]))
+
+
+@pytest.mark.parametrize("nu", [0.3, 0.45])
+@pytest.mark.parametrize(("across", "along"), [(3, 6), (5, 5), (6, 6), (7, 7)])
+def test_the_band_of_a_round_bar_in_torsion_holds_the_truth(across, along, nu):
+    """1e6 N m: tau = 2 T / (pi r^3), times the square root of 3. The peak at the loaded end was 5 to 16 percent too high, with a band up to 3 times too
+    small and mostly a pass."""
+    spec = study(supports=[Fixed(faces=F("z0"))], loads=[MomentLoad(faces=F("z1"), vector=(0, 0, 1e6))])
+    card = solved(round_bar(across, along), spec, {1: soft(1e7, nu)})[1].confidence
+    peak = check(card, "stress_peak")
+    off = abs(peak.details["peak"] / (np.sqrt(3.0) * 2e6 / np.pi) - 1)
+    assert 0.03 < off < card.error_band["stress"] and (peak.status != "pass" or off < 0.05)
+
+
+def test_a_free_side_is_read_where_the_traction_of_a_moment_does_not_fit_it():
+    """At the corner of a flat bar in torsion ``w x r`` asks for a shear that the free sides do not allow. The stress still misses the zero on those."""
+    spec = study(supports=[Fixed(faces=F("x0"))], loads=[MomentLoad(faces=F("x1"), vector=(5.0, 0, 0))])
+    peak = check(solved(box_mesh((0.2, 0.04, 0.01), (8, 4, 1)), spec, {1: soft(2e11, 0.3)})[1].confidence, "stress_peak")
+    assert peak.details["missed_traction"] > 0.2 and peak.value > 0.4 and peak.status == "fail"
+
+
+def test_the_traction_of_a_moment_is_the_one_that_loads_the_mesh():
+    """Bending of a square bar: sigma = 6 M / a^3 at the edge, by hand, and the whole field w x r adds up to the nodal forces of the load."""
+    mesh, load = box_mesh((0.2, 0.02, 0.02), (6, 3, 3)), MomentLoad(faces=F("x1"), vector=(0, 5.0, 0))
+    assert ev._moment_traction(mesh, load, np.array([0.2, 0.01, 0.02])) == pytest.approx([6 * 5.0 / 0.02**3, 0, 0], abs=1e-3)
+    assert ev._moment_traction(mesh, load, np.array([0.2, 0.0, 0.01])) == pytest.approx([0, 0, 0], abs=1e-3)
 
 
 @pytest.mark.ccx
