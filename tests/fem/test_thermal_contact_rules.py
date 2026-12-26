@@ -564,3 +564,35 @@ def test_one_large_triangle_far_away_does_not_widen_the_search():
     mesh = join([lower, upper, block])
     _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
     assert list(pairs) == [(face(1, Z1), face(2, Z0))] and pairs[face(1, Z1), face(2, Z0)] == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+
+
+def test_a_coarse_part_under_two_fine_ones_costs_what_its_pieces_overlap(monkeypatch):
+    """Two thin plates on fine triangles, the one on the other, and both on one coarse block. The two triangles on top
+    of the block see the bottom of the lower plate at no distance and that of the upper plate 5 mm further, both
+    within a tenth of their 0.1 m legs, so for every point the nearer one has to be sorted out. A point is compared
+    with the pieces that lie near it: 18 627 comparisons with 12 and 13 cells across the plates and 72 800 with 24 and
+    25, 3.9 times as many for four times the triangles. With every piece of a triangle against every other they were
+    300 528 and 4 354 272, 14.5 times as many (and 408 MiB at the peak where 76 MiB are needed now)."""
+    compared = []
+    inside = tc._inside
+
+    def counted(points, polygon, count):
+        compared.append(points.shape[0] * points.shape[1])
+        return inside(points, polygon, count)
+
+    monkeypatch.setattr(tc, "_inside", counted)
+    side, thickness = 0.1, 0.005  # m
+
+    def comparisons(cells: int) -> int:
+        mesh = join([box_mesh((side, side, thickness), (cells, cells, 1)),
+                     box_mesh((side, side, thickness), (cells + 1, cells + 1, 1), origin=(0.0, 0.0, thickness)),
+                     box_mesh((side, side, side), (1, 1, 1), origin=(0.0, 0.0, -side))])
+        compared.clear()
+        _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+        assert sorted(pairs) == [(face(1, Z0), face(3, Z1)), (face(1, Z1), face(2, Z0))]  # the block does not touch the upper plate
+        assert list(pairs.values()) == pytest.approx([side**2, side**2], rel=ROUND_OFF, abs=0.0)
+        return sum(compared)
+
+    few, many = comparisons(12), comparisons(24)
+    assert few < 20_000 and many < 80_000  # measured 18 627 and 72 800
+    assert many < 4.5 * few  # measured 3.91: as the number of triangles, not as its square

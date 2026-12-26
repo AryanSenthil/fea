@@ -134,11 +134,12 @@ PERFECT_CONTACT_FACTOR = 250.0
 MIN_PIECE_SHARE = 1e-12
 #: Degree of the rule on a cut piece: exact for the product of two TRI6 shape functions on a flat piece.
 PIECE_RULE_DEGREE = 4
-#: Pairs of triangles cut at a time, to bound memory (a triangle's pairs are kept together, so a little more).
+#: Pairs of triangles cut at a time, to bound memory. The pairs of one triangle are kept together, so one triangle
+#: that lies against very many small ones is cut with all of them at once.
 PAIR_CHUNK = 100_000
 #: Triangles whose partners are looked up at a time, which bounds the lists of candidates.
 SEARCH_BLOCK = 20_000
-#: Pairs of a piece and a nearer surface that are compared at a time.
+#: Pairs of a point and a piece of a nearer surface that are compared at a time.
 SCREEN_CHUNK = 50_000
 #: A contact of which less than this share of both sides found a partner is reported with a warning.
 MATCHED_SHARE_WARN = 0.5
@@ -154,6 +155,9 @@ MAX_PAIRS_IN_TEXT = 12
 _TINY = 1e-300
 #: The cosine below which the turn of a curved triangle is not followed further when a distance is judged.
 _STEEPEST = 0.1
+#: In the tree that finds the pieces a point lies in, the reference triangles of two triangles are this far apart:
+#: more than any piece reaches. And the classes of reach of the pieces span no more than this many factors of two.
+_APART, _REACH_CLASSES = 4.0, 12
 #: Reference coordinates farther than this from a triangle are no place to begin Newton's method on it.
 _FAR_START = 4.0
 #: The reference triangle as three half planes ``a r + b s + c >= 0``.
@@ -630,23 +634,39 @@ def _nearer_surfaces(cuts: list[_Cut], label_o: np.ndarray) -> list[np.ndarray]:
     contested = triangle[met > 1]
     if not contested.size:
         return marks
-    near = np.flatnonzero(has & np.isin(pair_s, contested))  # the pairs that may take points from others
-    near = near[np.argsort(pair_s[near], kind="stable")]
+    near = np.flatnonzero(has & np.isin(pair_s, contested))  # the pieces that may take points from others
+    # Where each of them lies in the reference triangle of its s: the middle of its corners and how far they reach
+    # from it. A point is compared only with the pieces whose middle is within their reach of it, found with a tree
+    # per class of reach (as ``_candidates`` does), so a triangle cut into many pieces costs what its pieces
+    # overlap, not every piece against every other.
+    live = np.arange(room)[None, :] < corners[near][:, None]
+    middle = np.where(live[..., None], polygon[near], 0.0).sum(axis=1) / corners[near][:, None]
+    reach = np.where(live, np.linalg.norm(polygon[near] - middle[:, None], axis=2), 0.0).max(axis=1)
+    spot = np.column_stack([_APART * np.searchsorted(contested, pair_s[near]), middle])
+    smallest = max(float(reach.min()), float(reach.max()) * 2.0**-_REACH_CLASSES, _TINY)
+    octave = np.floor(np.log2(np.maximum(reach, smallest) / smallest)).astype(np.int64)
+    classes = []
+    for k in np.unique(octave):
+        members = np.flatnonzero(octave == k)
+        classes.append((near[members], cKDTree(spot[members]), float(reach[members].max())))
     for c, mark in zip(cuts, marks, strict=True):
-        fans = np.flatnonzero(np.isin(c.s, contested) & c.touching.any(axis=1))
-        if not fans.size:
+        fan, q = np.nonzero(c.touching & np.isin(c.s, contested)[:, None])  # only a point that touches can be taken
+        if not fan.size:
             continue
-        begin, end = np.searchsorted(pair_s[near], c.s[fans], side="left"), np.searchsorted(pair_s[near], c.s[fans], side="right")
-        many = end - begin
-        fan = np.repeat(fans, many)
-        other = near[np.repeat(begin, many) + (np.arange(int(many.sum())) - np.repeat(np.cumsum(many) - many, many))]
-        round_off = GAP_ROUND_OFF * c.size[fan]
-        keep = (pair_label[other] != label_o[c.o[fan]]) & (distance[other] + round_off < np.abs(c.gap[fan]).max(axis=1))
-        fan, other, round_off = fan[keep], other[keep], round_off[keep]
-        for lo in range(0, len(fan), SCREEN_CHUNK):
-            f, p = fan[lo:lo + SCREEN_CHUNK], other[lo:lo + SCREEN_CHUNK]
-            hit = _inside(c.ref[f], polygon[p], corners[p]) & ((distance[p] + round_off[lo:lo + SCREEN_CHUNK])[:, None] < np.abs(c.gap[f]))
-            np.logical_or.at(mark, f, hit)
+        point = c.ref[fan, q]
+        at = np.column_stack([_APART * np.searchsorted(contested, c.s[fan]), point])
+        far, round_off, own = np.abs(c.gap[fan, q]), GAP_ROUND_OFF * c.size[fan], label_o[c.o[fan]]
+        for begin in range(0, len(fan), SEARCH_BLOCK):
+            points = cKDTree(at[begin:begin + SEARCH_BLOCK])
+            for pieces, tree, radius in classes:
+                found = tree.sparse_distance_matrix(points, radius, output_type="ndarray")
+                k, p = begin + found["j"], pieces[found["i"]]
+                keep = (pair_label[p] != own[k]) & (distance[p] + round_off[k] < far[k])
+                k, p = k[keep], p[keep]
+                for lo in range(0, len(k), SCREEN_CHUNK):
+                    kk, pp = k[lo:lo + SCREEN_CHUNK], p[lo:lo + SCREEN_CHUNK]
+                    hit = _inside(point[kk, None, :], polygon[pp], corners[pp])[:, 0]
+                    mark[fan[kk[hit]], q[kk[hit]]] = True
     return marks
 
 
