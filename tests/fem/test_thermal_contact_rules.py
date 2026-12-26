@@ -14,7 +14,7 @@ import pytest
 from stacked_blocks import X1, Z0, Z1, contact, face, faces, join, material, nodes_of, reshaped, stack, study
 
 from fea.core.errors import InputError
-from fea.core.mesh import TET_EDGES, TET_FACES, Mesh
+from fea.core.mesh import TET_EDGES, TET_FACES, Mesh, boundary_tris
 from fea.core.testing import box_mesh
 from fea.fem import thermal as th
 from fea.fem import thermal_contact as tc
@@ -186,6 +186,86 @@ def test_the_nearer_part_is_the_partner_and_a_contact_through_it_is_refused():
     assert e.value.code == "contact_faces_covered" and "contact 2" in e.value.message and "contacts[2]" in e.value.hint
     asked = study([], [by_the_pad]).contacts[0]
     assert tc.contact_refusal(asked, mesh) is None and tc.contact_refusal(asked, mesh, touching=True)[0] == "contact_faces_covered"
+
+
+BASE, LAYER, K_LAYER = 0.003, 0.001, 1.0  # m, m, W/(m K)
+ON_THE_BASE, UNDER_THE_LAYER = 13, 14  # the face between base and layer, as the base has it and as the layer has it
+
+
+def with_a_layer(listed: int) -> Mesh:
+    """A base 3 mm thick with a layer of 1 mm on it that shares its nodes (bodies 1 and 2: one box mesh, four elements
+    through), and a block with a mesh of its own on the layer (body 3). The face between base and layer is in the
+    mesh ``listed`` times: once, on the base, as a face glued in the CAD file is, or twice, once per side, as a
+    conformal interface is. Faces 1 to 6 are the box of base and layer (5 its bottom, 6 its top), 7 to 12 the block."""
+    lower = box_mesh((WIDTH, WIDTH, BASE + LAYER), (3, 3, 4))
+    body = np.where(lower.nodes[lower.tets[:, :4]].mean(axis=1)[:, 2] < BASE, 1, 2).astype(np.int32)
+    inner = [], [], [], []
+    for which, face_id in ((1, ON_THE_BASE), (2, UNDER_THE_LAYER))[:listed]:
+        own = np.flatnonzero(body == which)
+        tris, tri_tet, tri_local = boundary_tris(lower.tets[own])
+        between_them = np.abs(lower.nodes[tris[:, :3], 2] - BASE).max(axis=1) < 1e-9
+        for rows, more in zip(inner, (tris[between_them], np.full(int(between_them.sum()), face_id), own[tri_tet[between_them]],
+                                      tri_local[between_them]), strict=True):
+            rows.append(more)
+    block = box_mesh((WIDTH, WIDTH, UPPER), (3, 4, 2), origin=(0.0, 0.0, BASE + LAYER))
+    n, m = lower.n_nodes, lower.n_tets
+    mesh = Mesh(nodes=np.vstack([lower.nodes, block.nodes]), tets=np.vstack([lower.tets, block.tets + n]).astype(np.int32),
+                tet_body=np.concatenate([body, np.full(block.n_tets, 3)]).astype(np.int32),
+                tris=np.vstack([lower.tris, *inner[0], block.tris + n]).astype(np.int32),
+                tri_face=np.concatenate([lower.tri_face, *inner[1], block.tri_face + 6]).astype(np.int32),
+                tri_tet=np.concatenate([lower.tri_tet, *inner[2], block.tri_tet + m]).astype(np.int32),
+                tri_local=np.concatenate([lower.tri_local, *inner[3], block.tri_local]).astype(np.int8))
+    mesh.validate()
+    return mesh
+
+
+@pytest.mark.parametrize("listed", [1, 2])
+def test_a_layer_that_shares_its_nodes_with_one_part_lies_between_it_and_the_next(listed):
+    """A layer of 1 mm (k = 1 W/(m K)) glued on a base, and a block with its own mesh on the layer. The top of the
+    base is 1 mm under the block, closer than a tenth of the 16.7 mm triangles, and it is in the list of triangles:
+    but there is solid on both sides of it, so it is no surface and nothing lies against it. Only the top of the layer
+    touches the block, over all 25 cm^2, whether the face between base and layer is listed once (a glued face) or
+    once per side.
+
+    When the glued face was taken for a surface, the check on the parts asked for a contact from the base to the
+    block, and with it 49.88 of the 50 W passed the layer by (a rise of 13.2 K where 33.2 K is right). That contact is
+    refused by name now. Named beside the true face in one contact, the inner face takes no part, which the check
+    says; the temperatures are those of the true contact."""
+    mesh = with_a_layer(listed)
+    materials = {1: material(K_LOWER), 2: material(K_LAYER), 3: material(K_LOWER)}
+    layer_top, block_bottom, block_top = face(1, Z1), face(2, Z0), face(2, Z1)
+    assert sorted(set(mesh.tri_face[tc.inner_triangles(mesh)].tolist())) == [ON_THE_BASE, UNDER_THE_LAYER][:listed]
+    _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert sorted(pairs) == [(layer_top, block_bottom)] and pairs[layer_top, block_bottom] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
+    past = between(mesh, ON_THE_BASE, block_bottom)
+    assert past.area == 0.0 and past.area_a == 0.0 and past.screened == 0.0
+    assert past.inner_a == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0) and past.inner_b == 0.0
+
+    true = contact(layer_top, block_bottom, conductance=CONDUCTANCE)
+    rise = FLUX * (BASE / K_LOWER + LAYER / K_LAYER + 1.0 / CONDUCTANCE + UPPER / K_LOWER)  # 37.2 K
+    system, T = through(mesh, [true], materials, top=block_top)
+    assert T[mesh.face_nodes([block_top])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT, abs=0.0)
+    parts = tc.parts_check(mesh, system.contacts)
+    assert parts.status == "pass" and parts.details["touching_without_contact"] == []
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "pass" and check.details["contacts"][0]["inside_a_part"] == 0.0
+
+    by_the_layer = contact(ON_THE_BASE, block_bottom, conductance=CONDUCTANCE)
+    with pytest.raises(InputError, match="but face 13 lies inside a part over all of its area") as e:
+        through(mesh, [true, by_the_layer], materials, top=block_top)
+    assert e.value.code == "contact_faces_covered" and "contact 1 joins face 13 and face 11" in str(e.value)
+    assert e.value.hint == "contacts[1]: name the outer face of the body that lies in front instead, the one that lies against face 11"
+    with pytest.raises(InputError) as other_way:
+        through(mesh, [true, contact(block_bottom, ON_THE_BASE)], materials, top=block_top)
+    assert other_way.value.code == "contact_faces_covered" and "but face 13 lies inside a part" in str(other_way.value)
+
+    lumped = {**true, "faces_a": faces(layer_top, ON_THE_BASE)}
+    system, T = through(mesh, [lumped], materials, top=block_top)
+    assert T[mesh.face_nodes([block_top])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT, abs=0.0)
+    check = tc.contact_check(system.contacts, T)
+    assert check.status == "warn" and check.details["contacts"][0]["inside_a_part"] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
+    assert ("Area of the faces named lies inside a part, where two bodies share their nodes, and is no surface: 25 cm^2 of contacts[0]. "
+            "Nothing lies against it, and it takes no part in the contact.") in check.message
 
 
 def test_faces_that_are_back_to_back_do_not_touch():

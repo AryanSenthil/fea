@@ -60,7 +60,7 @@ from scipy.spatial import cKDTree
 
 from fea.core.errors import InputError
 from fea.core.materials import Material
-from fea.core.mesh import Mesh
+from fea.core.mesh import TET_FACES, Mesh
 from fea.core.results import Assumption, Check
 from fea.core.study import StudySpec
 from fea.fem.shape import tri6_grad, tri6_shape, tri_rule_degree
@@ -714,6 +714,10 @@ class Interface:
     #: The bodies of the mesh on each side.
     bodies_a: tuple[int, ...] = ()
     bodies_b: tuple[int, ...] = ()
+    #: Area (m^2) of the triangles handed in for side a, and for side b, that is no surface: two bodies share their
+    #: nodes there (``inner_triangles``). It is in none of the other figures.
+    inner_a: float = 0.0
+    inner_b: float = 0.0
 
     @property
     def area(self) -> float:
@@ -763,10 +767,40 @@ def _curved_areas(x: np.ndarray) -> np.ndarray:
     return np.linalg.norm(np.cross(t1, t2), axis=2) @ weights
 
 
-def _bystanders(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray) -> np.ndarray:
+def inner_triangles(mesh: Mesh) -> np.ndarray:
+    """Which rows of ``mesh.tris`` are no surface (n_tris, bool): their three corners are a face of two tetrahedra.
+
+    Where two bodies share their nodes, the face between them is in ``mesh.tris``: once per side for a conformal
+    interface, once, on the lower body, for a face glued in the CAD file. Either way there is solid on both sides of
+    it: nothing lies against such a triangle, no fluid touches it, and what lies beyond it is another body's affair.
+    """
+    out = np.zeros(mesh.n_tris, dtype=bool)
+    bodies = mesh.body_ids()
+    if bodies.size < 2:
+        return out
+    used = np.zeros(mesh.n_nodes, dtype=np.int64)
+    for b in bodies:
+        used[np.unique(mesh.tets[mesh.tet_body == b, :4])] += 1
+    shared = np.flatnonzero(used > 1)
+    if shared.size == 0:
+        return out
+    number = np.full(mesh.n_nodes, -1, dtype=np.int64)
+    number[shared] = np.arange(shared.size)
+
+    def keys(corners: np.ndarray) -> np.ndarray:
+        """One number per triangle of shared nodes; -1 when a corner is not shared."""
+        c = np.sort(number[corners], axis=-1)
+        return np.where(c[..., 0] < 0, -1, (c[..., 0] * shared.size + c[..., 1]) * shared.size + c[..., 2])
+
+    near = mesh.tets[(number[mesh.tets[:, :4]] >= 0).sum(axis=1) >= 3]
+    found, count = np.unique(keys(near[:, TET_FACES[:, :3]]).ravel(), return_counts=True)
+    return np.isin(keys(mesh.tris[:, :3]), found[(count == 2) & (found >= 0)])
+
+
+def _bystanders(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, inner: np.ndarray) -> np.ndarray:
     """Surface triangles on neither side that lie near the two sides: what could sit between them."""
     both = np.concatenate([tri_a, tri_b])
-    rest = np.setdiff1d(np.arange(mesh.n_tris), both)
+    rest = np.setdiff1d(np.flatnonzero(~inner), both)
     if not both.size or not rest.size:
         return rest[:0]
     x = mesh.nodes[mesh.tris[both, :3]]
@@ -776,19 +810,25 @@ def _bystanders(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray) -> np.ndarray:
     return rest[((y.max(axis=1) >= low - pad) & (y.min(axis=1) <= high + pad)).all(axis=1)]
 
 
-def _interface(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, label: np.ndarray | None = None) -> Interface:
+def _interface(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, label: np.ndarray | None = None,
+               inner: np.ndarray | None = None) -> Interface:
     """Integrate the interface of two sets of surface triangles (rows of ``mesh.tris``) that share no nodes there.
 
     Every other surface triangle near the two sides is looked at as well: where a third part lies between them, the
-    nearer surface is the partner and the area behind it is not matched (``Interface.screened``).
+    nearer surface is the partner and the area behind it is not matched (``Interface.screened``). Triangles with
+    solid on both sides (``inner_triangles``) are no surface: they take no part, on either side or between, and their
+    area is handed back (``Interface.inner_a``, ``inner_b``).
     """
     from fea.fem import thermal
 
     n = mesh.n_nodes
     label = solid_labels(mesh) if label is None else label
+    inner = inner_triangles(mesh) if inner is None else inner
     tri = [np.asarray(tri_a, dtype=np.int64), np.asarray(tri_b, dtype=np.int64)]
+    buried = [float(_curved_areas(mesh.nodes[mesh.tris[t[inner[t]]]]).sum()) for t in tri]
+    tri = [t[~inner[t]] for t in tri]
     sides = [_Triangles.of(mesh, t, label) for t in tri]
-    others = _Triangles.of(mesh, _bystanders(mesh, *tri), label)
+    others = _Triangles.of(mesh, _bystanders(mesh, *tri, inner), label)
     G = sp.csr_matrix((n, n))
     integral = [np.zeros(n), np.zeros(n)]
     matched, left_out, screened = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
@@ -833,7 +873,8 @@ def _interface(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, label: np.ndarr
     return Interface(
         n, faces[0], faces[1], G, 0.5 * integral[0], 0.5 * integral[1], float(_curved_areas(sides[0].x).sum()),
         float(_curved_areas(sides[1].x).sum()), matched[0], matched[1], links.astype(np.int64), tri[0][met[0]], tri[1][met[1]],
-        left_out[0], left_out[1], screened[0], screened[1], largest_gap, gap_share, open_share, nearest_left_out, bodies[0], bodies[1])
+        left_out[0], left_out[1], screened[0], screened[1], largest_gap, gap_share, open_share, nearest_left_out, bodies[0], bodies[1],
+        buried[0], buried[1])
 
 
 def find_interface(mesh: Mesh, faces_a: Sequence[int], faces_b: Sequence[int]) -> Interface:
@@ -861,12 +902,13 @@ def touching_shares(mesh: Mesh, part: np.ndarray,
 
     ``part`` (n_tris,) labels the part every surface triangle belongs to; only triangles of different parts are
     reported, and where two other surfaces lie in front of a triangle the nearer one counts. ``candidates`` marks the
-    triangles to look at (default: all). Returns the share (n_tris,) of each triangle's area that lies against a
+    triangles to look at (default: all that are a surface, see ``inner_triangles``). Returns the share (n_tris,) of
+    each triangle's area that lies against a
     triangle of another part, the area (m^2) per pair of CAD faces ``(face, other face)`` with the lower id first,
     and for the same pairs the largest distance found between the two faces (``Gap``).
     """
     share = np.zeros(mesh.n_tris)
-    which = np.arange(mesh.n_tris) if candidates is None else np.flatnonzero(candidates)
+    which = np.flatnonzero(~inner_triangles(mesh) if candidates is None else candidates)
     if which.size == 0 or np.unique(part[which]).size < 2:
         return share, {}, {}
     body = mesh.tet_body.astype(np.int64)
@@ -942,7 +984,8 @@ class ThermalContact:
         ``largest_gap`` (m) is the largest distance found between the two sides where they count as touching and
         ``largest_gap_share`` the same as a share of the element size, to be read against ``gap_limit_share``.
         ``left_out`` (m^2) faces the other side within reach of its triangles and lies too far apart to count;
-        ``screened`` (m^2) lies behind a nearer part.
+        ``screened`` (m^2) lies behind a nearer part; ``inside_a_part`` (m^2) of the faces named is no surface, because
+        two bodies share their nodes there.
         """
         face = self.interface
         row: dict[str, Any] = {
@@ -951,7 +994,7 @@ class ThermalContact:
             "conductance": float(self.conductance), "basis": "perfect contact" if self.perfect else "given",
             "area": float(face.area), "matched_share_a": float(face.share_a), "matched_share_b": float(face.share_b),
             "largest_gap": float(face.largest_gap), "largest_gap_share": float(face.gap_share), "gap_limit_share": GAP_TOLERANCE,
-            "left_out": float(face.left_out), "screened": float(face.screened),
+            "left_out": float(face.left_out), "screened": float(face.screened), "inside_a_part": float(face.inner_a + face.inner_b),
         }
         if temperature is not None and face.area > 0.0:
             mean_a, mean_b = float(face.side_a @ temperature) / face.area, float(face.side_b @ temperature) / face.area
@@ -1052,6 +1095,14 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
 
 def _apart(face: Interface) -> tuple[str, str, str]:
     """The refusal of a contact whose faces do not touch, or touch only through another part."""
+    for mine, other, inner, area in ((face.faces_a, face.faces_b, face.inner_a, face.area_a), (face.faces_b, face.faces_a, face.inner_b, face.area_b)):
+        if inner > 0.0 and not area > 0.0:
+            return ("contact_faces_covered",
+                    f"joins {_names(face.faces_a)} and {_names(face.faces_b)}, but {_names(mine)} {'lies' if len(mine) == 1 else 'lie'} "
+                    f"inside a part over all of {'its' if len(mine) == 1 else 'their'} area ({_area_text(inner)}): the bodies on the two "
+                    "sides share their nodes there, so there is solid on both sides and nothing lies against it. Heat passes through the "
+                    "body that lies in front, not from the one face to the other",
+                    f"name the outer face of the body that lies in front instead, the one that lies against {_names(other)}")
     if face.screened > 0.0:
         return ("contact_faces_covered",
                 f"joins {_names(face.faces_a)} and {_names(face.faces_b)}, which face each other, but another part lies between them "
@@ -1141,7 +1192,7 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
         raise InputError(f"the heat across a contact cannot be worked out: {reason}", code=code, hint=hint)
     contacts: list[ThermalContact] = []
     notes: list[str] = []
-    label = None
+    label = inner = None
     for k, c in enumerate(study.contacts):
         for side in (c.faces_a, c.faces_b):
             if getattr(side, "by", None) != "id":
@@ -1157,7 +1208,8 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
             one_mesh = int((~own_a).sum() + (~own_b).sum())
             tri_a, tri_b = tri_a[own_a], tri_b[own_b]
         label = solid_labels(mesh) if label is None else label
-        whole = _interface(mesh, tri_a, tri_b, label)
+        inner = inner_triangles(mesh) if inner is None else inner
+        whole = _interface(mesh, tri_a, tri_b, label, inner)
         whole.faces_a, whole.faces_b = tuple(ids_a), tuple(ids_b)
         if not whole.area > 0.0:
             if one_mesh:
@@ -1169,7 +1221,7 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
                              details={"contact": k, "faces_a": ids_a, "faces_b": ids_b})
         perfect = c.conductance is None
         sides = _by_body(mesh, materials, whole, tri_a, tri_b) if perfect else None
-        found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label) for a, b in sides) if face.area > 0.0]
+        found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label, inner) for a, b in sides) if face.area > 0.0]
         for face in found:
             value = perfect_conductance(mesh, materials, face) if perfect else float(c.conductance)
             contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found)))
@@ -1244,12 +1296,13 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
     * when less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other side: the faces named are
       then likely not the ones that touch (a small face on a large one is no warning: all of it has a partner);
     * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
+    * when area of the faces named lies inside a part (two bodies share their nodes there) and is no surface;
     * when the faces are apart where they count as touching by more than round-off and more than the curved shape of
       their triangles explains: whether they count then depends on the element size;
     * when two contacts join the same faces.
     ``when`` says which state the temperatures are, for a run in time (" at the end of the run").
     """
-    parts, doubts, lost, hidden, open_gaps = [], [], [], [], []
+    parts, doubts, lost, hidden, open_gaps, buried = [], [], [], [], [], []
     least = 1.0
     for c in contacts:
         face, row = c.interface, c.record(temperature)
@@ -1267,6 +1320,8 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
             hidden.append(f"{_area_text(face.screened)} of {c.name}")
         if face.open_share > GAP_ROUND_OFF:
             open_gaps.append(f"{c.name} (up to {_length_text(face.largest_gap)})")
+        if face.inner_a + face.inner_b > 0.0:
+            buried.append(f"{_area_text(face.inner_a + face.inner_b)} of {c.name}")
     remarks = []
     if doubts:
         remarks.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side: "
@@ -1280,6 +1335,9 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
         remarks.append(f"The faces are apart where they count as touching: {', '.join(open_gaps)}. That is more than round-off and more "
                        "than the curved shape of the elements explains: if it is a gap in the model, whether it counts as touching "
                        f"depends on the element size (the limit is {GAP_TOLERANCE:g} of it).")
+    if buried:
+        remarks.append(f"Area of the faces named lies inside a part, where two bodies share their nodes, and is no surface: "
+                       f"{'; '.join(buried)}. Nothing lies against it, and it takes no part in the contact.")
     for first, second, (face_a, face_b) in same_faces(contacts):
         cancels = (f" {(first if first.perfect else second).name} is perfect contact, which leaves nothing of the conductance the other "
                    "gives.") if first.perfect != second.perfect else ""
@@ -1404,6 +1462,7 @@ __all__ = [
     "contact_records",
     "element_depth",
     "find_interface",
+    "inner_triangles",
     "parts_check",
     "perfect_conductance",
     "refusal",

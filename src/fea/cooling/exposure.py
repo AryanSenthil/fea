@@ -18,7 +18,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse import csgraph
 
-from fea.core.mesh import TET_FACES, Mesh
+from fea.core.mesh import Mesh
 
 
 @dataclass(eq=False)
@@ -67,27 +67,9 @@ def _groups(n_nodes: int, corners: np.ndarray) -> np.ndarray:
 
 def _covered(mesh: Mesh) -> np.ndarray:
     """Triangles whose three corners are a face of two tetrahedra."""
-    out = np.zeros(mesh.n_tris, dtype=bool)
-    bodies = mesh.body_ids()
-    if bodies.size < 2:
-        return out
-    used = np.zeros(mesh.n_nodes, dtype=np.int64)
-    for b in bodies:
-        used[np.unique(mesh.tets[mesh.tet_body == b, :4])] += 1
-    shared = np.flatnonzero(used > 1)
-    if shared.size == 0:
-        return out
-    number = np.full(mesh.n_nodes, -1, dtype=np.int64)
-    number[shared] = np.arange(shared.size)
+    from fea.fem.thermal_contact import inner_triangles
 
-    def keys(corners: np.ndarray) -> np.ndarray:
-        """One number per triangle of shared nodes; -1 when a corner is not shared."""
-        c = np.sort(number[corners], axis=-1)
-        return np.where(c[..., 0] < 0, -1, (c[..., 0] * shared.size + c[..., 1]) * shared.size + c[..., 2])
-
-    near = mesh.tets[(number[mesh.tets[:, :4]] >= 0).sum(axis=1) >= 3]
-    found, count = np.unique(keys(near[:, TET_FACES[:, :3]]).ravel(), return_counts=True)
-    return np.isin(keys(mesh.tris[:, :3]), found[(count == 2) & (found >= 0)])
+    return inner_triangles(mesh)
 
 
 def classify_surface(mesh: Mesh) -> Exposure:
