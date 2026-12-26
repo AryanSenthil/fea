@@ -60,10 +60,10 @@ log = logging.getLogger(__name__)
 #: (integration points of the six-node triangles against the curved triangles of the other side). "points" gives the stress at a
 #: contact, which "nodes" does not, and keeps energy better. "nodes" is the default because it costs less, holds the border of a
 #: contact closer to the surface (a Taylor bar's foot) and is more exact in friction near the friction angle. These reasons are the
-#: builders', from a report that is not in the repository. Two were measured again and are held by tests/explicit/test_contact_figures.py:
+#: builders', from a report that is not in the repository. Two were measured again, at a penalty of 0.05, and are held by tests/explicit/test_contact_figures.py:
 #: after 20 microseconds the deepest node of the foot of a Taylor bar of 3.2 mm radius is 35 micrometres behind the wall with "nodes"
 #: and 74 with "points"; a block let go at 1.05 times the friction angle slides 1.46 times the distance of the closed form with
-#: "nodes" and 1.87 times with "points" (with a start speed "points" is the closer one, 0.08 % against 0.2 %). The cost was timed on
+#: "nodes" and 1.87 times with "points" (with a start speed "points" is the closer one, 0.08 % against 0.2 %; at a penalty of 0.2 the two change places in both, see the tests). The cost was timed on
 #: two small models on a shared card and is not settled: the same time per step within the scatter on one, 6 % more for "points" on
 #: the other.
 SCHEMES = ("nodes", "points")

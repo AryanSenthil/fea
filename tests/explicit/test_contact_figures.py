@@ -3,8 +3,13 @@
 The comments named a report of the builders for them, and that report is not in the repository. Where another test already holds
 a figure, the comment now names that test. The figures that had none are held here: the step a wall contact costs, the contact
 frequency at the first touch that ``PAIR_FREQUENCY_FACTOR`` stands for, and the two reasons for "nodes" as the default scheme that
-can be measured (how deep the foot of a Taylor bar goes behind the wall, how far a block slides just above the friction angle).
+can be measured (how deep the foot of a Taylor bar goes behind the wall, how far a block slides just above the friction angle,
+and how well it keeps its speed there when it starts with one).
 A test here that fails because a figure moved says: the comment in ``fea.explicit.contact`` that names it is out of date.
+
+Every run below sets the penalty by name (``PENALTY``), and the limits about the figures of the two schemes are five percent
+either way: the comments give two or three digits, and each of these runs came out the same to five digits in three or four
+runs on one card. What another card or version of Warp does to them was not measured: the five percent are room for that.
 """
 
 import math
@@ -111,9 +116,11 @@ def test_one_layer_of_flat_wide_elements_under_fine_ones_has_more_than_the_step_
 # ------------------------------------------------------------------- the reasons for "nodes" as the default scheme
 @pytest.mark.gpu
 def test_the_foot_of_a_taylor_bar_goes_less_deep_behind_the_wall_with_contact_at_nodes():
-    # The copper rod of ``test_impact_wall`` for a quarter of its time. Measured: the deepest node of the foot is 35 micrometres
-    # behind the wall with "nodes" and 74 with "points" (after the whole 80 microseconds 33 and 143); the largest depth of the
-    # records is 62 and 105 micrometres.
+    # The copper rod of ``test_impact_wall`` for a quarter of its time. Measured: the deepest node of the foot is 35.18 micrometres
+    # behind the wall with "nodes" and 74.17 with "points" (after the whole 80 microseconds 32.6 and 142.7, which no test
+    # repeats); the largest depth of the records is 61.58 and 105.24 micrometres.
+    # The figures are those of this penalty. Measured with others, which no test repeats: 57.8 and 101.7 micrometres at 0.03,
+    # 18.0 and 32.2 at 0.1.
     copper = rod.taylor_study(True).materials[0].material
     mesh = rod.quarter_cylinder(rod.ROD_RADIUS, rod.ROD_LENGTH, 2, 20)
     foot = mesh.face_nodes(BOX_FACES["z0"])
@@ -122,38 +129,58 @@ def test_the_foot_of_a_taylor_bar_goes_less_deep_behind_the_wall_with_contact_at
         study = rod.taylor_study(False)
         study.transient.duration, study.transient.output_interval = rod.ROD_TIME / 4, rod.ROD_TIME / 4
         study.solver.extra["explicit_contact_scheme"] = scheme
+        study.solver.extra["explicit_contact_penalty"] = PENALTY
         result = run_explicit_study(mesh, study, {1: copper})
         assert result.summary["completed"] and {c.name: c.status for c in result.checks}["contact_penetration"] == "pass"
         deepest[scheme] = -(mesh.nodes + result.steps[-1].node_fields["displacement"])[foot, 2].min()
         recorded[scheme] = result.summary["contact"]["max_penetration"]
-    assert 0.0 < deepest["nodes"] < 60e-6 and 1.5 * deepest["nodes"] < deepest["points"] < 150e-6
-    assert recorded["nodes"] < recorded["points"]
+    assert deepest["nodes"] == pytest.approx(35.2e-6, rel=0.05) and deepest["points"] == pytest.approx(74.2e-6, rel=0.05)
+    assert recorded["nodes"] == pytest.approx(61.6e-6, rel=0.05) and recorded["points"] == pytest.approx(105.2e-6, rel=0.05)
 
 
-@pytest.mark.gpu
-def test_let_go_just_above_the_friction_angle_a_block_slides_too_far_and_further_with_contact_at_points():
-    # The block of ``test_impact_friction`` at 1.05 times the friction angle, let go once it rests, without damping. Measured:
-    # 1.46 times the distance of the closed form with "nodes" and 1.87 times with "points" (the speed at the end 1.53 and 1.67
-    # times). With stiffness damping the two are closer (1.23 and 1.42 at a damping ratio of 0.05 of the first mode, 1.20 and
-    # 1.24 at 0.3), and with a start speed "points" is the closer one (0.08 % against 0.2 %): this holds the one case.
+def on_the_slope(scheme: str, speed: float):
+    """The block of ``test_impact_friction`` on a plane at 1.05 times the friction angle, with contact at ``scheme``. ``speed``
+    0: let go once it rests, without damping; else started with that speed along the plane. Returns the distance it went and
+    its speed at the end, each over that of the closed form."""
     mesh, mass = slope.block()
     g, stop = slope.gravity_for_the_stop()
     settle, duration, angle = 0.1 * stop, 0.5 * stop, 1.05 * np.arctan(slope.MU)
 
-    def gravity(t):
+    def let_go(t):
         ramp = min(t / settle, 1.0)
         return np.array([g * np.sin(angle) if t >= settle else 0.0, 0.0, -g * np.cos(angle) * ramp * ramp * (3.0 - 2.0 * ramp)])
 
-    ref = sliding_block(0.0, slope.MU, slope_angle=angle, gravity=g, mass=float(mass.sum()))
+    ref = sliding_block(speed, slope.MU, slope_angle=angle, gravity=g, mass=float(mass.sum()))
     assert ref["holds"] == 0.0
-    floor = RigidWall(point=(0.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0), friction=slope.MU)
-    too_far = {}
-    for scheme in ("nodes", "points"):
-        result = run_explicit(
-            mesh, {1: slope.STEEL}, duration=duration, output_interval=duration / 20, dtype="float32",
-            options=ExplicitOptions(body_acceleration=gravity, energy_interval=duration / 400),
-            contact=ContactSetup(walls=(floor,), options=ContactOptions(scheme=scheme)))
-        too_far[scheme] = slope.centre(mass, result.steps[-1], "displacement")[0] / float(ref["position"](duration - settle))
-    # a band about each measured value, to say that the scene still shows what it did, and the order the comment speaks of
-    assert 1.2 < too_far["nodes"] < 1.7
-    assert too_far["nodes"] + 0.2 < too_far["points"] < 2.2
+    floor = RigidWall(point=(0.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0), friction=slope.MU, penalty=PENALTY)
+    result = run_explicit(
+        mesh, {1: slope.STEEL}, duration=duration, initial_velocity=(speed, 0.0, 0.0) if speed else None, output_interval=duration / 20,
+        dtype="float32", contact=ContactSetup(walls=(floor,), options=ContactOptions(scheme=scheme)),
+        options=ExplicitOptions(body_acceleration=(g * np.sin(angle), 0.0, -g * np.cos(angle)) if speed else let_go, energy_interval=duration / 400))
+    time = duration if speed else duration - settle
+    return (slope.centre(mass, result.steps[-1], "displacement")[0] / float(ref["position"](time)),
+            slope.centre(mass, result.steps[-1], "velocity")[0] / float(ref["velocity"](time)))
+
+
+@pytest.mark.gpu
+def test_let_go_just_above_the_friction_angle_a_block_slides_too_far_and_further_with_contact_at_points():
+    # Measured: 1.458 times the distance of the closed form with "nodes" and 1.868 times with "points"; the speed at the end 1.527
+    # and 1.669 times.
+    # Not held by a test: with stiffness damping the two are closer (measured 1.23 and 1.42 at a damping ratio of 0.05 of the
+    # first axial mode, 1.20 and 1.24 at 0.3). And the figures are those of this penalty: measured 1.35 and 1.53 at 0.03, 1.22
+    # and 1.25 at 0.1, 1.35 and 1.25 at 0.2, where "points" is the closer one.
+    far, fast = zip(*(on_the_slope(scheme, 0.0) for scheme in ("nodes", "points")), strict=True)
+    assert far[0] == pytest.approx(1.458, rel=0.05) and far[1] == pytest.approx(1.868, rel=0.05)
+    assert fast[0] == pytest.approx(1.527, rel=0.05) and fast[1] == pytest.approx(1.669, rel=0.05)
+
+
+@pytest.mark.gpu
+def test_with_a_start_speed_on_that_slope_contact_at_points_keeps_the_speed_of_the_closed_form_closer():
+    # The same slope, the block started at 2 m/s. Measured, the speed at the end against the closed form: 0.206 % too fast with
+    # "nodes", 0.077 % too slow with "points" (the distance: 0.003 % short and 0.002 % long). The limits are a quarter either
+    # way: these are errors of a thousandth and less of a float32 run, and a quarter still tells 0.2 % from 0.08 %.
+    # The figures are those of this penalty. Measured with others, which no test repeats: 0.32 % and 0.43 % too fast at 0.03,
+    # 0.05 % and 0.10 % too fast at 0.1, 0.03 % too fast and 0.12 % too slow at 0.2: there "nodes" is the closer one.
+    (far_nodes, fast_nodes), (far_points, fast_points) = (on_the_slope(scheme, slope.SPEED) for scheme in ("nodes", "points"))
+    assert fast_nodes - 1.0 == pytest.approx(2.06e-3, rel=0.25) and fast_points - 1.0 == pytest.approx(-0.77e-3, rel=0.25)
+    assert abs(far_nodes - 1.0) < 3.0e-4 and abs(far_points - 1.0) < 3.0e-4  # measured 3.3e-5 and 2.0e-5
