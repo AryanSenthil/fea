@@ -10,7 +10,8 @@ tests have two stand-ins with the same calls: ``FakeContact`` (``tests/explicit/
 This text was written from the code (the builders' own description of the interface was never in the repository),
 and ``tests/explicit/test_contact_contract.py`` holds its names against the code: against the three contact objects,
 and against what ``run_explicit`` takes from a contact object that notes what it is asked for. A call, a state array
-or a record key that is added, renamed or dropped in one place and not here fails there. That is why it is a module
+or a record key that is added, renamed or dropped in one place and not here fails there, and so does a record key
+whose unit, or whose value when it is left out, is not what this text says. That is why it is a module
 and not a text file beside the code: the tests read the names from it, as they read the ``explicit_`` options from
 ``fea.explicit.extras``. Like that table it imports nothing of the engine, so reading it costs nothing.
 
@@ -74,7 +75,8 @@ in it, and neither need what ``begin_chunk`` builds, because the solver calls ``
 copied the state back. What a contact object keeps on the host is not rolled back. ``record`` is only called after
 a chunk that was kept, so what it reads never belongs to a chunk that was taken back. ``EXPLICIT_CONTACT_STATE``
 names what the contact module keeps in ``state``, and the test takes a chunk back with each of them left out in
-turn: every one is missed by the bits of the motion or of the record.
+turn: every one is missed by the bits of the motion or of the record. That the solver copies ``state`` and copies it
+back is held by a run that repeats chunks, in ``tests/explicit/test_impact_hook.py``.
 
 The time step. The solver has one number for the largest stable step of the state of a step, ``scal[2]`` (``scal``
 is the float64 control array the kernels of a run share; its slots are ``SCAL_TIME`` to ``SCAL_DT_CHUNK`` below, the

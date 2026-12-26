@@ -657,21 +657,24 @@ def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what
 
 class Pushing(FakeContact):
     """The springs of ``FakeContact`` with a record of one wall and one pair: forces that grow from record to record, and
-    impulses that are not what those forces add up to. ``left_out`` names one key the record goes without."""
+    impulses that are not what those forces add up to. ``left_out`` names one key the record goes without: in every record, or
+    in the one record ``only_in`` counts from 1."""
 
-    left_out = ""
+    left_out, only_in = "", 0
     FORCES = {key: np.array([[1.0 * n, -2.0 * n, 0.25]]) for n, key in enumerate(contract.IMPULSES.values(), start=1)}
     GIVEN = {key: np.array([[10.0 * n, 0.5, -3.0]]) for n, key in enumerate(contract.IMPULSES, start=1)}
 
     def record(self):
         self.records = getattr(self, "records", 0) + 1
         forces = {key: self.records * row for key, row in self.FORCES.items()}
-        return {key: value for key, value in (super().record() | forces | self.GIVEN).items() if key != self.left_out}
+        short = self.left_out if self.only_in in (0, self.records) else ""
+        return {key: value for key, value in (super().record() | forces | self.GIVEN).items() if key != short}
 
 
-@pytest.mark.parametrize("left_out", ["", *contract.IMPULSES])
-def test_the_solver_takes_the_two_impulses_from_the_record_together_or_not_at_all(left_out):
-    result = run_explicit(block(), {1: MAT}, contact=noting([], type("Short", (Pushing,), {"left_out": left_out})), device="cpu", **COMMON)
+@pytest.mark.parametrize("left_out, only_in", [("", 0), *((key, 0) for key in contract.IMPULSES), (next(iter(contract.IMPULSES)), 2)])
+def test_the_solver_takes_the_two_impulses_from_the_record_together_or_not_at_all(left_out, only_in):
+    short = type("Short", (Pushing,), {"left_out": left_out, "only_in": only_in})  # one key out of every record, or of the second alone
+    result = run_explicit(block(), {1: MAT}, contact=noting([], short), device="cpu", **COMMON)
     time = result.contact["time"]
     assert len(time) >= 3 and result.contact["impulse_every_step"] is (not left_out)
     assert {key for key, row in contract.RECORD_KEYS.items() if row.without == contract.FROM_FORCES} == set(contract.IMPULSES)
