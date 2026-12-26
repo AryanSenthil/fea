@@ -33,6 +33,8 @@ from fea.core.study import (
 )
 from fea.core.testing import box_mesh
 from fea.core.workspace import Workspace
+from fea.nonlinear.study import refusal
+from fea.studies import run as studies
 
 E = 200e9
 STEEL = Material(name="steel", youngs_modulus=E, poisson_ratio=0.0, density=7800.0)
@@ -258,11 +260,61 @@ def test_the_log_shows_an_iteration_in_which_nothing_held_a_part(tmp_path):
 def test_a_contact_that_never_settles_gets_advice_of_its_own():
     """"too many cutbacks" alone says nothing to the owner; the in-house way out is named with friction too, which the in-house contact takes."""
     errors = ["*ERROR: too many cutbacks"]
-    _, study, _ = blocks()
-    said = solve_module._contact_advice(study, errors)
+    mesh, study, materials = blocks()
+    said = solve_module._contact_advice(study, errors, mesh, materials)
     assert "prescribed displacement" in said and "nl_contact_method" in said
     rough = study.model_copy(update={"contacts": [study.contacts[0].model_copy(update={"kind": "frictional", "friction": 0.2})]})
-    assert solve_module._contact_advice(rough, errors) == said
+    assert solve_module._contact_advice(rough, errors, mesh, materials) == said
+
+
+IN_HOUSE = "solver.extra['nl_contact_method'] = 'stiffness'"
+
+
+def _asked_in_house(study):
+    solver = study.solver.model_copy(update={"backend": "auto", "extra": {**study.solver.extra, "nl_contact_method": "stiffness"}})
+    return study.model_copy(update={"solver": solver})
+
+
+@pytest.mark.parametrize(("case", "code"), [("nothing holds it", "contact_free_motion"), ("the same face", "contact_same_face"), ("one body", "contact_self"),
+                                            ("a tie between separate meshes", "nonlinear_study_not_supported"), ("too far apart", "contact_no_facing_area")])
+def test_the_in_house_contact_is_not_advised_where_it_refuses_the_study(case, code):
+    """The advice sent the reader to a solver that answers with a refusal of its own. The refusal is asked for here by itself, so that each case is one."""
+    mesh, study, materials = blocks(0.02 if case == "too far apart" else 0.0)
+    touch, = study.contacts
+    changed = {"nothing holds it": {"supports": [Frictionless(faces=h.faces(BOTTOM))]},
+               "the same face": {"contacts": [touch.model_copy(update={"faces_b": touch.faces_a})]},
+               "one body": {"contacts": [touch.model_copy(update={"faces_b": h.faces(1)})]},
+               "a tie between separate meshes": {"contacts": [touch, touch.model_copy(update={"kind": "bonded"})]}, "too far apart": {}}[case]
+    study = study.model_copy(update=changed)
+    refused = refusal(_asked_in_house(study), mesh=mesh, materials=materials)
+    assert refused is not None and refused.code == code
+    said = solve_module._contact_advice(study, ["*ERROR: too many cutbacks"], mesh, materials)
+    assert "prescribed displacement" in said and "nl_contact_method" not in said and "in-house" not in said
+
+
+def test_the_in_house_contact_is_advised_with_all_that_it_takes_to_get_there():
+    """A study that names CalculiX itself stays there with the option alone; an event in time goes to CalculiX whatever the option says."""
+    errors = ["*ERROR: too many cutbacks"]
+    mesh, study, materials = blocks()
+    table = studies.supported(_asked_in_house(study), mesh, materials)["nonlinear_static"]
+    assert table["inhouse"].status == "yes" and studies.AUTO_BACKEND[study.type][0] == "inhouse"  # what backend 'auto' then takes
+    assert f"{IN_HOUSE})" in solve_module._contact_advice(study, errors, mesh, materials)
+    named = study.model_copy(update={"solver": study.solver.model_copy(update={"backend": "ccx"})})
+    assert f"{IN_HOUSE} and solver.backend = 'inhouse')" in solve_module._contact_advice(named, errors, mesh, materials)
+    mesh, event, materials = blocks(kind="quasi_static", transient=TransientOptions(duration=1.0))
+    said = solve_module._contact_advice(event, errors, mesh, materials)
+    assert "prescribed displacement" in said and "nl_contact_method" not in said
+
+
+def test_advice_that_cannot_be_worked_out_is_left_out(monkeypatch):
+    """The run is over and its own error counts: a question about advice that fails does not take its place."""
+    def fails(*args, **more):
+        raise MemoryError
+
+    monkeypatch.setattr("fea.nonlinear.study.refusal", fails)
+    mesh, study, materials = blocks()
+    said = solve_module._contact_advice(study, ["*ERROR: too many cutbacks"], mesh, materials)
+    assert "prescribed displacement" in said and "nl_contact_method" not in said
 
 
 @pytest.mark.parametrize("kind", ["frictional", "frictionless"])
@@ -272,12 +324,15 @@ def test_a_contact_that_pulls_gets_the_in_house_way_out(kind):
     plans = solve_module.plan_contacts(study, mesh, materials)
     step = made(mesh, 0.1)
     step.meta.update({"contact": {"tension": solve_module._contact_tension(study, mesh, plans, step.node_fields["contact_pressure"])}, "increment": 1})
-    check = solve_module._contact_check(study, [step], SimpleNamespace(log_path=None), mesh, plans)
-    assert check.status == "fail" and "solver.extra['nl_contact_method'] = 'stiffness'" in check.message
+    check = solve_module._contact_check(study, [step], SimpleNamespace(log_path=None), mesh, plans, materials)
+    assert check.status == "fail" and IN_HOUSE in check.message
+    loose = study.model_copy(update={"supports": [Frictionless(faces=h.faces(BOTTOM))]})  # refused in-house: nothing holds it
+    check = solve_module._contact_check(loose, [step], SimpleNamespace(log_path=None), mesh, plans, materials)
+    assert check.status == "fail" and "add a support that holds it" in check.message and "in-house" not in check.message
 
 
 def test_other_failures_get_no_advice_on_contacts():
     errors = ["*ERROR: too many cutbacks"]
-    _, study, _ = blocks()
-    assert solve_module._contact_advice(study, ["*ERROR reading *STEP"]) == ""
-    assert solve_module._contact_advice(study.model_copy(update={"contacts": []}), errors) == ""
+    mesh, study, materials = blocks()
+    assert solve_module._contact_advice(study, ["*ERROR reading *STEP"], mesh, materials) == ""
+    assert solve_module._contact_advice(study.model_copy(update={"contacts": []}), errors, mesh, materials) == ""

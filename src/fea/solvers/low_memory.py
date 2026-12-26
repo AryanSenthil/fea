@@ -44,7 +44,9 @@ _DEPENDENT = 1e-12
 #: How an iterative solver may end so that the next one still gets its turn. Any other end says that the matrix is not
 #: positive definite or not finite, and stops the route.
 GO_ON = frozenset({"max_iterations", "stagnated", "converged", "backward_error"})
-#: Words in the end of the route that say so: then the model is at fault, and not the mesh.
+#: Error codes of a direct solver that did fit and says that the model is at fault, and not the memory.
+NOT_HELD_CODES = frozenset({"matrix_singular", "not_positive_definite", "factorization_breakdown"})
+#: Words in the end of the route that say the same.
 _DOUBT = ("indefinite", "breakdown", "not_positive_definite", "matrix_singular")
 #: What the callers say when the route is not for them.
 REASONS = {
@@ -52,6 +54,7 @@ REASONS = {
     "transient": "a transient study solves with one matrix many times, so no iterative solver was tried",
     "thermal_stress": "a thermal stress study solves two systems with one solver, so no iterative solver was tried",
     "radiation": "a study with radiation refactors its matrix in a loop, so no iterative solver was tried",
+    "no_fallback": "the caller named one solver and allowed no other (fallback=False), so no iterative solver was tried",
     "off": f"{OPTIONS} low_memory_route is 'off', so no iterative solver was tried",
 }
 
@@ -186,21 +189,17 @@ def rigid_energy(A: sp.csr_array, modes: np.ndarray) -> float:
                 out[:, i, j] = np.bincount(part, weights=X[:, i] * Y[:, j], minlength=parts)
         return 0.5 * (out + out.transpose(0, 2, 1))
 
-    # A basis of the motions that is orthonormal in D, part by part. Twice: the first time leaves the rounding of nearly
-    # dependent columns (a small part far from the centre of the turns).
-    B = modes
-    kept = np.ones((parts, B.shape[1]), dtype=bool)
-    for _ in range(2):
-        G = gram(B, diagonal[:, None] * B)
-        size = np.sqrt(np.einsum("pii->pi", G))
-        inverse = np.divide(1.0, size, out=np.zeros_like(size), where=size > 0.0)
-        value, vector = np.linalg.eigh(G * inverse[:, :, None] * inverse[:, None, :])
-        kept = value > _DEPENDENT
-        turn = inverse[:, :, None] * vector * np.where(kept, 1.0 / np.sqrt(np.where(kept, value, 1.0)), 0.0)[:, None, :]
-        new = np.empty_like(B)
-        for j in range(B.shape[1]):
-            new[:, j] = sum(B[:, i] * turn[part, i, j] for i in range(B.shape[1]))
-        B = new
+    # A basis of the motions that is orthonormal in D, part by part. Once is enough: what is kept is orthonormal to 1e-4 even at the
+    # limit of _DEPENDENT, so the energy is right to that share, and a small part 1e8 of its sizes away reads 1e-17 when it is loose.
+    G = gram(modes, diagonal[:, None] * modes)
+    size = np.sqrt(np.einsum("pii->pi", G))
+    inverse = np.divide(1.0, size, out=np.zeros_like(size), where=size > 0.0)
+    value, vector = np.linalg.eigh(G * inverse[:, :, None] * inverse[:, None, :])
+    kept = value > _DEPENDENT
+    turn = inverse[:, :, None] * vector * np.where(kept, 1.0 / np.sqrt(np.where(kept, value, 1.0)), 0.0)[:, None, :]
+    B = np.empty_like(modes)
+    for j in range(modes.shape[1]):
+        B[:, j] = sum(modes[:, i] * turn[part, i, j] for i in range(modes.shape[1]))
     K = gram(B, A @ B)
     K[:, np.arange(K.shape[1]), np.arange(K.shape[1])] += np.where(kept, 0.0, 2.0)  # a dropped column must not count as free
     return float(np.linalg.eigvalsh(K)[:, 0].min())
@@ -264,7 +263,12 @@ def _hint(attempts: Sequence[Mapping[str, Any]], *, precision: str, options: Map
         ways.append(f"a higher {OPTIONS} cpu_solver_memory_limit_gib")
     if low_memory == "off":
         ways.append(f"{OPTIONS} low_memory_route 'auto'")
-    return "use " + "; or ".join(ways)
+    if low_memory == "no_fallback":
+        ways.append("fallback=True, so that another solver may answer")
+    use = "use " + "; or ".join(ways)
+    if any(a.get("code") in NOT_HELD_CODES for a in _direct(attempts)):  # a solver that did fit has seen the matrix: more memory does not help
+        return f"check the supports of every body, and the contacts between them; if they are right, {use}"
+    return use
 
 
 def final_error(attempts: Sequence[Mapping[str, Any]], *, n: int, low_memory: LowMemory | str, route: Route | None, closed: str | None,

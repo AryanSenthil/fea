@@ -16,7 +16,7 @@ pytestmark = pytest.mark.gpu
 pytest.importorskip("cupy")
 
 from fea.solvers.gpu import CudssSolver, factorization  # noqa: E402
-from fea.solvers.gpu._cudss import _raise_cudss  # noqa: E402
+from fea.solvers.gpu._cudss import _raise_cudss, _set_config, cudss  # noqa: E402
 
 GIB = 2**30
 
@@ -97,6 +97,45 @@ def test_the_other_settings_change_the_way_and_not_the_answer(block, asked):
     want = solve_linear(block.K, block.b, backend="cudss", precision="double", fallback=False).x
     r = solve_linear(block.K, block.b, backend="cudss", precision="double", fallback=False, solver_options=asked)
     assert r.converged and error(r.x, want) <= 1e-9
+
+
+@pytest.fixture(scope="module")
+def entries(block):
+    """Entries of the factor with the settings that cuDSS chooses."""
+    return solve_linear(block.K, block.b, backend="cudss", fallback=False).stats["factor"]["nnz_factor"]
+
+
+@pytest.mark.parametrize("asked, changes", [({"cudss_reordering": "amd"}, True), ({"cudss_nd_levels": 2}, True), ({"cudss_superpanels": False}, True),
+                                            ({"cudss_reordering": "nd"}, False)])
+def test_the_settings_arrive_in_cudss_itself(block, entries, asked, changes):
+    """Another ordering, tree or panel makes another factor: its size says that cuDSS took the setting. 'nd' is its own default."""
+    got = solve_linear(block.K, block.b, backend="cudss", fallback=False, solver_options=asked).stats["factor"]["nnz_factor"]
+    assert (abs(got - entries) > 0.01 * entries) is changes, (got, entries)
+
+
+@pytest.mark.parametrize("levels", options.ND_LEVELS)
+def test_both_ends_of_the_levels_work(levels):
+    """One level more than is offered ended the process at 30, so the ends are run and not only checked."""
+    import gpu_cases as gc
+
+    plate = gc.fea_plate((1.0, 1.0, 0.1), (6, 6, 1))
+    want = solve_linear(plate.K, plate.b, backend="superlu", fallback=False).x
+    r = solve_linear(plate.K, plate.b, backend="cudss", fallback=False, solver_options={"cudss_nd_levels": levels})
+    assert r.converged and error(r.x, want) <= 1e-8
+
+
+def test_a_setting_that_cudss_refuses_is_an_engine_error(block):
+    for levels in (1, 30):  # refused before cuDSS sees it: at 30 the process would end
+        with CudssSolver(threads=2, nd_levels=levels) as s, pytest.raises(InputError) as err:
+            s.factorize(block.K)
+        assert err.value.code == "solver_option_value"
+    config = cudss.config_create()
+    try:
+        with pytest.raises(SolverError) as err:
+            _set_config(config, cudss.ConfigParam.ND_NLEVELS, 1)
+    finally:
+        cudss.config_destroy(config)
+    assert err.value.code == "cudss_error" and "ND_NLEVELS = 1" in err.value.message and err.value.details["value"] == 1
 
 
 def test_hints_of_a_shortage_name_what_applies(block, needs):

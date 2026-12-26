@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import itertools
 import logging
 import math
 import time
@@ -123,10 +124,16 @@ STICK_RATIO = 1.0
 LIMIT_TOL = 1.0e-9
 #: A stopped run whose loads use this share of what friction can hold is one whose body slides away (``contact_slides``).
 SLIDING_SHARE = 0.995
-#: ``share_bounds``: steps, and the distance of its two bounds at which it is done. A wider one than ``SHARE_UNSURE`` is said in the log.
+#: ``share_bounds``: steps, and the distance of its two bounds that it aims at. It is reached in 97 of 100 hard cases and is no promise: the
+#: bound from above is what the limits are judged by. A distance above ``SHARE_UNSURE`` is said in the log.
 SHARE_STEPS = 200
 SHARE_GAP = 1.0e-7
 SHARE_UNSURE = 1.0e-3
+#: A motion closes or opens a contact when its points move across the faces by more than this share of the largest movement of any point. It
+#: is also the share below which ``_Pieces.describe_one`` leaves a part of a motion out, so what is in the way can be read from the words.
+IN_THE_WAY = 0.02
+#: The motions away from pressing faces are looked at for at most this many choices of faces to leave.
+FACES_LEFT = 32
 #: The loads are balanced by pressures and friction at the points when less than this share of them is left.
 BALANCE_TOL = 1.0e-6
 #: With this coefficient in place of those of the study friction holds whatever pressure can hold.
@@ -602,16 +609,19 @@ class StopJudgement:
     rest: float = 0.0  # share of the loads on the free motions that no pressures with the friction of the study balance
     rest_any_friction: float = 0.0  # and with a coefficient so large that friction holds what pressure can hold
     proven: bool = False  # the body slides whatever the pressures are: this does not rest on the iterate
+    in_the_way: tuple[int, ...] = ()  # open contacts that ``motions`` closes: they catch the body, so the share does not name the stop
 
 
 @dataclass(frozen=True)
 class BesideOpen:
-    """The share of the friction limit with the open points left out (``ContactSet.share_beside_open``)."""
+    """The share of the friction limit with the points left out that do not stop the body (``ContactSet.share_beside_open``)."""
 
     share: float
     motion: np.ndarray  # at which it is reached, on the loose motions
     open_contacts: tuple[int, ...]  # the contacts whose open points could hold one of the motions looked at
     in_the_way: tuple[int, ...]  # those of them that ``motion`` closes: they catch the body
+    left: tuple[int, ...] = ()  # the contacts that press, and that ``motion`` moves away from
+    bound: float | None = None  # no motion of the kind looked at has a larger share
 
 
 @dataclass(frozen=True)
@@ -804,6 +814,23 @@ class _Law:
     move: np.ndarray  # (m, 2) m, the slide in this increment
 
 
+@dataclass(eq=False)
+class _FrictionWork:
+    """What decides whether a body slides, on the loose motions (``ContactSet._friction_work``)."""
+
+    loads: np.ndarray  # (m,) the work of what friction carries, less what is out of balance
+    moves: np.ndarray  # (n_rough, 2, m) the slide of the points with a coefficient
+    holds: np.ndarray  # (n_rough,) N, the friction each of them can carry
+    push: np.ndarray  # (n_points,) N, the pressing force of every point
+
+
+@dataclass(eq=False)
+class _Share:
+    low: float  # the share reached
+    motion: np.ndarray  # there, on the loose motions
+    high: float  # what no motion exceeds; ``low`` where that is not known
+
+
 def largest_share(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tuple[float, np.ndarray]:
     """The largest value over all motions ``v`` of (work of the loads) / (work that friction can take up), and that motion.
 
@@ -824,7 +851,10 @@ def share_bounds(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tup
     kink: ``|w|`` is replaced by ``sqrt(|w|^2 + soft^2)``, solved with Newton steps, and ``soft`` goes down to nothing. The bound: the forces
     ``holds way`` of a step balance ``pull`` times the loads but for a rest, and the smallest forces that carry the rest are added. Forces that balance the
     loads and stay below ``t holds`` prove a share of at most ``t``. The motions are first turned and scaled so that friction resists each
-    alike: a light body on a heavy one counts for as much as the heavy one."""
+    alike: a light body on a heavy one counts for as much as the heavy one.
+
+    Two limits. A motion that friction resists with less than 1e-20 of the most (1e-10 in its square root) counts as not resisted. Loads on such motions
+    of up to 1e-6 of all loads are taken for the rounding of an iterate and left out of the share; above 1e-12 the bound is infinite then."""
     size, count = float(np.linalg.norm(loads)), loads.size
     if size == 0.0:
         return 0.0, np.zeros(count), 0.0
@@ -838,7 +868,8 @@ def share_bounds(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tup
     s = np.r_[s, np.zeros(count - s.size)]
     held = s > 1e-10 * s[0]
     want = turn @ (loads / size)
-    if np.linalg.norm(want[~held]) > 1e-6:
+    unheld = float(np.linalg.norm(want[~held]))
+    if unheld > 1e-6:
         free = want[~held] @ turn[~held]
         return math.inf, free / np.linalg.norm(free), math.inf
     basis = turn[held].T / s[held]
@@ -894,7 +925,7 @@ def share_bounds(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tup
         if rest.max() <= 10.0 * soft / first or blind > 5:
             soft, blind = 0.1 * soft, 0
     motion = basis @ best
-    return low * size / top, motion / np.linalg.norm(motion), max(low, high) * size / top
+    return low * size / top, motion / np.linalg.norm(motion), max(low, high) * size / top if unheld <= 1e-12 else math.inf
 
 
 def balance_rest(loads: np.ndarray, across: np.ndarray, along: np.ndarray, friction: np.ndarray) -> tuple[float, np.ndarray]:
@@ -979,6 +1010,7 @@ class ContactSet:
         self._slip_limit = np.repeat([plan.slip_limit for plan in self.plans], counts)
         self._band = np.array([CLOSING_BAND * plan.edge for plan in self.plans])
         self._pattern: _NodePattern | None = None
+        self._face_of: np.ndarray | None = None  # ``_faces``
         self._pieces: _Pieces | None = None
         #: The rows of the gaps on the motions that supports and ties leave free, set by ``link``; None: no help for the first touch.
         self._loose: np.ndarray | None = None
@@ -1288,22 +1320,35 @@ class ContactSet:
         return self._pieces.describe(along[:, size < CLOSING_RANK_TOL * self._loose_scale].T @ self._null)
 
     # ------------------------------------------------------------------ sliding away
-    def _share(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray, gliding: np.ndarray | None = None) -> tuple[float | None, np.ndarray]:
-        """``sliding_share`` and the motion (on the loose motions) at which it is reached. ``gliding`` are the motions to look at, as combinations
-        of the loose ones; None: those that the pressure of all points leaves free."""
-        gliding = self._gliding if gliding is None else gliding
-        if state is None or self._loose_along is None or not len(gliding):
-            return None, np.zeros(self._null.shape[0])
+    def _friction_work(self, u: np.ndarray, state: FrictionState, out_of_balance: np.ndarray) -> _FrictionWork:
+        """What the friction at ``u`` does and could do on the loose motions."""
         gap = self.gap(u)
-        law, i = self._law(u, gap, state), self._rough
-        moves = self._loose_along[i] @ gliding.T
-        weight = self.weight[i]
-        rest = np.asarray(self._pieces.motions.T @ np.asarray(out_of_balance, dtype=np.float64).reshape(-1)) @ self._null.T @ gliding.T
-        loads = np.einsum("n,ni,niq->q", weight, law.shear, moves, optimize=True) - rest
-        if not np.isfinite(loads).all():
-            return None, np.zeros(self._null.shape[0])
-        share, motion = largest_share(loads, moves, weight * law.limit)
-        return (share if math.isfinite(share) else None), motion @ gliding
+        law, i, weight = self._law(u, gap, state), self._rough, self.weight[self._rough]
+        rest = np.asarray(self._pieces.motions.T @ np.asarray(out_of_balance, dtype=np.float64).reshape(-1)) @ self._null.T
+        loads = np.einsum("n,ni,niq->q", weight, law.shear, self._loose_along[i], optimize=True) - rest
+        return _FrictionWork(loads, self._loose_along[i], weight * law.limit, self.weight * self.pressure(gap))
+
+    def _share(self, work: _FrictionWork, gliding: np.ndarray, *, left: np.ndarray | None = None, idle: np.ndarray | None = None) -> _Share | None:
+        """The largest share over the motions ``gliding`` (combinations of the loose ones), or None when it has no value.
+
+        ``left`` (bool per point) are pressing points that the motion may leave: the work of their pressure is then no work of friction. The
+        friction at the points ``idle`` counts for nothing."""
+        loads = work.loads if left is None else work.loads - work.push[left] @ self._loose[left]
+        holds = work.holds if idle is None else np.where(idle[self._rough], 0.0, work.holds)
+        loads = loads @ gliding.T
+        if not len(gliding) or not np.isfinite(loads).all():
+            return None
+        low, motion, high = share_bounds(loads, work.moves @ gliding.T, holds)
+        if not math.isfinite(low):
+            return None
+        if math.isfinite(high) and high - low > SHARE_UNSURE * high:
+            log.warning("the share of the friction limit is known only to lie between %.5g and %.5g", low, high)
+        return _Share(low, motion @ gliding, high if math.isfinite(high) else low)
+
+    def _whole_share(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> _Share | None:
+        if state is None or self._loose_along is None or not len(self._gliding):
+            return None
+        return self._share(self._friction_work(u, state, out_of_balance), self._gliding)
 
     def sliding_share(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> float | None:
         """The share of the friction limit that the loads use, taken over the rigid motions that supports, ties and the pressure of ALL points
@@ -1313,34 +1358,113 @@ class ContactSet:
         At 1 or more no equilibrium exists with those pressures. One over the share is a guide to the reserve and no safety factor: a load that
         tilts a body changes the pressures as it grows. None when friction alone holds no motion, before ``link``, or when nothing presses.
         ``state`` is that of the start of the increment, or the one ``advance`` returned for ``u``."""
-        return self._share(u, state, out_of_balance)[0]
+        found = self._whole_share(u, state, out_of_balance)
+        return None if found is None else found.low
+
+    def sliding_bounds(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> tuple[float, float] | None:
+        """``sliding_share`` and the number that no motion exceeds. The two agree to about 1e-7 except in hard cases."""
+        found = self._whole_share(u, state, out_of_balance)
+        return None if found is None else (found.low, found.high)
 
     def share_beside_open(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> BesideOpen | None:
-        """``sliding_share`` with the points that are open at ``u`` left out, whatever contact they belong to. None when the points that press
-        hold as many motions as all points together, or when the share has no value.
+        """``sliding_share`` without the points that do not stop the body: those that are open at ``u``, whatever contact they belong to, and
+        those that press but lie behind it. None when neither gives a motion more, or when the share has no value.
 
         ``sliding_share`` counts what an open point would hold as held. The body must slide there first, and nothing but friction stops it. One
-        contact can name the base a body stands on and a stop that it does not touch, so the points are judged and not whole contacts."""
+        contact can name the base a body stands on and a stop that it does not touch, so the points are judged and not whole contacts.
+
+        A pressing point only pushes. A stop behind a body, with a little pressure left from the pressing, resists a push away from it by
+        nothing, and its own force pushes the body along: that force is taken off the loads, which leaves those from outside."""
         if state is None or self._loose_along is None:
             return None
         pressed = self.pressure(self.gap(u)) > 0.0
-        if pressed.all() or not pressed.any():
+        if not pressed.any():
             return None
-        gliding = self._left_by_pressure(pressed)
-        if len(gliding) <= len(self._gliding):
-            return None
-        share, motion = self._share(u, state, out_of_balance, gliding)
-        if share is None:
+        work, gliding = self._friction_work(u, state, out_of_balance), self._left_by_pressure(pressed)
+        whole = self._share(work, self._gliding)
+        best, left = None, np.zeros(self.n_points, dtype=bool)
+        if len(gliding) > len(self._gliding):
+            best = self._share(work, gliding)
+        found, points = self._share_leaving(work, pressed, len(gliding))
+        # a share that is no more than what the points hold anyway says nothing of a stop behind
+        if found is not None and found.low > max(0.0 if other is None else other.low for other in (whole, best)) + SHARE_UNSURE:
+            best, left = found, points
+            gliding = self._left_by_pressure(pressed & ~left)
+        if best is None:
             return None
         weight = np.sqrt(self.weight / np.bincount(self.owner, weights=self.weight)[self.owner])
-        rows = np.where(pressed, 0.0, weight)[:, None] * self._loose
-        holds, closes = np.linalg.norm(rows @ gliding.T, axis=1), np.maximum(-(rows @ motion), 0.0)
+        across = self._loose @ best.motion
+        holds = np.where(pressed, 0.0, weight) * np.linalg.norm(self._loose @ gliding.T, axis=1)
+        closes = np.where(~pressed & (across < -IN_THE_WAY * self._speed(best.motion)), weight, 0.0)
 
         def some(size: np.ndarray) -> tuple[int, ...]:
             return tuple(int(plan.index) for plan, a, b in zip(self.plans, self._ranges, self._ranges[1:], strict=False)
                          if np.linalg.norm(size[a:b]) > FREE_MOTION_TOL)
 
-        return BesideOpen(share, motion, some(holds), some(closes))
+        return BesideOpen(best.low, best.motion, some(holds), some(closes), some(np.where(left, weight, 0.0)), best.high)
+
+    def _speed(self, motion: np.ndarray) -> float:
+        """The largest movement of any node in a motion (on the loose motions)."""
+        return float(np.linalg.norm(np.asarray(self._pieces.motions @ (motion @ self._null)).reshape(-1, 3), axis=1).max())
+
+    def _faces(self) -> np.ndarray:
+        """A number for every point: the contact and the two CAD faces it lies between. One contact can name a base and a stop."""
+        if self._face_of is None:
+            face = self.mesh.tri_face
+            self._face_of = np.unique(np.column_stack([self.owner, face[self._facet], face[self._other]]), axis=0, return_inverse=True)[1].reshape(-1)
+        return self._face_of
+
+    def _share_leaving(self, work: _FrictionWork, pressed: np.ndarray, n_gliding: int) -> tuple[_Share | None, np.ndarray]:
+        """The largest share over motions that leave some of the faces that press, and the points of those faces (bool).
+
+        The faces that are kept hold both ways, as in ``sliding_share``; those that may be left must not be pressed closer. Where the best motion
+        does press one closer, the point it closes most is held, and the best motion is looked for again. Every share found that way belongs to a
+        motion that the points allow, so none is too large."""
+        none = np.zeros(self.n_points, dtype=bool)
+        faces = self._faces()
+        groups = [faces == k for k in np.unique(faces[pressed])]
+        if len(groups) < 2:  # nothing would press
+            return None, none
+        best, points = None, none
+        choices = itertools.chain.from_iterable(itertools.combinations(range(len(groups)), k) for k in range(1, len(groups)))
+        for tried, chosen in enumerate(choices):
+            if tried == FACES_LEFT:
+                log.info("only %d choices of faces that a body could leave were looked at", FACES_LEFT)
+                break
+            left = pressed & np.any([groups[k] for k in chosen], axis=0)
+            if len(self._left_by_pressure(pressed & ~left)) <= n_gliding:
+                continue
+            found = self._leaving(work, pressed & ~left, left, None)
+            if found is None or (best is not None and found.low <= best.low):
+                continue
+            away = [groups[k] & left for k in chosen if self._opening(found.motion, groups[k] & left).max() > IN_THE_WAY]
+            whole = [points for points in away if self._opening(found.motion, points).min() > IN_THE_WAY]
+            if any((self.friction[points] > 0.0).any() for points in whole):  # friction at a face that opens as a whole is gone with the first movement
+                less = self._leaving(work, pressed & ~left, left, np.any(whole, axis=0))
+                if less is not None and all(self._opening(less.motion, points).min() > IN_THE_WAY for points in whole):
+                    found = less
+            if away:
+                best, points = found, np.any(away, axis=0)
+        return best, points
+
+    def _opening(self, motion: np.ndarray, points: np.ndarray) -> np.ndarray:
+        """How fast a motion opens the points, over the largest movement in it."""
+        return self._loose[points] @ motion / self._speed(motion)
+
+    def _leaving(self, work: _FrictionWork, held: np.ndarray, left: np.ndarray, idle: np.ndarray | None) -> _Share | None:
+        """The largest share over motions along the faces of the points ``held`` that press none of the points ``left`` closer."""
+        gliding = self._left_by_pressure(held)
+        rows = self._loose[left]
+        while len(gliding):
+            found = self._share(work, gliding, left=left, idle=idle)
+            if found is None:
+                return None
+            across = rows @ found.motion
+            at = int(across.argmin())
+            if across[at] >= -1e-9 * self._speed(found.motion):
+                return found
+            gliding = np.linalg.svd((rows[at] @ gliding.T)[None], full_matrices=True)[2][1:] @ gliding
+        return None
 
     def _left_by_pressure(self, on: np.ndarray | None = None) -> np.ndarray:
         """The loose motions, as orthonormal combinations (rows), that the pressure of the points ``on`` (None: all) does not resist."""
@@ -1360,20 +1484,25 @@ class ContactSet:
         the way: a body that a stop will catch does not slide away."""
         if self._loose_along is None or not self.has_friction:
             return StopJudgement(False, False)
-        share, motion = self._share(u, state, out_of_balance)
-        caught, beside = False, self.share_beside_open(u, state, out_of_balance)
-        if beside is not None and (share is None or beside.share > share):
-            share, motion, caught = beside.share, beside.motion, bool(beside.in_the_way)
+        whole, beside = self._whole_share(u, state, out_of_balance), self.share_beside_open(u, state, out_of_balance)
+        none = np.zeros(self._null.shape[0])
+        share, motion, most, caught = (None, none, 0.0, ()) if whole is None else (whole.low, whole.motion, whole.high, ())
+        # the motion of the whole share meets no open contact, so an open one elsewhere must not take its place
+        if beside is not None and beside.share > (share or 0.0) and not (most >= SLIDING_SHARE and beside.in_the_way):
+            share, motion, most, caught = beside.share, beside.motion, beside.bound, beside.in_the_way
         loads = np.asarray(self._pieces.motions.T @ np.asarray(applied, dtype=np.float64).reshape(-1)) @ self._null.T
         rest, left = balance_rest(loads, self._loose, self._loose_along, self.friction)
         with_more, left_with_more = balance_rest(loads, self._loose, self._loose_along, np.where(self.friction > 0.0, BALANCE_COEFFICIENT, 0.0))
         tips = rest > BALANCE_TOL and with_more > BALANCE_TOL
         proven = rest > BALANCE_TOL and not tips
-        by_share = share is not None and share >= SLIDING_SHARE and not caught  # else its motion is not the one that the loads drive
+        # by the bound from above, but no farther than the two agree in all but broken cases: a share that is not known names no stop
+        reached = share is not None and min(most, share * (1.0 + SHARE_UNSURE)) >= SLIDING_SHARE
+        by_share = reached and not caught  # else its motion is not the one that the loads drive
         slides = proven or (not tips and by_share)
-        driven = left_with_more if tips else motion if by_share or not left.any() else left
-        words = self._pieces.describe_one(driven @ self._null) if slides or tips else ()
-        return StopJudgement(slides, tips, words, share, rest, with_more, proven)
+        stopped = () if slides or tips or not reached else caught
+        driven = left_with_more if tips else motion if by_share or stopped or not left.any() else left
+        words = self._pieces.describe_one(driven @ self._null) if slides or tips or stopped else ()
+        return StopJudgement(slides, tips, words, share, rest, with_more, proven, stopped)
 
     # ------------------------------------------------------------------ the evaluation
     def evaluate(self, u: np.ndarray, *, tangent: bool, closing: bool = False, state: FrictionState | None = None) -> ContactEvaluation:

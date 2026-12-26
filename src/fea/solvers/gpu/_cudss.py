@@ -25,7 +25,7 @@ from nvmath.bindings import cudss
 
 from fea.core.errors import InputError, SolverError, ToolMissingError
 from fea.solvers.base import private_name_error
-from fea.solvers.options import OPTIONS
+from fea.solvers.options import ND_LEVELS, OPTIONS
 
 log = logging.getLogger(__name__)
 
@@ -135,7 +135,10 @@ def _pin(library: str) -> str | None:
 
 def _set_config(config: int, param: cudss.ConfigParam, value: Any) -> None:
     buf = np.array([value], dtype=cudss.get_config_param_dtype(param))
-    cudss.config_set(config, param, buf.ctypes.data, buf.itemsize)
+    try:
+        cudss.config_set(config, param, buf.ctypes.data, buf.itemsize)
+    except cudss.cuDSSError as exc:
+        _raise_cudss(exc, f"the setting {param.name} = {value}", {"setting": param.name, "value": buf[0].item()})
 
 
 #: The way out of a shortage of card memory that costs time only.
@@ -178,6 +181,9 @@ class CudssHandle:
             raise InputError(f"unknown reordering '{opt.reordering}'", hint=f"choices: {', '.join(REORDERINGS)}")
         if opt.pivot not in PIVOTS:
             raise InputError(f"unknown pivot type '{opt.pivot}'", hint=f"choices: {', '.join(PIVOTS)}")
+        if opt.nd_levels is not None and not ND_LEVELS[0] <= opt.nd_levels <= ND_LEVELS[1]:  # 30 would end the process, with no error to catch
+            raise InputError(f"nd_levels must be from {ND_LEVELS[0]} to {ND_LEVELS[1]}, got {opt.nd_levels}", code="solver_option_value",
+                             hint="leave it out: cuDSS then chooses")
         if values.dtype.name not in ("float32", "float64"):
             raise InputError(f"cuDSS wrapper supports float32 and float64 values, not {values.dtype}")
         if indptr.dtype != indices.dtype or indptr.dtype.name not in ("int32", "int64"):

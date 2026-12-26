@@ -419,7 +419,7 @@ imports nothing, so the study contract can read it. All are keys of `solver.extr
 | `cudss_hybrid_memory` | false | true, false | same | `hybrid_memory` |
 | `cudss_memory_limit_gib` | none | number above 0 | same | `memory_limit_bytes`; with hybrid memory also `hybrid_device_memory_limit` |
 | `cudss_reordering` | "default" | default, nd, amd | same | `reordering` |
-| `cudss_nd_levels` | none | whole number 1 to 30 | same | `nd_levels` |
+| `cudss_nd_levels` | none | whole number 2 to 20 | same | `nd_levels` |
 | `cudss_superpanels` | none | true, false | same | `use_superpanels` |
 | `cpu_solver_memory_limit_gib` | none | number above 0 | `options.cpu_arguments` | `memory_limit_bytes` of MUMPS and CHOLMOD; the check of `pcg_amg` |
 | `low_memory_route` | "auto" | auto, off | the study layer | "off" passes `low_memory="off"` |
@@ -1016,7 +1016,8 @@ Built after `e9066e7` by two builders working beside each other, read by one rev
   out of memory and the caller says the matrix is symmetric and positive definite, the route checks that every connected part is held
   (`rigid_energy`), then tries `pcg_two_level` on the card, then `pcg_amg` on the host. It ends in an answer that met its tolerance,
   or in `no_solver_fits` (needed and available bytes for each solver) or `low_memory_not_converged`. No result that missed its
-  tolerance is returned. Without `low_memory` everything behaves as before, `superlu_refused` included.
+  tolerance is returned. Without `low_memory` everything behaves as before, `superlu_refused` included. A solver that is named with
+  `fallback=False` stays the only one.
 - **The two-level solver** (`fea.solvers.gpu.two_level`, coarse space in `fea.fem.coarse`): conjugate gradients on the card with a
   polynomial smoother and a small cuDSS factor on the corner nodes. It accepts on the true residual or the componentwise backward
   error, never on the residual that the iteration claims. Named without a coarse space it is refused (`coarse_space_missing`) and no
@@ -1036,7 +1037,8 @@ Built after `e9066e7` by two builders working beside each other, read by one rev
   (gate 1.5 times the design number): block 15 (22.5), plate 1/100 64 (82.5), nu 0.499 190 (346.5), bent shell 1 mm 74 (130.5),
   bent shell 5 mm 37 (70.5), tied blocks 15 (66). Displacement errors 1e-12 to 2e-8 against gates of 1e-8 and 1e-6.
 - Card memory of the two-level solver without its coarse factor: about 1.2 sizes of the matrix (6.6 before the repair, when the
-  product `P^T A P` was formed on the card). A memory limit now covers the whole solver.
+  product `P^T A P` was formed on the card). `cudss_memory_limit_gib` covers the whole solver on the card, the coarse matrix
+  included; the host side is checked against the free host memory.
 - Plates thinner than 1/1000 do not converge within 5,000 iterations and stop by name (`low_memory_not_converged`).
 - Pre-stress against closed forms: pinned beam 1.0e-3 of the load term (gate 2e-3), plate under edge load 2.3e-3 (gate 4e-3),
   clamped beam pulled by a given length 1.5e-3 (gate 3e-3). Against CalculiX at small loads: 2e-7 to 1.2e-5 (gate 5e-5).
@@ -1072,3 +1074,13 @@ reason; units in messages.
 
 Whole suite on the finished tree: 11135 passed, 5 skipped, 1 xfailed, 4 failed (before: 10897 passed). The four failures are the old ones
 in `tests/core` and `tests/interfaces`, which belong to another stream and failed the same way before this batch.
+
+## As built: the third look (repair after `4b8a5fe`)
+
+- `cudss_nd_levels` takes 2 to 20. On 882 unknowns 8 to 22 levels take 3 to 4 s, 24 take 6.5 s, 26 take 19 s, and 28 about a minute
+  and more than 2 GB of host memory; 2, 3, 20 and 28 give the right answer.
+- A setting that cuDSS refuses is an engine error with the name of the setting. Options that are no mapping are an input error.
+- The memory of the two-level solver is counted with the coarse matrix and 22 work vectors (measured 20.1 to 21.6). The product on the host
+  asks for 1.3 times the matrix first (measured 1.14 to 1.21). A coarse factor that does not fit is told with the need of the whole solver.
+- The check that every part is held uses one pass (a second one changed held values by 1e-7 at most). When the host has no memory for it the
+  route ends by name.

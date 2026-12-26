@@ -360,9 +360,10 @@ def test_a_model_that_a_solver_called_singular_stays_an_error(small, monkeypatch
 
 class SaysSingular:
     name = "failing"
+    code = "matrix_singular"
 
     def factorize(self, A, **flags):
-        raise SolverError("the matrix is singular", code="matrix_singular")
+        raise SolverError("the matrix is singular", code=self.code)
 
 
 class NotInstalled:
@@ -370,6 +371,77 @@ class NotInstalled:
 
     def __init__(self):
         raise ToolMissingError("not installed")
+
+
+def test_the_hint_names_the_supports_when_a_solver_found_the_model_free(small, monkeypatch):
+    """More memory does not help a model that is not held: that advice comes after the one about the supports."""
+    model = lc.sliding()
+    monkeypatch.setattr(api, "AUTO_ORDER", ("cholmod", "failing", "superlu"))
+    monkeypatch.setitem(SOLVER_FACTORIES, "failing", f"{__name__}:SaysSingular")
+    for code in ("matrix_singular", "not_positive_definite", "factorization_breakdown"):
+        monkeypatch.setattr(SaysSingular, "code", code)
+        e = refused(model, limits(model, 0.5), device="cpu")
+        assert e.code == "no_solver_fits" and e.hint.startswith("check the supports of every body, and the contacts between them;") and "mesh" in e.hint
+    monkeypatch.setattr(SaysSingular, "code", "worker_crashed")
+    assert refused(model, limits(model, 0.5), device="cpu").hint.startswith("use a coarser mesh")
+
+
+def test_a_named_solver_without_fallback_is_the_only_one(cube, small, no_iterative_solver):
+    """fallback=False means that no other solver answers, an iterative one no less than a direct one."""
+    model, _ = cube
+    e = refused(model, limits(model, 4.5), backend="cholmod", fallback=False)
+    assert e.code == "no_solver_fits" and "fallback=False" in e.message and "fallback=True" in e.hint
+    assert [a["backend"] for a in e.details["attempts"]] == ["cholmod"] and e.details["low_memory"]["taken"] is False
+
+
+def test_with_fallback_a_named_solver_opens_it(cube, small):
+    model, want = cube
+    r = solve(model, limits(model, 4.5), backend="cholmod", fallback=True, device="cpu")
+    assert r.backend == "pcg_amg" and r.fallback_from == "cholmod" and error(r.x, want) <= 1e-8
+
+
+def test_no_host_memory_for_the_check_ends_by_name(cube, small, monkeypatch, no_iterative_solver):
+    """The host is short already when the route opens: the attempts are not lost behind a bare MemoryError."""
+    model, _ = cube
+
+    def nothing_left(*a):
+        raise MemoryError("Unable to allocate 7.25 GiB")
+
+    broken = LowMemory(near_nullspace=nothing_left, coarse_space=model.coarse)
+    for low in (broken, model.low_memory):
+        if low is not broken:
+            monkeypatch.setattr(low_memory, "rigid_energy", nothing_left)
+        e = refused(model, limits(model, 4.5), device="cpu", low_memory=low)
+        assert e.code == "no_solver_fits" and e.details["low_memory"] == {"taken": False, "reason": "no host memory for the check that the model is held"}
+        assert [a["backend"] for a in e.details["attempts"]] == ["cholmod", "mumps", "superlu"]
+
+
+@gpu
+def test_no_host_memory_for_the_small_matrix_hands_over(cube, small, monkeypatch):
+    """The product that makes it runs in host memory. pcg_amg makes its own check, so it still gets its turn."""
+    from fea.solvers.gpu import two_level
+
+    model, want = cube
+
+    def nothing_left(A, P):
+        raise MemoryError
+
+    monkeypatch.setattr(two_level, "coarse_matrix", nothing_left)
+    r = solve(model, limits(model, 4.5))
+    assert r.backend == "pcg_amg" and error(r.x, want) <= 1e-8
+    assert next(a for a in r.stats["attempts"] if a["backend"] == "pcg_two_level")["code"] == "out_of_memory"
+
+
+@gpu
+def test_a_small_factor_that_does_not_fit_is_told_with_the_need_of_everything(cube, small):
+    """The number beside the limit of the study is what the whole solver needs, not what its small factorisation needs."""
+    model, _ = cube
+    asked = {**limits(model, 0.5, card=2.1), "cudss_deterministic": True}  # room for the matrix twice, and not for a deterministic small factor
+    e = refused(model, asked)
+    card = next(a for a in e.details["attempts"] if a["backend"] == "pcg_two_level")
+    one = 12 * model.K.nnz + 4 * (model.n + 1)
+    assert card["code"] == "gpu_out_of_memory" and card["available_bytes"] == pytest.approx(2.1 * one, rel=1e-6)
+    assert card["needed_bytes"] > card["available_bytes"] and "small factorisation" in card["reason"] and "hybrid" not in card["reason"]
 
 
 def test_a_solver_that_is_not_there_does_not_close_it(cube, small, monkeypatch):

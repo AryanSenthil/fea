@@ -35,6 +35,7 @@ from typing import Any
 import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
+import psutil
 import scipy.sparse as sp
 
 from fea.core.errors import ConvergenceError, InputError, NotSupportedError, SolverError
@@ -50,7 +51,7 @@ from fea.solvers.gpu.factorization import (
 from fea.solvers.gpu.krylov import require_gpu
 from fea.solvers.gpu.measure import DeviceMatrix
 from fea.solvers.krylov import DEFAULT_BACKWARD_TOL, KrylovInfo, _scale_for, omegas
-from fea.solvers.low_memory import gib
+from fea.solvers.low_memory import HOST_MEMORY_FRACTION, gib
 from fea.solvers.options import OPTIONS
 
 log = logging.getLogger(__name__)
@@ -74,8 +75,11 @@ POWER_STEPS = 25
 #: Free card memory asked for before anything is built, in sizes of the matrix. Measured: 1.2 for all but the
 #: coarse factor, and 0.7 to 0.8 for that at 100,000 to 160,000 unknowns; it makes a check of its own against what is left.
 MATRIX_MEMORY_FACTOR = 2.0
-#: Vectors of the loop and the smoother, for the memory that is reported.
-WORK_VECTORS = 14
+#: Vectors of the loop, the smoother and the backward error at their peak (measured: 20.1 to 21.6, from 900 to 270,000 unknowns).
+WORK_VECTORS = 22
+#: Free host memory that the product ``P^T A P`` asks for, in sizes of the matrix (measured: 1.14 to 1.21); a matrix on the card is copied to
+#: the host first and needs one size more.
+HOST_PRODUCT_FACTOR = 1.3
 
 
 def matrix_bytes(nnz: int, n: int) -> int:
@@ -83,9 +87,11 @@ def matrix_bytes(nnz: int, n: int) -> int:
     return 12 * int(nnz) + 4 * (int(n) + 1)
 
 
-def own_bytes(n: int, nnz: int, nnz_coarse_space: int) -> int:
-    """Card memory of the solver without the coarse factor: the matrix, P and its transpose, and the vectors."""
-    return matrix_bytes(nnz, n) + 2 * matrix_bytes(nnz_coarse_space, n) + WORK_VECTORS * 8 * int(n)
+def own_bytes(n: int, nnz: int, nnz_coarse_space: int, n_coarse: int, nnz_coarse: int) -> int:
+    """Card memory of the solver without what cuDSS takes for the coarse factor: the matrix, P and its transpose, the coarse matrix
+    in float64 with its float32 values, and the vectors."""
+    coarse = matrix_bytes(nnz_coarse, n_coarse) + 4 * int(nnz_coarse)
+    return matrix_bytes(nnz, n) + 2 * matrix_bytes(nnz_coarse_space, n) + coarse + WORK_VECTORS * 8 * int(n)
 
 
 def coarse_matrix(A: Any, P: sp.csr_matrix) -> sp.csr_matrix:
@@ -104,8 +110,8 @@ class TwoLevelFactorization:
     #: How the arithmetic is named in results, together with the method of ``last_info``.
     label = "fp64-two-level"
 
-    def __init__(self, A: csp.csr_matrix, P: sp.csr_matrix, Ac: sp.csr_matrix, coarse_solver: CudssSolver, options: dict[str, Any]):
-        """``Ac`` is ``P^T A P`` (``coarse_matrix``)."""
+    def __init__(self, A: csp.csr_matrix, P: sp.csr_matrix, Ac: sp.csr_matrix, factor_coarse: Callable[[], Any], options: dict[str, Any]):
+        """``Ac`` is ``P^T A P`` (``coarse_matrix``), and ``factor_coarse`` makes its factor."""
         t0 = time.perf_counter()
         self.n = int(A.shape[0])
         self.device = int(A.data.device.id)
@@ -120,14 +126,16 @@ class TwoLevelFactorization:
                               code="not_positive_definite", hint="check the supports (rigid-body motion)")
         self._inv_diag = 1.0 / d
         self._P, self._R = _device_rectangle(P), _device_rectangle(P.T.tocsr())
-        self._coarse = coarse_solver.factorize(Ac)
+        self._coarse = factor_coarse()
         self._top = SMOOTHER_INTERVAL[1] * self._largest_eigenvalue()
         self._low = SMOOTHER_INTERVAL[0] / SMOOTHER_INTERVAL[1] * self._top
         cs = self._coarse.stats
-        own = own_bytes(self.n, int(A.nnz), int(P.nnz))
+        own = own_bytes(self.n, int(A.nnz), int(P.nnz), int(Ac.shape[0]), int(Ac.nnz))
+        if cs["factor_dtype"] == "float64":  # its values are twice as large then
+            own += 4 * int(Ac.nnz)
         self.stats: dict[str, Any] = {
             "backend": TwoLevelSolver.name, "precision": "fp64", "n": self.n, "nnz": int(A.nnz),
-            "nnz_factor": int(cs["nnz_factor"]), "memory_bytes": int(own + cs["memory_bytes"]), "ordering": cs["ordering"],
+            "nnz_factor": int(cs["nnz_factor"]), "memory_bytes": int(own + cs["cudss_estimates"]["peak_device_bytes"]), "ordering": cs["ordering"],
             "coarse_unknowns": int(P.shape[1]), "coarse_precision": cs["arithmetic"], "coarse_escalated_from": cs["escalated_from"],
             "coarse_notes": list(cs["notes"]), "largest_eigenvalue": self._top / SMOOTHER_INTERVAL[1],
             "deterministic": bool(options["deterministic"]), "device": self.device,
@@ -367,11 +375,18 @@ def _out_of_memory(what: str, n: int, nnz: int) -> SolverError:
                        hint="use a coarser mesh", details={"n": n, "nnz": nnz})
 
 
+def _host_out_of_memory(n: int, nnz: int, **known: int) -> SolverError:
+    numbers = "" if not known else f": it needs about {gib(known['needed_bytes'])} GiB and {gib(known['available_bytes'])} GiB may be used"
+    return SolverError(f"no host memory for the small matrix of the two-level solver{numbers}", code="out_of_memory",
+                       hint="close other programs, or use a coarser mesh", details={"n": n, "nnz": nnz, **known})
+
+
 class TwoLevelSolver:
     """The ``pcg_two_level`` entry of the solver table: CG on one GPU with a coarse factor on the corner nodes.
 
     ``coarse_space`` is P as a SciPy sparse matrix, or a function that makes it; it is called in ``factorize``.
-    ``memory_limit_bytes`` holds for the whole solver, the coarse factor included.
+    ``memory_limit_bytes`` holds for the whole solver on the card, the coarse factor included. Host memory is looked at too, for the
+    product that makes the coarse matrix: what is free counts there, and no limit of a study.
     """
 
     name = "pcg_two_level"
@@ -414,8 +429,8 @@ class TwoLevelSolver:
         P.sum_duplicates()
         return P
 
-    def _check_memory(self, n: int, nnz: int, on_card: bool) -> None:
-        """Refuse before anything is built when there is no room for the matrix twice over.
+    def _check_memory(self, n: int, nnz: int, on_card: bool) -> int:
+        """Refuse before anything is built when there is no room for the matrix twice over; returns what may be used on the card.
 
         A limit of the caller holds for everything together: the coarse factor may take what the rest leaves of it.
         """
@@ -431,6 +446,35 @@ class TwoLevelSolver:
                 hint="use a coarser mesh" + (f"; or a higher {OPTIONS} cudss_memory_limit_gib" if limit < free else ""),
                 details={"needed_bytes": need, "available_bytes": limit, "n": n, "nnz": nnz},
             )
+        host_need = int((HOST_PRODUCT_FACTOR + (1.0 if on_card else 0.0)) * one)
+        host_free = int(psutil.virtual_memory().available * HOST_MEMORY_FRACTION)
+        if host_need > host_free:
+            raise _host_out_of_memory(n, nnz, needed_bytes=host_need, available_bytes=host_free)
+        return limit
+
+    def _factor_coarse(self, Ac: sp.csr_matrix, own: int, limit: int) -> Any:
+        """The factor of the coarse matrix, below what the rest (``own``) leaves of ``limit``. A shortage names the need of both."""
+        self._coarse_solver.options["memory_limit_bytes"] = max(1, limit - own)
+        try:
+            return self._coarse_solver.factorize(Ac)
+        except SolverError as exc:
+            if exc.code != "gpu_out_of_memory":
+                raise
+            told = exc.details or {}
+            facts: dict[str, Any] = {k: told[k] for k in ("escalated_from", "escalation_reason") if k in told}
+            text = "the two-level solver did not fit in GPU memory: its small factorisation, of the coarse matrix, ran out of it"
+            if "needed_bytes" in told:
+                need, room = own + int(told["needed_bytes"]), min(limit, own + int(told["available_bytes"]))
+                facts.update(needed_bytes=need, available_bytes=room, coarse_needed_bytes=int(told["needed_bytes"]))
+                text = (f"the two-level solver needs about {gib(need)} GiB of GPU memory, {gib(told['needed_bytes'])} GiB of it for the small "
+                        f"factorisation of its coarse matrix, but only {gib(room)} GiB may be used")
+            ways = ["a coarser mesh"]
+            if self.solve_options["deterministic"]:
+                ways.append(f"{OPTIONS} cudss_deterministic false (the small factorisation then takes about a quarter of the memory)")
+            if self.memory_limit_bytes is not None and limit == int(self.memory_limit_bytes):
+                ways.append(f"a higher {OPTIONS} cudss_memory_limit_gib")
+            raise SolverError(text, code="gpu_out_of_memory", hint=f"use {'; or '.join(ways)}",
+                              details={**facts, "coarse_unknowns": int(Ac.shape[0])}) from exc
 
     def factorize(self, A: Any, *, symmetric: bool = True, positive_definite: bool = True) -> TwoLevelFactorization:
         """Prepare the solver for a symmetric positive definite matrix (SciPy CSR, or CuPy CSR on the solver's GPU)."""
@@ -451,16 +495,18 @@ class TwoLevelSolver:
             raise NotSupportedError(f"the two-level solver takes at most 2^31 - 1 stored entries, and this matrix has {nnz:,}",
                                     code="too_many_entries", hint="use a coarser mesh")
         with cp.cuda.Device(self.device):
-            self._check_memory(n, nnz, on_card)
+            limit = self._check_memory(n, nnz, on_card)
             P = self._coarse_matrix(n)
             try:
                 Ac = coarse_matrix(A, P)
+            except MemoryError as exc:
+                raise _host_out_of_memory(n, nnz) from exc
+            try:
                 Ag = _device_csr(A, self.device)
                 if Ag.indices.dtype != cp.int32 or Ag.indptr.dtype != cp.int32:  # they fit: checked above
                     Ag = csp.csr_matrix((Ag.data, Ag.indices.astype(cp.int32), Ag.indptr.astype(cp.int32)), shape=Ag.shape)
-                if self.memory_limit_bytes is not None:
-                    self._coarse_solver.options["memory_limit_bytes"] = max(1, int(self.memory_limit_bytes) - own_bytes(n, nnz, int(P.nnz)))
-                return TwoLevelFactorization(Ag, P, Ac, self._coarse_solver, self.solve_options)
+                own = own_bytes(n, nnz, int(P.nnz), int(Ac.shape[0]), int(Ac.nnz))
+                return TwoLevelFactorization(Ag, P, Ac, lambda: self._factor_coarse(Ac, own, limit), self.solve_options)
             except cp.cuda.memory.OutOfMemoryError as exc:
                 raise _out_of_memory("preparing", n, nnz) from exc
 

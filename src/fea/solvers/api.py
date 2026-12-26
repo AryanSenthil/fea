@@ -244,7 +244,8 @@ def _plan_chain(backend: str | LinearSolver, device: str | int, *, symmetric: bo
         chain = [b for b in (AUTO_ORDER if spd else AUTO_ORDER_INDEFINITE) if b not in _GPU_BACKENDS or gpu_wanted]
     else:
         if name in _GPU_BACKENDS and device == "cpu":
-            raise InputError(f"backend '{name}' runs on the GPU but device='cpu'")
+            raise InputError(f"backend '{name}' runs on the GPU but device='cpu'",
+                             hint="leave device out, or name a solver of the host: cholmod, mumps, superlu or pcg_amg")
         if name in _SYMMETRIC_ONLY and not symmetric:
             raise InputError(f"backend '{name}' needs a symmetric matrix")
         asked_gpu = name in _GPU_BACKENDS and not given
@@ -673,17 +674,22 @@ class FactoredSystem:
                  threads: int | None, max_refinement_iterations: int, backward_tol: float | None,
                  solver: LinearSolver | None = None, requested: str | None = None,
                  gpu_switched_off: str | None = None, keep_workers: bool = True,
-                 low_memory: LowMemory | str | None = None, solver_options: Mapping[str, Any] | None = None):
+                 low_memory: LowMemory | str | None = None, solver_options: Mapping[str, Any] | None = None, fallback: bool = True):
         """``requested`` is the backend as the caller named it ("auto", a name; None: the first of the chain),
         ``gpu_switched_off`` a GPU backend the caller asked for that the off switch removed from the chain,
         ``keep_workers`` whether a worker-process solver made here goes back to the pool when it is released;
-        ``low_memory`` and ``solver_options`` as in ``factorize``."""
+        ``low_memory``, ``solver_options`` and ``fallback`` as in ``factorize``."""
         small.check_argument(low_memory)
         self._options = extra.check(solver_options)
         self._two_level_wanted, self._cudss_wanted = extra.two_level_arguments(solver_options), extra.cudss_arguments(solver_options)
         self._worker_wanted = extra.cpu_arguments(solver_options)
-        off = self._options.get("low_memory_route") == "off" and isinstance(low_memory, LowMemory)
-        self._low_memory: LowMemory | str | None = "off" if off else low_memory
+        #: The coarse space of a ``pcg_two_level`` that the caller named; closing the route takes nothing from that solver.
+        self._coarse_space = getattr(low_memory, "coarse_space", None)
+        closed = None
+        if isinstance(low_memory, LowMemory):
+            named = requested != "auto" and not fallback  # with "auto" the caller named no solver, and the chain is walked anyway
+            closed = "off" if self._options.get("low_memory_route") == "off" else "no_fallback" if named else None
+        self._low_memory: LowMemory | str | None = closed or low_memory
         self._route: small.Route | None = None  # the low-memory route, once it has opened
         self._route_closed: str | None = None  # why it did not, once that was asked
         self._matrix = _Matrix(A)
@@ -735,7 +741,7 @@ class FactoredSystem:
         """The options for this backend; its constructor gets those of them that it takes."""
         route = None if self._route is None or name not in small.STEPS else self._route
         if name == "pcg_two_level":
-            coarse = getattr(self._low_memory, "coarse_space", None) if route is None else route.coarse
+            coarse = self._coarse_space if route is None else route.coarse
             wanted = {**self._wanted, **self._two_level_wanted, "backward_tol": self.backward_tol, "strict": False, "coarse_space": coarse}
         elif name in _GPU_BACKENDS:
             wanted = {**self._wanted, "precision": self.precision_request, **self._cudss_wanted}
@@ -906,6 +912,10 @@ class FactoredSystem:
         route = self._route
         try:
             route.energy = small.rigid_energy(self._matrix.host, route.near_nullspace())
+        except MemoryError as exc:
+            log.warning("the check that the model is held failed: %s", _describe(exc))
+            self._route, self._route_closed = None, "no host memory for the check that the model is held"
+            return False
         except (FeaError, np.linalg.LinAlgError) as exc:  # any other error is one of the caller's code and passes as it is
             log.warning("the check that the model is held failed: %s", _describe(exc))
             self._route, self._route_closed = None, f"the check that the model is held failed ({_describe(exc)})"
@@ -1348,19 +1358,32 @@ def factorize(
     "transient", "thermal_stress", "radiation", "off"); it changes the final error only. ``backend="pcg_two_level"``
     takes its coarse space from the same object and is refused without one. ``solver_options`` has the keys of
     ``fea.solvers.options.SOLVER_OPTIONS``: settings of cuDSS and memory limits.
+
+    ``fallback=False`` with a named backend: no other solver answers, the iterative ones of ``low_memory`` included. The
+    chain of ``backend="auto"`` is walked either way.
+
+    Every record in ``stats["attempts"]``, and in ``details["attempts"]`` of an error, has ``backend``, ``outcome``, ``seconds``
+    and, when it failed, ``reason``. A failure with an engine error adds its ``code``; one for memory also ``needed_bytes``
+    and ``available_bytes`` where they are known (and ``hybrid_min_bytes`` from cuDSS); a float32 factor that was being
+    replaced adds ``escalated_from`` and ``escalation_reason``.
     """
     _check_options(precision, tol, max_refinement_iterations, backward_tol)
     chain, requested, switched_off = _plan_chain(backend, device, symmetric=symmetric,
                                                  positive_definite=positive_definite, fallback=fallback)
-    if backend == "pcg_two_level" and getattr(low_memory, "coarse_space", None) is None:  # no fallback: it can never have run
+    two_level = getattr(backend, "name", backend) == "pcg_two_level"
+    if two_level and getattr(low_memory if isinstance(backend, str) else backend, "coarse_space", None) is None:  # it can never have run
+        if not (symmetric and positive_definite):  # and a coarse space would not help
+            raise NotSupportedError("the solver 'pcg_two_level' needs a symmetric positive definite matrix", code="iterative_needs_spd",
+                                    hint="use a direct solver: cudss or mumps")
         raise InputError("the solver 'pcg_two_level' needs the coarse space of the mesh, and none was given", code="coarse_space_missing",
-                         hint="leave the solver out, or name cudss, mumps, cholmod or pcg_amg; a caller with a mesh passes low_memory")
+                         hint="leave the solver out, or name cudss, mumps, cholmod or pcg_amg; a caller with a mesh passes low_memory"
+                              ", or coarse_space to a solver of its own")
     return FactoredSystem(A, chain, precision=precision, device=device, tol=tol, symmetric=symmetric,
                           positive_definite=positive_definite, near_nullspace=near_nullspace, threads=threads,
                           max_refinement_iterations=max_refinement_iterations, backward_tol=backward_tol,
                           solver=None if isinstance(backend, str) else backend, requested=requested,
                           gpu_switched_off=switched_off, keep_workers=keep_workers, low_memory=low_memory,
-                          solver_options=solver_options)
+                          solver_options=solver_options, fallback=fallback)
 
 
 def solve_linear(

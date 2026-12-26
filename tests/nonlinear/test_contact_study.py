@@ -517,6 +517,28 @@ def test_a_small_overlap_under_a_first_increment_that_yields(over_edge, warned):
     assert (check is not None) is warned
 
 
+def test_an_overlap_that_bends_a_thin_plate_past_yield():
+    """A block overlaps a plate of 40 x 4 x 1 mm that is held at its ends, and goes up by twice the overlap. The contact is soft: the most it can press with,
+    stiffness times overlap, is 0.05 of the yield stress. But that bends the plate past yield, so what is left depends on the first increment."""
+    overlap, stiffness = 1e-4, 2e11
+    plate = box_mesh((0.04, 0.004, 0.001), (20, 2, 2), body=1)
+    block = box_mesh((0.04, 0.004, 0.002), (4, 2, 1), origin=(0.0, 0.0, 0.001 - overlap), body=2)
+    mesh = tc.merge_meshes([plate, tc.shift_faces(block, 6)])
+    metal = Material(name="metal", youngs_modulus=200e9, poisson_ratio=0.3, density=7800.0, yield_strength=400e6, plastic_curve=[(400e6, 0.0), (2.4e9, 1.0)])
+    assert stiffness * overlap <= 0.05 * 400e6 * (1.0 + 1e-12)
+    left, checks = [], []
+    for first in (0.25, 0.01):
+        study = cc.study([Fixed(faces=faces(1, 2)), Displacement(faces=faces(TOP), ux=0.0, uy=0.0, uz=2.0 * overlap, amplitude="up")], materials={1: metal, 2: metal},
+                         type="quasi_static", amplitudes=[ec.amplitude("up", (0.0, 0.0), (12.0, 1.0))], transient=TransientOptions(duration=12.0),
+                         nonlinear=cc.steps_of(first, plasticity=True, large_deformation=False))
+        result = csc.run(mesh, csc.asking(study, nl_contact_stiffness=stiffness))
+        left.append(float(result.steps[-1].elem_fields["plastic_strain_ip"].max()))
+        checks.append(next((c for c in result.checks if c.name == "load_at_time_zero"), None))
+    print(f"\nplastic strain left behind: {left}")
+    assert left[1] > 1e-4 and left[0] < 0.9 * left[1]
+    assert all(check is not None and check.status == "warn" and "contacts[0] (its starting overlap)" in check.message for check in checks)
+
+
 def test_a_field_that_leaves_out_a_part_of_the_force_is_said():
     """A light load on curved faces: the row has the share, a note says it, and the force of the row is that of the load. On faces in full contact
     the share is 1 and nothing is said."""

@@ -153,6 +153,8 @@ ARC_BRANCHES = (ARC_BRANCH_REPORT, ARC_BRANCH_SWITCH)
 CLIP_NEGATIVE_NODAL_PEEQ = True
 #: Code of the refusal to continue a stopped run under arc-length control.
 RESUME_ARC_LENGTH = "resume_arc_length"
+#: The two bounds of a share of the friction limit are both kept when they are farther apart than this.
+SHARE_KNOWN = 1.0e-6
 _LOAD_EPS = 1.0e-12
 
 
@@ -1142,15 +1144,22 @@ class _Solver:
 
     def _sliding_share(self, u: np.ndarray, ev: Evaluation, f_ext: np.ndarray, share: float) -> dict[str, Any]:
         """The entry ``sliding_share`` of a step: the share of the friction limit in use where friction alone holds a body. Where points are open
-        that could hold one, ``sliding_share_beside_open`` is the share without them, ``open_contacts`` are the numbers of their contacts, and
-        ``open_contacts_in_the_way`` those that catch the body when it slides."""
+        that could hold one, or points press that the body moves away from, ``sliding_share_beside_open`` is the share without them.
+        ``open_contacts`` are the numbers of the contacts with such open points, ``open_contacts_in_the_way`` those of them that catch the body
+        when it slides, and ``contacts_left_behind`` those that press and that it leaves. A share that is known less well than to 1e-6 comes with
+        ``..._bound``, the number that it cannot exceed."""
         if not self.rubbing:
             return {}
         rest = self._forces(ev, f_ext, share)[0]
-        value, beside = self.contact.sliding_share(u, self.contact_state, rest), self.contact.share_beside_open(u, self.contact_state, rest)
-        return {**({} if value is None else {"sliding_share": float(value)}),
-                **({} if beside is None else {"sliding_share_beside_open": float(beside.share), "open_contacts": list(beside.open_contacts),
-                                                  "open_contacts_in_the_way": list(beside.in_the_way)})}
+        whole, beside = self.contact.sliding_bounds(u, self.contact_state, rest), self.contact.share_beside_open(u, self.contact_state, rest)
+
+        def entry(name: str, low: float, high: float) -> dict[str, float]:
+            return {name: float(low), **({f"{name}_bound": float(high)} if high - low > SHARE_KNOWN else {})}
+
+        return {**({} if whole is None else entry("sliding_share", *whole)),
+                **({} if beside is None else {**entry("sliding_share_beside_open", beside.share, beside.bound),
+                                                  "open_contacts": list(beside.open_contacts), "open_contacts_in_the_way": list(beside.in_the_way),
+                                                  "contacts_left_behind": list(beside.left)})}
 
     def _judge_stop(self) -> StopJudgement | None:
         """What the contacts say of a stop, from the best iterate of the last attempt that had one; None without friction."""
@@ -1296,7 +1305,8 @@ class _Solver:
 
     def _judged_details(self, judged: StopJudgement) -> dict[str, Any]:
         return {"sliding_share": judged.sliding_share, "sliding_share_residual": float(self.nearest[0]),
-                "unbalanced_with_friction": judged.rest, "unbalanced_with_any_friction": judged.rest_any_friction}
+                "unbalanced_with_friction": judged.rest, "unbalanced_with_any_friction": judged.rest_any_friction,
+                **({"open_contacts_in_the_way": list(judged.in_the_way)} if judged.in_the_way else {})}
 
     def _contact_slides(self, judged: StopJudgement, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
         """The end of a run whose loads need more friction than there is."""
@@ -1322,6 +1332,10 @@ class _Solver:
                 details["free_motions"] = list(judged.motions)
                 message += (f"; no pressures at the contact points could balance the loads, whatever the friction: they tip a body over or lift it "
                             f"({'; '.join(judged.motions)})")
+            elif judged.in_the_way:
+                details["free_motions"] = list(judged.motions)
+                message += (f"; with the pressures of the best iterate the loads use {judged.sliding_share:.4g} of what friction can hold, and only friction holds "
+                            f"{'; '.join(judged.motions)} until contact(s) {', '.join(map(str, judged.in_the_way))}, open now, are met")
         if self.controls.arc_length:
             hint = (f"the last converged load factor was {last:.6g}. The arc-length continuation was on: a smaller first arc "
                     "(arc_length_initial), more increments, or a path that never reaches the full load (end the trace "

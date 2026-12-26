@@ -48,10 +48,10 @@ GOOD = {
     "cudss_deterministic": ([True, False], ["yes", 1, 0.0]),
     "cudss_hybrid_memory": ([True, False], ["on", 1]),
     "cudss_superpanels": ([True, False], [0, "off"]),
-    "cudss_memory_limit_gib": ([0.5, 12], [0, -1.0, "4", True, float("nan"), float("inf")]),
-    "cpu_solver_memory_limit_gib": ([0.5, 200], [0, -3, "4", False, float("inf")]),
+    "cudss_memory_limit_gib": ([0.5, 12, 1e6], [0, -1.0, "4", True, float("nan"), float("inf"), 1e300, 10**400, -(10**400)]),
+    "cpu_solver_memory_limit_gib": ([0.5, 200], [0, -3, "4", False, float("inf"), float("nan"), 1e300, 10**400]),
     "cudss_reordering": (["default", "nd", "amd"], ["metis", 1, ["nd"]]),
-    "cudss_nd_levels": ([1, 30], [0, 31, 2.0, True, "5"]),
+    "cudss_nd_levels": ([2, 20], [0, 1, 21, 30, 31, 10**400, 2.0, True, "5"]),
     "low_memory_route": (["auto", "off"], ["on", True]),
 }
 
@@ -82,6 +82,16 @@ def test_unknown_keys_name_the_nearest():
 def test_settings_that_change_which_answers_are_trusted_are_not_offered(name):
     (found,) = problems({name: 1e-8})
     assert isinstance(found, NotSupportedError) and found.code == "cudss_option_not_offered" and name in found.message
+
+
+@pytest.mark.parametrize("given", [["cudss_deterministic"], "low_memory_route", 3, [("low_memory_route", "off")], []])
+def test_options_that_are_no_mapping_are_refused_by_name(given):
+    for ask in (problems, lambda g: problems(g, shared=True)):
+        (found,) = ask(given)
+        assert isinstance(found, InputError) and found.code == "solver_options_not_a_mapping" and "low_memory_route" in found.hint
+    with pytest.raises(InputError) as err:
+        api.factorize(None, solver_options=given)  # before anything looks at the matrix
+    assert err.value.code == "solver_options_not_a_mapping"
 
 
 def test_conflicts():

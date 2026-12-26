@@ -1716,7 +1716,29 @@ def _loose_increments(run: CcxRun, mesh: Mesh) -> list[dict[str, Any]]:
     return [{"increment": number, "largest_change": change} for number, change in found.items() if change > size]
 
 
-def _contact_check(study: StudySpec, steps: list[ResultStep], run: CcxRun, mesh: Mesh, pairs: list[ContactPlan]) -> Check | None:
+def _in_house_contact(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material]) -> str:
+    """How to have the contacts of this study solved in-house, in words; empty where that solver would refuse the study.
+
+    Only a ``nonlinear_static`` study reaches it: events in time go to CalculiX or to the explicit engine (``fea.studies.run``).
+    """
+    if study.type != StudyType.NONLINEAR_STATIC:
+        return ""
+    from fea.nonlinear.extras import CONTACT_METHOD, CONTACT_OPTION
+    from fea.nonlinear.study import refusal
+
+    named = study.solver.backend == "ccx"
+    solver = study.solver.model_copy(update={"extra": {**study.solver.extra, CONTACT_OPTION: CONTACT_METHOD}, **({"backend": "inhouse"} if named else {})})
+    try:
+        if refusal(study.model_copy(update={"solver": solver}), mesh=mesh, materials=materials) is not None:
+            return ""
+    except (FeaError, MemoryError):  # advice on a run that is over must not end it with another error
+        return ""
+    backend = " and solver.backend = 'inhouse'" if named else ""
+    return f"solver.extra['{CONTACT_OPTION}'] = '{CONTACT_METHOD}'{backend}"
+
+
+def _contact_check(study: StudySpec, steps: list[ResultStep], run: CcxRun, mesh: Mesh, pairs: list[ContactPlan],
+                   materials: Mapping[int, Material]) -> Check | None:
     """Fails when a contact that can open pulls in a result, and warns when a part was loose in an increment CalculiX accepted.
 
     Both say that CalculiX took a state for converged that need not be one. None when neither is the case.
@@ -1729,8 +1751,9 @@ def _contact_check(study: StudySpec, steps: list[ResultStep], run: CcxRun, mesh:
         return None
     static = study.type == StudyType.NONLINEAR_STATIC
     quantity, unit = ("load factor", "") if static else ("time", " s")
-    advice = ("Drive the part with a prescribed displacement in place of a force, or add a support that holds it, or solve the contact in-house "
-              "(solver.extra['nl_contact_method'] = 'stiffness')")
+    in_house = _in_house_contact(study, mesh, materials)
+    advice = ("Drive the part with a prescribed displacement in place of a force, or add a support that holds it"
+              + (f", or solve the contact in-house ({in_house})" if in_house else ""))
     later = ("CalculiX works the overlap it found there off until the end of its step, so the results after it are off too, by less and less; only "
              "the one at the end of the step is free of it, and with plasticity not even that")
     rows = [{"increment": int(step.meta["increment"]), "value": float(step.value), "tension": max(t for t in step.meta["contact"]["tension"] if t is not None)}
@@ -1884,14 +1907,15 @@ def _radiation_advice(study: StudySpec, mesh: Mesh, errors: list[str]) -> str:
     return text + (f"; radiation alone would carry the heat off at about {level - CELSIUS_ZERO:.0f} degC)." if level else ").")
 
 
-def _contact_advice(study: StudySpec, errors: list[str]) -> str:
+def _contact_advice(study: StudySpec, errors: list[str], mesh: Mesh, materials: Mapping[int, Material]) -> str:
     """What helps when the increments of a run with a contact that can open or slide do not converge; empty for any other failure."""
     if (study.type not in (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC) or all(contact.kind == "bonded" for contact in study.contacts)
             or not any(re.search(r"cutback|divergence|smaller than", e, re.I) for e in errors)):
         return ""
     # a smaller first increment is not named: CalculiX has cut it five times by then
-    ways = ["a part driven by a prescribed displacement in place of a force", "a support that holds a part only the contact holds",
-            "the in-house contact (solver.extra['nl_contact_method'] = 'stiffness')"]
+    ways = ["a part driven by a prescribed displacement in place of a force", "a support that holds a part only the contact holds"]
+    if in_house := _in_house_contact(study, mesh, materials):
+        ways.append(f"the in-house contact ({in_house})")
     return f"The contact did not settle in any increment. What can help: {'; '.join(ways)}."
 
 
@@ -1912,7 +1936,7 @@ def _run_limit(study: StudySpec, timeout: float | None) -> tuple[float | None, s
     return (None, "") if timeout is None else (float(timeout), TIMEOUT_ARGUMENT)
 
 
-def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, kept: bool,
+def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, materials: Mapping[int, Material], kept: bool,
                  limit: tuple[float | None, str] = (None, ""), timeout: float | None = None) -> SolverError:
     """The runner's error with the work folder and the log in its hint. ``limit``: the time limit of the run (``_run_limit``);
     ``timeout``: the argument of ``run_ccx_study``, to name the other limit when both were given."""
@@ -1922,7 +1946,7 @@ def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, 
     advice = _radiation_advice(study, mesh, errors)
     message = "CalculiX found no steady temperatures for this study: radiation makes it nonlinear" if advice else exc.message
     if not advice:
-        advice = _contact_advice(study, errors)
+        advice = _contact_advice(study, errors, mesh, materials)
     seconds, source = limit
     if exc.code == TIMED_OUT and seconds is not None:  # say whose limit it was and how long the run had
         wall = (details.get("run") or {}).get("wall_time")
@@ -2127,7 +2151,7 @@ def run_ccx_study(
         elif fewer is not None:
             run, reduced_modes = fewer
         else:
-            raise _run_failure(exc, run_dir, study, mesh, keep_files, limit, timeout) from exc
+            raise _run_failure(exc, run_dir, study, mesh, table, keep_files, limit, timeout) from exc
     t_solved = time.perf_counter()
     _stop_if_cancelled(cancel, "after the solve")
 
@@ -2159,11 +2183,11 @@ def run_ccx_study(
         if outside is not None:
             raise outside from exc
         if stopped is not None:
-            raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from exc
+            raise _run_failure(stopped, run_dir, study, mesh, table, keep_files, limit, timeout) from exc
         raise _read_failure(exc, run, run_dir, keep_files) from exc
     if not steps:
         if stopped is not None:
-            raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from stopped
+            raise _run_failure(stopped, run_dir, study, mesh, table, keep_files, limit, timeout) from stopped
         raise _read_failure(SolverError("the .frd file holds no result block", code="frd_empty"), run, run_dir, keep_files)
     loaded_state: list[Check] = []
     if prestress.wanted(study):
@@ -2190,7 +2214,7 @@ def run_ccx_study(
     summary = _summary(study, steps, totals, dat, stop, plan)
     if _yield_laws(study, table) and not study.nonlinear.large_deformation and "max_plastic_strain" in summary:
         extra.append(small_strain_check(float(summary["max_plastic_strain"])))
-    joints = (_contact_check(study, steps, run, mesh, plan.pairs), _tied_nodes_check(plan.contacts, mesh, run), _bonded_gap_check(plan.contacts, study, mesh, summary.get("max_displacement")))
+    joints = (_contact_check(study, steps, run, mesh, plan.pairs, table), _tied_nodes_check(plan.contacts, mesh, run), _bonded_gap_check(plan.contacts, study, mesh, summary.get("max_displacement")))
     extra += [check for check in joints if check is not None]
     checks = [_run_check(run, stop), *extra, *balance, *_buckling_checks(steps, table), *checks]
     notes = ["nodal stress, strain and heat flux are CalculiX's own extrapolation from the integration points "

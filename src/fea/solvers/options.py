@@ -12,7 +12,6 @@ This module loads no solver, no NumPy and no GPU library, so the study contract 
 from __future__ import annotations
 
 import difflib
-import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,7 +19,11 @@ from fea.core.errors import FeaError, InputError, NotSupportedError
 
 GIB = 2**30
 REORDERINGS = ("default", "nd", "amd")
-ND_LEVELS = (1, 30)
+#: Every level tried in this range gave the right answer (2, 3, 5, 8, 12, 16, 18, 20). One level is refused by cuDSS itself, and 30 end the
+#: process. From 20 on each level more doubles the work whatever the size of the system: 882 unknowns took 3 s at 20, 19 s at 26 and a minute at 28.
+ND_LEVELS = (2, 20)
+#: The largest memory limit in GiB, far above any machine. Without an end a number like 1e300 would not fit into a count of bytes.
+LARGEST_GIB = 1e6
 ROUTES = ("auto", "off")
 
 #: Where the hints of the solvers say that a key is given. It becomes "solver.extra" with the study layer that reads the keys
@@ -36,7 +39,7 @@ SOLVER_OPTIONS: dict[str, tuple[Any, str]] = {
     "cudss_memory_limit_gib": (None, "GPU solver cuDSS: a factorisation that needs more card memory than this, in GiB, is not started. Not given: what is free. "
                                      "With hybrid memory the matrix and the vectors come on top."),
     "cudss_reordering": ("default", "GPU solver cuDSS: the ordering of the unknowns, 'nd' (nested dissection, also the default) or 'amd' (minimum degree)."),
-    "cudss_nd_levels": (None, "GPU solver cuDSS: levels of the nested dissection, 1 to 30; fewer can save memory and cost time. Not given: cuDSS chooses."),
+    "cudss_nd_levels": (None, "GPU solver cuDSS: levels of the nested dissection, 2 to 20; fewer can save memory and cost time. Not given: cuDSS chooses."),
     "cudss_superpanels": (None, "GPU solver cuDSS: false factors without superpanels, which saves a little card memory. Not given: cuDSS chooses."),
     "cpu_solver_memory_limit_gib": (None, "CPU solvers MUMPS, CHOLMOD and pcg_amg: a system that needs more host memory than this, in GiB, is not started. "
                                           "Not given: nine tenths of what is free."),
@@ -67,7 +70,8 @@ def problem(name: str, value: Any) -> str:
         return "" if isinstance(value, bool) else "it takes true or false"
     if name in _SIZES:
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        return "" if number and math.isfinite(value) and value > 0 else "it takes a number above 0, in GiB"
+        # compared before anything is converted: a whole number can be too large for a float
+        return "" if number and 0 < value <= LARGEST_GIB else f"it takes a number above 0 and at most {LARGEST_GIB:,.0f}, in GiB"
     if name in _WORDS:
         return "" if isinstance(value, str) and value in _WORDS[name] else "it takes " + " or ".join(f"'{w}'" for w in _WORDS[name])
     if name == "cudss_nd_levels":
@@ -83,6 +87,9 @@ def problems(given: Mapping[str, Any] | None, *, shared: bool = False) -> list[F
     ``shared``: the mapping also holds keys of other engines (``solver.extra`` of a study). Then only the keys of this
     table and those that begin like one (``PREFIXES``) are looked at.
     """
+    if given is not None and not isinstance(given, Mapping):
+        return [InputError(f"solver_options must be a mapping of option names to values, got {type(given).__name__}", code="solver_options_not_a_mapping",
+                           hint=f"for example {{'low_memory_route': 'off'}}; the options are {', '.join(SOLVER_OPTIONS)}")]
     found: list[FeaError] = []
     given = dict(given or {})
     for name, value in given.items():

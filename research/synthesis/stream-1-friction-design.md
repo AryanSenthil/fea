@@ -800,8 +800,8 @@ tangent, which is now counted and said in a note.
   was run with a stand-in for a card without room, not with a real shortage.
 - CalculiX's default stick slope is K/100, so the two codes agree on micro-slip only when the slopes are set equal. A note
   of the run says so.
-- `src/fea/ccx/solve.py` still names the in-house contact as a way out only when no contact is frictional (two places).
-  The condition can go now.
+- `src/fea/ccx/solve.py` named the in-house contact as a way out only when no contact is frictional. Done; since the third
+  look it is named only where the in-house solver would take the study.
 
 ### Patch for the owners of other folders, as it stands now
 
@@ -835,3 +835,43 @@ in the batch of the solver fall-backs.
   machine. The ball is compared to 1e-9, as the file already does on other machines; the six small records stay bit for bit.
 - Words: only contacts whose gap closes along the motion are said to catch the body; the note on `pressure_force_share` names the
   shape functions it uses.
+
+## As built: the third look (repair after `4b8a5fe`)
+
+Two reviewers read `4b8a5fe`. What changed on the side of contact and friction; where this differs from the text above, this holds.
+
+- **A pressing point holds one way only.** A wall behind the body that still pressed by a trace was counted as a hold in both
+  directions and hid the share (1e-16 at 97 percent of the limit). A pressing point may now open and may not close, face by face
+  (`ContactSet._leaving`). A block that swells against a wall and is pushed away from it reads 0.900, 0.970 and 0.990 where the loads
+  give 0.90, 0.97 and 0.99. Pushes beside the middle agree with a linear programme (HiGHS) that puts the condition on every point:
+  0.785341, 0.783767 and 0.934719 against 0.785426, 0.783859 and 0.934828, where the programme overstates by up to 3.4e-4 by its 120
+  directions. Step meta: `contacts_left_behind`.
+- **The upper bound is judged.** Where the share and its bound differ by more than 1e-6, the step has both (`sliding_share_bound`,
+  `sliding_share_beside_open_bound`) and `contact_near_sliding` judges the larger. A trace of load on a motion that nothing resists
+  leaves the bound at infinity: nothing is proven there. A stop is not named by a bound that lies far above its share.
+- **A slide along an open wall is a slide.** A body that turns by a hair closes the wall beside its way by a hair, and the stop was called
+  `not_converged`. A contact is in the way only when its gap closes by more than 0.02 of the largest movement (`IN_THE_WAY`). A stop
+  that an open contact will catch names the motion, the share and that contact.
+- **Equilibrium of an event** is measured by the loads and reactions of the step it judges. The largest reaction of the event hid a doubled
+  reaction to a small load beside forces that balance themselves. The event is the measure only where the loads of the step are too
+  small to be seen, and the check says so. A difference that is no larger than three times what the iteration left over is a warning
+  ("converged too loosely") and neither a pass nor a fail.
+- **A starting overlap** is always judged by the state it makes. The shortcut "stiffness times overlap below a tenth of the yield stress"
+  missed bending: a plate of 40 x 4 x 1 mm yields at 0.05, and keeps a plastic strain of 1.5e-3 or 2.0e-3 by the size of the first
+  increment.
+- Round-off is said as "nothing of what friction can hold" and not as a number of 1e-16.
+
+### Patch for the owners of `src/fea/studies/run.py`: an implicit event with the in-house contact
+
+Written by the repair of the third look, as text, and not applied (the file belongs to another stream).
+
+Patch for the owners of src/fea/studies/run.py, not applied to the repository. It lets a quasi_static event with nl_contact_method
+reach the in-house nonlinear solver. (a) Before _explicit_cell add: def _implicit_event_in_house(study: StudySpec | None) -> bool:
+return (study is not None and StudyType(study.type) is StudyType.QUASI_STATIC and _scheme(study) != "explicit" and
+"nl_contact_method" in study.solver.extra). (b) In _inhouse_cell change 'if study_type is StudyType.NONLINEAR_STATIC:' to 'if
+study_type is StudyType.NONLINEAR_STATIC or _implicit_event_in_house(study):'. (c) In _pick_backend, after 'row =
+AUTO_BACKEND_EXPLICIT.get(study_type, row)', add 'elif _implicit_event_in_house(study): row = ("inhouse", "ccx")'. (d) In run_study
+change 'elif study_type is StudyType.NONLINEAR_STATIC:' to 'elif study_type is StudyType.NONLINEAR_STATIC or
+_implicit_event_in_house(study):'. Tried on a copy outside the repository: 'auto' and 'inhouse' with the key pick in-house, without
+the key and with 'ccx' nothing changes, and one real run_study of the event finished in-house with equilibrium 'pass'. That run also
+gave a settings_not_used warning that I did not look into, and the tests of tests/studies were not run with the patch.

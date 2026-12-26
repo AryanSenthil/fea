@@ -141,6 +141,16 @@ def test_a_load_that_nothing_resists_has_no_bound():
     assert largest_share(np.zeros(3), moves, weight)[0] == 0.0
 
 
+def test_a_trace_of_load_on_a_motion_that_nothing_resists_leaves_no_bound():
+    """Up to 1e-6 of the loads it is the rounding of an iterate, and the share is that of the rest. But nothing is proven then: the bound says so."""
+    moves = np.zeros((4, 2, 2))
+    moves[:, 0, 0] = 1.0  # nothing resists the second motion
+    for trace, bound in ((0.0, 0.5), (1e-15, 0.5), (1e-9, math.inf), (1e-7, math.inf)):
+        low, _, high = share_bounds(np.array([1000.0, 1000.0 * trace]), moves, np.full(4, 500.0))
+        assert low == pytest.approx(0.5, rel=1e-9) and high == pytest.approx(bound, rel=1e-9)
+    assert share_bounds(np.array([1000.0, 0.01]), moves, np.full(4, 500.0))[0] == math.inf
+
+
 def test_loads_far_below_the_limit_keep_their_share():
     """One motion that a friction of 2000 N holds, by hand: the load over that. The motion was scaled by the share at every step, and below 0.4 of
     the limit it left the range of the numbers: the share came out as infinite."""

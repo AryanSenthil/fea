@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -132,6 +133,8 @@ def test_an_unreachable_target_stagnates_by_name():
         fact = s.factorize(model.K)
         fact.solve(model.f)
     assert not fact.last_info.converged and fact.last_info.reason == "stagnated"
+    # it is the rule about passes that gain nothing that ends it, long before the limit on passes that has the same name
+    assert len(fact.last_info.true_residuals) <= two_level.MAX_PASSES // 2
 
 
 # ------------------------------------------------------------------------- matrices that are not positive definite
@@ -238,7 +241,7 @@ class _Peak:
 
 @pytest.mark.parametrize("on_card", [False, True])
 def test_the_memory_it_takes_is_the_memory_it_asks_for(on_card):
-    """The peak on the card stays below the number of the check, and the number that is reported is not below the peak."""
+    """The peak on the card, CuPy's pool and what cuDSS allocates itself, is the number reported and stays below that of the check."""
     import cupyx.scipy.sparse as csp
 
     model = lc.block(14)
@@ -248,17 +251,21 @@ def test_the_memory_it_takes_is_the_memory_it_asks_for(on_card):
         fact = s.factorize(A)
         fact.solve(model.f)
         coarse = fact._coarse.stats
-        rest = fact.stats["memory_bytes"] - coarse["memory_bytes"]
-    own = peak.bytes + (one if on_card else 0)  # the caller's matrix is used as it is
-    assert one < own <= 1.05 * rest + coarse["memory_bytes"]
-    assert own + coarse["cudss_estimates"]["peak_device_bytes"] <= 1.1 * two_level.MATRIX_MEMORY_FACTOR * one
+        reported, cudss = fact.stats["memory_bytes"], coarse["cudss_estimates"]["peak_device_bytes"]
+    pool = peak.bytes + (one if on_card else 0)  # the caller's matrix is used as it is
+    rest = two_level.own_bytes(model.n, model.K.nnz, model.coarse().nnz, coarse["n"], coarse["nnz"])
+    print(f"MiB: pool {pool / 2**20:.1f} of {rest / 2**20:.1f}, cuDSS {cudss / 2**20:.1f}, reported {reported / 2**20:.1f}")
+    assert reported == rest + cudss
+    assert 0.95 * rest <= pool <= rest  # cuDSS's own memory is not in the pool: compared apart, so that neither can hide the other
+    assert pool + cudss <= reported <= 1.1 * two_level.MATRIX_MEMORY_FACTOR * one
 
 
 def test_a_memory_limit_holds_for_everything_together():
     """Room for the matrix twice over, and not for the coarse factor beside what the rest takes (a deterministic one is large)."""
     model = lc.block(14)
     P, one = model.coarse(), two_level.matrix_bytes(model.K.nnz, model.n)
-    own = two_level.own_bytes(model.n, model.K.nnz, P.nnz)
+    Ac = two_level.coarse_matrix(model.K, P)
+    own = two_level.own_bytes(model.n, model.K.nnz, P.nnz, Ac.shape[0], Ac.nnz)
     with solver(model, deterministic=True) as s:
         coarse = s.factorize(model.K)._coarse.stats["cudss_estimates"]["peak_device_bytes"]
     limit = max(int(two_level.MATRIX_MEMORY_FACTOR * one), own + coarse // 2)
@@ -266,9 +273,47 @@ def test_a_memory_limit_holds_for_everything_together():
     assert limit < own + coarse
     with solver(model, deterministic=True, memory_limit_bytes=limit) as s, pytest.raises(SolverError) as err:
         s.factorize(model.K)
-    assert err.value.code == "gpu_out_of_memory" and err.value.details["available_bytes"] == limit - own
+    e = err.value  # the limit of the caller and the need of everything, not those of the small factorisation alone
+    assert e.code == "gpu_out_of_memory" and e.details["available_bytes"] == limit and e.details["needed_bytes"] == own + coarse
+    assert e.details["coarse_needed_bytes"] == coarse and "small factorisation" in e.message
+    assert "cudss_memory_limit_gib" in e.hint and "cudss_deterministic false" in e.hint and "hybrid" not in e.hint
     with solver(model, deterministic=True, memory_limit_bytes=own + coarse) as s:
         assert s.factorize(model.K).solve(model.f).any()
+
+
+@pytest.mark.parametrize("on_card", [False, True])
+def test_the_product_on_the_host_asks_for_room_first(monkeypatch, on_card):
+    """The small matrix is made in host memory, about 1.2 sizes of the matrix, and one more when the matrix has to come from the card."""
+    import cupyx.scipy.sparse as csp
+
+    model = lc.block(6)
+    one = two_level.matrix_bytes(model.K.nnz, model.n)
+    A = csp.csr_matrix(sp.csr_matrix(model.K)) if on_card else model.K
+    need = two_level.HOST_PRODUCT_FACTOR + (1.0 if on_card else 0.0)
+    for share, fits in ((0.95, False), (1.05, True)):
+        monkeypatch.setattr(two_level, "psutil", SimpleNamespace(virtual_memory=lambda v=share: SimpleNamespace(available=int(v * need * one / 0.9))))
+        with solver(model) as s:
+            if fits:
+                assert s.factorize(A).solve(model.f).any()
+                continue
+            with pytest.raises(SolverError) as err:
+                s.factorize(A)
+        d = err.value.details
+        assert err.value.code == "out_of_memory" and d["needed_bytes"] == int(need * one) > d["available_bytes"] > 0.9 * d["needed_bytes"]
+
+
+def test_the_product_on_the_host_takes_what_was_measured():
+    import tracemalloc
+
+    for model in (lc.block(6), lc.plate(12)):
+        K, P = sp.csr_matrix(model.K), model.coarse()
+        tracemalloc.start()
+        try:
+            two_level.coarse_matrix(K, P)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert 1.0 < peak / two_level.matrix_bytes(K.nnz, model.n) <= two_level.HOST_PRODUCT_FACTOR
 
 
 def test_blocks_vectors_and_zeros():
@@ -317,6 +362,28 @@ def test_through_the_front_door_by_name():
         r = solve_linear(A, model.f, backend="pcg_two_level", low_memory=model.low_memory, fallback=False)
         assert r.converged and r.backend == "pcg_two_level" and r.precision == "fp64-two-level-pcg" and r.fallback_from is None
         assert relative(model, r.x) <= 1.01e-10 and "low_memory" not in r.stats
+
+
+def test_the_flags_and_a_solver_of_the_caller_are_looked_at_first():
+    model = lc.block(3)
+    for flags in ({"symmetric": False}, {"positive_definite": False}):  # a coarse space would not help here, so it is not asked for
+        with pytest.raises(NotSupportedError) as err:
+            solve_linear(model.K, model.f, backend="pcg_two_level", **flags)
+        assert err.value.code == "iterative_needs_spd"
+    with TwoLevelSolver() as s, pytest.raises(InputError) as err:  # made without one: refused as the name is, and no other solver answers
+        solve_linear(model.K, model.f, backend=s, low_memory=model.low_memory)
+    assert err.value.code == "coarse_space_missing"
+    with pytest.raises(InputError, match="device='cpu'") as err:
+        solve_linear(model.K, model.f, backend="pcg_two_level", low_memory=model.low_memory, device="cpu")
+    assert "cholmod" in err.value.hint
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_the_option_off_leaves_a_named_solver_its_coarse_space(fallback):
+    """'off' closes the route that opens by itself; it does not take the coarse space from a solver that the caller names."""
+    model = lc.block(4)
+    r = solve_linear(model.K, model.f, backend="pcg_two_level", low_memory=model.low_memory, fallback=fallback, solver_options={"low_memory_route": "off"})
+    assert r.backend == "pcg_two_level" and r.converged and r.fallback_from is None and relative(model, r.x) <= 1.01e-10
 
 
 @pytest.mark.parametrize("fallback", [True, False])

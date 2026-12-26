@@ -19,10 +19,13 @@ import friction_study_cases as fsc
 import numpy as np
 import pytest
 import scipy
+import scipy.sparse as sp
 import tie_nl_cases as tc
 from nonlinear_helpers import faces
+from scipy.optimize import linprog
 
 from fea.core.errors import ConvergenceError, InputError, NotSupportedError
+from fea.core.materials import Material
 from fea.core.study import (
     Contact,
     Displacement,
@@ -312,6 +315,126 @@ def test_an_open_stop_far_from_the_limit_passes():
     check = check_of(beside_walls((0.5, 0.0), side=True), "contact_near_sliding")
     assert check.status == "pass" and check.value == pytest.approx(0.5, abs=SHARE_TOL) and "Contact(s) 1 would hold it too but are open there" in check.message
     assert "Contact(s) 2 are open there and not in the way" in check.message  # the wall beside the push catches nothing
+
+
+#: A block that swells against a wall at its side: pressed down by ``PRESS`` in the first second, pushed after that.
+PRESS, SLIPPERY = 9600.0, 0.05
+SWELLS = Material(name="nearly incompressible", youngs_modulus=2e11, poisson_ratio=0.45, density=7800.0)
+
+
+def beside_a_touching_wall(q: float, *, one: bool = False, ahead: bool = False, side: int = TOP, gap: float = 0.0, **extra):
+    """The block of ``beside_walls`` with the wall ``gap`` beside it, pressed and then pushed along x with ``q`` of what friction can hold: away from
+    the wall, or towards it with ``ahead``. ``side``: the face of the block that the push acts on."""
+    parts = [box_mesh((0.03, 0.03, 0.01), (6, 6, 2), body=1), box_mesh((0.012, 0.01, 0.006), (4, 4, 2), origin=(0.005, 0.008, 0.01), body=2),
+             box_mesh((0.005, 0.012, 0.006), (2, 3, 2), origin=(0.017 + gap, 0.007, 0.0101), body=3)]
+    mesh = tc.merge_meshes([tc.shift_faces(part, 6 * k) for k, part in enumerate(parts)])
+    contacts = [cc.rubbing(SLIPPERY, sides=((6, 13), (11, 8)))] if one else [cc.rubbing(SLIPPERY), cc.touching((8,), (13,))]
+    amplitudes = [ec.amplitude("press", (0.0, 0.0), (1.0, 1.0), (2.0, 1.0)), ec.amplitude("push", (0.0, 0.0), (1.0, 0.0), (2.0, q))]
+    way = 1.0 if ahead else -1.0
+    loads = [ForceLoad(faces=faces(TOP), vector=(0.0, 0.0, -PRESS), amplitude="press"), ForceLoad(faces=faces(side), vector=(way * SLIPPERY * PRESS, 0.0, 0.0), amplitude="push")]
+    study = cc.study([Fixed(faces=faces(5, 14))], contacts, {body: SWELLS for body in (1, 2, 3)}, type="quasi_static", loads=loads, amplitudes=amplitudes,
+                     transient=TransientOptions(duration=2.0), nonlinear=cc.steps_of(0.125, large_deformation=False))
+    return mesh, csc.asking(study, **extra)
+
+
+@pytest.mark.parametrize("one", [False, True])
+@pytest.mark.parametrize("q", [0.9, 0.97, 0.99])
+def test_a_wall_behind_that_still_presses_a_little_does_not_hide_the_share(q, one):
+    """The block swelled against the wall when it was pressed, and the wall still pushes it along when it is pushed away. By hand: the wall opens with the
+    first movement, so the push alone stands against the friction of the base. Counted as a hold both ways it hid the push: a share of 1e-16."""
+    result = csc.run(*beside_a_touching_wall(q, one=one))
+    check, last, row = check_of(result, "contact_near_sliding"), result.steps[-1].meta, result.summary["contact"]["pairs"][-1]
+    print(f"\n{check.message}")
+    assert row["n_closed"] > (780 if one else 0) and last["sliding_share"] < 1e-9  # the wall presses: 780 points are the base
+    assert last["sliding_share_beside_open"] == pytest.approx(q, abs=SHARE_TOL) and last["contacts_left_behind"] == [row["index"]]
+    assert last["open_contacts_in_the_way"] == []
+    assert check.value == pytest.approx(q, abs=SHARE_TOL) and check.status == ("warn" if q > adapter.NEAR_SLIDING_WARN else "pass")
+    assert f"Contact(s) {row['index']} press there with a face that lies behind this motion" in check.message and "catch the body" not in check.message
+
+
+def test_a_wall_ahead_that_presses_holds_the_body():
+    """The same pressure of the wall, and a push towards it: nothing rests on friction along x, and none of it is reported."""
+    result = csc.run(*beside_a_touching_wall(0.97, ahead=True))
+    assert result.steps[-1].meta["contacts"][1]["n_closed"] > 0 and "sliding_share_beside_open" not in result.steps[-1].meta
+    assert check_of(result, "contact_near_sliding").status == "pass"
+
+
+@pytest.mark.parametrize(("side", "one"), [(9, False), (10, True), (8, False)])
+def test_the_share_beside_pressing_points_against_a_linear_programme(side, one, monkeypatch):
+    """A push beside the middle turns the block about the edge of the wall, which it may leave and not press into. An independent solver looks for the
+    best motion under which no pressing point closes; it takes the length of a slide along 120 directions, short by at most ``1 - cos(1.5 degrees)``."""
+    mesh, study = beside_a_touching_wall(0.5, side=side, one=one)
+    kept = fsc.watched_run(monkeypatch, mesh, study)
+    contacts, (u, state) = kept.contacts, kept.states[-1]
+    pressure = contacts.weight * contacts.pressure(contacts.gap(u))
+    presses, rough = pressure > 0.0, (pressure > 0.0) & (contacts.friction > 0.0)
+    across, along = contacts._loose, contacts._loose_along
+    shear = state.elastic * contacts.stick_stiffness[:, None]
+    loads = np.einsum("n,ni,nim->m", contacts.weight[rough], shear[rough], along[rough]) - pressure @ across  # what comes from outside
+    holds, moves = (contacts.friction * pressure)[rough], along[rough]
+    angles = 2.0 * np.pi * np.arange(120) / 120
+    rows = np.einsum("kd,ndq->nkq", np.stack([np.cos(angles), np.sin(angles)], axis=1), moves * holds[:, None, None] / holds.max()).reshape(-1, loads.size)
+    n, m = holds.size, loads.size
+    table = sp.vstack([sp.hstack([sp.csr_array(rows), -sp.kron(sp.eye_array(n), np.ones((120, 1)))]), sp.csr_array(np.r_[np.zeros(m), np.ones(n)][None]),
+                       sp.hstack([sp.csr_array(-across[presses]), sp.csr_array((int(presses.sum()), n))])]).tocsr()
+    found = linprog(np.r_[-loads / holds.max(), np.zeros(n)], A_ub=table, b_ub=np.r_[np.zeros(len(rows)), 1.0, np.zeros(int(presses.sum()))],
+                    bounds=[(None, None)] * m + [(0.0, None)] * n, method="highs")
+    got = kept.result.steps[-1].meta["sliding_share_beside_open"]
+    print(f"\npushed at face {side}: {got:.6f}, the programme {-found.fun:.6f}")
+    assert found.status == 0 and got > 0.499 and -found.fun * (math.cos(math.radians(1.5)) - 1e-5) <= got <= -found.fun * (1.0 + 1e-5)
+
+
+def between_base_and_plate(q: float, gap: float):
+    """The block of ``beside_walls`` clamped by a plate without friction that moves down by 4 micrometres, an open wall ``gap`` beside it in x, and then
+    a push along y of ``q`` times the friction of 7350 N."""
+    parts = [box_mesh((0.03, 0.03, 0.01), (6, 6, 2), body=1), box_mesh((0.012, 0.01, 0.006), (4, 4, 2), origin=(0.005, 0.008, 0.01), body=2),
+             box_mesh((0.005, 0.012, 0.006), (2, 3, 2), origin=(0.017 + gap, 0.007, 0.0101), body=3), box_mesh((0.016, 0.014, 0.004), (4, 4, 1), origin=(0.003, 0.006, 0.016), body=4)]
+    mesh = tc.merge_meshes([tc.shift_faces(part, 6 * k) for k, part in enumerate(parts)])
+    study = cc.study([Fixed(faces=faces(5, 14)), Displacement(faces=faces(24), ux=0.0, uy=0.0, uz=-4e-6, amplitude="press")],
+                     [cc.rubbing(), cc.touching((8,), (13,)), cc.touching((12,), (23,))], {body: cc.STEEL for body in (1, 2, 3, 4)}, type="quasi_static",
+                     loads=[ForceLoad(faces=faces(9), vector=(0.0, MU * 7350.0, 0.0), amplitude="push")], transient=TransientOptions(duration=2.0),
+                     amplitudes=[ec.amplitude("press", (0.0, 0.0), (1.0, 1.0), (2.0, 1.0)), ec.amplitude("push", (0.0, 0.0), (1.0, 0.0), (2.0, q))],
+                     nonlinear=cc.steps_of(0.125, large_deformation=False))
+    return mesh, csc.asking(study)
+
+
+@pytest.mark.parametrize("gap", [1e-3, 2e-5])
+def test_an_open_wall_beside_the_way_does_not_take_the_name_from_a_slide(gap):
+    """The push goes along the wall. The block turns by a hair as it slides, which closes the wall by a hair: that is not in the way."""
+    error = stop_of(*between_base_and_plate(1.1, gap))
+    assert error.code == "contact_slides" and error.details["free_motions"] == ["body 2: translation along y"]
+    assert error.details["sliding_share"] == pytest.approx(1.0, abs=5 * SHARE_TOL) and "open_contacts_in_the_way" not in error.details
+    last = error.partial.steps[-1].meta
+    assert last["open_contacts"] == [1] and last["open_contacts_in_the_way"] == []
+
+
+def test_a_stop_before_an_open_wall_names_the_wall():
+    """The friction is used up and the wall is not met yet, and the run is given too few iterations to get there: no slide, but the message says what
+    the body rests on and what will catch it."""
+    error = stop_of(*beside_a_touching_wall(1.2, ahead=True, gap=2e-5, nl_max_iterations=5))
+    assert error.code != "contact_slides" and error.details["open_contacts_in_the_way"] == [1]
+    assert error.details["free_motions"] == ["body 2: translation along x"] and error.details["sliding_share"] == pytest.approx(1.0, abs=0.02)
+    assert "until contact(s) 1, open now, are met" in error.message
+
+
+def test_a_share_that_is_not_known_well_is_judged_by_its_bound(monkeypatch):
+    """With one step for the search the two bounds are far apart: the step keeps both, and the check judges the upper one and says so."""
+    mesh, study = fsc.joint_mesh(), csc.asking(fsc.uniform_joint(0.5, ForceLoad(faces=faces(8), vector=(0.0, 0.3 * MU * P * AREA, 0.0))))
+    well = csc.run(mesh, study)
+    assert "sliding_share_bound" not in well.steps[-1].meta and "lie between" not in check_of(well, "contact_near_sliding").message
+    monkeypatch.setattr(kernel, "SHARE_STEPS", 1)
+    last, check = (result := csc.run(mesh, study)).steps[-1].meta, check_of(result, "contact_near_sliding")
+    print(f"\n{well.steps[-1].meta['sliding_share']:.6f}; {check.message}")
+    assert last["sliding_share"] < last["sliding_share_bound"] and check.value == pytest.approx(last["sliding_share_bound"], rel=1e-9)
+    assert last["sliding_share"] <= well.steps[-1].meta["sliding_share"] * (1.0 + 1e-9) <= last["sliding_share_bound"] * (1.0 + 2e-9)
+    assert "is known only to lie between" in check.message and "the larger number is judged" in check.message
+    assert (check.status == "warn") is (check.value > adapter.NEAR_SLIDING_WARN)
+
+
+def test_round_off_is_nothing_of_the_friction():
+    check = check_of(beside_walls((0.0, 0.0)), "contact_near_sliding")
+    assert check.status == "pass" and check.value < 1e-9 and "use nothing of what friction can hold" in check.message
+    assert "e-1" not in check.message and "are open there" not in check.message and "(load factor 1)" in check.message
 
 
 def test_a_block_that_is_only_pressed_uses_nothing_of_the_friction():

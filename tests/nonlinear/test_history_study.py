@@ -353,6 +353,93 @@ def test_a_small_load_beside_a_large_force_of_the_run_is_still_checked(part, mon
     assert [verdict(factor) for factor in (0.0, 0.5, 1.0, 2.0)] == ["fail", "fail", "pass", "fail"]
 
 
+def _watched(monkeypatch, mesh, study):
+    """A result, its equilibrium check, and a function that repeats the check with the reactions times a factor."""
+    seen, original = {}, adapter._equilibrium_check
+
+    def watched(mesh, step, applied, deformed, **more):
+        seen.update(step=step, applied=applied, deformed=deformed, more=more)
+        return original(mesh, step, applied, deformed, **more)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "_equilibrium_check", watched)
+        result = ec.run(mesh, study)
+    check = next(c for c in result.checks if c.name == "equilibrium")
+
+    def again(factor, everywhere=False):
+        step, more = seen["step"], dict(seen["more"])
+        reaction = step.node_fields["reaction_force"]
+        if everywhere and more["event"] is not None:  # wrong in every step, and not in the last one alone
+            more["event"] = (more["event"][0], [factor * force if force.shape == reaction.shape else force for force in more["event"][1]])
+        wrong = dataclasses.replace(step, node_fields={**step.node_fields, "reaction_force": factor * reaction})
+        return original(mesh, wrong, seen["applied"], seen["deformed"], **more)
+
+    return result, check, again, seen["more"]
+
+
+SQUEEZED = [Fixed(faces=faces(1)), Frictionless(faces=faces(2))]
+
+
+@pytest.mark.parametrize("squeeze", ["heat", "movement"])
+@pytest.mark.parametrize("part", [1e-2, 1e-3, 3e-5])
+def test_a_small_load_beside_supports_that_press_against_each_other(part, squeeze, monkeypatch):
+    """An event in which a bar is held at both ends and heated, or squeezed between them, and then pulled aside with ``part`` of the force between the
+    supports. That force balances itself, so it is no measure of the reaction to the small load: missing, halved or doubled must fail. Measured by the
+    largest reaction of the event, a doubled one passed with less than 0.1 percent."""
+    mesh, ramp = _bar((3, 2, 2)), ec.amplitude("squeeze", (0.0, 0.0), (6.0, 1.0), (T, 1.0))
+    aside, strain = ec.amplitude("aside", (0.0, 0.0), (6.0, 0.0), (T, 1.0)), WARM.thermal_expansion * 100.0
+    if squeeze == "heat":
+        supports, loads = SQUEEZED, [TemperatureChange(bodies=BODY, delta=100.0, amplitude="squeeze")]
+    else:
+        supports, loads = [Fixed(faces=faces(1)), Displacement(faces=faces(2), ux=-strain * SIZE[0], amplitude="squeeze")], []
+    size = part * E * strain * AREA
+    side = ForceLoad(faces=faces(4), vector=(0.0, size, 0.0), amplitude="aside")
+    result, check, again, more = _watched(monkeypatch, mesh, ec.event_study(WARM, supports, [*loads, side], amplitudes=[ramp, aside], step=0.25))
+    print(f"\n{size:.4g} N aside, residual {more['residual']:.1e}: {check.message}")
+    assert check.status == "pass" and "too small" not in check.message and check.details["reference"] == pytest.approx(size, rel=1e-6)
+    for everywhere in (False, True):
+        assert [again(factor, everywhere).status for factor in (0.0, 0.5, 1.0, 2.0)] == ["fail", "fail", "pass", "fail"]
+
+
+def test_a_load_of_an_event_that_cannot_be_checked_is_said(monkeypatch):
+    """The same with a load at the round-off of the forces between the supports: measured by the largest of the event, and said to be out of sight."""
+    mesh, strain = _bar((3, 2, 2)), WARM.thermal_expansion * 100.0
+    side = ForceLoad(faces=faces(4), vector=(0.0, 1e-11 * E * strain * AREA, 0.0))
+    study = ec.event_study(WARM, SQUEEZED, [TemperatureChange(bodies=BODY, delta=100.0, amplitude="squeeze"), side],
+                           amplitudes=[ec.amplitude("squeeze", (0.0, 0.0), (T, 1.0))], step=0.5)
+    _, check, _, _ = _watched(monkeypatch, mesh, study)
+    assert check.status == "pass" and "too small beside the force of the run" in check.message and "would not show" in check.message
+    assert check.details["reference_is"] == "the largest load or reaction of the event" and check.details["loads_and_reactions"] < 1e-8 * check.details["reference"]
+
+
+def test_a_loose_run_cannot_judge_a_small_load(monkeypatch):
+    """A bar held at both ends, heated far past yield in one increment with a loose tolerance, and pulled aside by 1.5e-4 of its yield force. The
+    iteration left over as much as the load: that is no error of loads or reactions, and no pass."""
+    hot = Material(name="hot", youngs_modulus=E, poisson_ratio=0.3, density=7800.0, plastic_curve=[(250e6, 0.0), (1.25e9, 1.0)], thermal_expansion=12e-6)
+    mesh, size = box_mesh((0.04, 0.005, 0.005), (6, 2, 2)), 1.5e-4 * 250e6 * 0.005**2
+    study = ec.event_study(hot, [Fixed(faces=faces(1, 2))], [TemperatureChange(bodies=BODY, delta=600.0), ForceLoad(faces=faces(4), vector=(0.0, size, 0.0))],
+                           study_type="nonlinear_static", step=1.0, extra={"nl_residual_tolerance": 1e-4, "nl_correction_tolerance": 1.0})
+    _, check, _, more = _watched(monkeypatch, mesh, study.model_copy(update={"transient": None}))
+    print(f"\nresidual {more['residual']:.1e} of {more['scale']:.4g} N, load {size:.4g} N: {check.status}, {check.message}")
+    assert check.status == "warn" and "converged too loosely to judge a load of" in check.message and "nl_residual_tolerance" in check.message
+
+
+@pytest.mark.parametrize("event", [False, True])
+def test_what_the_iteration_left_over_is_told_from_an_error(event, monkeypatch):
+    """The same difference of loads and reactions, 2.6 percent of a load of 1.1e-4 of the force of the run, after a run that left 8.6e-6 of that force
+    over and after one that left nothing. An error of the size of the load is found after both."""
+    mesh, original = _bar((3, 2, 2)), adapter._equilibrium_check
+    size = 1.1e-4 * E * WARM.thermal_expansion * 100.0 * AREA
+    study = ec.event_study(WARM, SQUEEZED, [TemperatureChange(bodies=BODY, delta=100.0), ForceLoad(faces=faces(4), vector=(0.0, size, 0.0))], step=1.0)
+    loose = {}
+    monkeypatch.setattr(adapter, "_equilibrium_check", lambda *args, **more: original(*args, **{**more, **loose}))
+    _, check, again, _ = _watched(monkeypatch, mesh, study if event else study.model_copy(update={"type": StudyType.NONLINEAR_STATIC, "transient": None}))
+    assert check.status == "pass" and [again(factor).status for factor in (1.026, 2.0)] == ["fail", "fail"]
+    loose.update(residual=8.6e-6)
+    judged = [again(factor) for factor in (1.0, 1.026, 2.0)]
+    assert [item.status for item in judged] == ["pass", "warn", "fail"] and "converged too loosely" in judged[1].message
+
+
 def test_a_load_that_cannot_be_checked_is_said():
     """Heated and free, with nothing to carry: the loads and reactions are round-off, measured by the force of the run, and the check says so."""
     study = ec.event_study(WARM, _sliding(), [TemperatureChange(bodies=BODY, delta=100.0)], study_type="nonlinear_static", step=1.0)
