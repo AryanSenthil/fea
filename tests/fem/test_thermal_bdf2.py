@@ -16,7 +16,7 @@ from fea.core.materials import Material
 from fea.core.study import StudySpec
 from fea.core.testing import box_mesh
 from fea.fem import thermal as th
-from fea.fem.loads import amplitude_value
+from fea.fem.loads import amplitude_integral, amplitude_value
 
 BE, BDF2 = th.BACKWARD_EULER, th.BDF2
 #: The limit the transient tests of this folder use for the heat balance of a step (tests/fem/test_thermal_transient.py).
@@ -246,31 +246,136 @@ def test_a_part_that_decays_can_dip_below_its_end_value_by_less_than_a_hundredth
     assert np.abs(stiff.temperatures[1:] - T_AIR).max() < 0.011 * (T_HOT - T_AIR)  # 1 / 101 after the first step, then less
 
 
-def test_a_jump_of_a_power_is_passed_by_about_two_hundredths_at_worst():
+def _block_with_a_power(points, conductivity=None, power=0.5):
+    """The block in air with an internal power on a load history; also the rise P / (h A) the power heads for."""
+    mesh = box_mesh((A, A, A), (2, 2, 2))
+    mats = {1: _mat(K_UNIFORM if conductivity is None else conductivity, RHO_CU, C_CU)}
+    system = th.assemble_thermal(mesh, _study([
+        {"kind": "convection", "faces": ALL_FACES, "coefficient": H_FILM, "ambient_temperature": T_AIR},
+        {"kind": "internal_heat", "power": power, "amplitude": "h"}], amplitudes=[{"name": "h", "points": points}]), mats)
+    return system, th.assemble_capacity(mesh, mats), power / (H_FILM * 6 * A * A)
+
+
+def test_a_jump_of_a_power_is_passed_by_a_hundredth_on_a_time_level_and_two_between_levels():
     """A block at rest in air gets a power from one instant on: it should rise to Ta + P / (h A) and stay below.
 
-    The jump comes after the start steps, so it is BDF2 that meets it. Backward Euler stays below the end value. BDF2
-    passes it by up to 2.2 % of the rise (z = 3.6 time constants per step, in the third step that has the power).
+    Backward Euler stays below the end value. With the jump on a time level BDF2 starts again there, so it passes the
+    end value as after a sudden start: by 0.77 % of the rise (z = 2.4 time constants per step). With the jump between
+    two time levels it is a BDF2 step that meets it, wherever between them it falls: 2.2 % (z = 3.6, in the third
+    step that has the power).
     """
-    mesh = box_mesh((A, A, A), (2, 2, 2))
-    mats = {1: _mat(K_UNIFORM, RHO_CU, C_CU)}
-    power = 0.5
-    rise = power / (H_FILM * 6 * A * A)
-    highest = {BE: (-math.inf, 0.0), BDF2: (-math.inf, 0.0)}
+    highest = {(scheme, where): (-math.inf, 0.0) for scheme in (BE, BDF2) for where in (0.0, 0.25, 0.75)}
     for z in np.geomspace(0.3, 30.0, 41):
         dt = z * TAU
-        on = {"name": "on", "points": [(0.0, 0.0), (4 * dt, 0.0), (4 * dt, 1.0), (40 * dt, 1.0)]}
-        system = th.assemble_thermal(mesh, _study([
-            {"kind": "convection", "faces": ALL_FACES, "coefficient": H_FILM, "ambient_temperature": T_AIR},
-            {"kind": "internal_heat", "power": power, "amplitude": "on"}], amplitudes=[on]), mats)
-        C = th.assemble_capacity(mesh, mats)
-        for scheme in highest:
-            run = th.solve_transient(system, C, initial=T_AIR, duration=16 * dt, dt=dt, scheme=scheme)
-            assert np.abs(run.temperatures[:4] - T_AIR).max() < 1e-7 * rise  # at rest; measured 4.7e-9, round-off as above
-            highest[scheme] = max(highest[scheme], (float((run.temperatures.max() - T_AIR) / rise - 1.0), float(z)))
-    print(f"[measured] highest (T - Ta) / rise - 1: backward Euler {highest[BE][0]:.2e}, BDF2 {highest[BDF2][0]:.5f} at z = {highest[BDF2][1]:.2f}")
-    assert highest[BE][0] < 1e-6  # measured 1.4e-7: the middle of a heated block is that much warmer than Ta + P / (h A)
-    assert 0.020 < highest[BDF2][0] < 0.0225  # measured 0.02201 at z = 3.78 on this grid of z
+        for where in (0.0, 0.25, 0.75):  # the jump after 4 steps, and that far into the fifth
+            at = (4 + where) * dt
+            system, C, rise = _block_with_a_power([(0.0, 0.0), (at, 0.0), (at, 1.0), (40 * dt, 1.0)])
+            for scheme in (BE, BDF2):
+                run = th.solve_transient(system, C, initial=T_AIR, duration=16 * dt, dt=dt, scheme=scheme)
+                assert np.abs(run.temperatures[:5] - T_AIR).max() < 1e-7 * rise or scheme == BE  # at rest; measured 4.7e-9, round-off as above
+                highest[scheme, where] = max(highest[scheme, where], (float((run.temperatures.max() - T_AIR) / rise - 1.0), float(z)))
+                if scheme == BDF2:  # the scheme starts again after a jump on a time level, and only there
+                    assert run.stats["restarts"] == (1 if where == 0.0 else 0)
+                    assert np.isnan(run.back[5:7]).all() == (where == 0.0) and not np.isnan(run.back[7:]).any()
+    for (scheme, where), (value, z) in highest.items():
+        print(f"[measured] highest (T - Ta) / rise - 1, {scheme}, the jump {where:g} of a step after a time level: {value:.5f} at z = {z:.2f}")
+    for where in (0.0, 0.25, 0.75):
+        assert highest[BE, where][0] < 1e-6  # measured 1.4e-7: the middle of a heated block is that much warmer than Ta + P / (h A)
+    assert 0.0070 < highest[BDF2, 0.0][0] < 0.0078  # measured 0.00766 at z = 2.38 on this grid of z; by hand 0.00768
+    for where in (0.25, 0.75):
+        assert 0.020 < highest[BDF2, where][0] < 0.0225  # measured 0.02201 at z = 3.78 on this grid of z; by hand 0.02205
+
+
+def _heated_then_off(time, off):
+    """(T - Ta) / rise of the block with the power on from t = 0 and off from ``off``, at times in time constants."""
+    time = np.asarray(time, dtype=np.float64)
+    up = 1.0 - np.exp(-np.minimum(time, off))
+    return np.where(time <= off, up, up * np.exp(-(time - off)))
+
+
+def test_across_a_jump_of_a_power_on_a_time_level_the_error_still_falls_by_four():
+    """The block is heated from t = 0 and the power is switched off at 4 tau; read there and at 8 tau, closed form.
+
+    BDF2 takes the power from before the jump in the step that ends on it and starts again after it: the error falls by
+    four per halving at the jump and at the end. Before that was built it fell by two (2.03 at the finest steps here),
+    with 1.46e-4 at the end where it is 3.9e-7 now. Backward Euler falls by two.
+
+    With the jump between two time levels (at 8 tau / 3, a third or two thirds into a step) the order is first with
+    both schemes: the body gets the new power as if the jump fell halfway between the two levels, which leaves
+    ``(1/2 - where) dt / tau exp(-(t_end - t_jump) / tau)`` of the rise at the end, ``where`` being how far into its
+    step the power goes off.
+    """
+    counts = (16, 32, 64, 128, 256, 512)
+    system, C, rise = _block_with_a_power([(0.0, 1.0), (4 * TAU, 1.0), (4 * TAU, 0.0), (100 * TAU, 0.0)])
+    falls = {}
+    for scheme in (BE, BDF2):
+        at_end, at_jump = [], []
+        for n in counts:
+            run = th.solve_transient(system, C, initial=T_AIR, duration=8 * TAU, dt=8 * TAU / n, scheme=scheme)
+            error = np.abs((run.temperatures.mean(axis=1) - T_AIR) / rise - _heated_then_off(run.times / TAU, 4.0))
+            at_end.append(float(error[-1]))
+            at_jump.append(float(error[n // 2]))
+        falls[scheme] = (np.array(at_end[:-1]) / np.array(at_end[1:]), np.array(at_jump[:-1]) / np.array(at_jump[1:]), at_end, at_jump)
+        print(f"[measured] power off at 4 tau, a time level, {scheme}: errors at the end {', '.join(f'{e:.3e}' for e in at_end)} (fall by "
+              f"{', '.join(f'{f:.2f}' for f in falls[scheme][0])}); at the jump {', '.join(f'{e:.3e}' for e in at_jump)} (fall by "
+              f"{', '.join(f'{f:.2f}' for f in falls[scheme][1])})")
+    # measured, BDF2: at the end 9.205e-4, 2.238e-4, 3.985e-5, 7.882e-6, 1.695e-6, 3.913e-7 (falls by 4.11, 5.62, 5.06, 4.65,
+    # 4.33, coming down to 4); at the jump 9.545e-4 ... 4.124e-7 (4.11, 5.61, 5.07, 4.58, 4.32). Backward Euler: at the
+    # end 6.510e-3 ... 2.633e-4 (1.74, 1.88, 1.94, 1.97, 1.99); at the jump 3.540e-1 ... 1.596e-2 (1.69 ... 1.97)
+    for which in (0, 1):
+        assert np.all((falls[BDF2][which] > 3.9) & (falls[BDF2][which] < 5.8)) and falls[BDF2][which][-1] < 4.5
+        assert np.all((falls[BE][which] > 1.6) & (falls[BE][which] < 2.05))
+    assert falls[BDF2][2][-1] < 6e-7 and falls[BDF2][3][-1] < 6e-7 and falls[BE][2][-1] > 2e-4
+
+    off = 8.0 / 3.0  # between two time levels of every run: a third into a step, or two thirds
+    system, C, rise = _block_with_a_power([(0.0, 1.0), (off * TAU, 1.0), (off * TAU, 0.0), (100 * TAU, 0.0)])
+    for n, where in ((512, 2.0 / 3.0), (1024, 1.0 / 3.0), (2048, 2.0 / 3.0)):
+        run = th.solve_transient(system, C, initial=T_AIR, duration=8 * TAU, dt=8 * TAU / n, scheme=BDF2)
+        assert run.stats["restarts"] == 0
+        error = float((run.temperatures[-1].mean() - T_AIR) / rise - _heated_then_off(8.0, off))
+        # the power is taken off halfway between the two levels, not where - 1/2 of a step later: that much heating is missing
+        first_order = -(where - 0.5) * (8.0 / n) * math.exp(-(8.0 - off))
+        print(f"[measured] power off at 8 tau / 3, between two time levels, bdf2, {n} steps: error at the end {error:+.3e}, "
+              f"half a step of the jump would leave {first_order:+.3e}")
+        # measured -1.381e-5 against -1.257e-5, +5.980e-6 against +6.286e-6, -3.196e-6 against -3.143e-6: off by 9.8 %, 4.9 %
+        # and 1.7 %, which is the second-order part that is left
+        assert error == pytest.approx(first_order, rel=0.2 * 512 / n)
+    assert abs(error) > 5 * falls[BDF2][2][-1]  # with four times the steps, still far above the jump on a time level
+
+
+def test_the_step_that_ends_on_a_jump_of_a_power_adds_no_more_than_the_others():
+    """Steps that adapt: the block is heated from t = 0 and the power is switched off at 3 tau, or at 4.5 tau, of 6 tau.
+
+    Both are step ends. BDF2 takes the power from before the jump in the step that ends on it, so that step adds what
+    any other adds, and starts again after it. (Before that was built the step that ended on the jump took the power
+    from after it against a rate made of temperatures from before: it added 3.2 to 6.0 times the tolerance, and the
+    worst error of the run sat at the jump.) What a step adds is read against the closed form, over the tolerance times
+    the largest change so far.
+    """
+    for off in (3.0, 4.5):
+        system, C, rise = _block_with_a_power([(0.0, 1.0), (off * TAU, 1.0), (off * TAU, 0.0), (100 * TAU, 0.0)])
+        for tolerance in (1e-2, 1e-3, 1e-4):
+            run = th.solve_transient_adaptive(system, C, initial=T_AIR, duration=6 * TAU, first_step=TAU / 10, tolerance=tolerance, scheme=BDF2)
+            theta = (run.temperatures.mean(axis=1) - T_AIR) / rise
+            error = theta - _heated_then_off(run.times / TAU, off)
+            grown = np.maximum.accumulate(np.maximum(np.abs(theta), run.stats["scale_floor"] / rise))
+            added = np.abs(np.diff(error)) / (tolerance * grown[1:])
+            k = int(np.argmin(np.abs(run.times - off * TAU)))
+            assert run.times[k] == pytest.approx(off * TAU, rel=1e-12) and run.jump_at[k] == off * TAU and run.stats["restarts"] == 1
+            assert np.isnan(run.back[k + 1:k + 3]).all() and not np.isnan(run.back[k]) and np.isnan(run.jump_at[np.arange(len(run.times)) != k]).all()
+            _on_grid(run, 6 * TAU)
+            print(f"[measured] power off at {off:g} tau, tolerance {tolerance:g}: {run.n_steps} steps, {run.stats['factorizations']} "
+                  f"factorizations; the step that ends on the jump ({run.steps[k] / TAU:.4f} tau) added {added[k - 1]:.2f} of the tolerance, "
+                  f"the most any step added {added.max():.2f} (at {run.times[1 + int(np.argmax(added))] / TAU:.4f} tau); worst error "
+                  f"{np.abs(error).max() / tolerance:.2f} tolerances, at the end {abs(error[-1]) / tolerance:.2f}")
+            # measured, off at 3 tau: 0.04, 0.08, 0.10 of the tolerance at the jump, at most 0.73, 0.48, 0.64 anywhere; off at
+            # 4.5 tau: 0.02, 0.02, 0.08 and 0.73, 0.48, 0.65. One tolerance is what a step may add.
+            assert added[k - 1] < 0.3 and added.max() < 1.0
+            # the heat balance of the step that ended on the jump closes with the power from before it, not after
+            before = th.heat_balance(run.system_at(system, k), run.temperatures[k], capacity=C, rate=run.rate(k))
+            after = th.heat_balance(system, run.temperatures[k], capacity=C, rate=run.rate(k), time=float(run.times[k]))
+            print(f"[measured]    heat balance of that step: {before.relative:.1e} with the power from before the jump, {after.relative:.2f} with the one after")
+            assert before.relative < 2e-7 and after.relative > 0.5  # measured 1.9e-8 at worst (round-off of so conducting a block) and 1.01
 
 
 def test_why_bdf2_and_not_another_second_order_scheme():
@@ -375,6 +480,40 @@ def test_with_steps_as_long_as_the_slab_takes_a_temperature_passes_the_wall_by_a
     assert 0.008 < above[BDF2][0] < 0.0105  # measured 9.72e-3 with steps of L^2 / alpha
 
 
+def test_a_corner_between_three_hot_walls_passes_them_by_more_than_one_part_alone():
+    """A slab, a plate and a cube at T0 with one, two and three faces held at Tw from t = 0, in eight steps of 2 to 3
+    time constants of their slowest part: the highest temperature of each, over Tw - T0.
+
+    One decaying part passes its end value by 0.77 % at worst (the one-mode test). A temperature is a sum of parts. At
+    the corner away from the held faces the slowest part is 4 / pi of the jump for each direction that has a held face,
+    so that corner goes further: 0.97 %, 1.19 % and 1.40 % of the jump above the wall temperature. (The slowest part
+    alone would give 0.98 %, 1.24 % and 1.59 %; the faster parts take some of it back.) Backward Euler: nothing.
+    """
+    above = {}
+    for held, cells in (((1,), (24, 1, 1)), ((1, 3), (8, 8, 1)), ((1, 3, 5), (6, 6, 6))):
+        size = tuple(L_SLAB if n > 1 else 0.01 for n in cells)
+        mesh = box_mesh(size, cells)
+        mats = {1: _mat(K_SLAB, RHO_SLAB, C_SLAB)}
+        system = th.assemble_thermal(mesh, _study([{"kind": "fixed_temperature", "faces": _faces(*held), "temperature": T_WALL}]), mats)
+        C = th.assemble_capacity(mesh, mats)
+        slowest = L_SLAB**2 / (len(held) * (math.pi / 2) ** 2 * ALPHA)  # s: the time constant of the slowest part
+        worst = (0.0, 0.0, -1)
+        for z in np.linspace(2.0, 3.0, 11):
+            run = th.solve_transient(system, C, initial=T_START, duration=8 * z * slowest, dt=z * slowest, scheme=BDF2)
+            node = int(np.argmax(run.temperatures.max(axis=0)))
+            worst = max(worst, (float(run.temperatures.max() - T_WALL) / (T_WALL - T_START), float(z), node))
+            euler = th.solve_transient(system, C, initial=T_START, duration=8 * z * slowest, dt=z * slowest)
+            assert euler.temperatures.max() <= T_WALL + 1e-10  # measured: nothing above the wall
+        above[len(held)] = worst[0]
+        far = [L_SLAB if n > 1 else None for n in cells]  # the corner away from the held faces
+        assert all(want is None or abs(have - want) < 1e-12 for have, want in zip(mesh.nodes[worst[2]], far, strict=True))
+        print(f"[measured] {len(held)} face(s) held hot, {mesh.n_nodes} nodes: BDF2 goes {worst[0]:.5f} of the jump above the wall "
+              f"(steps of {worst[1]:.1f} time constants of the slowest part); that part alone {0.00768 * (4 / math.pi) ** len(held):.5f}")
+    # measured 0.00973 (z = 2.4), 0.01194 (z = 2.5), 0.01403 (z = 2.5)
+    assert 0.0090 < above[1] < 0.0105 and 0.0110 < above[2] < 0.0128 and 0.0130 < above[3] < 0.0150
+    assert all(above[d] < 0.00768 * (4 / math.pi) ** d for d in above)
+
+
 def test_the_step_control_takes_fewer_steps_on_the_slab_and_stays_below_the_wall(slab):
     """The run of ``tests/fem/test_thermal_adaptive.py``: stored 64 times to Fourier number 0.2, default tolerance."""
     mesh, system, C = slab
@@ -398,40 +537,66 @@ def test_the_step_control_takes_fewer_steps_on_the_slab_and_stays_below_the_wall
 
 # ----------------------------------------------------------------- the heat balance of every step
 def test_the_heat_balance_of_every_step_closes_with_the_rate_of_the_scheme():
-    """A bar with a held face, a film and a power on a history, 40 equal steps, then steps that adapt."""
+    """A bar with a held face, a film and a power on a history, 40 equal steps, then steps that adapt.
+
+    Once with a power that bends, once with one that also jumps at 600 s, which is a time level of both runs: the
+    step that ends there took the power from before the jump, and ``system_at`` gives the system as each step took it.
+    """
     mesh = box_mesh((0.1, 0.03, 0.02), (6, 2, 1))
     mats = {1: _mat(50.0, 7850.0, 460.0)}
-    ramp = {"name": "ramp", "points": [(0.0, 0.0), (300.0, 1.0), (600.0, 0.25), (2000.0, 0.25)]}
-    system = th.assemble_thermal(mesh, _study([
-        {"kind": "fixed_temperature", "faces": _faces(1), "temperature": 350.0},
-        {"kind": "convection", "faces": _faces(2), "coefficient": 200.0, "ambient_temperature": 290.0},
-        {"kind": "internal_heat", "power": 4.0, "amplitude": "ramp"}], amplitudes=[ramp]), mats)
+    histories = {"bends": [(0.0, 0.0), (300.0, 1.0), (600.0, 0.25), (2000.0, 0.25)],
+                 "bends and jumps": [(0.0, 0.0), (300.0, 1.0), (600.0, 1.0), (600.0, 0.25), (2000.0, 0.25)]}
     C = th.assemble_capacity(mesh, mats)
     worst = {}
-    for name, run in (("equal steps", th.solve_transient(system, C, initial=300.0, duration=1200.0, dt=30.0, scheme=BDF2)),
-                      ("steps that adapt", th.solve_transient_adaptive(system, C, initial=300.0, duration=1200.0, first_step=40.0, scheme=BDF2))):
-        assert math.isnan(run.back[0]) and np.isnan(run.back[1:3]).all() and not np.isnan(run.back[3:]).any()  # two start steps
-        closes = []
-        for i in range(1, len(run.times)):
-            time = float(run.times[i])
-            closes.append(th.heat_balance(system, run.temperatures[i], capacity=C, rate=run.rate(i), time=time).relative)
-            heat = th.reaction_heat(system, run.temperatures[i], capacity=C, rate=run.rate(i), time=time)
-            assert np.allclose(run.reaction_heat(i), heat, rtol=1e-9, atol=1e-9 * np.abs(heat).max())
-        worst[name] = max(closes)
-        assert np.array_equal(run.rate(), run.final_rate) and run.rate(len(run.times) - 1) is not run.final_rate
-        # the rate is the slope of the parabola through three temperatures, not the change over the step
-        i = len(run.times) - 1
-        dt, gap = (run.dt, run.dt) if run.steps is None else (float(run.steps[i]), float(run.back[i]))
-        before = run.temperatures[int(np.argmin(np.abs(run.times - (run.times[i] - dt - gap))))]
-        by_hand = th._step_rate(th._bdf2_weights(dt / gap), run.temperatures[i], run.temperatures[i - 1], before, dt)
-        assert np.allclose(run.final_rate, by_hand, rtol=1e-12, atol=1e-15)
-        print(f"[measured] heat balance of every step, {name}: {run.n_steps} steps, worst {worst[name]:.1e}")
-    assert max(worst.values()) < BALANCE_RTOL  # measured 9.6e-13 (40 equal steps) and 7.4e-13 (91 steps that adapt)
+    for history, points in histories.items():
+        system = th.assemble_thermal(mesh, _study([
+            {"kind": "fixed_temperature", "faces": _faces(1), "temperature": 350.0},
+            {"kind": "convection", "faces": _faces(2), "coefficient": 200.0, "ambient_temperature": 290.0},
+            {"kind": "internal_heat", "power": 4.0, "amplitude": "ramp"}], amplitudes=[{"name": "ramp", "points": points}]), mats)
+        for name, run in (("equal steps", th.solve_transient(system, C, initial=300.0, duration=1200.0, dt=30.0, scheme=BDF2)),
+                          ("steps that adapt", th.solve_transient_adaptive(system, C, initial=300.0, duration=1200.0, first_step=40.0, scheme=BDF2))):
+            euler = np.isnan(run.back[1:])  # the steps that were backward Euler: the two of the start, and two after a jump
+            at_jump = int(np.argmin(np.abs(run.times - 600.0)))
+            assert run.times[at_jump] == 600.0 and math.isnan(run.back[0]) and euler[:2].all()
+            if history == "bends":
+                assert not euler[2:].any() and np.isnan(run.jump_at).all() and run.stats["restarts"] == 0
+            else:
+                assert np.flatnonzero(euler).tolist() == [0, 1, at_jump, at_jump + 1] and run.stats["restarts"] == 1
+                assert run.jump_at[at_jump] == 600.0 and np.isnan(np.delete(run.jump_at, at_jump)).all()
+                taken = run.system_at(system, at_jump).terms[2].f.sum(), system.at_time(600.0).terms[2].f.sum()
+                assert taken == (pytest.approx(4.0, rel=1e-12), pytest.approx(1.0, rel=1e-12))  # W: before the jump, after it
+            closes = []
+            for i in range(1, len(run.times)):
+                now = run.system_at(system, i)
+                closes.append(th.heat_balance(now, run.temperatures[i], capacity=C, rate=run.rate(i)).relative)
+                heat = th.reaction_heat(now, run.temperatures[i], capacity=C, rate=run.rate(i))
+                assert np.allclose(run.reaction_heat(i), heat, rtol=1e-9, atol=1e-9 * np.abs(heat).max())
+            worst[history, name] = max(closes)
+            assert np.array_equal(run.rate(), run.final_rate) and run.rate(len(run.times) - 1) is not run.final_rate
+            # the rate is the slope of the parabola through three temperatures, not the change over the step
+            i = len(run.times) - 1
+            dt, gap = (run.dt, run.dt) if run.steps is None else (float(run.steps[i]), float(run.back[i]))
+            before = run.temperatures[int(np.argmin(np.abs(run.times - (run.times[i] - dt - gap))))]
+            by_hand = th._step_rate(th._bdf2_weights(dt / gap), run.temperatures[i], run.temperatures[i - 1], before, dt)
+            assert np.allclose(run.final_rate, by_hand, rtol=1e-12, atol=1e-15)
+            print(f"[measured] heat balance of every step, a power that {history}, {name}: {run.n_steps} steps, worst {worst[history, name]:.1e}")
+            if history == "bends and jumps":  # read after the jump instead, the balance of that one step is off by the jump
+                off = th.heat_balance(system, run.temperatures[at_jump], capacity=C, rate=run.rate(at_jump), time=600.0).relative
+                print(f"[measured]    with the power after the jump the balance of the step that ended on it is off by {off:.2f}")
+                assert off > 0.3  # measured 0.56 in both runs
+    # measured, a power that bends: 9.6e-13 (40 equal steps) and 7.4e-13 (91 steps that adapt); one that bends and jumps:
+    # 1.0e-12 and 9.6e-13 (90 steps)
+    assert max(worst.values()) < BALANCE_RTOL
     few = th.solve_transient(system, C, initial=300.0, duration=1200.0, dt=30.0, output_every=7, scheme=BDF2)
-    assert th.heat_balance(system, few.temperatures[-1], capacity=C, rate=few.rate(), time=1200.0).relative < BALANCE_RTOL
+    assert th.heat_balance(few.system_at(system), few.temperatures[-1], capacity=C, rate=few.rate()).relative < BALANCE_RTOL
     with pytest.raises(InputError) as missing:
         few.rate(2)
     assert missing.value.code == "rate_not_stored"
+    # a run that ends on the jump: its last step took the power from before it, and so does the balance of the end
+    ends = th.solve_transient(system, C, initial=300.0, duration=600.0, dt=30.0, output_every=7, scheme=BDF2)
+    assert ends.jump_at[-1] == 600.0 and ends.stats["restarts"] == 0
+    assert th.heat_balance(ends.system_at(system), ends.temperatures[-1], capacity=C, rate=ends.rate()).relative < BALANCE_RTOL
+    assert ends.stats["heat_input"][0]["specified"] == pytest.approx(4.0 * (150.0 + 300.0), rel=1e-12)
 
 
 # ----------------------------------------------------------------- the step control
@@ -475,8 +640,11 @@ def test_a_short_pulse_of_power_is_not_stepped_over():
     Equal steps of 20 s fall on either side of the pulse and put in nothing, with either scheme, and say so. The step
     control finds the pulse. At the default tolerance and at a tighter one it takes fewer steps than backward Euler
     does, and leaves a larger error at the end (backward Euler's errors on the way up and on the way down of this pulse
-    cancel). At a tolerance of 1e-2 it takes more steps, 60 against 52: the pulse is all bends, where a BDF2 step is
-    judged as a backward-Euler step is.
+    cancel). At a tolerance of 1e-2 it takes more steps, 61 against 52: the pulse is all bends, where a BDF2 step is
+    judged as a backward-Euler step is. What is asserted of the end is the sum of what the steps added, with signs.
+    The most any one step adds is 0.67, 1.11 and 0.47 of the allowance at the three tolerances (1.74, 1.11 and 1.30
+    before a step with a bend in it was charged by where the bend lies): the 1.11 is the step over the peak, where the
+    rise before the peak hides half of the fall after it from the change of the rate that the step is judged by.
     """
     size, power, T0 = (0.02, 0.02, 0.02), 50.0, 300.0
     k, rho, c = 200.0, 2700.0, 900.0
@@ -497,65 +665,261 @@ def test_a_short_pulse_of_power_is_not_stepped_over():
             put_in = run.stats["heat_input"][0]
             after = (run.temperatures[run.times >= 603.0] - T0) / rise
             found[scheme, tolerance] = (run.n_steps, float(np.abs(run.temperatures[-1] - (T0 + rise)).max() / rise))
+            # what each step added to the heat of the block, over the tolerance times the largest rise so far
+            held = np.array([float((C @ (T - T0)).sum()) for T in run.temperatures]) / float(C.sum())
+            exact = np.array([amplitude_integral(system.terms[0].history, 0.0, time) if time > 0.0 else 0.0 for time in run.times]) * rise
+            grown = np.maximum.accumulate(np.maximum(np.abs(held), run.stats["scale_floor"]))
+            most = float((np.abs(np.diff(held - exact)) / (tolerance * grown[1:])).max())
             print(f"[measured] pulse, {scheme}, tolerance {tolerance:g}: {run.n_steps} steps from {run.stats['shortest_step']:.3g} s to "
                   f"{run.stats['longest_step']:.3g} s, {run.stats['factorizations']} factorizations; put in {put_in['applied']:.4f} J of "
                   f"{put_in['specified']:.4f} J; rise at the end off by {found[scheme, tolerance][1]:.2e}; after the pulse between "
-                  f"{after.min():.5f} and {after.max():.5f} of the rise")
+                  f"{after.min():.5f} and {after.max():.5f} of the rise; the most a step added {most:.2f} of the allowance")
             if scheme == BDF2:
                 assert put_in["specified"] == pytest.approx(50.0, rel=1e-12) and not run.notes
                 assert np.abs(run.temperatures[run.times <= 601.0] - T0).max() < 1e-6 * rise
                 assert run.stats["shortest_step"] <= 0.25 and run.stats["longest_step"] >= 100.0
+            if scheme == BDF2:  # the count is what the block gained (the count test holds that to 3e-9 of the asked heat)
+                gained = float((C @ (run.temperatures[-1] - T0)).sum())
+                assert put_in["applied"] == pytest.approx(gained, rel=1e-8)
+            if scheme == BDF2:
+                assert most < 1.25  # measured 0.67, 1.11, 0.47: one allowance is what a step may add (the 1.11: see above)
             if scheme == BDF2 and tolerance < 1e-2:
-                assert put_in["applied"] == pytest.approx(50.0, rel=3e-3)  # measured 50.0128 J and 50.0041 J
+                # measured 49.9670 J and 50.0042 J: 6.6e-4 and 8.4e-5 off
+                assert put_in["applied"] == pytest.approx(50.0, rel=9e-4 if tolerance == 1e-3 else 1.2e-4)
                 assert run.stats["shortest_step"] <= 0.1
-                assert 0.995 < after.min() and after.max() < 1.005  # measured 0.99976 to 1.00046 (1e-3), 1.00009 to 1.00013 (1e-4)
-    # measured, tolerances 1e-2, 1e-3, 1e-4: backward Euler 52 steps with 2.7e-2, 105 with 3.5e-4, 174 with 1.9e-5;
-    # BDF2 60 steps with 2.8e-2, 72 with 4.6e-4, 87 with 1.3e-4
+                assert 0.9989 < after.min() and after.max() < 1.0003  # measured 0.99921 to 0.99934 (1e-3), 1.00004 to 1.00008 (1e-4)
+    # measured, tolerances 1e-2, 1e-3, 1e-4: backward Euler 52 steps with 2.66e-2, 105 with 3.52e-4, 174 with 1.85e-5;
+    # BDF2 61 steps with 1.02e-2, 74 with 6.59e-4, 88 with 8.44e-5. (Before a step with a bend in it was charged by where
+    # the bend lies: 60 with 2.84e-2, 72 with 4.58e-4, 87 with 1.29e-4. The middle one is larger now: it is a sum with
+    # signs, and the step into the pulse adds less than it did, so less of what the way down adds is taken off.)
     assert found[BDF2, 1e-3][0] < 0.8 * found[BE, 1e-3][0] and found[BDF2, 1e-4][0] < 0.6 * found[BE, 1e-4][0]
-    assert found[BDF2, 1e-2][0] <= 1.25 * found[BE, 1e-2][0]  # not fewer there: 60 against 52
-    assert found[BDF2, 1e-2][1] < 0.1 and found[BDF2, 1e-3][1] < 4.6e-3 and found[BDF2, 1e-4][1] < 1.3e-3
+    assert found[BDF2, 1e-2][0] <= 1.25 * found[BE, 1e-2][0]  # not fewer there: 61 against 52
+    assert found[BDF2, 1e-2][1] < 1.5e-2 and found[BDF2, 1e-3][1] < 9e-4 and found[BDF2, 1e-4][1] < 1.2e-4
+
+
+@pytest.mark.parametrize("ratio", [1.0, 0.5, 0.25, 2.0, 1.0 / 32.0])
+def test_what_a_step_adds_across_a_jump_or_the_start_of_a_ramp_by_hand(ratio):
+    """One BDF2 step of a body that only stores heat, by hand: what the step control charges a step with a bend in it.
+
+    The body warms at ``s`` K/s until the power changes, ``late`` of the step after its start: it jumps (the rate
+    becomes ``s + J``), or it starts to ramp (the rate grows by ``R`` K/s each second). The older temperatures are
+    exact. What the step adds, over its length times the change of its mean rate from the step before, is the two
+    shares of ``_bend_share``, and the function gives the larger.
+    """
+    dt, s, J, R = 0.7, 0.3, 1.9, 2.3
+    gap = dt / ratio
+    a0, a1, a2 = th._bdf2_weights(ratio)
+    T_now, T_before = 5.0, 5.0 - s * gap
+    for late in (0.0, 0.1, ratio / (1.0 + 2.0 * ratio), 1.0 / 3.0, 0.5, 0.8, 0.999):
+        u = late * (1.0 + 2.0 * ratio)
+        # the step takes the rate of its end for all of its length
+        T_new = (dt * (s + J) - a1 * T_now - a2 * T_before) / a0
+        exact = T_now + s * late * dt + (s + J) * (1.0 - late) * dt
+        jump = abs(T_new - exact) / (dt * abs((T_new - T_now) / dt - s))
+        assert jump == pytest.approx(abs(u - ratio) / (1.0 + ratio), abs=1e-12)
+        T_new = (dt * (s + R * (1.0 - late) * dt) - a1 * T_now - a2 * T_before) / a0
+        exact = T_now + s * dt + 0.5 * R * ((1.0 - late) * dt) ** 2
+        ramp = abs(T_new - exact) / (dt * abs((T_new - T_now) / dt - s))
+        assert ramp == pytest.approx((1.0 + u) / (2.0 * (1.0 + ratio)), abs=1e-9)
+        assert th._bend_share(ratio, late) == pytest.approx(max(jump, ramp), abs=1e-9)
+    assert th._bend_share(ratio, 0.0) == pytest.approx(max(ratio, 0.5) / (1.0 + ratio), rel=1e-15)
+    assert th._bend_share(ratio, 1.0) == pytest.approx(1.0, rel=1e-15)  # at the end: all of the change, for both
+
+
+def test_no_step_adds_more_than_it_may_across_a_jump_or_a_bend_that_is_no_step_end():
+    """Steps that adapt on an insulated block: a power that comes on, is on for 7.3 s, or ramps for 10 s and jumps off,
+    at twelve times between 300 and 1700 s that no step ends on (the step ends are multiples of 2000 s / 2^k).
+
+    What each step added to the heat of the block, against the integral of the history, over the tolerance times the
+    largest rise so far: at most the tolerance. Before a step with a bend in it was charged by where the bend lies
+    (``_bend_share``) the worst over these runs was 6.7 to 76 tolerances: a step that has a jump late in it takes the
+    new power nearly a whole step too early, and its rate shows little of that.
+    """
+    times = np.sort(np.random.default_rng(5).uniform(300.0, 1700.0, 12))
+    histories = {
+        "comes on": lambda t: [(0.0, 0.0), (t, 0.0), (t, 1.0), (2000.0, 1.0)],
+        "on for 7.3 s": lambda t: [(0.0, 0.0), (t, 0.0), (t, 1.0), (t + 7.3, 1.0), (t + 7.3, 0.0), (2000.0, 0.0)],
+        "ramps for 10 s and jumps off": lambda t: [(0.0, 0.0), (t - 10.0, 0.0), (t, 1.0), (t, 0.0), (2000.0, 0.0)],
+    }
+    worst = {}
+    for name, points in histories.items():
+        for tolerance in (1e-2, 1e-3):
+            most, steps, away = [], [], []
+            for at in times:
+                system, C = _insulated_block(points(float(at)))
+                run = th.solve_transient_adaptive(system, C, initial=300.0, duration=2000.0, first_step=20.0, tolerance=tolerance, scheme=BDF2)
+                assert run.stats["restarts"] == 0 and run.stats["steps_over_tolerance"] == 0
+                held = np.array([float((C @ (T - 300.0)).sum()) for T in run.temperatures])  # J
+                asked = 50.0 * np.array([amplitude_integral(system.terms[0].history, 0.0, time) if time > 0.0 else 0.0 for time in run.times])
+                grown = np.maximum.accumulate(np.maximum(np.abs(held), run.stats["scale_floor"] * float(C.sum())))
+                most.append(float((np.abs(np.diff(held - asked)) / (tolerance * grown[1:])).max()))
+                steps.append(run.n_steps)
+                away.append(abs(held[-1] - asked[-1]) / asked[-1])
+            worst[name, tolerance] = max(most)
+            print(f"[measured] a power that {name}, tolerance {tolerance:g}: the most a step added {max(most):.2f} of the allowance "
+                  f"(mean of the runs {np.mean(most):.2f}); {np.mean(steps):.1f} steps; heat at the end off by {max(away):.2e} at worst")
+    # measured: 0.53 and 0.69 (comes on, 41 and 52 steps), 0.94 and 0.96 (on for 7.3 s, 60 and 78 steps), 1.00 and 0.95
+    # (ramps and jumps off, 54 and 69 steps). With the rule before: 11.4 and 17.7 (38 and 47 steps), 6.7 and 48.5 (54
+    # and 72 steps), 6.8 and 75.5 (2658 and 7845 steps: that history got no floor of the scale then, see the next test)
+    assert max(worst.values()) < 1.05  # one allowance is what a step may add
+
+
+def test_a_history_that_falls_back_from_its_peak_in_a_jump_still_gives_the_scale_a_floor():
+    """50 W that ramp up from 500 s to 510 s and are gone at 510 s, into an insulated block at rest until then.
+
+    The floor of the error scale is what the power at its largest gives the block in one first step, or all the heat of
+    the history where that is less: here the 5 s of full power that the ramp holds. The BDF2 run takes the largest
+    over the points of the history themselves. (Read at the times of the points, which at a jump gives the side after
+    it, the peak of this history counts as nothing: the floor was 1.8e-11 K, and the run took 1087 steps at a tolerance
+    of 1e-2, 1024 of them of 0.49 s while the block was at rest, against 70 at 2e-2. The backward-Euler run still reads
+    it so: its steps for such a history are a matter of their own, since they change what the default gives.)
+    """
+    system, C = _insulated_block([(0.0, 0.0), (500.0, 0.0), (510.0, 1.0), (510.0, 0.0), (2000.0, 0.0)])
+    by_hand = float(np.abs(system.terms[0].f_full).sum()) * 5.0 / float(C.sum())  # K: the sizes of the nodal powers, 5 s
+    for tolerance, most in ((2e-2, 60), (1e-2, 66)):
+        run = th.solve_transient_adaptive(system, C, initial=300.0, duration=2000.0, first_step=20.0, tolerance=tolerance, scheme=BDF2)
+        at_rest = int(np.sum(run.times[1:] <= 500.0))
+        print(f"[measured] up to 510 s and off, tolerance {tolerance:g}: floor {run.stats['scale_floor']:.4g} K, {run.n_steps} steps, "
+              f"{at_rest} of them in the 500 s at rest, shortest {run.stats['shortest_step']:.3g} s")
+        # 18.0 K; the 250 J of the ramp are 12.9 K of this block, and the sizes of the nodal powers add up to more than the
+        # power. Off by 1e-12: the round-off of K T of a block at a uniform 300 K counts as a power too (1.8e-11 K)
+        assert run.stats["scale_floor"] == pytest.approx(by_hand, rel=1e-10) and by_hand > 12.8
+        assert run.n_steps <= most and at_rest <= 12 and run.stats["steps_over_tolerance"] == 0  # measured 49 and 55 steps, 10 at rest
+    euler = th.solve_transient_adaptive(system, C, initial=300.0, duration=2000.0, first_step=20.0, tolerance=2e-2)
+    assert euler.stats["scale_floor"] < 1e-9  # as it was before BDF2 was added (1.8e-11 K)
+
+
+def _insulated_block(points, power=50.0):
+    """A block that loses no heat, with an internal power on a load history: what it gains is what the steps put in."""
+    mesh = box_mesh((0.02, 0.02, 0.02), (2, 2, 2))
+    mats = {1: _mat(200.0, 2700.0, 900.0)}
+    system = th.assemble_thermal(mesh, _study([{"kind": "internal_heat", "power": power, "amplitude": "h"}],
+                                              amplitudes=[{"name": "h", "points": points}]), mats)
+    return system, th.assemble_capacity(mesh, mats)
 
 
 def test_what_a_power_in_time_puts_in_is_counted_as_the_scheme_takes_it():
-    """An insulated block under a ramp of power, and under one that rises and falls: the heat it holds at the end.
+    """An insulated block under powers that ramp, bend, pulse and jump: the heat it holds at the end is the count.
 
-    Backward Euler puts in the power at the end of each step times its length, which leads a ramp by half a step. BDF2
-    gives the body the power at the step ends joined by straight lines (its start steps as backward Euler), to within
-    the error of the scheme, and ``stats["heat_input"]`` adds up that. A ramp makes the temperature a parabola in
-    time, which BDF2 follows exactly: all its error is that of the two start steps, ``dt^2 T''``, and stays.
+    Backward Euler puts in the power at the end of each step times its length, which leads a ramp by half a step. A
+    BDF2 step does not, and ``stats["heat_input"]`` counts what the body gets with the recursion of the scheme, on the
+    factor of the power alone: exact for a body that loses no heat, for long steps and short, equal or not. (A count of
+    the power at the step ends joined by straight lines, which was here first, was off from the gained heat by up to
+    5.6 % of the asked heat on these cases.) A ramp makes the temperature a parabola in time, which BDF2 follows
+    exactly: all its error is that of the two start steps, ``dt^2 T''``, and stays.
     """
-    size, power, T0, t_end = (0.02, 0.02, 0.02), 50.0, 300.0, 2000.0
-    mesh = box_mesh(size, (2, 2, 2))
-    mats = {1: _mat(200.0, 2700.0, 900.0)}
-    C = th.assemble_capacity(mesh, mats)
-    heat_capacity = float(C.sum())
-    histories = {"ramp": [(0.0, 0.0), (t_end, 1.0)], "saw": [(0.0, 0.0), (300.0, 1.0), (650.0, 0.2), (1300.0, 0.9), (t_end, 0.4)]}
-    worst = 0.0
+    power, T0, t_end = 50.0, 300.0, 2000.0
+    histories = {
+        "ramp": [(0.0, 0.0), (t_end, 1.0)],
+        "saw": [(0.0, 0.0), (300.0, 1.0), (650.0, 0.2), (1300.0, 0.9), (t_end, 0.4)],
+        "pulse of 2 s": [(0.0, 0.0), (601.0, 0.0), (602.0, 1.0), (603.0, 0.0), (t_end, 0.0)],
+        "on for 1 s": [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1.0), (1001.0, 1.0), (1001.0, 0.0), (t_end, 0.0)],
+        "on from 1937.5 s": [(0.0, 0.0), (1937.5, 0.0), (1937.5, 1.0), (t_end, 1.0)],
+        "up to 510 s and off": [(0.0, 0.0), (500.0, 0.0), (510.0, 1.0), (510.0, 0.0), (t_end, 0.0)],
+    }
+    worst, away = 0.0, {}
     for name, points in histories.items():
-        system = th.assemble_thermal(mesh, _study([{"kind": "internal_heat", "power": power, "amplitude": "h"}],
-                                                  amplitudes=[{"name": "h", "points": points}]), mats)
+        system, C = _insulated_block(points, power)
+        heat_capacity = float(C.sum())
         history = system.terms[0].history
-        for label, run in (("100 equal steps", th.solve_transient(system, C, initial=T0, duration=t_end, dt=20.0, scheme=BDF2)),
-                           ("steps that adapt", th.solve_transient_adaptive(system, C, initial=T0, duration=t_end, first_step=20.0, scheme=BDF2))):
+        runs = [("100 equal steps", th.solve_transient, {"dt": 20.0}), ("32 equal steps", th.solve_transient, {"dt": 62.5})]
+        runs += [(f"steps that adapt, tolerance {tolerance:g}", th.solve_transient_adaptive, {"first_step": 20.0, "tolerance": tolerance})
+                 for tolerance in (5e-2, 1e-2, 1e-3)]
+        for label, solve, how in runs:
+            run = solve(system, C, initial=T0, duration=t_end, scheme=BDF2, **how)
             got = float((C @ (run.temperatures[-1] - T0)).sum())  # J the body holds more than at the start
             put_in = run.stats["heat_input"][0]
             at_ends = float(np.diff(run.times) @ np.array([power * amplitude_value(history, t) for t in run.times[1:]]))
-            print(f"[measured] {name}, {label} ({run.n_steps}): the body gained {got:.3f} J, counted {put_in['applied']:.3f} J "
-                  f"({put_in['applied'] / got - 1:+.1e}), asked {put_in['specified']:.3f} J; the power at the step ends times their "
-                  f"lengths is {at_ends:.1f} J ({at_ends / got - 1:+.1e})")
-            worst = max(worst, abs(put_in["applied"] / got - 1.0))
-            assert not run.notes and put_in["relative_error"] < 2e-3
+            off = abs(put_in["applied"] - got) / put_in["specified"]
+            away[name, label] = got / put_in["specified"] - 1.0
+            print(f"[measured] {name}, {label} ({run.n_steps}): the body gained {got:.4f} J, counted {put_in['applied']:.4f} J (off by "
+                  f"{off:.1e} of the asked heat), asked {put_in['specified']:.4f} J ({away[name, label]:+.2e}); the power at the step "
+                  f"ends times their lengths is {at_ends:.1f} J")
+            worst = max(worst, off)
+            # the note is written when the body got more than HISTORY_ENERGY_WARN away from what was asked, and only then
+            size = max(abs(got), abs(put_in["specified"]))
+            assert any("asks for" in note for note in run.notes) == (abs(got - put_in["specified"]) / size > th.HISTORY_ENERGY_WARN)
             if name == "ramp":
-                assert abs(at_ends / got - 1.0) > 9e-3  # backward Euler's count would be 1 % off with equal steps, 17 % with these
-            if name == "ramp" and run.steps is None:
+                assert abs(at_ends / got - 1.0) > 9e-3  # backward Euler's count would be 1 % off with 100 equal steps, 17 % with steps that adapt
+            if name == "ramp" and label == "100 equal steps":
                 # a backward-Euler step on the parabola a t^2 is a dt^2 too high; BDF2 adds nothing to the two start steps
                 # and carries their error on as 3/2 e(n+1) - 2 e(n) + 1/2 e(n-1) = 0: e(n) = a dt^2 (5/2 - 9/2 / 3^n)
                 a_dt2 = power / (2 * t_end * heat_capacity) * run.dt**2
                 error = run.temperatures - (T0 + power * run.times[:, None] ** 2 / (2 * t_end * heat_capacity))
                 steps = np.arange(1, run.n_steps + 1)
                 assert np.abs(error[1:] / a_dt2 - (2.5 - 4.5 / 3.0**steps)[:, None]).max() < 1e-6  # measured 2e-8
-    # measured: ramp -5.0e-5 (equal steps) and -1.2e-5 (steps that adapt); saw +6.1e-5 and +4.9e-4
-    assert worst < 2e-3
+    # measured: the count is off from the gained heat by 2.9e-10 of the asked heat at worst (where nothing was put in and
+    # the round-off of 300 K temperatures is all there is), 1e-11 or less in most runs
+    assert worst < 3e-9
+    # What the body got against what was asked, measured. Ramp: +2.50e-4 (100 equal steps) and +2.44e-3 (32), which is
+    # the error of the start steps by the closed form above, 5/2 (dt / t_end)^2; +4.27e-5 at the default tolerance.
+    # Saw: +1.22e-3 (100 equal steps), -6.38e-4 (default tolerance). The pulse and the second of power are missed by
+    # equal steps (-1) and found by steps that adapt: the pulse to +3.0e-2, +1.02e-2 and -6.59e-4 at the tolerances 5e-2,
+    # 1e-2 and 1e-3, the second of power to +9.0e-3, +9.7e-4 and +9.5e-4 (it goes off between two step ends; 0.047 J are
+    # 0.7 of what one step may add at 1e-3). The power from 1937.5 s on is exact where that is a time level (32 equal
+    # steps, and steps that adapt: 1.3e-12 and 3.8e-12) and +12.2 % with 100 equal steps, which have it between two
+    # levels. Up to 510 s and off: +8.9 %, +1.53 % and +0.17 % at the three tolerances
+    assert away["ramp", "100 equal steps"] == pytest.approx(2.5 / 100**2, rel=1e-6) and away["ramp", "32 equal steps"] == pytest.approx(2.5 / 32**2, rel=1e-6)
+    assert abs(away["ramp", "steps that adapt, tolerance 0.001"]) < 1e-4 and abs(away["saw", "100 equal steps"]) < 2e-3
+    assert abs(away["pulse of 2 s", "steps that adapt, tolerance 0.001"]) < 9e-4 and abs(away["on for 1 s", "steps that adapt, tolerance 0.001"]) < 1.4e-3
+    assert abs(away["pulse of 2 s", "steps that adapt, tolerance 0.01"]) < 1.5e-2 and abs(away["on for 1 s", "steps that adapt, tolerance 0.01"]) < 1.5e-3
+    assert away["pulse of 2 s", "100 equal steps"] == pytest.approx(-1.0, abs=1e-9)
+    assert abs(away["on from 1937.5 s", "32 equal steps"]) < 1e-11 and abs(away["on from 1937.5 s", "steps that adapt, tolerance 0.001"]) < 2e-11
+    assert away["on from 1937.5 s", "100 equal steps"] == pytest.approx(0.122, abs=0.002)
+    assert abs(away["up to 510 s and off", "steps that adapt, tolerance 0.01"]) < 0.02 and abs(away["up to 510 s and off", "steps that adapt, tolerance 0.001"]) < 3e-3
+
+
+def test_a_few_long_steps_are_counted_as_what_they_put_in():
+    """Five watts up to 100 s and down to a fifth at 240 s into an insulated block, in 4, 6, 8, 12 and 24 equal steps.
+
+    The count is the heat the block gained in every row, as backward Euler's is. With 8 steps the block got 700.8 J
+    for the 670 J asked: 4.4 % of the larger of the two, which is under the 5 % of the note, so there is none. (The
+    count of the power at the step ends joined by straight lines said 707.1 J, 5.3 %, and wrote the note.)
+    """
+    points = [(0.0, 0.0), (100.0, 1.0), (240.0, 0.2)]
+    system, C = _insulated_block(points, power=5.0)
+    for n in (4, 6, 8, 12, 24):
+        for scheme in (BE, BDF2):
+            run = th.solve_transient(system, C, initial=300.0, duration=240.0, dt=240.0 / n, scheme=scheme)
+            got = float((C @ (run.temperatures[-1] - 300.0)).sum())
+            put_in = run.stats["heat_input"][0]
+            print(f"[measured] {n} steps, {scheme}: gained {got:.3f} J, counted {put_in['applied']:.3f} J, asked {put_in['specified']:.1f} J, "
+                  f"relative_error {put_in['relative_error']:.4f}, note {bool(run.notes)}")
+            assert put_in["specified"] == pytest.approx(670.0, rel=1e-12)
+            assert put_in["applied"] == pytest.approx(got, rel=1e-9)  # measured 3e-12 at worst, either scheme
+            assert put_in["relative_error"] == pytest.approx(abs(got - 670.0) / max(got, 670.0), rel=1e-6)
+            assert bool(run.notes) == (put_in["relative_error"] > th.HISTORY_ENERGY_WARN)
+    # measured, BDF2: 748.57 J (4 steps, note), 723.39 J (6, note), 700.82 J (8, 0.044, no note), 687.15 J (12), 674.29 J (24);
+    # backward Euler: 668.57, 674.29, 677.14, 680.00, 675.00 J, no note
+    eight = th.solve_transient(system, C, initial=300.0, duration=240.0, dt=30.0, scheme=BDF2)
+    assert eight.stats["heat_input"][0]["applied"] == pytest.approx(700.82, abs=0.01) and not eight.notes
+    four = th.solve_transient(system, C, initial=300.0, duration=240.0, dt=60.0, scheme=BDF2)
+    assert four.stats["heat_input"][0]["applied"] == pytest.approx(748.57, abs=0.01)
+    assert any("put in 748.6 J" in note and "asks for 670 J" in note and "shorter time step" in note for note in four.notes)
+
+
+def test_a_jump_between_two_time_levels_reaches_the_body_as_if_it_fell_halfway():
+    """An insulated block, the power on from 12 steps and ``where`` of a step into the run of 60 equal steps.
+
+    With the jump on a time level (``where`` 0) the block gains what was asked, to round-off. Between two levels it
+    gains ``(where - 1/2)`` of a step of the power more: BDF2 has the jump halfway, backward Euler at the level before
+    (``where`` of a step more).
+    """
+    power, dt = 50.0, 20.0
+    for where in (0.0, 0.1, 0.3, 0.5, 0.8):
+        at = (12 + where) * dt
+        system, C = _insulated_block([(0.0, 0.0), (at, 0.0), (at, 1.0), (4000.0, 1.0)], power)
+        more = {}
+        for scheme in (BE, BDF2):
+            run = th.solve_transient(system, C, initial=300.0, duration=60 * dt, dt=dt, scheme=scheme)
+            got = float((C @ (run.temperatures[-1] - 300.0)).sum())
+            put_in = run.stats["heat_input"][0]
+            more[scheme] = (got - put_in["specified"]) / (power * dt)
+            assert put_in["applied"] == pytest.approx(got, rel=1e-10) and put_in["specified"] == pytest.approx(power * (60 * dt - at), rel=1e-12)
+        print(f"[measured] the jump {where:g} of a step after a time level: the block gained {more[BDF2]:+.6f} of a step of the power more "
+              f"than asked with BDF2, {more[BE]:+.6f} with backward Euler")
+        assert more[BDF2] == pytest.approx(0.0 if where == 0.0 else where - 0.5, abs=1e-8)  # measured to 1e-10
+        assert more[BE] == pytest.approx(1.0 if where == 0.0 else where, abs=1e-8)  # on a level it takes the power one step early
 
 
 def test_even_heating_is_followed_exactly_and_needs_no_short_steps():
@@ -612,10 +976,13 @@ def test_start_time_places_a_run_on_the_load_histories():
         assert np.allclose(late.temperatures, moved.temperatures, rtol=1e-12, atol=0.0) and late.n_steps == moved.n_steps
         assert late.stats["heat_input"][0]["specified"] == pytest.approx(moved.stats["heat_input"][0]["specified"], rel=1e-12)
         put_in = late.stats["heat_input"][0]  # the power came on inside the run: 4 W times 50 s + 187.5 s + 50 s
-        assert put_in["specified"] == pytest.approx(1150.0, rel=1e-12) and put_in["applied"] == pytest.approx(1150.0, rel=1e-3)  # measured 1150.00 J
-        print(f"[measured] run from 500 s, {how}: {late.n_steps} steps, put in {put_in['applied']:.2f} J of 1150 J")
+        assert put_in["specified"] == pytest.approx(1150.0, rel=1e-12)
+        # what the steps put in, by the recursion of the scheme. Measured: 1149.99976 J with the 32 equal steps (2.1e-7
+        # off: the bends are on time levels) and 1151.6155 J with the 88 steps that adapt (1.4e-3 off)
+        assert put_in["applied"] == pytest.approx(1150.0, rel=2e-6 if "dt" in how else 2e-3)
+        print(f"[measured] run from 500 s, {how}: {late.n_steps} steps, put in {put_in['applied']:.5f} J of 1150 J")
         i = len(late.times) - 1
-        assert th.heat_balance(system(0.0), late.temperatures[i], capacity=C, rate=late.rate(i), time=float(late.times[i])).relative < BALANCE_RTOL
+        assert th.heat_balance(late.system_at(system(0.0), i), late.temperatures[i], capacity=C, rate=late.rate(i)).relative < BALANCE_RTOL
 
 
 def test_a_solve_that_is_given_is_used_and_can_stop_the_run(uniform_block):
