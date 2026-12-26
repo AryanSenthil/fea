@@ -570,6 +570,35 @@ def test_heat_strains_a_plastic_body_by_its_volume_only(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_the_settings_of_a_run_change_nothing_in_a_step_of_the_plastic_model(dtype):
+    """The step has no time in it: the bulk viscosity and the stiffness damping answer no velocity here, the mass
+    damping and a body acceleration are no forces of the material, and the highest stress of every element is not
+    asked for. With any of them set, and with heat, the answer is the one without, to the last bit. (It also runs
+    every element kernel a step of the plastic model can use: with and without heat, with and without the peak.)"""
+    mesh = bar()
+    first = homogeneous(mesh, np.eye(3) + np.diag([0.01, -0.004, -0.004]))
+    second = homogeneous(mesh, rotation((1.0, 2.0, -0.5), np.deg2rad(20.0)) @ (np.eye(3) + np.diag([0.012, -0.004, -0.005])))
+    heat = ThermalStrain(np.linspace(0.0, 1e-3, mesh.n_tets))
+    settings = {
+        "stiffness damping": dict(stiffness_damping=1e-6),
+        "bulk viscosity": dict(bulk_viscosity_linear=0.5, bulk_viscosity_quadratic=3.0),
+        "no peak stress": dict(peak_stress=False),
+        "mass damping and gravity": dict(mass_damping=50.0, body_acceleration=(0.0, 0.0, -9.81)),
+    }
+    for thermal in (None, heat):
+        def walk(options, thermal=thermal):
+            _, _, state = internal_forces(mesh, {1: STEEL}, first, dtype=dtype, options=options, thermal=thermal)
+            return internal_forces(mesh, {1: STEEL}, second, dtype=dtype, options=options, thermal=thermal, state=state)
+
+        forces, stress, state = walk(J2)
+        assert state.plastic_strain.min() > 0.005  # all of it yields (measured: 0.0097, with heat and without)
+        for what, values in settings.items():
+            other_forces, other_stress, other = walk(ExplicitOptions(material_model="j2", **values))
+            assert np.array_equal(other_forces, forces) and np.array_equal(other_stress, stress), what
+            assert np.array_equal(other.elastic_shape, state.elastic_shape) and np.array_equal(other.plastic_strain, state.plastic_strain), what
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_two_bodies_of_which_one_is_plastic(dtype):
     """Half of a bar is neo-Hookean and half plastic. Away from the surface the two share, the forces are those of a
     bar that is all of the one model or all of the other, number for number, and the state of the elastic half stays
