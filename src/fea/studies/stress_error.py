@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import numpy as np
 
@@ -24,16 +25,25 @@ from fea.core.mesh import TET_EDGES, Mesh
 from fea.core.results import ResultStep
 from fea.core.study import (
     TEMPERATURE_FIELD_LOADS,
+    Contact,
+    Convection,
+    FixedTemperature,
+    HeatFlow,
+    HeatFluxLoad,
+    InternalHeat,
+    Radiation,
     StudySpec,
     StudyType,
     TemperatureChange,
     TemperatureFromResult,
 )
+from fea.studies.extras import acts_from_extra
 
-__all__ = ["CHANGE_RANGE", "free_of_stress", "joined_parts", "solve_error"]
+__all__ = ["CHANGE_RANGE", "free_imbalance", "free_of_stress", "joined_parts", "share_nodes", "solve_error"]
 
-#: Entry of ``ResultStep.meta`` of an in-house static step: lowest and highest temperature change (K) of the loads that are fields. The
-#: temperatures of another result are not in the study, so the card cannot look them up.
+#: Entry of ``ResultStep.meta``: lowest and highest temperature change (K) of the loads that are fields, as they were passed to the solver. The
+#: temperatures of another result are not in the study, and a result file rounds them (CalculiX writes 6 digits, 1 mK at 343 K, which is 3 kPa in
+#: steel), so the card cannot look them up.
 CHANGE_RANGE = "temperature_change_range"
 #: A temperature field counts as linear, and supports as fitting the free expansion, to within this share of the thermal strain or of the
 #: expansion: what is left makes a stress of that share of ``E alpha dT``, the share below which no number is stated (``round_off_band``).
@@ -47,7 +57,9 @@ BLOCK, THREADS = 16_384, 4
 #: The relative error of the peak is estimated as ``SHARE_FACTOR`` times the share of the forces that is out of balance, plus ``SECTION_FACTOR`` times
 #: the stress that these forces make as section forces. Measured on 132 runs of parts moved by up to 1 m (blocks, plates down to 0.1 mm, rods, open and
 #: closed tubes, flat layers of elements; Poisson ratios 0.3 and 0.4999; direct, FP32 and iterative) against the part at rest: where the estimate was
-#: below 0.2, no error above 0.002 was more than 0.8 times the estimate. The share alone was up to 6,500 times too small, in slender rods; the section
+#: below 0.2, no error above 0.002 was more than 0.8 times the estimate. It is no bound: in other thin plates, bent and moved, the error was up to
+#: about 1.5 times the estimate where that said 0.07 (FP32: 0.102 against 0.070) and up to 1.7 times below 0.01 (0.0064 against 0.0038). In 252
+#: more runs of plates and bars it was above the estimate four times, by 1.15 at most, all at an error of 1e-5. The share alone was up to 6,500 times too small, in slender rods; the section
 #: stress alone up to 11 times, in a closed tube with a thin wall.
 SHARE_FACTOR, SECTION_FACTOR = 20.0, 3.0
 #: Slabs that a part is cut into along each of its main directions, at most.
@@ -64,34 +76,115 @@ def joined_parts(mesh: Mesh) -> np.ndarray:
     return connected_components(link, directed=False)[1]
 
 
-def _thermal_strain(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep) -> np.ndarray | None:
-    """alpha dT at the nodes of every element, (n_tets, 10); None where the result does not say what the temperatures were."""
-    from fea.fem.loads import temperature_change_field, uniform_temperature_change
+def _even_temperature(study: StudySpec) -> float | None:
+    """The temperature (K) that a steady heat study gives every point; None where its conditions leave another one possible.
 
-    from_result = any(isinstance(load, TemperatureFromResult) for load in study.loads)
+    No heat goes in or out, and every fixed, film and surroundings temperature is the same: then that is the temperature everywhere.
+    """
+    if not study.thermal or study.thermal_options.transient or study.temperature_from is not None or study.environment is not None:
+        return None
+    held = set()
+    for condition in study.thermal:
+        if isinstance(condition, FixedTemperature):
+            held.add(float(condition.temperature))
+        elif isinstance(condition, (Convection, Radiation)):
+            held.add(float(condition.ambient_temperature))
+        elif isinstance(condition, HeatFluxLoad) and condition.flux == 0.0 or isinstance(condition, (HeatFlow, InternalHeat)) and condition.power == 0.0:
+            continue
+        else:
+            return None
+    return held.pop() if len(held) == 1 else None
+
+
+def _thermal_strain(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep) -> np.ndarray | None:
+    """alpha dT at the nodes of every element, (n_tets, 10); None where the temperatures are not known to the last digit.
+
+    They come from the study, from what was passed to the solver (``CHANGE_RANGE``), or from the memory of the in-house solver. A temperature
+    that was read back from a file is not used: it is rounded, and a small real gradient reads as an even temperature.
+    """
+    from fea.fem.loads import temperature_change_field, uniform_temperature_change
+    from fea.studies.inhouse import INTEGRATION_POINTS
+
+    uniform, nodal = uniform_temperature_change(mesh, study), None
     change = np.zeros((mesh.n_tets, 10))
-    if from_result and CHANGE_RANGE in step.meta:
+    if any(isinstance(load, TemperatureFromResult) for load in study.loads):
+        if CHANGE_RANGE not in step.meta:
+            return None
         low, high = step.meta[CHANGE_RANGE]
         if not high - low <= FIT * max(abs(low), abs(high)):
             return None
         change += low
-        uniform = uniform_temperature_change(mesh, study)
-        change += 0.0 if uniform is None else uniform[:, None]
-    elif from_result or study.type == StudyType.THERMAL_STRESS:
-        found = step.node_fields.get("temperature")
-        if found is None:
-            return None
-        change += (np.asarray(found, dtype=np.float64) - study.reference_temperature)[mesh.tets]
-        uniform = None if from_result else uniform_temperature_change(mesh, study)  # the field of a step with such a load holds every load
-        nodal = None if from_result else temperature_change_field(mesh, study)
-        change += 0.0 if uniform is None else uniform[:, None]
-        change += 0.0 if nodal is None else nodal[mesh.tets]
     else:
-        uniform, nodal = uniform_temperature_change(mesh, study), temperature_change_field(mesh, study)
-        change += 0.0 if uniform is None else uniform[:, None]
-        change += 0.0 if nodal is None else nodal[mesh.tets]
+        nodal = temperature_change_field(mesh, study)
+    if study.type == StudyType.THERMAL_STRESS:
+        found = step.node_fields.get("temperature")
+        ours = INTEGRATION_POINTS in step.meta
+        # the in-house solver can be handed the temperatures, and the heat conditions then have no part; CalculiX always solves for them
+        solved = not ours or "reaction_heat" in step.node_fields
+        even = _even_temperature(study) if solved else None
+        if even is not None:
+            change += even - study.reference_temperature
+        elif found is not None and ours and np.asarray(found).dtype == np.float64:
+            change += (np.asarray(found) - study.reference_temperature)[mesh.tets]
+        else:
+            return None
+    change += 0.0 if uniform is None else uniform[:, None]
+    change += 0.0 if nodal is None else nodal[mesh.tets]
     alpha = np.array([materials[int(b)].thermal_expansion or 0.0 for b in mesh.body_ids()])
     return change * alpha[np.searchsorted(mesh.body_ids(), mesh.tet_body)][:, None]
+
+
+def _on_flat_triangles(x: np.ndarray, corners: np.ndarray, middles: np.ndarray, tolerance: float) -> np.ndarray:
+    """(n,) whether each point ``x`` lies on one of the triangles (``corners`` (m, 3, 3), ``middles`` (m, 3, 3) of their sides), to ``tolerance`` in m.
+    Only triangles with straight sides count. The nearest few by their centres are looked at, so a yes is sure and a no is not."""
+    from scipy.spatial import cKDTree
+
+    flat = np.linalg.norm(middles - 0.5 * (corners + corners[:, [1, 2, 0]]), axis=2).max(axis=1) <= tolerance
+    corners, out = corners[flat], np.zeros(len(x), dtype=bool)
+    if not len(corners):
+        return out
+    a, u, v = corners[:, 0], corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    normal = np.cross(u, v)
+    size = np.einsum("mi,mi->m", normal, normal)
+    near = np.atleast_2d(cKDTree(corners.mean(axis=1)).query(x, k=min(32, len(corners)))[1].reshape(len(x), -1))
+    for t in near.T:
+        r = x - a[t]
+        off = np.abs(np.einsum("ni,ni->n", r, normal[t])) / np.sqrt(size[t])
+        second = np.einsum("ni,ni->n", np.cross(r, v[t]), normal[t]) / size[t]
+        third = np.einsum("ni,ni->n", np.cross(u[t], r), normal[t]) / size[t]
+        out |= (off <= tolerance) & (np.minimum(np.minimum(second, third), 1.0 - second - third) >= -1e-9)
+    return out
+
+
+def _bonds_close(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], tolerance: float) -> bool:
+    """Do the two sides of every bonded contact lie on each other, to ``tolerance`` in m, so that the bond itself strains nothing?
+
+    Yes where they share their nodes. Else CalculiX ties the nodes of the dependent side to the other one and pulls them over any gap: 1e-6 m between
+    two steel rings of 20 mm makes 3.3 MPa. So each of those nodes has to be at a node of the other side, or on one of its flat triangles.
+    """
+    from scipy.spatial import cKDTree
+
+    from fea.ccx.contact import plan_contacts
+
+    if all(share_nodes(mesh, c) for c in study.contacts):
+        return True
+    for contact, plan in zip(study.contacts, plan_contacts(study, mesh, dict(materials)), strict=True):
+        if plan.method == "shared_nodes":
+            continue
+        one, other = (contact.faces_a, contact.faces_b) if plan.dependent == "a" else (contact.faces_b, contact.faces_a)
+        x, there = mesh.nodes[mesh.face_nodes(list(one.ids))], mesh.nodes[mesh.face_nodes(list(other.ids))]
+        apart = cKDTree(there).query(x)[0] > tolerance
+        if apart.any():
+            tris = mesh.nodes[mesh.tris[mesh.face_tris(list(other.ids))]]
+            if not _on_flat_triangles(x[apart], tris[:, :3], tris[:, 3:], tolerance).all():
+                return False
+    return True
+
+
+def share_nodes(mesh: Mesh, contact: Contact) -> bool:
+    """Whether the two sides of a contact are one mesh there: the smaller side has all its nodes in common with the other."""
+    a, b = mesh.face_nodes(list(contact.faces_a.ids)), mesh.face_nodes(list(contact.faces_b.ids))
+    return int(np.intersect1d(a, b, assume_unique=True).size) == min(a.size, b.size)
 
 
 def free_of_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep) -> bool:
@@ -100,19 +193,27 @@ def free_of_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materia
     Shown: no force, pressure, moment or gravity acts, and for every part there is a rigid motion that, with the free expansion of the part,
     meets every support. The expansion is ``c r + (g . r) r - g |r|^2 / 2`` for a thermal strain ``c + g . r`` (the same in every direction,
     linear in space, the same function in all materials of the part). Glued parts have to share one motion. A part under equal pressure from all
-    sides is not free of stress; only its von Mises stress is zero. Where nothing in the study acts, the result has to be zero exactly.
+    sides is not free of stress; only its von Mises stress is zero. Where nothing in the study acts, the result has to be zero exactly. A bond
+    counts as straining nothing only where its two sides lie on each other (``_bonds_close``).
     """
     from fea.fem.constraints import build_constraints
 
     if study.type not in AT_REST or study.rigid_walls or study.general_contact is not None or any(c.kind != "bonded" for c in study.contacts):
         return False
+    if acts_from_extra(study):
+        return False
     if any(not isinstance(load, (TemperatureChange, *TEMPERATURE_FIELD_LOADS)) for load in study.loads):
         return False
-    if len({getattr(x, "amplitude", None) for x in (*study.loads, *study.supports)}) > 1:
-        return False  # the loads and supports need not be at full size together
+    if study.type == StudyType.QUASI_STATIC and len({getattr(x, "amplitude", None) for x in (*study.loads, *study.supports)}) > 1:
+        return False  # the loads and supports need not be at full size together; the static types take every one in full
     try:
         strain = _thermal_strain(mesh, study, materials, step)
         rows = build_constraints(mesh, study, require_restraint=False).rows
+        if study.contacts and strain is not None and np.isfinite(strain).all():
+            size = float(np.linalg.norm(np.ptp(mesh.nodes, axis=0)))
+            rounding = 8.0 * np.finfo(np.float64).eps * float(np.abs(mesh.nodes).max())
+            if not _bonds_close(mesh, study, materials, FIT * float(np.abs(strain).max()) * size + rounding):
+                return False
     except FeaError:
         return False
     if strain is None or not np.isfinite(strain).all() or rows is None:
@@ -240,6 +341,18 @@ def _section_stress(mesh: Mesh, own: np.ndarray, left: np.ndarray, held: np.ndar
                 bending = abs(float(about @ axes[:, 1])) * per_moment[0] + abs(float(about @ axes[:, 0])) * per_moment[1]
                 worst = max(worst, float(np.linalg.norm(force[i]) / area + bending + abs(float(about @ direction)) * per_moment.max()))
     return worst
+
+
+def free_imbalance(mesh: Mesh, stress_ip: np.ndarray, loads: np.ndarray, free: Any, about: np.ndarray) -> np.ndarray:
+    """What the solve left out of balance where nothing holds the part: the resultant [Fx, Fy, Fz, Mx, My, Mz] about ``about``, in N and N m.
+
+    The forces that a stress puts on the nodes of an element add up to nothing, so loads, reactions and this resultant together are zero, to
+    rounding: whatever is missing beyond that is an error of the loads or of the reactions. The reactions are not looked at. ``loads`` (n_nodes, 3) are
+    the mechanical loads in N, ``free`` the matrix (n_dof, n_free) of the free directions (``fea.fem.constraints.Constraints.T``).
+    """
+    out = (_nodal_forces(mesh, stress_ip, np.arange(mesh.n_tets))[0] - loads).ravel()
+    left = np.asarray(free @ (free.T @ out)).reshape(-1, 3)
+    return np.concatenate([left.sum(axis=0), np.cross(mesh.nodes - about, left).sum(axis=0)])
 
 
 def solve_error(mesh: Mesh, stress: np.ndarray, stress_ip: np.ndarray, node: int, peak: float, loads: np.ndarray, reaction: np.ndarray | None,

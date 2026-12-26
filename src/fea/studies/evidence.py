@@ -52,9 +52,11 @@ from fea.core.study import (
     Convection,
     Displacement,
     FixedTemperature,
+    ForceLoad,
     HeatFlow,
     HeatFluxLoad,
     InternalHeat,
+    PressureLoad,
     Radiation,
     StudySpec,
     StudyType,
@@ -120,7 +122,7 @@ from fea.studies.gates import (
     temperature_range_gate,
     thermal_balance_gate,
 )
-from fea.studies.stress_error import free_of_stress, solve_error
+from fea.studies.stress_error import free_imbalance, free_of_stress, share_nodes, solve_error
 from fea.studies.symmetry import SymmetryEvidence, symmetry_evidence
 
 log = logging.getLogger(__name__)
@@ -200,6 +202,17 @@ PRESSED, PRESSED_SAFETY = 10.0, 3.0
 #: The most pressure, as a share of the von Mises stress, that a free surface can hold (two equal stresses along it). Up to here the reading on
 #: the whole stress stands as measured on such parts; from a pressure as large as the von Mises stress on, the one on the shape-changing part counts.
 SURFACE_PRESSURE = 2.0 / 3.0
+#: The same error of the pressure stands in a nearly incompressible part whose peak is under little pressure: the reading is also widened by the
+#: stiffness against a change of volume over the one against a change of shape (K / 3G, for the same strain), step by step in its logarithm from
+#: 1 at the first value (a Poisson ratio of 0.467) to ``PRESSED_SAFETY`` at the second (0.498).
+VOLUME_STIFF = (5.0, 100.0)
+#: On a face without a support the stress across the surface is known: it is the load on it, or nothing. How far the stress found misses it at
+#: the peak, over the peak, times this, is a second reading of the error there. The larger one is stated, but
+#: only the energy can fail a peak. The energy of the elements at the peak is an average over them, and a stress at a curved surface is off by
+#: more: Lame's tubes and balls (3,400 cases, 1 to 5 elements through the wall, Poisson ratios 0.3 to 0.4999, pressed inside, outside or both)
+#: had an error above the band in 932 of 1,714 passes, and with this reading and ``VOLUME_STIFF`` in none of 1,404. The price is 110 of 1,514
+#: right results that passed and are now a warning. Where the miss set the reading, the true error was at most 2.15 times the miss.
+TRACTION_SAFETY = 1.8
 #: Error of the peak that the solve may have left, by ``fea.studies.stress_error.solve_error``: above it the value can be error alone. True zeros
 #: gave 0.34 and more, whatever the solver, the mesh and the size of the number, and so did every stress that was wrong by a quarter or more.
 SOLVE_LIMIT = 0.2
@@ -446,6 +459,11 @@ class PeakStressEvidence:
     peak: float = 0.0  # Pa
     location: dict[str, Any] = field(default_factory=dict)  # for the gate's message: face or feature, node, point
     error_at_peak: float | None = None  # relative energy-norm error of the elements at the peak node
+    #: The part of the mesh in ``error_at_peak``, when the larger part is what the solve may have left; None when the mesh has the larger one.
+    mesh_error_at_peak: float | None = None
+    #: The part of the mesh by the energy alone, when a wider reading (``TRACTION_SAFETY``, ``VOLUME_STIFF``) is larger; only this one can fail the peak.
+    energy_error_at_peak: float | None = None
+    solve_not_checked: str = ""  # why an in-house linear result could not be asked what its solve left; empty when it was, or for another result
     no_estimate: str = ""  # why there is no error estimate although the stress could be read; empty when there is one
     relative_error: float | None = None  # the same for the whole model (the Zienkiewicz-Zhu estimate)
     singular: str = ""  # why the peak is a suspected singularity; empty when it is not
@@ -484,7 +502,12 @@ class PeakStressEvidence:
         if self.unusable:
             check = stress_peak_gate(math.nan, fidelity=fidelity, unusable=self.unusable, defaults=defaults)
             return [_with(check, {"unusable": self.unusable, **self.details})]
-        check = stress_peak_gate(self.peak, self.location, self.error_at_peak, self.singular or False,
+        by_solve = self.mesh_error_at_peak is not None
+        of_mesh = self.mesh_error_at_peak if by_solve else self.error_at_peak
+        wider = self.energy_error_at_peak is not None
+        check = stress_peak_gate(self.peak, self.location, self.energy_error_at_peak if wider else of_mesh, self.singular or False,
+                                 cautious_error=of_mesh if wider else None,
+                                 solve_error=self.error_at_peak if by_solve else None, solve_not_checked=self.solve_not_checked,
                                  fidelity=fidelity, singular_kind=self.singular_kind or "geometry", at_yield=self.at_yield,
                                  plastic_strain=self.plastic_strain, cut_from=self.cut_from, zero_within=self.zero_within,
                                  largest_component=self.largest_component, hidden_by=self.hidden_by, stress_free=self.stress_free,
@@ -496,7 +519,8 @@ class PeakStressEvidence:
             zero = {**zero, "unsolved": True}
         more = ({PEAK_STRESS_SOURCE: self.peak_source or AT_INTEGRATION_POINTS, "max_plastic_strain": self.plastic_strain,
                  "capped_by_yield": True} if self.at_yield else {})
-        return [_with(check, {"peak": self.peak, "error_at_peak": self.error_at_peak,
+        return [_with(check, {"peak": self.peak, "error_at_peak": self.error_at_peak, **({"mesh_error_at_peak": self.mesh_error_at_peak} if by_solve else {}),
+                              **({"energy_error_at_peak": self.energy_error_at_peak} if wider else {}),
                               "relative_error": self.relative_error, "singular": bool(self.singular),
                               "singular_kind": self.singular_kind or None, **more, **zero, **self.details})]
 
@@ -890,7 +914,8 @@ def _thermal_force_sum(mesh: Mesh, study: StudySpec, materials: Mapping[int, Mat
 
 #: What a solve leaves of the forces of the thermal strain in the reactions, as a share of their sum. A direct solver in double precision left at
 #: most 3.5e-13 (a foil of 1/10,000 of its length); an iterative one, and FP32 with refinement, at most 0.5 times the relative residual it stopped
-#: at (102 cases, tolerances 1e-10 and 1e-8, walls down to 0.01 mm, Poisson ratios to 0.4999).
+#: at (102 cases, tolerances 1e-10 and 1e-8, walls down to 0.01 mm, Poisson ratios to 0.4999). Beside a load the second is only the most that is
+#: allowed: where the forces of the result can be balanced at the nodes, what the solve left is measured (``fea.studies.stress_error.free_imbalance``).
 DIRECT_LEFT, ITERATIVE_LEFT = 1e-12, 5.0
 
 
@@ -905,7 +930,10 @@ def equilibrium_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, M
 
     A thermal strain acts with forces that are far larger than a small load beside it, and the solver leaves a share of them (``DIRECT_LEFT``,
     or ``ITERATIVE_LEFT`` times ``residual``, that of an iterative solve). It goes to the gate as ``round_off``: without a load the reactions
-    themselves can be that alone (and are, below ``round_off_band``); beside a load it says how finely the balance can be judged.
+    themselves can be that alone (and are, below ``round_off_band``); beside a load it says how finely the balance can be judged. The allowance of
+    an iterative solve is ten times what it leaves and more, so beside a load the forces left at the free nodes are added up instead. They are exactly
+    what loads and reactions miss: an imbalance that is another one is not the solver's, and is judged as with a direct solver, so a missing
+    reaction is not hidden behind the thermal forces of a hot part next to it.
     """
     from fea.fem.loads import resultant
 
@@ -932,7 +960,19 @@ def equilibrium_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[int, M
     if reaction is not None:
         try:
             share = max(d.round_off_band if load_sum == 0.0 else DIRECT_LEFT, ITERATIVE_LEFT * residual)
-            round_off = share * _thermal_force_sum(mesh, study, materials, step)
+            thermal = _thermal_force_sum(mesh, study, materials, step)
+            round_off = share * thermal
+            if thermal > 0.0 and load_sum > 0.0 and residual > 0.0 and _forces_known(mesh, step, study) == "":
+                from fea.fem.constraints import build_constraints
+
+                values = np.asarray(step.elem_fields["stress_ip"], dtype=np.float64)
+                left = free_imbalance(mesh, values, loads, build_constraints(mesh, study, require_restraint=False).T, about)
+                size = float(np.linalg.norm(hi - lo))
+                floor = DIRECT_LEFT * thermal
+                more = np.array([*force, *moment]) + np.array(reacted) + left  # what the solve does not explain
+                explained = max(np.linalg.norm(more[:3]), np.linalg.norm(more[3:]) / size) <= floor
+                if np.isfinite(left).all():
+                    round_off = min(round_off, floor + (max(float(np.linalg.norm(left[:3])), float(np.linalg.norm(left[3:])) / size) if explained else 0.0))
         except FeaError as exc:
             log.debug("the rounding error of the reactions could not be told: %s", exc)
     if load_sum == 0.0:
@@ -1275,12 +1315,13 @@ def _shape_energy(mesh: Mesh, materials: Mapping[int, Material], values: np.ndar
 
 
 def _error_at_peak(mesh: Mesh, materials: Mapping[int, Material], stress: np.ndarray, node: int, peak: float, stress_ip: Any, estimate: Any,
-                   around: np.ndarray, d: GateDefaults) -> tuple[float, float | None]:
-    """The relative error in the elements at the peak, and the pressure (Pa) there when the peak may be error alone beside it, else None.
+                   around: np.ndarray, d: GateDefaults) -> tuple[float, float, float | None]:
+    """The relative error in the elements at the peak, the same widened for a nearly incompressible material, and the pressure (Pa) there when the peak may be error alone beside it, else None.
 
     The estimated error is measured twice, against the whole stress and against its shape-changing part alone, which is all that a von Mises
     stress shows, and the larger counts: beside a large pressure the first says how good the pressure is. ``PRESSED`` widens it there. With no more
     pressure than a free surface holds (``SURFACE_PRESSURE``) the first stands alone, and in between the second comes in step by step.
+    The widened value brings the second in and widens it whatever the pressure (``VOLUME_STIFF``).
     The peak may be error alone when it is below ``HIDDEN_STRESS`` of the pressure and the second is above ``estimator_max_reliable``.
     """
     pressure = abs(float(stress[node, :3].sum())) / 3.0
@@ -1288,30 +1329,105 @@ def _error_at_peak(mesh: Mesh, materials: Mapping[int, Material], stress: np.nda
     energy = float(np.sum(np.asarray(estimate.element_energy_norm)[around] ** 2))
     whole = math.sqrt(err / (err + energy)) if err + energy > 0.0 else 0.0
     if stress_ip is None or not peak > 0.0:
-        return whole, None
+        return whole, whole, None
     own = float(_shape_energy(mesh, materials, np.asarray(stress_ip, dtype=np.float64), around).sum())
     shape = math.sqrt(err / (err + own)) if err + own > 0.0 else 0.0
     hidden = peak < HIDDEN_STRESS * pressure and float(estimate.relative_error) <= d.estimator_max_reliable < shape
     widen = 1.0 + (PRESSED_SAFETY - 1.0) * min(max((pressure / peak - 1.0) / (PRESSED - 1.0), 0.0), 1.0)
     share = min(max((pressure / peak - SURFACE_PRESSURE) / (1.0 - SURFACE_PRESSURE), 0.0), 1.0)
-    reading = whole + share * max(shape - whole, 0.0)
-    return min(widen * reading, max(1.0, whole)), pressure if hidden else None
+    nu = max(materials[int(body)].poisson_ratio for body in np.unique(mesh.tet_body[around]))
+    low, high = (math.log(v) for v in VOLUME_STIFF)
+    stiff = min(max((math.log(max(2.0 * (1.0 + nu) / (9.0 * (1.0 - 2.0 * nu)), 1e-3)) - low) / (high - low), 0.0), 1.0)
+
+    def reading(widen: float, share: float) -> float:
+        return min(widen * (whole + share * max(shape - whole, 0.0)), max(1.0, whole))
+
+    wide = reading(max(widen, 1.0 + (PRESSED_SAFETY - 1.0) * stiff), max(share, min((PRESSED_SAFETY - 1.0) * stiff, 1.0)))
+    return reading(widen, share), wide, pressure if hidden else None
+
+
+def _missed_traction(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep, stress: np.ndarray, node: int, around: np.ndarray,
+                     ) -> float | None:
+    """How far (Pa) the stress at a node misses the load on the faces it lies on; None where no such face tells it.
+
+    A face with a support or a contact has a traction that nobody gave, and so has one with a moment. Where two faces ask for tractions that no
+    stress can give together (the edge of a pressed patch, or a shear that ends at an edge) the miss is no error of the mesh, and nor is it at a
+    node that two bodies share, whose stress is a mean of two. Where the loads of the study and the reactions do not add up to nothing, other loads
+    act than the study names, and it cannot say what is on a face either.
+    """
+    from fea.fem.elemgeom import tri_geometry
+    from fea.fem.loads import face_area
+
+    linear = (StudyType.STATIC, StudyType.THERMAL_STRESS, StudyType.BUCKLING, StudyType.NONLINEAR_STATIC)  # the others can hold loads in time
+    if study.type not in linear or _not_small_static(study, step) or len(np.unique(mesh.tet_body[around])) > 1:
+        return None
+    rows = np.flatnonzero((mesh.tris == node).any(axis=1))
+    outside = [int((np.isin(mesh.tets[around, :4], mesh.tris[row, :3]).sum(axis=1) == 3).sum()) == 1 for row in rows]
+    rows = rows[np.array(outside, dtype=bool)]
+    held = {int(i) for s in study.supports if hasattr(s, "faces") for i in s.faces.ids}
+    held |= {int(i) for c in study.contacts for i in (*c.faces_a.ids, *c.faces_b.ids)}
+    reaction = _node_field(mesh, step, "reaction_force", 3)
+    if reaction is None:
+        return None
+    if np.any(reaction[node]) and not held & set(mesh.tri_face[rows].tolist()):
+        return None  # an edge is held there
+    corners = np.array([[0, 0], [1, 0], [0, 1], [0.5, 0], [0.5, 0.5], [0, 0.5]])  # the nodes of a triangle, in its own coordinates
+    found = []
+    for face in np.unique(mesh.tri_face[rows]):
+        loads = [x for x in study.loads if hasattr(x, "faces") and int(face) in x.faces.ids]
+        if int(face) in held or any(not isinstance(x, (ForceLoad, PressureLoad)) for x in loads):
+            continue
+        own = mesh.tris[rows[mesh.tri_face[rows] == face]]
+        _, area, normals, _ = tri_geometry(mesh.nodes, own, corners, np.full(6, 1.0 / 12.0))
+        at = own == node
+        normal = (normals[at] * area.sum(axis=1)[:, None]).sum(axis=0)
+        length = float(np.linalg.norm(normal))
+        if not length > 0.0:
+            continue
+        normal = normal / length
+        load = np.zeros(3)
+        for x in loads:
+            load += -float(x.magnitude) * normal if isinstance(x, PressureLoad) else np.asarray(x.vector, dtype=np.float64) / face_area(mesh, sorted(x.faces.ids))
+        found.append((normal, float(step.value) * load))
+    if not found:
+        return None
+    acting = _mechanical_loads(mesh, study, materials, step)
+    if float(np.linalg.norm((acting + reaction).sum(axis=0))) > 0.01 * float(np.linalg.norm(acting, axis=1).sum() + np.linalg.norm(reaction, axis=1).sum()):
+        return None
+    size = max(float(np.linalg.norm(t)) for _, t in found)
+    for i, (n, t) in enumerate(found):
+        for m, s in found[:i]:
+            if abs(float(m @ t) - float(n @ s)) > 0.01 * size or float(n @ m) > 0.9 and float(np.linalg.norm(t - s)) > 0.01 * size:
+                return None
+    tensor = np.asarray(stress[node], dtype=np.float64)[[0, 3, 5, 3, 1, 4, 5, 4, 2]].reshape(3, 3)
+    return max(float(np.linalg.norm(tensor @ n - t)) for n, t in found)
+
+
+def _forces_known(mesh: Mesh, step: ResultStep, study: StudySpec) -> str | None:
+    """Why the forces of an in-house linear static step cannot be balanced at the nodes; empty when they can. None: the step is not one of those.
+
+    The step says how many points its stress has (``INTEGRATION_POINTS``), which CalculiX results do not. A bond between shared nodes adds no force.
+    """
+    from fea.studies.inhouse import INTEGRATION_POINTS
+
+    if study.type not in (StudyType.STATIC, StudyType.THERMAL_STRESS, StudyType.BUCKLING) or step.kind != "static" or INTEGRATION_POINTS not in step.meta:
+        return None
+    if step.elem_fields.get("stress_ip") is None:
+        return "the result holds no stress at the integration points"
+    if study.supports and step.node_fields.get("reaction_force") is None:
+        return "the result holds no reaction forces"
+    if any(c.kind != "bonded" or not share_nodes(mesh, c) for c in study.contacts):
+        return "the forces of its contacts are not in the result"
+    return ""
 
 
 def _left_by_the_solve(mesh: Mesh, materials: Mapping[int, Material], step: ResultStep, study: StudySpec, stress: np.ndarray, node: int, peak: float,
                     ) -> float | None:
     """``solve_error`` of a linear static step of the in-house solver; None where the loads and reactions of the result are not all the forces."""
-    from fea.studies.inhouse import INTEGRATION_POINTS
-
-    linear = study.type in (StudyType.STATIC, StudyType.THERMAL_STRESS, StudyType.BUCKLING) and step.kind == "static"
-    values = step.elem_fields.get("stress_ip")
-    if not linear or study.contacts or values is None or INTEGRATION_POINTS not in step.meta:
+    if _forces_known(mesh, step, study) != "":
         return None
-    reaction = _node_field(mesh, step, "reaction_force", 3)
-    if reaction is None and study.supports:
-        return None
-    return solve_error(mesh, stress, np.asarray(values, dtype=np.float64), node, peak, _mechanical_loads(mesh, study, materials, step), reaction,
-                       heated=_has_thermal_strain(study, step))
+    return solve_error(mesh, stress, np.asarray(step.elem_fields["stress_ip"], dtype=np.float64), node, peak, _mechanical_loads(mesh, study, materials, step),
+                       _node_field(mesh, step, "reaction_force", 3), heated=_has_thermal_strain(study, step))
 
 
 def zero_stress(mesh: Mesh, materials: Mapping[int, Material], stress: np.ndarray, measure: np.ndarray, stress_ip: Any,
@@ -1380,7 +1496,7 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
     A von Mises stress that is zero to within the error of the result (``zero_stress``) has no peak: where its largest value
     sits is chance, so the screen is not asked and the record says ``zero_within``. One that may be error alone beside a much
     larger pressure gets no band and says so (``hidden_by``), and so does one that may be the error of the solve (``unsolved``, above
-    ``SOLVE_LIMIT``); below that, the error at the peak is at least the one that the solve left.
+    ``SOLVE_LIMIT``); below that, the error at the peak is at least the one that the solve left, and where that is the larger one the check names the solver.
     """
     from fea.fem import error, recovery
     from fea.results import singular as rule
@@ -1431,11 +1547,20 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         unsolved = left if left is not None and not left <= SOLVE_LIMIT else None
         if left is not None:
             notes["solve_error"] = left
-        hidden = None
+        unchecked = "" if zero else _forces_known(mesh, step, study) or ""
+        if unchecked:
+            notes["solve_not_checked"] = unchecked
+        hidden = of_mesh = by_energy = None
         if estimate is not None:
-            local, hidden = _error_at_peak(mesh, materials, stress, node, peak, stress_ip, estimate, around, d)
+            energy, local, hidden = _error_at_peak(mesh, materials, stress, node, peak, stress_ip, estimate, around, d)
             hidden = None if zero else hidden
-            local = local if left is None or unsolved is not None else max(local, left)
+            missed = None if zero else _missed_traction(mesh, study, materials, step, stress, node, around)
+            if missed is not None and peak > 0.0:
+                notes["missed_traction"] = missed / peak
+                local = max(local, min(TRACTION_SAFETY * missed / peak, 1.0))
+            by_energy = energy if local > energy else None
+            if left is not None and unsolved is None and left > local:
+                of_mesh, local = local, left
             total = float(estimate.relative_error)
             notes["elements_at_peak"] = int(len(around))
         else:
@@ -1470,7 +1595,8 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
                  steep_peak_growth=d.steep_peak_growth, sliding_support_safe_angle_deg=d.sliding_support_safe_angle_deg)
     if screen_only:
         notes["step"] = step.label or step.kind
-    return PeakStressEvidence(peak=float(found["value"]), location=_location(found), error_at_peak=local,
+    return PeakStressEvidence(peak=float(found["value"]), location=_location(found), error_at_peak=local, mesh_error_at_peak=of_mesh, energy_error_at_peak=by_energy,
+                              solve_not_checked=unchecked,
                               no_displacement_band=STRESS_FREE_NO_DISPLACEMENT if free else UNSOLVED_NO_BAND if unsolved is not None else "",
                               stress_free=free, unsolved=unsolved,
                               relative_error=total, no_estimate=why_none, singular=singular, singular_kind=kind,

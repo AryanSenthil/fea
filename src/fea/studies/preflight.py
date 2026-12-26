@@ -80,6 +80,7 @@ from fea.studies.describe import (
 from fea.studies.extras import (
     ENGINES,
     LINEAR_OPTIONS,
+    can_touch,
     engine_of,
     engine_that_reads,
     keys_read,
@@ -1768,15 +1769,9 @@ def _near(key: str, known: Collection[str]) -> str:
     return f" (did you mean '{match[0]}'?)" if match else ""
 
 
-def _can_touch(study: StudySpec) -> bool:
-    """Whether an explicit run of the study has anything that can touch."""
-    extra = study.solver.extra
-    return bool(study.contacts or study.general_contact is not None or study.rigid_walls or extra.get("explicit_rigid_walls") or extra.get("explicit_general_contact"))
-
-
 def _contact_penalty(run: _Run) -> None:
     """A contact stiffness far outside what was measured: the run then fails in words about the time step, or the contact is soft."""
-    if run.engine != "explicit" or not _can_touch(run.study):
+    if run.engine != "explicit" or not can_touch(run.study):
         return
     extra, (lo, hi) = run.study.solver.extra, run.limits.contact_penalty_range
     given = [("solver.extra.explicit_contact_penalty", extra.get("explicit_contact_penalty"))]
@@ -1932,7 +1927,7 @@ def _unused_in_house(run: _Run, engine: str, runs_on: str, keys: list[str]) -> l
         if run.type == _S.BUCKLING and accuracy > 1e-10 and accuracy != BucklingOptions().accuracy:  # fea.studies.inhouse_structural.EIGEN_TOLERANCE
             out.append(([f"buckling.accuracy = {accuracy:g}"], "the in-house solver works to 1e-10 unless a smaller number is given", "Leave it out: the factors are more accurate than asked.", "warn"))
     contact = [k for k in keys if k.startswith("explicit_contact_")] if engine == "explicit" else []
-    if contact and not _can_touch(study):
+    if contact and not can_touch(study):
         out.append(([_key(run, k) for k in contact], "nothing can touch in this study", "Add a contact, a rigid wall or general contact, or leave it out.", "warn"))
     return out
 

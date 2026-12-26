@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # the study contract describes itself from these tables
+    from fea.core.study import StudySpec
 
 Options = Mapping[str, tuple[Any, str]]
 
@@ -78,6 +81,24 @@ def keys_read(engine: str, study_type: str) -> frozenset[str]:
 def engine_that_reads(key: str) -> str | None:
     """The engine whose table holds the key, or None when no engine reads it."""
     return next((engine for engine, table in option_tables().items() if key in table), None)
+
+
+#: Keys of the explicit engine that put something into an event that moves or loads the parts, as a field of the study would, and those of
+#: them that parts can touch. A test holds the first against the table of the engine.
+ACTING_KEYS = ("explicit_initial_velocity", "explicit_rigid_walls", "explicit_general_contact", "explicit_body_acceleration")
+TOUCHING_KEYS = ("explicit_rigid_walls", "explicit_general_contact")
+
+
+def acts_from_extra(study: StudySpec) -> tuple[str, ...]:
+    """The keys of ``solver.extra`` that load, move or stop the parts of an event (``ACTING_KEYS``); empty in every other study type."""
+    if str(study.type) not in ("quasi_static", "dynamic"):
+        return ()
+    return tuple(key for key in ACTING_KEYS if study.solver.extra.get(key))
+
+
+def can_touch(study: StudySpec) -> bool:
+    """Whether an explicit run of the study has anything that can touch, by field or by key."""
+    return bool(study.contacts or study.general_contact is not None or study.rigid_walls or any(study.solver.extra.get(key) for key in TOUCHING_KEYS))
 
 
 _OLDER = re.compile(r"older name of ([a-z_]+(?:\.[a-z_]+)?)")

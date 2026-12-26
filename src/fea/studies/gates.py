@@ -1197,6 +1197,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      at_yield: bool = False, plastic_strain: float | None = None, cut_from: float | None = None,
                      zero_within: Literal["", "mesh", "rounding"] = "", largest_component: float | None = None,
                      hidden_by: float | None = None, stress_free: bool = False, unsolved: float | None = None,
+                     solve_error: float | None = None, solve_not_checked: str = "", cautious_error: float | None = None,
                      defaults: GateDefaults | None = None) -> Check:
     """Say whether the headline stress can be trusted, or sits on a suspected singularity.
 
@@ -1236,6 +1237,14 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
     ``stress_free``: with ``zero_within``, the study itself shows that the true stress is zero, so the largest value is the error of the
     calculation, however large. ``unsolved`` is the relative error that the solve left in the peak, estimated
     from the forces out of balance at the nodes, when it is above ``fea.studies.evidence.SOLVE_LIMIT``: the value can be the error of the solve alone, and nobody can tell. A warning without an error, as above.
+
+    ``cautious_error`` is a second, wider reading of the error of the mesh at the peak, when it is larger than ``discretisation_error_at_peak``: how
+    far the stress misses the load on the surface there, or the estimate widened for a nearly incompressible material. It is stated as the error and
+    takes a pass away, but does not fail by itself, because it is often several times the true error.
+
+    ``solve_error`` is that same estimate below that limit, when it is larger than both. It is the error that is
+    stated then, and at most a warning that names the solver: a finer mesh does not help, and the estimate is a cautious one. Only an error of
+    the mesh that fails by itself fails. ``solve_not_checked`` says why an in-house linear result could not be asked for it: a sentence more.
     """
     d = _d(defaults)
     _check_fidelity(fidelity)
@@ -1290,6 +1299,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
         hidden += (" The forces of this stress do not balance at the nodes: what is left over can change it by "
                    f"{percent_text(unsolved) if unsolved < 1.0 else 'as much as the value itself'}, so it can be the error of the solve alone, and this result cannot tell whether there is a stress. It happens where a part moves far as a whole or expands freely "
                    "beside a small load, and most with an iterative solver.")
+    unchecked = f" What the solver itself left in it could not be checked: {solve_not_checked}." if solve_not_checked else ""
     if is_singular_suspect:
         if singular_kind not in SINGULAR_ADVICE:
             raise InputError(f"unknown kind of singularity '{singular_kind}'", code="bad_singular_kind",
@@ -1299,16 +1309,16 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
             return Check(name=STRESS_PEAK, unit=RATIO, status=d.support_rim_peak_status, value=None, limit=None,
                          message=f"{head} sits at the rim of a support ({why}): the stress there has no converged "
                                  "value and keeps rising as the mesh is refined, so no stress band is given. "
-                                 f"{SINGULAR_ADVICE['support']}{hidden}")
+                                 f"{SINGULAR_ADVICE['support']}{hidden}{unchecked}")
         if singular_kind == "load":
             return Check(name=STRESS_PEAK, unit=RATIO, status=d.load_edge_peak_status, value=None, limit=None,
                          message=f"{head} sits at the edge of a load ({why}): the stress there has no converged value and "
                                  "keeps rising slowly as the mesh is refined, so no stress band is given. "
-                                 f"{SINGULAR_ADVICE['load']}{hidden}")
+                                 f"{SINGULAR_ADVICE['load']}{hidden}{unchecked}")
         return Check(name=STRESS_PEAK, unit=RATIO, status=d.singular_peak_status, value=None, limit=None,
                      message=f"{head} sits on a suspected singularity ({why}): it is not converged and keeps rising "
                              f"as the mesh is refined, so it is not a usable number. {SINGULAR_ADVICE[singular_kind]} "
-                             f"{STILL_HOLDS}{hidden}")
+                             f"{STILL_HOLDS}{hidden}{unchecked}")
     if hidden:
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
                      message=f"{head} is unverified.{hidden} No stress band is given. {'Use a direct solver in double precision, or move the part by less.' if unsolved is not None else 'If the peak falls on a finer mesh, it was error.'}")
@@ -1317,14 +1327,26 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      message=f"{head}: its discretisation error is unknown, so the peak is unverified.")
     err = abs(float(discretisation_error_at_peak))
     status = _grade(err, lo, hi)
+    if cautious_error is not None and cautious_error > err:
+        err = float(cautious_error)
+        status = "warn" if status == "pass" and _grade(err, lo, hi) != "pass" else status
+    if solve_error is not None and solve_error > err and status != "fail" and _grade(solve_error, lo, hi) != "pass":
+        return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=float(solve_error), limit=lo,
+                     message=f"{head} is only roughly known: the solver may have left an error of {percent_text(solve_error)} there (limit "
+                             f"{percent_text(lo)}), estimated with caution from the forces that do not balance at the nodes. The estimated error of the mesh "
+                             f"is {percent_text(err)}, so a finer mesh does not help: use a direct solver in double precision, or move the part by less.")
+    err = err if solve_error is None or status == "fail" else max(err, float(solve_error))
     if status == "pass":
         msg = f"{head} is resolved: estimated error there {percent_text(err)} (limit {percent_text(lo)})."
     elif status == "warn":
         msg = f"{head} is only roughly resolved: estimated error there {percent_text(err)} (limit {percent_text(lo)})."
+        if cautious_error is not None:
+            msg += (" This is the wider of two readings: how far the stress misses the load on the surface there, or the usual estimate made larger for a "
+                    "nearly incompressible material. A finer mesh at the peak settles it.")
     else:
         msg = (f"{head} is not resolved: estimated error there {percent_text(err)} (limit {percent_text(lo)}). "
                "Refine the mesh at the peak.")
-    return Check(name=STRESS_PEAK, unit=RATIO, status=status, message=msg, value=err, limit=lo)
+    return Check(name=STRESS_PEAK, unit=RATIO, status=status, message=msg + unchecked, value=err, limit=lo)
 
 
 # --------------------------------------------------------------------------- buckling

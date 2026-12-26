@@ -64,6 +64,7 @@ from fea.studies.describe import (
     material_display_name,
     moving_air,
 )
+from fea.studies.extras import can_touch
 from fea.studies.gates import HEALING_APPROVED_CODE, healing_assumptions
 from fea.studies.preflight import material_yield, study_flags, sudden_items, untimed_items
 
@@ -459,7 +460,7 @@ def features(study: StudySpec, facts: StudyFacts) -> dict[str, bool]:
         envelope_mesh=bool(meta.get("envelope_m")),  # a mesher that may move the surface within an envelope
         straight_mesh=meta.get("curved") is False,
         explicit=t in (_S.QUASI_STATIC, _S.DYNAMIC) and study.transient is not None and study.transient.scheme == "explicit",
-        loose_parts_touch=(t == _S.DYNAMIC and study.transient is not None and study.transient.scheme == "explicit" and _can_touch(study)
+        loose_parts_touch=(t == _S.DYNAMIC and study.transient is not None and study.transient.scheme == "explicit" and can_touch(study)
                            and (multi or not study.supports)),
         in_time=t in (_S.QUASI_STATIC, _S.DYNAMIC) or (t in THERMAL and study.thermal_options.transient),
         # with small deformation every pressure is dead: the row on its direction then says that it was asked for
@@ -871,12 +872,6 @@ def _why_on_cpu(study: StudySpec, provenance: Provenance, name: str) -> str:
     return "; the notes of the run say why" if notes else ""
 
 
-def _can_touch(study: StudySpec) -> bool:
-    """Whether an explicit run of the study has anything that can touch."""
-    extra = study.solver.extra
-    return bool(study.contacts or study.general_contact is not None or study.rigid_walls or extra.get("explicit_rigid_walls") or extra.get("explicit_general_contact"))
-
-
 def _has_friction(study: StudySpec) -> bool:
     """Whether any contact or wall of an explicit run of the study has friction: named pairs, general contact and rigid walls, by either name."""
     extra, asked = study.solver.extra, study.general_contact
@@ -901,7 +896,7 @@ def _idle_event_keys(study: StudySpec) -> dict[str, str]:
         out.update(dict.fromkeys(_changed_keys(study, table, "explicit_quasi_static_steps"), "only a quasi-static event raises the mass to get down to a number of steps"))
     elif study.solver.extra.get("explicit_mass_scaling_dt") is not None:
         out.update(dict.fromkeys(_changed_keys(study, table, "explicit_quasi_static_steps"), "solver.extra['explicit_mass_scaling_dt'] gives the time step itself"))
-    if not _can_touch(study):
+    if not can_touch(study):
         out.update({k: "nothing can touch in this study" for k in study.solver.extra if k.startswith("explicit_contact_")})
     elif not _has_friction(study):
         out.update(dict.fromkeys(_changed_keys(study, table, "explicit_contact_friction_stiffness"), "no contact and no wall has friction"))

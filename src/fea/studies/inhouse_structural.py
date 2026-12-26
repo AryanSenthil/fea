@@ -581,7 +581,7 @@ def run_thermal_stress(run: Run) -> Output:
     step.elem_fields["strain_ip"] = solution.strain_ip
     if error is not None:
         step.elem_fields["stress_error"] = error
-    step.meta["stress_error_relative"] = relative_error
+    step.meta.update({"stress_error_relative": relative_error, INTEGRATION_POINTS: points})
 
     constraints = solution.constraints
     note_support_facts(run, constraints)
