@@ -241,11 +241,22 @@ a git remote, ParaView, OpenFOAM, Microsoft MPI.
 - CalculiX runs of impacts with contact are slow (minutes on a coarse mesh) and refuse rigid walls.
 - Contact method "points" is not ready to be the default. Near the angle at which a part starts to slip it is less
   reliable than the default: an undamped block slips at 0.95 times that angle, where the default holds it, and at 1.05
-  times it slides 1.7 times as fast as a rigid block (1.5 times with the default; the result warns). An earlier figure,
-  "3.4 times at 1.05 times that angle" for a damped block, could not be repeated and is withdrawn. The Taylor bar
+  times it slides 1.7 times as fast as a rigid block (1.5 times with the default; the result warns). The earlier figure,
+  "3.4 times at 1.05 times that angle" for a damped block, is that of a block with too little damping, and a test holds
+  it: with 2.6 % of critical damping at the 60 kHz of the block's vibration, where "points" needs 5.8 % and the default
+  3.8 %, it slides 3.34 times as fast as a rigid block (1.09 times with the default); with 6.6 % both methods are within
+  0.5 % of the rigid block. The Taylor bar
   shortens 1.28 % less than the run with its end held on the test's mesh, against a limit of 1 %; on a mesh half again
   as fine it is 0.6 %. Tests hold these numbers (`tests/explicit/test_impact_friction.py`, `test_impact_wall.py`).
-  Its stress is checked against theory for a ball on a wall only, not between two bodies.
+  Its stress is checked against Hertz's theory for a ball on a wall and, since 2026-12-25, between two balls of different
+  size and material (`tests/explicit/test_contact_two_bodies.py`; contact radius 0.07 and 0.05 of the two radii). At the
+  first point of contact "points" is within 3 % of the theory in both balls with two element edges across the contact
+  radius and within 2 % with three (6 % off with one and a half); the default is 10 to 16 % too high in the softer ball
+  on every mesh. Two misses of "points" there do not go away with the mesh, cause not found: the stress sideways is 5 %
+  below the theory in the softer ball and 4 to 6 % above in the stiffer one, and the two balls read 1.8 % apart where
+  they have one pressure. Force, contact time and approach are the same with both methods to half a per cent once two
+  edges span the contact radius, and 1 to 3 % off the theory, more for a larger contact. What one ball gets the other
+  loses, and the energy balance closes to 1e-7.
 - A moment load keeps its direction in space as the part turns. There is no rigid coupling and no torque that turns with
   the part. CalculiX refuses a moment with large deformation; the in-house engine takes it.
 - Dynamic events take no temperature field. CalculiX takes no rigid walls or general contact.
