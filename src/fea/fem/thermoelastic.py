@@ -110,7 +110,7 @@ class TransientThermalStress:
     n_steps: int
     thermal: TransientResult  # the temperature run the states were made from
     kept: np.ndarray  # (n_out,) where each state sits in ``thermal.times``
-    thermal_system: ThermalSystem  # as assembled; ``at_time`` gives it at one of the times
+    thermal_system: ThermalSystem  # as assembled; ``thermal.system_at`` gives it as the step to a time took it
     capacity: Any  # the heat capacity matrix of the run, J/K
     stats: dict[str, Any] = field(default_factory=dict)  # JSON-safe
     notes: list[str] = field(default_factory=list)
@@ -391,7 +391,7 @@ def solve_transient_thermal_stress(
                 raise SolverError(f"the supports hold other degrees of freedom at {time:.6g} s than at the start",
                                   code="supports_changed_in_time", hint="give every support the same directions at all times")
         T = run.temperatures[k]
-        now = system.at_time(time)
+        now = run.system_at(system, k)  # the powers as the step that ended here took them (BDF2 on a jump: from before it)
         states.append(_response(
             mesh, study, materials, K, constraints, T, time=time, rule_points=rule_points, loads=loads, solve=solve,
             stats={"time": time, "conductivity_points": int(conductivity_points)}, notes=[], reduced=reduced,

@@ -617,7 +617,36 @@ def test_with_bdf2_the_chain_in_time_meets_the_same_chain_with_a_very_fine_step(
         assert np.all(be[:-1] / be[1:] > 1.9) and np.all(be[:-1] / be[1:] < 2.1)
         assert np.all(second[:-1] / second[1:] > 3.8) and np.all(second[:-1] / second[1:] < 5.2)
         assert second[-1] < be[-1] / 10
-    assert errors["bdf2", 2.5][0] < 2e-3 and apart < 4e-3
+    assert errors["bdf2", 2.5][0] < 3e-4 and apart < 5e-4  # measured 2.15e-4 and 3.96e-4: both sit on fixed step counts
+
+
+def test_with_bdf2_a_stored_time_on_a_jump_of_a_power_carries_the_power_its_step_took():
+    """A blocked block heated by a power that is switched off at 30 s of 60 s, in steps of 5 s, with BDF2.
+
+    The step that ends on the jump takes the power from before it (``fea.fem.thermal.solve_transient``), so the heat
+    system of the state at 30 s has to carry that power: the heat balance of the state closes with it and not with
+    the power after the jump. With backward Euler the state carries the power after the jump, as it always did.
+    """
+    mesh = box_mesh((0.1, 0.05, 0.05), (2, 1, 1))
+    spec = timed([rollers(1, 2, 3, 4, 5, 6)], [{"kind": "internal_heat", "power": 400.0, "amplitude": "on"}, fixed_temperature(1, T_START)],
+                 amplitudes=[{"name": "on", "points": [(0.0, 1.0), (30.0, 1.0), (30.0, 0.0), (60.0, 0.0)]}], duration=60.0, dt=5.0)
+    for scheme, power in (("bdf2", 400.0), ("backward_euler", 0.0)):
+        run = solve_transient_thermal_stress(mesh, spec, {1: METAL}, time_scheme=scheme)
+        k = int(np.argmin(np.abs(run.times - 30.0)))
+        assert run.times[k] == 30.0
+        heat = run.thermal
+        closes = []
+        for j in (k, k + 1):
+            state = run.states[j]
+            made = sum(float(term.f.sum()) for term in state.thermal_system.terms if term.kind == "internal_heat")
+            assert made == pytest.approx(power if j == k else 0.0, rel=1e-12, abs=1e-9)
+            closes.append(th.heat_balance(state.thermal_system, state.temperature, capacity=run.capacity, rate=heat.rate(j)).relative)
+        other = th.heat_balance(run.thermal_system, run.states[k].temperature, capacity=run.capacity, rate=heat.rate(k), time=30.0).relative
+        print(f"[measured] {scheme}: the heat balance of the state at 30 s closes to {closes[0]:.1e} with the power its step took "
+              f"({power:g} W), to {other:.2f} with the power after the jump; the state after it to {closes[1]:.1e}")
+        assert max(closes) < 2e-12  # measured 1.1e-13 at worst, which is round-off
+        if scheme == "bdf2":
+            assert other > 0.5 and heat.stats["restarts"] == 1  # measured 1.19: the 400 W would be missing
 
 
 def test_bdf2_in_the_chain_in_time_is_named_and_a_scheme_that_is_not_built_is_refused_by_name():
