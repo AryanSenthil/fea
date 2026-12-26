@@ -188,6 +188,56 @@ def test_the_nearer_part_is_the_partner_and_a_contact_through_it_is_refused():
     assert tc.contact_refusal(asked, mesh) is None and tc.contact_refusal(asked, mesh, touching=True)[0] == "contact_faces_covered"
 
 
+#: A coarse block, a thin part on it and a fine block over that: the cells of the coarse block, the thickness of the
+#: thin part (m), its cells, and how far the fine block is above the coarse one (m).
+BETWEEN = {
+    # a pad of 0.5 mm on 16.7 mm triangles; the fine block 0.5 mm above the pad, 1 mm above the coarse block
+    "pad": ((3, 3, 2), 0.0005, (20, 20, 1), 0.001),
+    # a sheet of 0.05 mm on one 50 mm element; the fine block 4.45 mm above the sheet, 4.5 mm above the coarse block
+    "sheet": ((1, 1, 1), 0.00005, (17, 23, 1), 0.0045),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BETWEEN))
+def test_a_part_between_two_faces_hides_them_from_both_sides_whatever_their_element_sizes(case, monkeypatch):
+    """A coarse block, a thin part that lies on it, and a block on 2.5 mm triangles above the thin part with air
+    between. The fine block is within a tenth of the coarse triangles of the coarse block, so those two count as
+    touching by distance; the thin part is not within a tenth of the fine triangles of the fine block, so those two do
+    not. The thin part is nearer all the same, and it hides the two blocks from each other seen from either: no area,
+    all 25 cm^2 behind a nearer part on both sides (to 2e-15), and the contact is refused by name in either order.
+
+    When only a part that itself counted as touching could hide, the coarse block saw the pad and the fine block saw
+    through it: one side found 25 cm^2 and the other none, and the contact was taken with half its area. The sheet is
+    farther from the fine block than the search goes by the size of those two, so what lies over a triangle is
+    searched up to the distance at which it can touch a larger one; without that the fine block sees the coarse one
+    over all 25 cm^2."""
+    coarse, thickness, cells, above = BETWEEN[case]
+    mesh = join([box_mesh((WIDTH, WIDTH, LOWER), coarse), box_mesh((WIDTH, WIDTH, thickness), cells, origin=(0.0, 0.0, LOWER)),
+                 box_mesh((WIDTH, WIDTH, 0.01), (20, 20, 2), origin=(0.0, 0.0, LOWER + above))])
+    coarse_top, under_thin, fine_bottom = face(1, Z1), face(2, Z0), face(3, Z0)
+    materials = {1: material(K_LOWER), 2: material(K_LAYER), 3: material(K_LOWER)}
+    for a, b in ((coarse_top, fine_bottom), (fine_bottom, coarse_top)):
+        found = between(mesh, a, b)
+        assert found.area == 0.0 and not found.touches and found.left_out == 0.0 and len(found.links) == 0
+        assert (found.screened_a, found.screened_b) == pytest.approx((WIDTH**2, WIDTH**2), rel=ROUND_OFF, abs=0.0)
+        with pytest.raises(InputError, match="another part lies between them over all of that area") as e:
+            through(mesh, [contact(a, b, conductance=CONDUCTANCE)], materials, top=face(3, Z1))
+        assert e.value.code == "contact_faces_covered"
+    _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert sorted(pairs) == [(coarse_top, under_thin)]  # the thin part and the fine block are apart by their own sizes
+    assert pairs[coarse_top, under_thin] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)  # measured 3.2e-14 off
+
+    def nothing_more(a, b, classes, wide, front):
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+
+    monkeypatch.setattr(tc, "_farther", nothing_more)
+    seen = between(mesh, coarse_top, fine_bottom)
+    if case == "sheet":  # the search by the sizes of the two alone does not reach the sheet from the fine block
+        assert seen.matched_a == 0.0 and seen.matched_b == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0) and not seen.touches
+    else:
+        assert seen.matched_a == seen.matched_b == 0.0
+
+
 BASE, LAYER, K_LAYER = 0.003, 0.001, 1.0  # m, m, W/(m K)
 ON_THE_BASE, UNDER_THE_LAYER = 13, 14  # the face between base and layer, as the base has it and as the layer has it
 

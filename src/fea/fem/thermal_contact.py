@@ -158,6 +158,8 @@ _STEEPEST = 0.1
 #: In the tree that finds the pieces a point lies in, the reference triangles of two triangles are this far apart:
 #: more than any piece reaches. And the classes of reach of the pieces span no more than this many factors of two.
 _APART, _REACH_CLASSES = 4.0, 12
+#: A partner larger than a triangle by more than this share widens the search over the triangle (``_farther``).
+_WIDER = 1e-9
 #: Reference coordinates farther than this from a triangle are no place to begin Newton's method on it.
 _FAR_START = 4.0
 #: The reference triangle as three half planes ``a r + b s + c >= 0``.
@@ -364,54 +366,128 @@ class _Pieces:
     slack: np.ndarray  # (np,) m, the distance between the two that their curved shape explains (``_off_the_arc``)
 
 
-def _candidates(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Pairs (i of a, j of b) of triangles within reach of each other, for one block of ``a`` at a time.
+#: Triangles of one class of reach for the search: their numbers, a tree of their middles, the largest reach and area.
+_Class = tuple[np.ndarray, cKDTree, float, float]
 
-    The triangles of ``b`` are sorted into classes of reach, each a factor of two wide and each with its own tree, and
-    a class is searched with its own largest reach: one large triangle somewhere does not widen the search for all
-    the others. ``a`` is searched ``SEARCH_BLOCK`` triangles at a time, which bounds the lists the trees hand back.
-    """
-    if not len(a) or not len(b):
-        return
+
+def _classes(b: _Triangles) -> list[_Class]:
+    """The triangles of ``b`` in classes of reach, each a factor of two wide and each with its own tree."""
     smallest = max(float(b.reach.min()), _TINY)
     octave = np.floor(np.log2(np.maximum(b.reach, smallest) / smallest)).astype(np.int64)
     classes = []
     for c in np.unique(octave):
         members = np.flatnonzero(octave == c)
         classes.append((members, cKDTree(b.middle[members]), float(b.reach[members].max()), float(b.area[members].max())))
+    return classes
+
+
+def _found(tree: cKDTree, members: np.ndarray, block: np.ndarray, middle: np.ndarray, radius: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The members of a class within ``radius`` (one per point) of the points ``middle``, as pairs (entry of ``block``, member)."""
+    found = tree.query_ball_point(middle, radius)
+    counts = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
+    total = int(counts.sum())
+    return np.repeat(block, counts), members[np.fromiter(chain.from_iterable(found), dtype=np.int64, count=total)]
+
+
+def _candidates(a: _Triangles, b: _Triangles, classes: list[_Class] | None = None) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Pairs (i of a, j of b) of triangles within reach of each other, for one block of ``a`` at a time.
+
+    The triangles of ``b`` are sorted into classes of reach (``_classes``), and a class is searched with its own
+    largest reach: one large triangle somewhere does not widen the search for all the others. ``a`` is searched
+    ``SEARCH_BLOCK`` triangles at a time, which bounds the lists the trees hand back.
+    """
+    if not len(a) or not len(b):
+        return
+    classes = _classes(b) if classes is None else classes
     for begin in range(0, len(a), SEARCH_BLOCK):
         block = np.arange(begin, min(begin + SEARCH_BLOCK, len(a)))
         found_i, found_j = [], []
         for members, tree, reach, area in classes:
             radius = a.reach[block] + reach + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[block], area))
-            found = tree.query_ball_point(a.middle[block], radius)
-            counts = np.fromiter((len(f) for f in found), dtype=np.int64, count=len(found))
-            total = int(counts.sum())
-            if total:
-                found_i.append(np.repeat(block, counts))
-                found_j.append(members[np.fromiter(chain.from_iterable(found), dtype=np.int64, count=total)])
+            i, j = _found(tree, members, block, a.middle[block], radius)
+            if len(i):
+                found_i.append(i)
+                found_j.append(j)
         if found_i:
             yield np.concatenate(found_i), np.concatenate(found_j)
 
 
+def _farther(a: _Triangles, b: _Triangles, classes: list[_Class], wide: np.ndarray, front: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pairs (i, j of b) for the triangles ``wide`` of ``a``: what lies over them up to ``front`` (one distance each)
+    along their normals and was not within reach by its own size (``_candidates``).
+
+    A small triangle counts as touching a large one up to a tenth of the large one's size. A small triangle of a third
+    part can lie between the two, farther from the first than a tenth of their own small size: it has to be seen to
+    hide the large one. The room over each triangle, as wide as the two reaches and from one reach of the other
+    behind it to ``front`` and one reach before it, is searched with balls along the normal.
+    """
+    found_i, found_j = [], []
+    for members, tree, reach, area in classes:
+        near = GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[wide], area))
+        some = front > near  # else the first search went far enough for this class
+        if not some.any():
+            continue
+        i, far = wide[some], front[some]
+        across = a.reach[i] + reach
+        steps = np.ceil((far + 2.0 * reach) / across).astype(np.int64)
+        step = (far + 2.0 * reach) / steps  # no more than ``across``
+        row = np.repeat(np.arange(len(i)), steps)
+        k = np.arange(len(row)) - np.repeat(np.cumsum(steps) - steps, steps)
+        height = -reach + (k + 0.5) * step[row]
+        centre = a.middle[i[row]] + height[:, None] * a.normal[i[row]]
+        more_i, more_j = _found(tree, members, i[row], centre, np.hypot(across[row], 0.5 * step[row]))
+        if len(more_i):
+            offset = b.middle[more_j] - a.middle[more_i]
+            along = np.einsum("ij,ij->i", offset, a.normal[more_i])
+            beside = np.linalg.norm(offset - along[:, None] * a.normal[more_i], axis=1)
+            limit = GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[more_i], b.area[more_j]))
+            wanted = np.zeros(len(a))
+            wanted[i] = far
+            keep = ((beside <= a.reach[more_i] + b.reach[more_j]) & (along >= -b.reach[more_j]) & (along <= wanted[more_i] + b.reach[more_j])
+                    & (np.linalg.norm(offset, axis=1) > a.reach[more_i] + b.reach[more_j] + limit))  # the first search has the others
+            pairs = np.unique(np.column_stack([more_i[keep], more_j[keep]]), axis=0)  # two balls can find the same one
+            found_i.append(pairs[:, 0])
+            found_j.append(pairs[:, 1])
+    if not found_i:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(found_i), np.concatenate(found_j)
+
+
 def _near(a: _Triangles, b: _Triangles) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Pairs (i of a, j of b) of triangles that may touch: of different pieces of solid, close enough and such that
-    some of their points can face each other. One block of ``a`` at a time, sorted by i, so that all the pairs of a
-    triangle come together.
+    """Pairs (i of a, j of b) of triangles that may touch, or lie between two that do: of different pieces of solid,
+    close enough and such that some of their points can face each other. One block of ``a`` at a time, sorted by i,
+    so that all the pairs of a triangle come together.
 
     Two flat triangles face each other or not as a whole, and are sorted out here by ``OPPOSED_ANGLE_COSINE``. Where a
     triangle is curved the rule is applied at the points, after the cut (``_cut``); here such a pair is kept when the
     flat normals are within the 60 degrees plus what the curved normals of the two can turn (``TURN_MARGIN``).
+
+    A triangle that may touch a larger one counts as touching it farther off than its own size allows, so what lies
+    over it up to that distance is paired with it as well (``_farther``): a third part there is nearer.
     """
     opposed = float(np.arccos(OPPOSED_ANGLE_COSINE))
-    for i, j in _candidates(a, b):
+
+    def facing(i: np.ndarray, j: np.ndarray) -> np.ndarray:
         turn = a.turn[i] + b.turn[j]
         cosine = np.where(turn > 0.0, np.cos(np.minimum(opposed + TURN_MARGIN * turn, np.pi)), OPPOSED_ANGLE_COSINE)
-        keep = (a.label[i] != b.label[j]) & (np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -cosine)
+        return (a.label[i] != b.label[j]) & (np.einsum("ij,ij->i", a.normal[i], b.normal[j]) < -cosine)
+
+    if not len(a) or not len(b):
+        return
+    classes = _classes(b)
+    for i, j in _candidates(a, b, classes):
+        keep = facing(i, j)
         i, j = i[keep], j[keep]
         reach = a.reach[i] + b.reach[j] + GAP_TOLERANCE * np.sqrt(2.0 * np.maximum(a.area[i], b.area[j]))
         keep = np.linalg.norm(a.middle[i] - b.middle[j], axis=1) <= reach
         i, j = i[keep], j[keep]
+        largest = np.zeros(len(a))
+        np.maximum.at(largest, i, b.size[j])
+        wide = np.flatnonzero(largest > a.size * (1.0 + _WIDER))
+        if wide.size:
+            more_i, more_j = _farther(a, b, classes, wide, GAP_TOLERANCE * largest[wide])
+            keep = facing(more_i, more_j)
+            i, j = np.concatenate([i, more_i[keep]]), np.concatenate([j, more_j[keep]])
         order = np.argsort(i, kind="stable")
         yield i[order], j[order]
 
@@ -426,6 +502,7 @@ class _Cut:
     ref: np.ndarray  # (nf, nq, 2) reference coordinates in the triangle of s
     full: np.ndarray  # (nf, nq) m^2 on s, before any rule
     touching: np.ndarray  # (nf, nq) the point passes the rules of touching
+    in_front: np.ndarray  # (nf, nq) the other surface faces the point from in front of it, at whatever distance
     shape_s: np.ndarray
     shape_o: np.ndarray
     gap: np.ndarray  # (nf, nq)
@@ -583,11 +660,12 @@ def _cut(s: _Triangles, o: _Triangles, i: np.ndarray, j: np.ndarray, curved: boo
     size = np.maximum(s.size[si], o.size[oj])
     front = GAP_TOLERANCE * size
     behind = np.minimum(front, BEHIND_SHARE * np.minimum(s.depth[si], o.depth[oj]))
-    touching = paired & facing & (gap <= front[:, None]) & (gap >= -behind[:, None])
+    in_front = paired & facing & (gap >= -behind[:, None])
+    touching = in_front & (gap <= front[:, None])
     # what the curved shape of the two triangles explains of a distance: it is measured along the flat normal of s,
     # which makes it longer where the surface is turned against that normal
     slack = CURVED_SLACK * (s.bulge[si] + o.bulge[oj]) / np.maximum(np.cos(s.turn[si]), _STEEPEST)
-    return _Cut(si, oj, pair, ref, full, touching, shape_s, shape_o, gap, size, slack, i, j, polygon, count)
+    return _Cut(si, oj, pair, ref, full, touching, in_front, shape_s, shape_o, gap, size, slack, i, j, polygon, count)
 
 
 def _inside(points: np.ndarray, polygon: np.ndarray, count: np.ndarray) -> np.ndarray:
@@ -610,8 +688,10 @@ def _nearer_surfaces(cuts: list[_Cut], label_o: np.ndarray) -> list[np.ndarray]:
     Pieces of one triangle of s that belong to different pieces of solid can lie over each other: a pad between two
     blocks, seen from one block, covers the other block. A point of a piece is then taken by the nearer surface:
     it is marked here when a piece of another solid holds it and that piece lies nearer than the point's own partner
-    (its mean distance against the distance at the point, by more than round-off). Only triangles of s that met more
-    than one piece of solid are looked at, so two parts that touch cost nothing here.
+    (its mean distance against the distance at the point, by more than round-off). The nearer surface hides by its
+    distance alone: whether it counts as touching the triangle itself, by the sizes of those two, does not matter, or
+    the two sides of a contact would disagree about a part between them when their elements differ in size. Only
+    triangles of s with more than one piece of solid in front are looked at, so two parts that touch cost nothing.
     """
     marks = [np.zeros(c.touching.shape, dtype=bool) for c in cuts]
     room = max(c.polygon.shape[1] for c in cuts)
@@ -619,7 +699,7 @@ def _nearer_surfaces(cuts: list[_Cut], label_o: np.ndarray) -> list[np.ndarray]:
     pair_s, pair_label, polygon, corners, distance, has = [], [], [], [], [], []
     for c in cuts:
         m = len(c.pair_s)
-        counted = np.where(c.touching, np.abs(c.full), 0.0)
+        counted = np.where(c.in_front, np.abs(c.full), 0.0)
         area = np.bincount(c.pair, weights=counted.sum(axis=1), minlength=m)
         far = np.bincount(c.pair, weights=(counted * np.abs(c.gap)).sum(axis=1), minlength=m)
         pair_s.append(c.pair_s)
@@ -743,6 +823,12 @@ class Interface:
     def area(self) -> float:
         """Area that conducts, m^2: the mean of what the two sides measure (the same on flat faces)."""
         return 0.5 * (self.matched_a + self.matched_b)
+
+    @property
+    def touches(self) -> bool:
+        """Both sides found area that lies against the other. One side alone is no contact: where a part between the
+        two hides them from each other, it hides them from both sides."""
+        return min(self.matched_a, self.matched_b) > 0.0
 
     @property
     def left_out(self) -> float:
@@ -884,8 +970,7 @@ def _interface(mesh: Mesh, tri_a: np.ndarray, tri_b: np.ndarray, label: np.ndarr
             integral[turn] += np.bincount(s.tris[ps].ravel(), weights=np.einsum("pq,pqi->pi", weight, shape_s).ravel(), minlength=n)
             integral[1 - turn] += np.bincount(partner.tris[po].ravel(), weights=np.einsum("pq,pqi->pi", weight, shape_o).ravel(), minlength=n)
             matched[turn] += float(weight.sum())
-            if turn == 0:
-                links.append(np.column_stack([s.tris[ps, 0], partner.tris[po, 0]]))
+            links.append(np.column_stack([s.tris[ps, 0], partner.tris[po, 0]])[:, ::1 if turn == 0 else -1])
     G = thermal._symmetric_global(0.5 * G)
     links = np.unique(np.vstack(links), axis=0) if links else np.zeros((0, 2), dtype=np.int64)
     faces = [tuple(int(f) for f in np.unique(mesh.tri_face[t])) for t in tri]
@@ -1108,7 +1193,7 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
         return missing
     if touching and common < smaller:
         face = find_interface(mesh, faces_a, faces_b)
-        if not face.area > 0.0:
+        if not face.touches:
             return _apart(face)
     return None
 
@@ -1231,7 +1316,7 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
         inner = inner_triangles(mesh) if inner is None else inner
         whole = _interface(mesh, tri_a, tri_b, label, inner)
         whole.faces_a, whole.faces_b = tuple(ids_a), tuple(ids_b)
-        if not whole.area > 0.0:
+        if not whole.touches:
             if one_mesh:
                 notes.append(f"contact {k} (bonded) joins faces that share their nodes: the bodies are one mesh there and conduct as one "
                              "piece, and nothing else of the faces named lies against each other, so nothing was added")
@@ -1241,7 +1326,7 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
                              details={"contact": k, "faces_a": ids_a, "faces_b": ids_b})
         perfect = c.conductance is None
         sides = _by_body(mesh, materials, whole, tri_a, tri_b) if perfect else None
-        found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label, inner) for a, b in sides) if face.area > 0.0]
+        found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label, inner) for a, b in sides) if face.touches]
         for face in found:
             value = perfect_conductance(mesh, materials, face) if perfect else float(c.conductance)
             contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found)))
