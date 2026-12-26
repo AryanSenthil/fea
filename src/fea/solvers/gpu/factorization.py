@@ -39,24 +39,31 @@ from typing import Any
 import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
+import psutil
 import scipy.sparse as sp
 
 from fea.core.config import settings
 from fea.core.errors import ConvergenceError, InputError, NotSupportedError, SolverError
 from fea.core.gpu import resolve_device
 from fea.solvers.base import SolveResult
-from fea.solvers.gpu._cudss import CudssHandle, CudssOptions
+from fea.solvers.gpu._cudss import HYBRID_HINT, CudssHandle, CudssOptions
 from fea.solvers.gpu.krylov import GMRES_RESTART, KrylovResult, gmres_gpu, pcg_gpu, require_gpu
+from fea.solvers.low_memory import gib
+from fea.solvers.options import OPTIONS
 
 log = logging.getLogger(__name__)
 
 PRECISIONS = ("double", "mixed", "emulated")
 #: Mantissa bits kept by the emulated float64 kernels; 53 is full double precision.
 EMULATION_BITS_DEFAULT = 53
-#: Bit-identical reruns cost about 1.2-1.7x in factorisation and 4-5x per solve, so they are opt-in.
+#: Bit-identical reruns cost about 1.2-1.7x the time of a factorisation, 4-5x per solve, and about four times the
+#: device memory (3.8 times what was used, 4.5 times cuDSS's estimate, on blocks of 70,000 to 105,000 unknowns), so
+#: they are opt-in.
 DETERMINISTIC_DEFAULT = False
 #: Refuse to factorise when cuDSS's peak estimate exceeds this share of the free device memory.
 MEMORY_SAFETY_FRACTION = 0.95
+#: Hybrid memory puts the factor into host memory: refuse when it would take more than this share of what is free there.
+HOST_MEMORY_FRACTION = 0.9
 #: Classical refinement steps ``solve`` adds when an exact factor had perturbed pivots.
 PERTURBED_PIVOT_REFINE_STEPS = 2
 DEFAULT_TOL = 1e-10
@@ -305,9 +312,14 @@ class GpuFactorization:
         memory_limit_bytes: int | None = None,
         user_permutation: np.ndarray | None = None,
         escalate: bool = True,
+        nd_levels: int | None = None,
+        use_superpanels: bool | None = None,
+        hybrid_device_memory_limit: int | None = None,
     ) -> None:
         if precision not in PRECISIONS:
             raise InputError(f"unknown precision '{precision}'", hint=f"choices: {', '.join(PRECISIONS)}")
+        if deterministic and hybrid_memory:
+            raise InputError("cuDSS has no deterministic mode with hybrid memory", code="solver_options_conflict", hint="use one of the two")
         if not (sp.issparse(A) or csp.issparse(A)):
             raise InputError("the matrix must be a SciPy sparse matrix or a CuPy sparse matrix on the solver's GPU")
         self.n = int(A.shape[0])
@@ -340,7 +352,8 @@ class GpuFactorization:
         self._mirrored = 0
         self._options = CudssOptions(
             reordering=reordering, pivot_eps=pivot_eps, host_threads=threads or settings().cpu_threads,
-            deterministic=self.deterministic, hybrid_memory=hybrid_memory,
+            deterministic=self.deterministic, hybrid_memory=hybrid_memory, hybrid_device_memory_limit=hybrid_device_memory_limit,
+            nd_levels=nd_levels, use_superpanels=use_superpanels,
         )  # fmt: skip
         t0 = time.perf_counter()
         try:
@@ -411,6 +424,22 @@ class GpuFactorization:
         return self._escalate_allowed and self.factor_dtype == "float32" and self._handle is not None
 
     def _escalate(self, why: str, *, other_scaling: bool = False) -> None:
+        """``_replace_factor``; an error that ends it says what was being replaced and why.
+
+        Without that, a float64 factor that does not fit would read as a plain shortage of memory, and hide that the
+        float32 factor had broken down.
+        """
+        story = {"escalated_from": "fp32", "escalation_reason": why}
+        try:
+            self._replace_factor(why, other_scaling=other_scaling)
+        except SolverError as exc:
+            exc.details = {**exc.details, **story}
+            raise
+        except cp.cuda.memory.OutOfMemoryError as exc:
+            raise SolverError("the GPU ran out of memory while a float32 factor was replaced by a float64 one", code="gpu_out_of_memory",
+                              hint="use a CPU solver or a coarser mesh", details={"n": self.n, "nnz": self.nnz, **story}) from exc
+
+    def _replace_factor(self, why: str, *, other_scaling: bool) -> None:
         """Replace a float32 factor that failed: float32 with the other scaling first (if asked), then float64.
 
         Measured on thin plates: at condition 6e10 the scaled float32 Cholesky breaks down and the unscaled
@@ -480,12 +509,36 @@ class GpuFactorization:
         limit = free if self._memory_limit is None else min(free, int(self._memory_limit))
         if need > limit:
             raise SolverError(
-                f"the factorisation needs about {need / 2**30:.1f} GiB of GPU memory but only {limit / 2**30:.1f} GiB may be used",
+                f"the factorisation needs about {gib(need)} GiB of GPU memory but only {gib(limit)} GiB may be used",
                 code="gpu_out_of_memory",
-                hint="use precision='mixed' (half the memory), hybrid_memory=True, a coarser mesh, or a CPU solver",
+                hint=self._memory_hint(limit, free, est),
                 details={"needed_bytes": int(need), "available_bytes": int(limit), "n": self.n, "nnz": self.nnz,
                          "precision": self.precision, **est},
             )  # fmt: skip
+        if self._hybrid:  # the factor goes into host memory: look at that side as well
+            host_need, host_free = est["hybrid_max_host_bytes"], int(psutil.virtual_memory().available * HOST_MEMORY_FRACTION)
+            if host_need > host_free:
+                raise SolverError(
+                    f"with hybrid memory the factorisation needs up to {gib(host_need)} GiB of host memory but only "
+                    f"{gib(host_free)} GiB may be used",
+                    code="out_of_memory",
+                    hint="use a coarser mesh",
+                    details={"needed_bytes": int(host_need), "available_bytes": host_free, "n": self.n, "nnz": self.nnz,
+                             "precision": self.precision, **est},
+                )  # fmt: skip
+
+    def _memory_hint(self, limit: int, free: int, est: dict[str, int]) -> str:
+        """What can be done about a factorisation that does not fit: only what applies to this one."""
+        ways = ["a coarser mesh"]
+        if self.precision != "mixed":
+            ways.append("solver.precision 'mixed' (half the memory)")
+        if self.deterministic:
+            ways.append(f"{OPTIONS} cudss_deterministic false (it takes about four times the memory)")
+        elif not self._hybrid and est["hybrid_min_device_bytes"] <= limit:
+            ways.append(HYBRID_HINT)
+        if limit < free:
+            ways.append(f"a higher {OPTIONS} cudss_memory_limit_gib")
+        return f"use {'; or '.join(ways)}; or a CPU solver"
 
     def _factorize(self) -> None:
         h = self._handle
@@ -874,6 +927,9 @@ class CudssSolver:
         hybrid_memory: bool = False,
         memory_limit_bytes: int | None = None,
         escalate: bool = True,
+        nd_levels: int | None = None,
+        use_superpanels: bool | None = None,
+        hybrid_device_memory_limit: int | None = None,
         tol: float = DEFAULT_TOL,
         maxiter: int = DEFAULT_MAXITER,
     ) -> None:
@@ -887,6 +943,7 @@ class CudssSolver:
             "threads": threads, "deterministic": deterministic, "emulation_bits": emulation_bits,
             "equilibrate": equilibrate, "reordering": reordering, "pivot_eps": pivot_eps,
             "hybrid_memory": hybrid_memory, "memory_limit_bytes": memory_limit_bytes, "escalate": escalate,
+            "nd_levels": nd_levels, "use_superpanels": use_superpanels, "hybrid_device_memory_limit": hybrid_device_memory_limit,
         }  # fmt: skip
         self._live: weakref.WeakSet[GpuFactorization] = weakref.WeakSet()
 

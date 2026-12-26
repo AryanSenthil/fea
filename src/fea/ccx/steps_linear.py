@@ -14,6 +14,12 @@ Choices (CalculiX 2.24 manual; checked by the tests in ``tests/ccx``):
   under that load first (value 0 in the .frd: displacements, stresses, reactions, and the .dat totals),
   then one block per buckling mode (value = buckling factor). Measured: identical to a separate
   ``*STATIC`` step, so none is written.
+* A modal study with ``modal.prestress`` is two steps: ``*STATIC`` under the study's loads and supports, then
+  ``*FREQUENCY`` in a ``*STEP, PERTURBATION``, which is what makes CalculiX take the stress and the pressures of the
+  first step into the stiffness. Measured on 2.24: without PERTURBATION it gives the frequencies of the unloaded part
+  and says nothing. The bounds on the frequency are left out of this deck: with one, CalculiX leaves the negative
+  eigenvalues of a buckled state out of its table without a word. ``fea.ccx.solve`` reads the lowest eigenvalue first
+  and applies the bounds afterwards.
 * Reaction totals: ``*NODE PRINT, TOTALS=ONLY`` of ``RF`` per supported face. CalculiX's RF is the
   external force at a node, so the total also contains any load applied to that face's nodes (for
   example gravity's share or a force on a shared edge).
@@ -68,6 +74,7 @@ from fea.core.study import (
     StudyType,
     TemperatureChange,
 )
+from fea.fem import prestress
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +86,10 @@ EL_FILE_STATIC = ("S", "E")
 EL_PRINT_TOTALS_STATIC = ("ELSE", "EVOL", "EMAS")
 #: Nodal results of eigenvalue steps (mode shapes; frequency modes are mass-normalised by CalculiX).
 NODE_FILE_MODES = ("U",)
+#: The output requests of a step hold for the steps after it. These cards end those of the static step of a pre-stress,
+#: so that its modes come back as the modes of every other study: shapes, without stresses.
+NO_MORE_STATIC_OUTPUT = (f"*NODE PRINT, NSET={names.ALL_NODES}, FREQUENCY=0\n"
+                         f"*EL PRINT, ELSET={names.ALL_ELEMENTS}, TOTALS=ONLY, FREQUENCY=0\n*EL FILE\n")
 #: Nodal and element results of a heat-transfer step: temperature, reaction heat flow, heat flux.
 NODE_FILE_HEAT = ("NT", "RFL")
 EL_FILE_HEAT = ("HFL",)
@@ -123,8 +134,9 @@ def _model_text(cards: Iterable[Cards]) -> str:
     return "".join(dict.fromkeys(c.model for c in cards if c.model))
 
 
-def _step(procedure: str, *body: str) -> str:
-    return "*STEP\n" + procedure + "".join(body) + "*END STEP\n"
+def _step(procedure: str, *body: str, perturbation: bool = False) -> str:
+    head = "*STEP, PERTURBATION\n" if perturbation else "*STEP\n"
+    return head + procedure + "".join(body) + "*END STEP\n"
 
 
 def _check_materials(mesh: Mesh, materials: Mapping[int, Material], *, conductivity: bool = False, expansion: bool = False) -> None:
@@ -249,6 +261,21 @@ def _buckling_refusals(study: StudySpec) -> list[Refusal]:
     return []
 
 
+def _prestress_refusals(study: StudySpec) -> list[Refusal]:
+    """What the two steps of a modal study with ``modal.prestress`` cannot take; empty for every other study."""
+    if not prestress.wanted(study):
+        return []
+    out: list[Refusal] = []
+    if any(isinstance(x, _TEMPERATURE_LOADS) for x in study.loads):
+        out.append(Refusal("a temperature change is not taken as the load behind the frequencies on the CalculiX path yet",
+                           code="ccx_thermal_load_in_prestress",
+                           hint="remove the temperature change, or set solver.backend to 'inhouse'"))
+    settings_given = prestress.nonlinear_settings(study)
+    if settings_given:
+        out.append(Refusal(prestress.nonlinear_state_text(settings_given), code="prestress_nonlinear_state", hint=prestress.NONLINEAR_STATE_HINT))
+    return out
+
+
 def _explicit_thermal_refusals(study: StudySpec) -> list[Refusal]:
     if study.transient is not None and study.transient.scheme != "implicit":
         return [Refusal("transient heat conduction is integrated with backward Euler (implicit) only", code="explicit_thermal",
@@ -309,6 +336,7 @@ def refused(study: StudySpec) -> list[Refusal]:
     out = _contact_refusals(study)
     if study.type == StudyType.BUCKLING:
         out += _buckling_refusals(study)
+    out += _prestress_refusals(study)
     if study.type == StudyType.THERMAL_STRESS:
         out += _thermal_stress_refusals(study)
     return out
@@ -348,7 +376,12 @@ def frequency_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Materia
     ``n_modes`` lowest modes and then leaves out of the .dat eigenvalue table those outside the bounds,
     so a lower bound gives fewer modes rather than modes above it. Participation factors and effective
     modal masses are always printed to the .dat file.
+
+    With ``modal.prestress`` the static step of the loads comes first and this step carries no bounds: see the
+    module docstring.
     """
+    if prestress.wanted(study):
+        return _prestressed_frequency_steps(study, mesh, materials)
     _check_materials(mesh, materials)
     _warn_ignored(study, loads=True, thermal=True)
     opts = study.modal
@@ -360,10 +393,25 @@ def frequency_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Materia
         data.append(fmt(opts.min_frequency or 0.0))
     if opts.max_frequency is not None:
         data.append(fmt(opts.max_frequency))
-    storage = ", STORAGE=YES" if _extra(study, "ccx_frequency_storage", FREQUENCY_STORAGE) else ""
     sup = _supports(study, mesh, homogeneous=True)
-    procedure = f"*FREQUENCY{storage}\n{', '.join(data)}\n"
-    return _model_text([sup]) + _step(procedure, sup.step, f"*NODE FILE\n{', '.join(NODE_FILE_MODES)}\n")
+    return _model_text([sup]) + _step(_frequency_card(study, data), sup.step, f"*NODE FILE\n{', '.join(NODE_FILE_MODES)}\n")
+
+
+def _frequency_card(study: StudySpec, data: list[str]) -> str:
+    storage = ", STORAGE=YES" if _extra(study, "ccx_frequency_storage", FREQUENCY_STORAGE) else ""
+    return f"*FREQUENCY{storage}\n{', '.join(data)}\n"
+
+
+def _prestressed_frequency_steps(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material]) -> str:
+    """``*STATIC`` under the loads, then the ``n_modes`` lowest modes of the loaded part, without bounds on the frequency."""
+    raise_first(_prestress_refusals(study))
+    missing = prestress.missing_load(study)
+    if missing is not None:
+        raise missing
+    static = static_step(study, mesh, materials)
+    held = _supports(study, mesh, homogeneous=True)  # its model cards are those of the static step
+    return static + _step(_frequency_card(study, [str(study.modal.n_modes)]), held.step,
+                          f"*NODE FILE\n{', '.join(NODE_FILE_MODES)}\n" + NO_MORE_STATIC_OUTPUT, perturbation=True)
 
 
 def buckling_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material]) -> str:

@@ -66,12 +66,12 @@ def stop_of(mesh, study) -> ConvergenceError:
 
 
 # ------------------------------------------------------------------------------------------------------- without friction
-def assert_same(got: dict, want: dict) -> None:
-    if {"processor": platform.processor(), "numpy": np.__version__, "scipy": scipy.__version__} == STORED["machine"]:
+def assert_same(got: dict, want: dict, bits: bool = True) -> None:
+    if bits and {"processor": platform.processor(), "numpy": np.__version__, "scipy": scipy.__version__} == STORED["machine"]:
         assert got == want
         return
     assert got["increments"] == want["increments"] and got["summary_names"] == want["summary_names"] and got["step_names"] == want["step_names"]
-    for field, values in want["picked"].items():  # another machine: its last digits differ
+    for field, values in want["picked"].items():  # another machine, or a mesh so large that BLAS uses threads: the last digits differ
         a, b = (np.array([float.fromhex(v) for _, v in side]) for side in (values, got["picked"][field]))
         assert np.abs(a - b).max() <= 1e-9 * np.abs(a).max(), field
 
@@ -87,7 +87,8 @@ def test_the_study_of_the_coarse_ball_gives_what_it_gave(tmp_path):
     mesh, study, materials = fsc.recorded_hertz(tmp_path)
     if mesh.content_hash() != STORED["runs"]["hertz"]["mesh"]:
         pytest.skip("the mesher of this machine makes another mesh of the ball")
-    assert_same(fsc.friction_record_of(fsc.outcome(mesh, study, materials), mesh), STORED["runs"]["hertz"])
+    # Not bit for bit: with 1, 4 and 8 threads of BLAS the same code gives three different sets of last digits, and the record does not say its number.
+    assert_same(fsc.friction_record_of(fsc.outcome(mesh, study, materials), mesh), STORED["runs"]["hertz"], bits=False)
 
 
 # ----------------------------------------------------------------------------------------------------- who runs the study
@@ -245,21 +246,52 @@ def test_a_joint_that_is_driven_to_slide_is_not_about_to_come_loose():
     assert row["sticking_area"] == 0.0 and 0.99 < abs(row["friction_force"][0]) / (MU * P * fsc.SMALL_AREA) <= 1.0 + 1e-9
 
 
-def beside_walls(push, *, side: bool = False):
+def beside_walls(push, *, side: bool = False, one: bool = False, behind: bool = False, large: bool = False):
     """A block of 12 x 10 x 6 mm pressed on a base, with a wall 20 micrometres beside it in x that it does not reach; with ``side`` one beside it in
-    y too. ``push`` are the forces along x and y over what friction can hold."""
+    y too. ``one``: base and wall are the other side of one contact. ``behind``: the push goes away from the wall. ``push`` are the forces along x and y over what friction can hold."""
     area, pressure = 0.012 * 0.01, 8.0e7
     parts = [box_mesh((0.03, 0.03, 0.01), (6, 6, 2), body=1), box_mesh((0.012, 0.01, 0.006), (4, 4, 2), origin=(0.005, 0.008, 0.01), body=2),
              box_mesh((0.005, 0.012, 0.006), (2, 3, 2), origin=(0.01702, 0.007, 0.0101), body=3)]
-    contacts = [cc.rubbing(), cc.touching((8,), (13,))]
+    contacts = [cc.rubbing(sides=((6, 13), (11, 8)))] if one else [cc.rubbing(), cc.touching((8,), (13,))]
     if side:
         parts.append(box_mesh((0.014, 0.005, 0.006), (3, 2, 2), origin=(0.004, 0.01802, 0.0101), body=4))
         contacts.append(cc.touching((10,), (21,)))
     mesh = tc.merge_meshes([tc.shift_faces(part, 6 * k) for k, part in enumerate(parts)])
-    force = pressure * area
+    force, way = pressure * area, -1.0 if behind else 1.0
     study = cc.study([Fixed(faces=faces(5, 14, *([20] if side else [])))], contacts, {k + 1: cc.STEEL for k in range(len(parts))},
-                     loads=[ForceLoad(faces=faces(TOP), vector=(push[0] * MU * force, push[1] * MU * force, -force))], nonlinear=cc.steps_of(0.25, large_deformation=False))
+                     loads=[ForceLoad(faces=faces(TOP), vector=(way * push[0] * MU * force, push[1] * MU * force, -force))], nonlinear=cc.steps_of(0.25, large_deformation=large))
     return csc.run(mesh, csc.asking(study))
+
+
+@pytest.mark.parametrize("behind", [False, True])
+@pytest.mark.parametrize(("push", "status"), [(0.97, "warn"), (0.5, "pass")])
+def test_a_base_and_an_open_stop_in_one_contact(push, status, behind):
+    """The contact as a whole presses, and its points on the wall do not: the share counts the points that press, by hand that of the push."""
+    result = beside_walls((push, 0.0), one=True, behind=behind)
+    check, last = check_of(result, "contact_near_sliding"), result.steps[-1].meta
+    row, = result.summary["contact"]["pairs"]
+    assert row["status"] == "partly closed" and last["sliding_share"] < 1e-9
+    assert last["sliding_share_beside_open"] == pytest.approx(push, abs=SHARE_TOL) and last["open_contacts"] == [0]
+    assert last["open_contacts_in_the_way"] == ([] if behind else [0])
+    assert check.status == status and check.value == pytest.approx(push, abs=SHARE_TOL) and "press on a part of their faces" in check.message
+    assert ("catch the body" in check.message) is not behind and ("not in the way" in check.message) is behind
+
+
+@pytest.mark.parametrize("one", [False, True])
+def test_a_stop_behind_does_not_hide_why_the_body_slides(one):
+    """Pushed away from an open wall at 1.02 of what friction holds: the message names the push and its share, as without the wall."""
+    with pytest.raises(ConvergenceError) as info:
+        beside_walls((1.02, 0.0), one=one, behind=True)
+    error = info.value
+    print(f"\n{error.code}: {error.message}")
+    assert error.code == "contact_slides" and error.details["free_motions"] == ["body 2: translation along x"]
+    assert error.details["sliding_share"] == pytest.approx(1.02, abs=SHARE_TOL) and "the loads use 1.02 of what friction can hold" in error.message
+
+
+def test_a_stop_ahead_catches_the_body():
+    """Pushed at 1.02 towards the wall the block slides over the gap and is held there: the run ends, and no stop is called a slide."""
+    result = beside_walls((1.02, 0.0), large=False)
+    assert result.steps[-1].meta["contacts"][1]["n_closed"] > 0 and result.summary["load_factor"] == 1.0
 
 
 @pytest.mark.parametrize(("side", "held", "named"), [(False, ["body 2: translation along y"], "Contact(s) 1 would"), (True, [], "Contact(s) 1, 2 would")])
@@ -278,7 +310,8 @@ def test_an_open_stop_does_not_hide_the_share(side, held, named):
 
 def test_an_open_stop_far_from_the_limit_passes():
     check = check_of(beside_walls((0.5, 0.0), side=True), "contact_near_sliding")
-    assert check.status == "pass" and check.value == pytest.approx(0.5, abs=SHARE_TOL) and "are open there" in check.message
+    assert check.status == "pass" and check.value == pytest.approx(0.5, abs=SHARE_TOL) and "Contact(s) 1 would hold it too but are open there" in check.message
+    assert "Contact(s) 2 are open there and not in the way" in check.message  # the wall beside the push catches nothing
 
 
 def test_a_block_that_is_only_pressed_uses_nothing_of_the_friction():

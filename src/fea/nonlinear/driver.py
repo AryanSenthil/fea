@@ -1141,14 +1141,16 @@ class _Solver:
         return self._global(rest), self._global(applied)
 
     def _sliding_share(self, u: np.ndarray, ev: Evaluation, f_ext: np.ndarray, share: float) -> dict[str, Any]:
-        """The entry ``sliding_share`` of a step: the share of the friction limit in use where friction alone holds a body. Where a contact is open
-        that could hold one, ``sliding_share_beside_open`` is the share without it and ``open_contacts`` are the numbers of such contacts."""
+        """The entry ``sliding_share`` of a step: the share of the friction limit in use where friction alone holds a body. Where points are open
+        that could hold one, ``sliding_share_beside_open`` is the share without them, ``open_contacts`` are the numbers of their contacts, and
+        ``open_contacts_in_the_way`` those that catch the body when it slides."""
         if not self.rubbing:
             return {}
         rest = self._forces(ev, f_ext, share)[0]
         value, beside = self.contact.sliding_share(u, self.contact_state, rest), self.contact.share_beside_open(u, self.contact_state, rest)
         return {**({} if value is None else {"sliding_share": float(value)}),
-                **({} if beside is None else {"sliding_share_beside_open": float(beside[0]), "open_contacts": list(beside[1])})}
+                **({} if beside is None else {"sliding_share_beside_open": float(beside.share), "open_contacts": list(beside.open_contacts),
+                                                  "open_contacts_in_the_way": list(beside.in_the_way)})}
 
     def _judge_stop(self) -> StopJudgement | None:
         """What the contacts say of a stop, from the best iterate of the last attempt that had one; None without friction."""
@@ -1425,7 +1427,7 @@ def solve_nonlinear(
     ``contact_opening`` and the rows of ``ContactSet.report`` in ``meta["contacts"]``. No arc length (``contact_arc_length``).
     With friction the answer depends on the order of the loads. The steps then have ``contact_shear`` and ``contact_slip`` too, and
     ``meta["sliding_share"]`` where friction alone holds a body: the share of the friction limit in use (``meta["sliding_share_beside_open"]``: with
-    the contacts left out that are open there). A run whose loads need more friction
+    the points left out that are open there). A run whose loads need more friction
     than there is ends in ``contact_slides``. ``initial_state`` must carry ``contact_elastic`` unless its displacement is zero
     (``contact_state_missing``), with ``resume`` or without.
 

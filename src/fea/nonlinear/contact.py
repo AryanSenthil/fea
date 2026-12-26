@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import logging
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -85,6 +86,8 @@ from fea.fem.shape import tri6_grad, tri6_shape
 from fea.fem.ties import TieProblem as ContactProblem
 from fea.nonlinear.frame import NodalFrame, supports_from_constraints
 from fea.nonlinear.reduction import Reduction, _checked_entries, _find, _keys, _ones, _sorted, make_reduction
+
+log = logging.getLogger(__name__)
 
 #: The contact stiffness is this many times the softer Young's modulus over the edge length of the contact mesh.
 STIFFNESS_FACTOR = 10.0
@@ -120,8 +123,10 @@ STICK_RATIO = 1.0
 LIMIT_TOL = 1.0e-9
 #: A stopped run whose loads use this share of what friction can hold is one whose body slides away (``contact_slides``).
 SLIDING_SHARE = 0.995
-#: Steps of the reweighted least squares of ``largest_share``.
-SHARE_STEPS = 40
+#: ``share_bounds``: steps, and the distance of its two bounds at which it is done. A wider one than ``SHARE_UNSURE`` is said in the log.
+SHARE_STEPS = 200
+SHARE_GAP = 1.0e-7
+SHARE_UNSURE = 1.0e-3
 #: The loads are balanced by pressures and friction at the points when less than this share of them is left.
 BALANCE_TOL = 1.0e-6
 #: With this coefficient in place of those of the study friction holds whatever pressure can hold.
@@ -154,7 +159,8 @@ SLIDES = "contact_slides"
 STATE_MISSING = "contact_state_missing"
 
 __all__ = ["ContactEvaluation", "ContactLink", "ContactOptions", "ContactPlan", "ContactProblem", "ContactSet", "FreeMotions",
-           "FrictionState", "StopJudgement", "arc_length_refusal", "balance_rest", "largest_share", "plan_contacts"]
+           "FrictionState", "StopJudgement", "arc_length_refusal", "balance_rest", "largest_share", "plan_contacts",
+           "share_bounds"]
 
 
 # ----------------------------------------------------------------------------------------------- options
@@ -599,6 +605,16 @@ class StopJudgement:
 
 
 @dataclass(frozen=True)
+class BesideOpen:
+    """The share of the friction limit with the open points left out (``ContactSet.share_beside_open``)."""
+
+    share: float
+    motion: np.ndarray  # at which it is reached, on the loose motions
+    open_contacts: tuple[int, ...]  # the contacts whose open points could hold one of the motions looked at
+    in_the_way: tuple[int, ...]  # those of them that ``motion`` closes: they catch the body
+
+
+@dataclass(frozen=True)
 class FreeMotions:
     """Rigid motions of the bodies in plain words: what supports and ties leave free, and what is left with every point closed."""
 
@@ -793,29 +809,92 @@ def largest_share(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tu
 
     ``loads`` (q,) is the work on each of ``q`` unit motions, ``moves`` (n, 2, q) the movement of the points along the face for them, and
     ``holds`` (n,) the friction force each point can carry (N). The ratio is ``loads . v / sum holds |moves v|``: at 1 the loads are
-    the most that friction with those forces can balance. Reweighted least squares. Infinite where the loads drive a motion that no point with a
+    the most that friction with those forces can balance. Infinite where the loads drive a motion that no point with a
     force resists. The ratio does not depend on the length of ``v``, which is one here: loads far below the limit give a share far below 1."""
-    size = float(np.linalg.norm(loads))
+    low, motion, high = share_bounds(loads, moves, holds)
+    if math.isfinite(high) and high - low > SHARE_UNSURE * high:
+        log.warning("the share of the friction limit is known only to lie between %.5g and %.5g", low, high)
+    return low, motion
+
+
+def share_bounds(loads: np.ndarray, moves: np.ndarray, holds: np.ndarray) -> tuple[float, np.ndarray, float]:
+    """``largest_share`` with a bound from above: the share reached, its motion, and the number that no motion can exceed.
+
+    The smallest ``sum holds |moves v|`` with ``loads . v = 1``. At the best motion some joints often do not move at all, where the sum has a
+    kink: ``|w|`` is replaced by ``sqrt(|w|^2 + soft^2)``, solved with Newton steps, and ``soft`` goes down to nothing. The bound: the forces
+    ``holds way`` of a step balance ``pull`` times the loads but for a rest, and the smallest forces that carry the rest are added. Forces that balance the
+    loads and stay below ``t holds`` prove a share of at most ``t``. The motions are first turned and scaled so that friction resists each
+    alike: a light body on a heavy one counts for as much as the heavy one."""
+    size, count = float(np.linalg.norm(loads)), loads.size
     if size == 0.0:
-        return 0.0, np.zeros(loads.size)
-    best, motion, weight = 0.0, np.zeros(loads.size), holds
-    for step in range(SHARE_STEPS):
-        matrix = np.einsum("n,nia,nib->ab", weight, moves, moves, optimize=True)
-        v = np.linalg.lstsq(matrix, loads, rcond=1e-12)[0]
-        held, length = np.linalg.norm(matrix @ v - loads) < 1e-6 * size, float(np.linalg.norm(v))
-        if held and length > 0.0:
-            v = v / length
-            speed = np.linalg.norm(moves @ v, axis=1)
-            taken = float(holds @ speed)
-        if not (held and length > 0.0 and taken > 0.0):
-            if step:  # the first matrix held the loads, so this is the round-off of weights that lie far apart: keep the best
+        return 0.0, np.zeros(count), 0.0
+    presses = holds > 0.0
+    if not presses.any():
+        return math.inf, loads / size, math.inf
+    top = float(holds[presses].max())
+    moves, holds = moves[presses], holds[presses] / top
+    # the square root of the resistance and not the resistance itself: that keeps a body whose friction is 1e-12 of another's
+    _, s, turn = np.linalg.svd(np.linalg.qr((np.sqrt(holds)[:, None, None] * moves).reshape(-1, count), mode="r"), full_matrices=True)
+    s = np.r_[s, np.zeros(count - s.size)]
+    held = s > 1e-10 * s[0]
+    want = turn @ (loads / size)
+    if np.linalg.norm(want[~held]) > 1e-6:
+        free = want[~held] @ turn[~held]
+        return math.inf, free / np.linalg.norm(free), math.inf
+    basis = turn[held].T / s[held]
+    rows, want = moves @ basis, loads / size @ basis
+    length = float(want @ want)
+    x = best = want / length
+    across = np.linalg.svd(want[None], full_matrices=True)[2][1:]  # the changes of x that keep the work of the loads
+    soft = first = float(np.linalg.norm(rows @ x, axis=1).max())
+    low, high, blind = 0.0, math.inf, 0
+    for _ in range(SHARE_STEPS):
+        slide = rows @ x
+        root = np.sqrt(np.einsum("ni,ni->n", slide, slide) + soft * soft)
+        way = slide / root[:, None]
+        ratio = 1.0 / float(holds @ np.linalg.norm(slide, axis=1))
+        if ratio > low:
+            low, best = ratio, x
+        if not len(across):  # one motion: nothing to choose
+            high = low
+            break
+        force = np.einsum("n,ni,nia->a", holds, way, rows, optimize=True)
+        pull = float(force @ want) / length
+        rest = np.linalg.norm(rows @ (force - pull * want), axis=1)
+        if pull > 0.0:
+            high = min(high, float((np.linalg.norm(way, axis=1) + rest).max()) / pull)
+        if high - low <= SHARE_GAP * high or soft < 1e-13 * first:
+            break
+        slope, along, weight = across @ force, np.einsum("ni,nia->na", way, rows), holds / root
+        now, whole = float(holds @ root), np.einsum("n,nia,nib->ab", weight, rows, rows, optimize=True)
+        turned = np.einsum("n,na,nb->ab", weight, along, along, optimize=True)
+        # Newton's step (1). Where the sum is nearly straight along it, that is far too long: then the best of steps on the way to the one of
+        # reweighted least squares (0), which never fails but is slow
+        found, exact = (math.inf, x), False
+        for newton in (1.0, 0.999, 0.97, 0.7, 0.0):
+            bend = across @ (whole - newton * turned) @ across.T
+            scale = 1.0 / np.sqrt(np.maximum(np.diag(bend), np.finfo(float).tiny))
+            step = -scale * np.linalg.lstsq(bend * scale * scale[:, None], scale * slope, rcond=1e-14)[0]
+            gain = -float(slope @ step)
+            if newton == 1.0 and gain <= 1e-13 * now:  # below the rounding of the sum, which cannot judge the step: a few are taken as they are
+                found, exact = (now, x + step @ across), True
                 break
-            return math.inf, loads / size
-        ratio = float(loads @ v) / taken
-        if ratio > best:
-            best, motion = ratio, v
-        weight = holds / np.maximum(speed, 1e-7 * speed.max())
-    return best, motion
+            for part in (1.0, 0.5, 0.25, 0.1):
+                there = x + part * (step @ across)
+                tried = rows @ there
+                value = float(holds @ np.sqrt(np.einsum("ni,ni->n", tried, tried) + soft * soft))
+                if value < found[0]:
+                    found = value, there
+                if value <= now - 1e-4 * part * gain:
+                    break
+            if newton == 1.0 and part == 1.0:
+                break
+        x = found[1] if found[0] <= now else x
+        blind = blind + 1 if exact else 0
+        if rest.max() <= 10.0 * soft / first or blind > 5:
+            soft, blind = 0.1 * soft, 0
+    motion = basis @ best
+    return low * size / top, motion / np.linalg.norm(motion), max(low, high) * size / top
 
 
 def balance_rest(loads: np.ndarray, across: np.ndarray, along: np.ndarray, friction: np.ndarray) -> tuple[float, np.ndarray]:
@@ -1236,26 +1315,32 @@ class ContactSet:
         ``state`` is that of the start of the increment, or the one ``advance`` returned for ``u``."""
         return self._share(u, state, out_of_balance)[0]
 
-    def share_beside_open(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> tuple[float, tuple[int, ...]] | None:
-        """``sliding_share`` with the contacts that are open at every point left out, and the numbers of those among them that could hold a
-        motion it is taken over. None when no open contact could, or when the share has no value.
+    def share_beside_open(self, u: np.ndarray, state: FrictionState | None, out_of_balance: np.ndarray) -> BesideOpen | None:
+        """``sliding_share`` with the points that are open at ``u`` left out, whatever contact they belong to. None when the points that press
+        hold as many motions as all points together, or when the share has no value.
 
-        ``sliding_share`` counts what an open contact would hold as held. The body must slide there first, and nothing but friction stops it."""
+        ``sliding_share`` counts what an open point would hold as held. The body must slide there first, and nothing but friction stops it. One
+        contact can name the base a body stands on and a stop that it does not touch, so the points are judged and not whole contacts."""
         if state is None or self._loose_along is None:
             return None
         pressed = self.pressure(self.gap(u)) > 0.0
-        touches = np.array([pressed[a:b].any() for a, b in zip(self._ranges, self._ranges[1:], strict=False)])
-        if touches.all() or not touches.any():
+        if pressed.all() or not pressed.any():
             return None
-        gliding = self._left_by_pressure(touches[self.owner])
+        gliding = self._left_by_pressure(pressed)
         if len(gliding) <= len(self._gliding):
             return None
-        total = np.bincount(self.owner, weights=self.weight)
-        crossed = (self._loose @ gliding.T) ** 2 * (self.weight / total[self.owner])[:, None]
-        catching = tuple(int(plan.index) for k, plan in enumerate(self.plans)
-                         if not touches[k] and math.sqrt(crossed[self._ranges[k] : self._ranges[k + 1]].sum()) > FREE_MOTION_TOL)
-        share = self._share(u, state, out_of_balance, gliding)[0]
-        return None if share is None else (share, catching)
+        share, motion = self._share(u, state, out_of_balance, gliding)
+        if share is None:
+            return None
+        weight = np.sqrt(self.weight / np.bincount(self.owner, weights=self.weight)[self.owner])
+        rows = np.where(pressed, 0.0, weight)[:, None] * self._loose
+        holds, closes = np.linalg.norm(rows @ gliding.T, axis=1), np.maximum(-(rows @ motion), 0.0)
+
+        def some(size: np.ndarray) -> tuple[int, ...]:
+            return tuple(int(plan.index) for plan, a, b in zip(self.plans, self._ranges, self._ranges[1:], strict=False)
+                         if np.linalg.norm(size[a:b]) > FREE_MOTION_TOL)
+
+        return BesideOpen(share, motion, some(holds), some(closes))
 
     def _left_by_pressure(self, on: np.ndarray | None = None) -> np.ndarray:
         """The loose motions, as orthonormal combinations (rows), that the pressure of the points ``on`` (None: all) does not resist."""
@@ -1269,16 +1354,22 @@ class ContactSet:
 
         Two questions. Could any pressures at the points, with friction inside its limit, balance the loads on the motions that supports and
         ties leave free? If not, but with a very large coefficient they could, a body slides; if not even then, the loads tip it over or lift it.
-        If they could, the pressures of the iterate decide by ``sliding_share``. The first question does not depend on how good the iterate is."""
+        If they could, the pressures of the iterate decide by ``sliding_share``. The first question does not depend on how good the iterate is.
+
+        Where the share is larger with the open points left out, that one and its motion are told. It decides only when no open contact is in
+        the way: a body that a stop will catch does not slide away."""
         if self._loose_along is None or not self.has_friction:
             return StopJudgement(False, False)
         share, motion = self._share(u, state, out_of_balance)
+        caught, beside = False, self.share_beside_open(u, state, out_of_balance)
+        if beside is not None and (share is None or beside.share > share):
+            share, motion, caught = beside.share, beside.motion, bool(beside.in_the_way)
         loads = np.asarray(self._pieces.motions.T @ np.asarray(applied, dtype=np.float64).reshape(-1)) @ self._null.T
         rest, left = balance_rest(loads, self._loose, self._loose_along, self.friction)
         with_more, left_with_more = balance_rest(loads, self._loose, self._loose_along, np.where(self.friction > 0.0, BALANCE_COEFFICIENT, 0.0))
         tips = rest > BALANCE_TOL and with_more > BALANCE_TOL
         proven = rest > BALANCE_TOL and not tips
-        by_share = share is not None and share >= SLIDING_SHARE  # else its motion is not the one that the loads drive
+        by_share = share is not None and share >= SLIDING_SHARE and not caught  # else its motion is not the one that the loads drive
         slides = proven or (not tips and by_share)
         driven = left_with_more if tips else motion if by_share or not left.any() else left
         words = self._pieces.describe_one(driven @ self._null) if slides or tips else ()
@@ -1453,8 +1544,8 @@ class ContactSet:
         ``max_pressure`` is the largest nodal value of ``fields``, a mean over the facets around a node; ``max_point_pressure`` is the largest
         pressure at the points themselves, which misses no peak and also shows the scatter that ``roughness`` measures. ``roughness`` is the root mean square of the pressure at the
         points against the nodal values, over the mean pressure: above 0.25 the mesh is too coarse for the shape of the faces.
-        ``pressure_force_share`` is what the nodal pressure times the area adds up to over the sum of the pressures at the points: 1 when all of
-        it is shown, less where a contact is partly open (see ``fields``), and 1 for an open contact.
+        ``pressure_force_share`` is what the nodal pressure times the area adds up to over the sum of the pressures at the points, both with the
+        functions of the contact (the modified ones of the six-node facet, ``ties.TRI6_MODIFY``, and not the plain ones): 1 when all of it is shown, less where a contact is partly open (see ``fields``), and 1 for an open contact.
 
         With friction and the ``state`` at ``u`` the forces are those of pressure and friction together, and the row of a contact with a
         coefficient has more: ``friction_force`` and ``friction_force_b`` (N, on side a and b), ``max_shear`` (Pa, the largest at a point; on

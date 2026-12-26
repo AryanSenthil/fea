@@ -25,6 +25,7 @@ from nvmath.bindings import cudss
 
 from fea.core.errors import InputError, SolverError, ToolMissingError
 from fea.solvers.base import private_name_error
+from fea.solvers.options import OPTIONS
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ class CudssOptions:
     pivot_threshold: float | None = None
     pivot_eps: float | None = None  # library default: 1e-5 (float32), 1e-13 (float64)
     host_threads: int | None = None  # threads for reordering and symbolic factorisation
-    deterministic: bool = False  # bit-identical reruns at some cost in speed
+    deterministic: bool = False  # bit-identical reruns; slower, and about four times the device memory
     hybrid_memory: bool = False  # keep part of the factor in host memory
     hybrid_device_memory_limit: int | None = None  # bytes; only with hybrid_memory
     nd_levels: int | None = None
@@ -137,14 +138,21 @@ def _set_config(config: int, param: cudss.ConfigParam, value: Any) -> None:
     cudss.config_set(config, param, buf.ctypes.data, buf.itemsize)
 
 
-def _raise_cudss(exc: Exception, what: str, details: dict[str, Any]) -> None:
-    """Turn a cuDSS status into an engine error; allocation failures become an out-of-memory error."""
+#: The way out of a shortage of card memory that costs time only.
+HYBRID_HINT = f"{OPTIONS} cudss_hybrid_memory with cudss_memory_limit_gib (much slower)"
+
+
+def _raise_cudss(exc: Exception, what: str, details: dict[str, Any], *, offer_hybrid: bool = True) -> None:
+    """Turn a cuDSS status into an engine error; allocation failures become an out-of-memory error.
+
+    ``offer_hybrid``: name hybrid memory as a way out (not when it is on, nor beside the deterministic mode).
+    """
     status = exc.args[0] if exc.args else str(exc)
     if "ALLOC_FAILED" in str(status):
         raise SolverError(
             f"cuDSS ran out of GPU memory during {what}",
             code="gpu_out_of_memory",
-            hint="use precision='mixed', hybrid_memory=True, a coarser mesh, or a CPU solver",
+            hint="use a coarser mesh" + (f"; or {HYBRID_HINT}" if offer_hybrid else ""),
             details=details,
         ) from exc
     raise SolverError(f"cuDSS failed during {what}: {status}", code="cudss_error", details=details) from exc
@@ -262,7 +270,8 @@ class CudssHandle:
             cudss.execute(self._handle, phase, self._config, self._data, self._a, x_ptr, b_ptr)
             stream.synchronize()
         except cudss.cuDSSError as exc:
-            _raise_cudss(exc, phase.name.lower(), {"n": self.n, "nnz": self.nnz, "dtype": self.dtype.name, **self._estimates_safe()})
+            _raise_cudss(exc, phase.name.lower(), {"n": self.n, "nnz": self.nnz, "dtype": self.dtype.name, **self._estimates_safe()},
+                         offer_hybrid=not (self.options.hybrid_memory or self.options.deterministic))
         return time.perf_counter() - t0
 
     def _get(self, param: cudss.DataParam, dtype: Any, count: int = 1) -> np.ndarray:

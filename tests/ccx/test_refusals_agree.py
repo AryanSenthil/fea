@@ -22,7 +22,7 @@ from fea.ccx import solve as solve_module
 from fea.ccx.refusal import WRONG_WRITER, Refusal, raise_first
 from fea.ccx.solve import HANDLED_INPUTS, SAID_BY_THE_CALLER, refusals, run_refusals
 from fea.core.errors import InputError, NotSupportedError
-from fea.core.study import Fixed
+from fea.core.study import Fixed, ModalOptions
 from fea.core.testing import box_mesh
 from fea.studies.run import LINEAR_INPUTS, supported
 
@@ -48,6 +48,17 @@ def one_body(kind="static", **fields):
     return study(kind, **fields), BOX, {1: ALU}
 
 
+class LoadedModal(ModalOptions):
+    """The modal options with the switch for the frequencies under load, until ``fea.core.study`` has it."""
+
+    prestress: bool = True
+
+
+def loaded_part(**fields):
+    spec, mesh, materials = one_body("modal", supports=[FIX], **fields)
+    return spec.model_copy(update={"modal": LoadedModal()}), mesh, materials
+
+
 def two_bodies(contacts, **fields):
     spec, materials = study_with(contacts, **fields)
     return spec, h.two_blocks(), materials
@@ -57,6 +68,8 @@ def two_bodies(contacts, **fields):
 CASES = {
     "ccx_contact_in_linear_study": lambda: one_body(supports=[FIX], loads=[PULL], contacts=[TOUCH]),
     "ccx_thermal_load_in_buckling": lambda: one_body("buckling", supports=[FIX], loads=[PULL, WARM]),
+    "ccx_thermal_load_in_prestress": lambda: loaded_part(loads=[PULL, WARM]),
+    "prestress_nonlinear_state": lambda: loaded_part(loads=[PULL], nonlinear={"initial_increment": 0.05}),
     "explicit_thermal": lambda: one_body("thermal", **heating(scheme="explicit")),
     "ccx_temperature_from": lambda: one_body("thermal_stress", supports=[FIX], thermal=[HOT], temperature_from="earlier"),
     "ccx_temperature_change_on_field": lambda: one_body("thermal_stress", supports=[FIX], thermal=[HOT], loads=[WARM]),
@@ -82,6 +95,7 @@ NEEDS_THE_MESH = {"ccx_tied_contact_type"}
 FINE = {
     "static": lambda: one_body(supports=[FIX], loads=[PULL, WARM]),
     "buckling": lambda: one_body("buckling", supports=[FIX], loads=[PULL]),
+    "frequencies under load": lambda: loaded_part(loads=[PULL]),
     "transient thermal": lambda: one_body("thermal", **heating()),
     "thermal stress": lambda: one_body("thermal_stress", supports=[FIX], thermal=[HOT]),
     "transient thermal stress": lambda: one_body("thermal_stress", supports=[FIX], **heating()),

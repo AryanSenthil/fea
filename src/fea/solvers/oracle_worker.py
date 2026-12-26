@@ -232,18 +232,22 @@ def _affinity_cpus() -> list[int] | None:
 
 
 def _check_memory(estimate_bytes: float, limit_bytes: float | None, what: str) -> None:
-    """Refuse a factorization that would not fit in memory."""
+    """Refuse a factorization that would not fit in memory: in the free physical memory (less a reserve), nor in
+    ``limit_bytes`` when a limit was given. A limit never replaces the look at what is free."""
+    avail = _memory_status().get("available_physical_bytes")
+    free_bytes = None if avail is None else MEMORY_GUARD_FRACTION * avail
+    limited_by = "limit" if limit_bytes is not None and (free_bytes is None or limit_bytes <= free_bytes) else "free_memory"
+    if limited_by == "free_memory":
+        limit_bytes = free_bytes
     if limit_bytes is None:
-        avail = _memory_status().get("available_physical_bytes")
-        if avail is None:
-            return
-        limit_bytes = MEMORY_GUARD_FRACTION * avail
+        return
     if estimate_bytes > limit_bytes:
         raise WorkerFailure(
-            f"{what} needs about {estimate_bytes / 1e9:.1f} GB, more than the {limit_bytes / 1e9:.1f} GB allowed",
+            f"{what} needs about {estimate_bytes / 2**30:.3g} GiB, more than the {limit_bytes / 2**30:.3g} GiB allowed",
             code="out_of_memory",
             estimate_bytes=float(estimate_bytes),
             limit_bytes=float(limit_bytes),
+            limited_by=limited_by,
         )
 
 

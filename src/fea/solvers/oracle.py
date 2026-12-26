@@ -34,6 +34,7 @@ import scipy.sparse as sp
 
 from fea.core.config import settings
 from fea.core.errors import FeaError, InputError, NotSupportedError, SolverError, ToolMissingError
+from fea.solvers.options import OPTIONS
 
 if TYPE_CHECKING:
     from fea.engine.affinity import Lane
@@ -568,9 +569,11 @@ def _map_error(error: dict, what: str) -> FeaError:
         "matrix_singular": "the model is probably under-constrained: check supports and rigid-body modes",
         "factorization_breakdown": "CHOLMOD's LDL^T does not pivot, so a zero pivot does not prove the matrix "
         "singular: use MUMPS (LDL^T with pivoting) to decide",
-        "out_of_memory": "use a coarser mesh, fewer threads, or another backend",
+        "out_of_memory": "use a coarser mesh",
         "factor_lost": "factorize again",
     }
+    if details.get("limited_by") == "limit":  # the caller's own limit, not the machine, is what stopped it
+        hints["out_of_memory"] = f"use a coarser mesh, or raise the memory limit ({OPTIONS} cpu_solver_memory_limit_gib)"
     hint = details.pop("hint", None) or hints.get(code)
     if code == "invalid_input":
         return InputError(message, hint=hint, details=details)

@@ -504,6 +504,19 @@ def test_an_overlap_that_is_gone_after_the_first_increment():
     assert check is None and any("contacts[0] (its starting overlap)" in note for note in result.provenance.notes)
 
 
+@pytest.mark.parametrize(("over_edge", "warned"), [(1.1e-6, False), (1e-5, False), (1e-3, False), (6.3e-3, True)])
+def test_a_small_overlap_under_a_first_increment_that_yields(over_edge, warned):
+    """The top is pressed down past yield in the first increment. The overlap is noted; it is a warning only where it makes the part yield by itself."""
+    mesh = tc.two_blocks()
+    plan, = cc.contact_set(mesh, cc.study([Frictionless(faces=faces(*cc.GUIDES)), Fixed(faces=faces(TOP))])).plans
+    strains = over_edge * plan.edge / (tc.SY / tc.E * 2 * tc.HEIGHT)
+    result, strain, check = overlapping(strains, -4.0, 0.5)
+    print(f"\n{over_edge:g} of an edge, {strains:.3g} yield strains: plastic strain {strain:.3g}")
+    assert strain > 0.0 and result.summary["contact"]["pairs"][0]["edge"] == pytest.approx(plan.edge, rel=1e-3)
+    assert any("contacts[0] (its starting overlap)" in note for note in result.provenance.notes)
+    assert (check is not None) is warned
+
+
 def test_a_field_that_leaves_out_a_part_of_the_force_is_said():
     """A light load on curved faces: the row has the share, a note says it, and the force of the row is that of the load. On faces in full contact
     the share is 1 and nothing is said."""
@@ -514,6 +527,7 @@ def test_a_field_that_leaves_out_a_part_of_the_force_is_said():
         row, = case.summary["contact"]["pairs"]
         notes = [note for note in case.provenance.notes if "the nodal pressures that are shown add up to" in note]
         assert (abs(row["pressure_force_share"] - 1.0) > adapter.PRESSURE_FORCE_SAID) == said == bool(notes)
+        assert all("modified functions of the six-node facets" in note for note in notes)
         assert case.summary["contact_units"]["pressure_force_share"] == "1" and row["max_pressure"] > 0.0
         assert not said or f"{100.0 * row['pressure_force_share']:.3g} %" in notes[0]
 

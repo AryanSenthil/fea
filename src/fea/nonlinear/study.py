@@ -171,9 +171,11 @@ PROGRESS_SETUP = 0.03
 PROGRESS_SOLVE_END = 0.97
 #: Check names shared with the linear in-house path.
 CHECK_EQUILIBRIUM = "equilibrium"
-#: Loads and reactions below this share of the force that the run converged against are round-off (a part that a change of temperature leaves
-#: free: that force is then the floor below which the driver counts a force as zero). A tenth of what the gate allows.
-ROUND_OFF_FORCE = 1.0e-4
+#: Loads and reactions below a share of the force that the run converged against are round-off (a part that a change of temperature leaves
+#: free: that force is then the floor below which the driver counts a force as zero). The share follows the residual that the run reached,
+#: ``ROUND_OFF_RESIDUALS`` times it, so that the gate can still tell a wrong reaction from what the iteration left over; between these two.
+ROUND_OFF_FORCE = (1.0e-9, 1.0e-4)
+ROUND_OFF_RESIDUALS = 1.0e4
 CHECK_RESTRAINT = "rigid_body_restraint"
 #: ``NewtonControls`` fields without a default value that take a whole number (the others take a positive number).
 _WHOLE_NUMBER_FIELDS = frozenset({"arc_increments"})
@@ -194,6 +196,8 @@ CONTACT_ROUGHNESS_WARN = 0.25
 PRESSURE_FORCE_SAID = 0.05
 #: An overlap that a contact starts with counts as a load of time zero above this share of an element edge.
 START_OVERLAP_SAID = 1.0e-6
+#: It leaves nothing behind when its pressure, at most the contact stiffness times the overlap, is below this share of the yield stress.
+START_OVERLAP_HARMLESS = 0.1
 #: Checks of a run with friction: how soft a sticking joint is beside the parts, and how much of the friction is used.
 CHECK_STICK = "contact_stick_stiffness"
 CHECK_NEAR_SLIDING = "contact_near_sliding"
@@ -928,13 +932,14 @@ def _event_loads(mesh: Mesh, timeline: Timeline, materials: Mapping[int, Materia
 
 # --------------------------------------------------------------------------------------- checks and summary
 def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deformed: bool, *,
-                       event: tuple[float, list[np.ndarray]] | None = None, scale: float = 0.0) -> Check | None:
+                       event: tuple[float, list[np.ndarray]] | None = None, scale: float = 0.0, residual: float = 0.0) -> Check | None:
     """Applied loads against support reactions at one step: force, and moment about the part's centre.
 
     With large deformation the moments are taken on the deformed shape, where the balance holds. ``event`` is the fraction of the event
     at this step, and the nodal forces of the event to measure by: the loads at every corner of the histories and the reactions of every kept
     step. An unloaded part has round-off loads and round-off reactions, and their ratio says nothing. ``scale`` is the force that the run
-    converged against: it is the measure where loads and reactions are round-off beside it (``ROUND_OFF_FORCE``).
+    converged against, and ``residual`` what it reached, as a share of it: that force is the measure where loads and reactions are too small beside it
+    to be judged (``ROUND_OFF_FORCE``). The message then says that this check sees nothing of them.
     """
     try:
         from fea.studies.gates import equilibrium_gate, nodal_resultant
@@ -949,7 +954,8 @@ def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deform
     reference = load_size if load_size > 0.0 else reacted_size
     if event is not None:
         reference = max(load_size, reacted_size, *(nodal_resultant(points, force, about)[1] for force in event[1]))
-    if reference < ROUND_OFF_FORCE * scale:
+    size, unseen = reference, reference < min(max(ROUND_OFF_FORCE[0], ROUND_OFF_RESIDUALS * residual), ROUND_OFF_FORCE[1]) * scale
+    if unseen:
         reference = scale
     check = equilibrium_gate(load, reacted, reference_magnitude=reference,
                              length_scale=float(np.linalg.norm(hi - lo)))
@@ -959,7 +965,12 @@ def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deform
                "taken_on": "the deformed shape" if deformed else "the undeformed shape"}
     if event is not None:
         details.update({"time": float(step.value), "reference": reference})
-    return check.model_copy(update={"details": _plain(details)})
+    message = check.message
+    if unseen:
+        details.update({"reference": reference, "reference_is": "the force that the run converged against", "loads_and_reactions": size})
+        message += (f" The loads and reactions ({size:.3g} N) are too small beside the force of the run ({scale:.3g} N) to be checked: they are measured by "
+                    "that force here, and an error in them alone would not show.")
+    return check.model_copy(update={"message": message, "details": _plain(details)})
 
 
 def _restraint_check(constraints: Any) -> Check | None:
@@ -1281,9 +1292,15 @@ class _Run:
             return None
         return bool(found.summary["plastic_points"])
 
+    def _harmless_overlaps(self) -> bool:
+        """Whether the starting overlaps press with far less than the yield stress, so that no state needs to be solved to know it."""
+        yields = [m.yield_strength for m in self.materials.values() if m.yield_strength is not None]
+        return bool(yields) and max(item.stiffness * item.start_overlap for item in self.sliding.plans) <= START_OVERLAP_HARMLESS * min(yields)
+
     def _from_zero(self, good: list[Any]) -> Check | None:
         """Say when the state that the loads give at time zero is passed over by the first increment. A warning where the part yields in
-        that increment or would yield in that state: what the loads leave behind can then depend on it."""
+        that increment or would yield in that state: what the loads leave behind can then depend on it. Where only starting overlaps of contacts are
+        passed over, it depends on them only if they make the part yield by themselves."""
         timeline, known = self.timeline, self._first_increment(good)
         if known is not None:
             first, yielded = known
@@ -1307,7 +1324,10 @@ class _Run:
         self.notes.append(text)
         if self.model not in PLASTIC_MODELS:
             return None
-        found = True if yielded else self._yields_at_start()
+        by_overlap = bool(overlaps) and not timeline.start_left_out(first)
+        if by_overlap and self._harmless_overlaps():
+            return None
+        found = True if yielded and not by_overlap else self._yields_at_start()
         if found is False:  # elastic at time zero and in the first increment, so also on the way between the two
             return None
         unsure = "" if found else " (no equilibrium was found under the loads of time 0, so whether the part yields there is not known)"
@@ -1368,15 +1388,22 @@ class _Run:
         return Check(name=CHECK_STICK, status="warn" if worst > STICK_GIVE_WARN else "pass", value=worst, limit=STICK_GIVE_WARN, message=text)
 
     def _sliding_check(self, steps: list[ResultStep], increments: int) -> Check:
-        """How much of the friction the loads use: ``sliding_share`` where friction alone holds a body, with the contacts left out that are open
+        """How much of the friction the loads use: ``sliding_share`` where friction alone holds a body, with the points left out that are open
         in that step, else ``friction_used``. The largest of the kept steps, because a movement near the limit stays in the state."""
         shares = [(float(step.meta[name]), step, name != "sliding_share") for step in steps for name in ("sliding_share", "sliding_share_beside_open") if name in step.meta]
         if shares:
             value, step, beside = max(shares, key=lambda item: item[0])
             text = f"The loads use at most {value:.3g} of what friction can hold, on the motions that friction alone holds ({step.label})."
             if beside:
-                numbers = ", ".join(str(index) for index in step.meta["open_contacts"])
-                text += f" Contact(s) {numbers} would hold it too but are open there: they catch the body only after it has slid across the gap."
+                catch = step.meta["open_contacts_in_the_way"]
+                aside = [index for index in step.meta["open_contacts"] if index not in catch]
+                if catch:
+                    text += f" Contact(s) {', '.join(map(str, catch))} would hold it too but are open there: they catch the body only after it has slid across the gap."
+                if aside:
+                    text += f" Contact(s) {', '.join(map(str, aside))} are open there and not in the way of this motion."
+                partly = [str(row["contact"]) for row in step.meta["contacts"] if row["contact"] in [*catch, *aside] and row["n_closed"]]
+                if partly:
+                    text += f" Contact(s) {', '.join(partly)} press on a part of their faces: what is said of them is about the part that is open."
             if value > NEAR_SLIDING_WARN:
                 text += (f" The body is about to slide. The movement so close to the limit depends on the size of the increments, by several per cent and more "
                          f"with fewer of them; this run had {increments}. Run it again with smaller increments before the displacement is used. ")
@@ -1431,7 +1458,7 @@ class _Run:
                     checks.append(Check(name=CHECK_CONTACT_ROUGHNESS, status="warn", value=top["roughness"], limit=CONTACT_ROUGHNESS_WARN, message=text))
                 if abs(top["pressure_force_share"] - 1.0) > PRESSURE_FORCE_SAID:
                     self.notes.append(f"contact {now['contact']}: the nodal pressures that are shown add up to {100.0 * top['pressure_force_share']:.3g} % of the contact force where "
-                                      "that is largest, because only a part of the facets there is closed. Take the force from the contact row (force) and not from the field")
+                                      "that is largest (summed with the modified functions of the six-node facets that the contact uses, not with the plain ones), because only a part of the facets there is closed. Take the force from the contact row (force) and not from the field")
             rows.append(row)
         everything = [row for step in steps for row in step.meta["contacts"]] or last
         largest = {name: max(float(row[name]) for row in everything) for name in ("max_pressure", "max_point_pressure", "max_overlap", "max_slip", "slip_over_edge")}
@@ -1597,7 +1624,8 @@ class _Run:
                 "reaction_force": reaction.sum(axis=0).tolist(), "reaction_total": reaction.sum(axis=0).tolist(),
                 "support_reactions": [row.tolist() for row in self.constraints.support_reactions(reaction)],
             })
-            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS, event=event, scale=float(nl.state.force_scale or 0.0))
+            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS, event=event, scale=float(nl.state.force_scale or 0.0),
+                                         residual=float(good[-1].residuals[-1]) if good and good[-1].residuals else 0.0)
             if balance is not None:
                 checks.append(balance)
 

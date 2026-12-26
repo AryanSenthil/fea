@@ -101,6 +101,7 @@ SESSION_BACKENDS = ("auto", "cudss", "mumps", "superlu")
 #: Why a solver of the platform that is not in ``SESSION_BACKENDS`` is refused.
 REFUSED_BACKENDS = {
     "pcg_amg": "an iterative solver needs a positive definite matrix and the Newton tangent can be indefinite",
+    "pcg_two_level": "an iterative solver needs a positive definite matrix and the Newton tangent can be indefinite",
     "cholmod": "a Cholesky factorisation needs a positive definite matrix and the Newton tangent can be indefinite",
 }
 #: Factor precisions of the GPU solver, in the order they are tried: cuDSS's emulated float64 first (direct-solve

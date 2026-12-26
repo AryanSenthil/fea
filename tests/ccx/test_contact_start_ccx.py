@@ -256,12 +256,28 @@ def test_the_log_shows_an_iteration_in_which_nothing_held_a_part(tmp_path):
     assert found == [{"increment": 1, "largest_change": 1.974952e6}]  # the second attempt of increment 2 is the one that counts
 
 def test_a_contact_that_never_settles_gets_advice_of_its_own():
-    """"too many cutbacks" alone says nothing to the owner; an in-house way out is named only where the in-house contact can take the study."""
+    """"too many cutbacks" alone says nothing to the owner; the in-house way out is named with friction too, which the in-house contact takes."""
     errors = ["*ERROR: too many cutbacks"]
     _, study, _ = blocks()
     said = solve_module._contact_advice(study, errors)
     assert "prescribed displacement" in said and "nl_contact_method" in said
     rough = study.model_copy(update={"contacts": [study.contacts[0].model_copy(update={"kind": "frictional", "friction": 0.2})]})
-    assert "nl_contact_method" not in solve_module._contact_advice(rough, errors)
+    assert solve_module._contact_advice(rough, errors) == said
+
+
+@pytest.mark.parametrize("kind", ["frictional", "frictionless"])
+def test_a_contact_that_pulls_gets_the_in_house_way_out(kind):
+    contact = Contact(kind=kind, faces_a=h.faces(LOWER_TOP), faces_b=h.faces(UPPER_BOTTOM), friction=0.3 if kind == "frictional" else 0.0)
+    mesh, study, materials = blocks(contacts=[contact])
+    plans = solve_module.plan_contacts(study, mesh, materials)
+    step = made(mesh, 0.1)
+    step.meta.update({"contact": {"tension": solve_module._contact_tension(study, mesh, plans, step.node_fields["contact_pressure"])}, "increment": 1})
+    check = solve_module._contact_check(study, [step], SimpleNamespace(log_path=None), mesh, plans)
+    assert check.status == "fail" and "solver.extra['nl_contact_method'] = 'stiffness'" in check.message
+
+
+def test_other_failures_get_no_advice_on_contacts():
+    errors = ["*ERROR: too many cutbacks"]
+    _, study, _ = blocks()
     assert solve_module._contact_advice(study, ["*ERROR reading *STEP"]) == ""
     assert solve_module._contact_advice(study.model_copy(update={"contacts": []}), errors) == ""

@@ -815,3 +815,23 @@ tangent, which is now counted and said in a note.
 5. The field tables of core and results: `contact_shear` (Pa, vector) and `contact_slip` (m, vector). Until then the units
    are in `summary['contact_units']`.
 6. `src/fea/studies/run.py`: a frictional study that gives `nl_contact_method` is accepted in-house now.
+
+## As built: the second look at the repair of this batch
+
+One agent that could not edit took `e9066e7` as an export and tried to break the repair. Eight findings, one must fix; all repaired
+in the batch of the solver fall-backs.
+
+- **Must fix:** one contact that names both the pressed base and a stop that is still open hid the sliding share (value 0.0000 at
+  97 percent of the friction limit). Open is now judged by points, not by contacts (`ContactSet.share_beside_open` returns a
+  `BesideOpen`; step meta `open_contacts_in_the_way`).
+- `largest_share` stopped after 40 steps and read low where joints carry very different forces (0.897 where the truth was 0.957).
+  It is now `share_bounds`: Newton steps with a proven upper bound beside the share, agreeing to 1e-7; checked against a linear
+  programme (SciPy HiGHS) and by hand for force ratios down to 1e-9. `sliding_share` of stored frictional results can therefore differ.
+- The message of `contact_slides` beside an open stop gives the share and the motion with the open points left out.
+- The equilibrium check could not fail for real loads below 1e-4 of the force of the run. The limit is now 1e4 times the residual
+  the run reached, between 1e-9 and 1e-4, and where the loads are too small to be checked the check says so.
+- A tiny starting overlap no longer raises `load_at_time_zero` unless it makes the part yield by itself.
+- The bit-for-bit record of the coarse ball depended on the number of BLAS threads and failed in an export on the recording
+  machine. The ball is compared to 1e-9, as the file already does on other machines; the six small records stay bit for bit.
+- Words: only contacts whose gap closes along the motion are said to catch the body; the note on `pressure_force_share` names the
+  shape functions it uses.

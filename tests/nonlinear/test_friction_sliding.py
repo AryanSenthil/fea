@@ -25,6 +25,7 @@ from fea.nonlinear.contact import (
     balance_rest,
     largest_share,
     plan_contacts,
+    share_bounds,
 )
 from fea.nonlinear.driver import NewtonControls
 
@@ -82,6 +83,56 @@ def test_an_eccentric_push(arm):
     got, _ = largest_share(np.array([0.0, push, push * arm / (tc.SIDE / 2)]), moves, weight * MU * P)
     print(f"\narm {arm}: {got:.10f}, by the search {best:.10f}")
     assert got == pytest.approx(best, rel=ROUTINE_TOL)
+
+
+def two_joints(ratio: float):
+    """Body 2 on a base and body 3 on body 2, with ``ratio`` times the pressure between the upper two: loose motions x, y and a turn of each."""
+    places = (np.arange(4) + 0.5) / 2.0 - 1.0
+    x, y = (part.ravel() for part in np.meshgrid(places, places))
+    face, none = np.zeros((x.size, 2, 3)), np.zeros((x.size, 2, 3))
+    face[:, 0, 0] = face[:, 1, 1] = 1.0
+    face[:, 0, 2], face[:, 1, 2] = -y, x
+    moves = np.concatenate([np.concatenate([face, none], axis=2), np.concatenate([-face, face], axis=2)])
+    return moves, np.concatenate([np.full(x.size, 1.0 / x.size), np.full(x.size, ratio / x.size)])
+
+
+@pytest.mark.parametrize("ratio", [1.0, 0.1, 0.01, 1e-3])
+def test_two_joints_of_unequal_force_against_a_linear_programme(ratio):
+    """The motion where the lighter joint slides or sticks, by an independent solver: the length of a movement is the largest of its
+    components along 180 directions, which is short by at most ``1 - cos(1 degree)``."""
+    moves, holds = two_joints(ratio)
+    angles = 2.0 * np.pi * np.arange(180) / 180
+    ways = np.stack([np.cos(angles), np.sin(angles)], axis=1)
+    n, short = len(holds), math.cos(math.pi / 180)
+    random, sticks = np.random.default_rng(3), 0
+    for trial in range(6):
+        loads = random.normal(size=6) * np.repeat([1.0, ratio], 3)
+        turned = np.linalg.qr(random.normal(size=(6, 6)))[0]  # the motions of the kernel mix the bodies
+        # unknowns: the motion, the one of body 3 in units of 1 / ratio, and the work of every point
+        unit = np.repeat([1.0, 1.0 / ratio], 3)
+        rows = np.einsum("kd,ndq->nkq", ways, moves * unit * holds[:, None, None]).reshape(-1, 6)
+        work = np.kron(np.eye(n), np.ones((180, 1)))
+        found = linprog(np.r_[-loads * unit, np.zeros(n)], A_ub=np.vstack([np.hstack([rows, -work]), np.r_[np.zeros(6), np.ones(n)]]),
+                        b_ub=np.r_[np.zeros(len(rows)), 1.0], bounds=[(None, None)] * 6 + [(0, None)] * n, method="highs")
+        most = -found.fun  # at least the share, and at most the share over ``short``
+        low, motion, high = share_bounds(loads @ turned, moves @ turned, holds)
+        print(f"ratio {ratio}, {trial}: {low:.8f} to {high:.8f}, the programme {most * short:.8f} to {most:.8f}")
+        assert found.status == 0 and short * most * (1.0 - 1e-6) <= low <= most * (1.0 + 1e-6)
+        assert low <= high * (1.0 + 1e-12) and high - low <= 1e-4 * high
+        assert largest_share(loads @ turned, moves @ turned, holds)[0] == low
+        slides = np.linalg.norm(moves @ (turned @ motion), axis=1)
+        sticks += min(slides[:16].max(), slides[16:].max()) < 1e-5 * slides.max()
+    assert sticks  # in some of them one joint does not move at all
+
+
+@pytest.mark.parametrize("ratio", [1e-2, 1e-4, 1e-6, 1e-9])
+def test_a_light_body_on_a_heavy_one_counts(ratio):
+    """By hand: the upper body is pushed with 0.97 of what its own joint holds, which is nothing beside the lower joint."""
+    moves, holds = two_joints(ratio)
+    turned = np.linalg.qr(np.random.default_rng(5).normal(size=(6, 6)))[0]
+    loads = np.array([0.0, 0.0, 0.0, 0.97 * ratio, 0.0, 0.0])
+    got, _ = largest_share(loads @ turned, moves @ turned, holds)
+    assert got == pytest.approx(0.97, rel=1e-5)
 
 
 def test_a_load_that_nothing_resists_has_no_bound():

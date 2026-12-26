@@ -41,6 +41,12 @@ keeps the symbolic analysis where the backend can (cuDSS, MUMPS, CHOLMOD's Chole
 same solver otherwise; later solves are measured against the new matrix. ``warm_up()`` pays the GPU solver's
 start-up cost ahead of the first solve and does nothing without a usable GPU.
 
+When nothing fits. A caller that passes ``low_memory`` (what ``fea.solvers.low_memory.LowMemory`` holds about the mesh)
+allows one more way: when no direct solver of the chain fits in memory, the system is solved by an iterative solver
+that needs little of it, ``pcg_two_level`` on the card and then ``pcg_amg`` on the host. ``stats["low_memory"]`` and a
+note say so, and an answer that misses the tolerance there raises an error. Without ``low_memory`` nothing changes.
+``solver_options`` takes the keys of ``fea.solvers.options.SOLVER_OPTIONS``.
+
 Perturbed pivots. A backend that replaced tiny pivots (cuDSS always may; MUMPS with ``static_pivoting``)
 factored a nearby matrix and says so in ``stats["perturbed_pivots"]``. Such an answer is accepted only when
 its componentwise backward error against the original matrix is at or below ``DIRECT_BACKWARD_TOL``, whatever
@@ -57,7 +63,7 @@ import os
 import threading
 import time
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -75,6 +81,8 @@ from fea.core.errors import (
     SolverError,
     ToolMissingError,
 )
+from fea.solvers import low_memory as small
+from fea.solvers import options as extra
 from fea.solvers.base import (
     SOLVER_FACTORIES,
     Factorization,
@@ -92,6 +100,7 @@ from fea.solvers.base import (
 )
 from fea.solvers.cpu import _as_square_csr
 from fea.solvers.krylov import DEFAULT_BACKWARD_TOL, KrylovInfo, _row_inf_norms, gmres, omegas, pcg
+from fea.solvers.low_memory import LowMemory
 
 log = logging.getLogger(__name__)
 
@@ -129,7 +138,7 @@ GPU_OFF_REASON = "GPU use is switched off for this process"
 SUPERLU_FALLBACK_MAX_DOFS = 100_000
 #: Backends whose solver owns a worker process: one idle solver of each is kept between calls.
 _POOLED_BACKENDS = frozenset({"mumps", "cholmod"})
-_GPU_BACKENDS = frozenset({"cudss"})
+_GPU_BACKENDS = frozenset({"cudss", "pcg_two_level"})
 _SYMMETRIC_ONLY = frozenset({"cholmod"})
 _EPS = float(np.finfo(np.float64).eps)
 #: The checksums of a matrix's arrays are taken over parts of this many bytes, by several threads.
@@ -663,10 +672,20 @@ class FactoredSystem:
                  symmetric: bool, positive_definite: bool, near_nullspace: np.ndarray | None,
                  threads: int | None, max_refinement_iterations: int, backward_tol: float | None,
                  solver: LinearSolver | None = None, requested: str | None = None,
-                 gpu_switched_off: str | None = None, keep_workers: bool = True):
+                 gpu_switched_off: str | None = None, keep_workers: bool = True,
+                 low_memory: LowMemory | str | None = None, solver_options: Mapping[str, Any] | None = None):
         """``requested`` is the backend as the caller named it ("auto", a name; None: the first of the chain),
         ``gpu_switched_off`` a GPU backend the caller asked for that the off switch removed from the chain,
-        ``keep_workers`` whether a worker-process solver made here goes back to the pool when it is released."""
+        ``keep_workers`` whether a worker-process solver made here goes back to the pool when it is released;
+        ``low_memory`` and ``solver_options`` as in ``factorize``."""
+        small.check_argument(low_memory)
+        self._options = extra.check(solver_options)
+        self._two_level_wanted, self._cudss_wanted = extra.two_level_arguments(solver_options), extra.cudss_arguments(solver_options)
+        self._worker_wanted = extra.cpu_arguments(solver_options)
+        off = self._options.get("low_memory_route") == "off" and isinstance(low_memory, LowMemory)
+        self._low_memory: LowMemory | str | None = "off" if off else low_memory
+        self._route: small.Route | None = None  # the low-memory route, once it has opened
+        self._route_closed: str | None = None  # why it did not, once that was asked
         self._matrix = _Matrix(A)
         self.n = self._matrix.n
         self.chain = chain
@@ -695,6 +714,8 @@ class FactoredSystem:
         self._device = device
         self._wanted: dict[str, Any] = {"threads": _thread_count(threads), "tol": tol}
         self._cpu_wanted = {"near_nullspace": near_nullspace, "backward_tol": backward_tol, "strict": False}
+        if solver is not None and self._options:
+            self.notes.append(f"{chain[0]}: solver_options do not reach a solver that the caller made")
         if gpu_switched_off is not None:
             self._record(gpu_switched_off, "unavailable", GPU_OFF_REASON, 0.0)
         if not self._advance():
@@ -710,13 +731,28 @@ class FactoredSystem:
 
         return resolve_device(self._device if isinstance(self._device, int) else None)
 
-    def _factorize_with(self, name: str, given: LinearSolver | None) -> Factorization:
-        if name in _GPU_BACKENDS:
-            wanted = {**self._wanted, "precision": self.precision_request}
-            if given is None:
-                wanted["device"] = self._gpu_index()
+    def _wanted_for(self, name: str) -> dict[str, Any]:
+        """The options for this backend; its constructor gets those of them that it takes."""
+        route = None if self._route is None or name not in small.STEPS else self._route
+        if name == "pcg_two_level":
+            coarse = getattr(self._low_memory, "coarse_space", None) if route is None else route.coarse
+            wanted = {**self._wanted, **self._two_level_wanted, "backward_tol": self.backward_tol, "strict": False, "coarse_space": coarse}
+        elif name in _GPU_BACKENDS:
+            wanted = {**self._wanted, "precision": self.precision_request, **self._cudss_wanted}
         else:
-            wanted = {**self._wanted, **self._cpu_wanted}
+            wanted = {**self._wanted, **self._cpu_wanted, **self._worker_wanted}
+        if route is not None:
+            wanted["tol"] = min(self.tol, small.TOLERANCE)
+            if name == "pcg_amg":
+                wanted.update(near_nullspace=route.near_nullspace(), maxiter=small.AMG_MAXITER)
+        return wanted
+
+    def _factorize_with(self, name: str, given: LinearSolver | None) -> Factorization:
+        wanted = self._wanted_for(name)
+        if name in _GPU_BACKENDS and given is None:
+            wanted["device"] = self._gpu_index()
+        if name == "pcg_amg" and given is None and (self._route is not None or self._worker_wanted):
+            small.check_amg_memory(self.n, int(self._matrix.native.nnz), self._worker_wanted.get("memory_limit_bytes"))
         if given is not None:
             self._solver = given
         elif self._keep_workers and name in _POOLED_BACKENDS:
@@ -733,6 +769,8 @@ class FactoredSystem:
             try:
                 return self._solver.factorize(self._matrix.native, **flags)
             except InputError as exc:  # this solver takes host matrices only
+                if name == "pcg_two_level":  # this one takes them: something else is wrong
+                    raise
                 self.notes.append(f"{name}: does not take a device matrix ({exc.message}); copied it to the host")
         try:
             return self._solver.factorize(self._matrix_for(name), **flags)
@@ -776,8 +814,14 @@ class FactoredSystem:
         return (f"not run as a fallback above {SUPERLU_FALLBACK_MAX_DOFS:,} unknowns (this system has {self.n:,}): "
                 "it runs on one thread and would take minutes to hours")
 
-    def _exhausted(self, what: str) -> SolverError:
-        """The error for a chain that ran out; it says so when SuperLU was held back, and what was missing."""
+    def _exhausted(self, what: str) -> FeaError:
+        """The error for a chain that ran out; it says so when SuperLU was held back, and what was missing.
+
+        A caller that passed ``low_memory`` is told what did not fit, in numbers, and why there was no other way.
+        """
+        if self._low_memory is not None and small.shortages(self.attempts):
+            return small.final_error(self.attempts, n=self.n, low_memory=self._low_memory, route=self._route, closed=self._route_closed,
+                                     precision=self.precision_request, options=self._options)
         details = {"attempts": self.attempts}
         if not any(a["outcome"] == "refused" for a in self.attempts):
             return SolverError(f"no linear solver backend could {what}",
@@ -795,7 +839,8 @@ class FactoredSystem:
         )
 
     def _advance(self) -> bool:
-        """Factor with the next backend in the chain that works. False when the chain is exhausted."""
+        """Factor with the next backend in the chain that works, then prepare an iterative one if none fits in
+        memory and the caller allowed it. False when nothing is left."""
         while self._pos < len(self.chain):
             name = self.chain[self._pos]
             given = self._given if self._pos == 0 else None
@@ -812,18 +857,126 @@ class FactoredSystem:
                 outcome = "unavailable" if _unavailable(exc) else "factor_failed"
                 if outcome == "factor_failed":
                     log.warning("linear solver %s failed to factor: %s", name, _describe(exc))
-                self._record(name, outcome, _describe(exc), time.perf_counter() - t0)
+                self._record(name, outcome, _describe(exc), time.perf_counter() - t0, exc)
                 continue
-            seconds = time.perf_counter() - t0
-            self.factor_seconds += seconds
-            self._fact, self.backend = fact, name
-            self.attempts.append({"backend": name, "outcome": "factored", "seconds": seconds})
+            self._took(name, fact, time.perf_counter() - t0)
             return True
+        return self._advance_low_memory()
+
+    def _took(self, name: str, fact: Factorization, seconds: float) -> None:
+        self.factor_seconds += seconds
+        self._fact, self.backend = fact, name
+        self.attempts.append({"backend": name, "outcome": "factored", "seconds": seconds})
+
+    def _record(self, name: str, outcome: str, why: str, seconds: float, exc: BaseException | None = None) -> None:
+        """Keep a failed attempt; of ``exc`` also the code and the memory it needed, where it says so."""
+        self.attempts.append({"backend": name, "outcome": outcome, "reason": why, "seconds": seconds,
+                              **({} if exc is None else small.attempt_facts(exc))})
+        self.notes.append(f"{name}: {outcome.replace('_', ' ')}: {why}")
+
+    # ----------------------------------------------------------- when no factorisation fits in memory
+
+    def _advance_low_memory(self) -> bool:
+        """Prepare the next iterative solver of the low-memory route; False when it does not open or is at its end."""
+        if self._low_memory is None or not small.shortages(self.attempts):
+            return False
+        if self._route is None:
+            self._route_closed = small.why_closed(self._low_memory, self.attempts, symmetric=self.symmetric,
+                                                  positive_definite=self.positive_definite)
+            if self._route_closed is not None:
+                return False
+            tried = {a["backend"] for a in self.attempts}
+            self._route = small.Route(self._low_memory, small.shortages(self.attempts), [s for s in small.STEPS if s not in tried])
+            log.warning("no factorisation of %d unknowns fits in memory; trying iterative solvers", self.n)
+            if not self._is_held():
+                return False
+        route = self._route
+        route.current = None
+        while route.waiting and route.ended is None:
+            name = route.waiting.pop(0)
+            missing = self._step_missing(name)
+            if missing is not None:
+                self._record(name, "unavailable", missing, 0.0)
+            elif self._prepare_step(name):
+                return True
         return False
 
-    def _record(self, name: str, outcome: str, why: str, seconds: float) -> None:
-        self.attempts.append({"backend": name, "outcome": outcome, "reason": why, "seconds": seconds})
-        self.notes.append(f"{name}: {outcome.replace('_', ' ')}: {why}")
+    def _is_held(self) -> bool:
+        """Whether no part of the model can move freely. Direct solvers find that out while they factor, and none got that far."""
+        route = self._route
+        try:
+            route.energy = small.rigid_energy(self._matrix.host, route.near_nullspace())
+        except (FeaError, np.linalg.LinAlgError) as exc:  # any other error is one of the caller's code and passes as it is
+            log.warning("the check that the model is held failed: %s", _describe(exc))
+            self._route, self._route_closed = None, f"the check that the model is held failed ({_describe(exc)})"
+            return False
+        route.held = route.energy >= small.HELD_LIMIT
+        if not route.held:
+            route.ended = "the model is not held"
+        return route.held
+
+    def _step_missing(self, name: str) -> str | None:
+        """Why this iterative solver cannot be tried here, or None. Makes the coarse space of the mesh."""
+        if name != "pcg_two_level":
+            return None
+        if not _gpu_allowed():
+            return GPU_OFF_REASON
+        if self._device == "cpu":
+            return "it runs on the GPU, and device='cpu' was asked for"
+        if not gpu_present():
+            return "no NVIDIA GPU found"
+        if self._route.given.coarse_space is None:
+            return "the caller gave no coarse space of the mesh"
+        try:
+            self._route.coarse = self._route.given.coarse_space()
+        except Exception as exc:
+            return f"the coarse space could not be made: {_describe(exc)}"
+        return None
+
+    def _prepare_step(self, name: str) -> bool:
+        """Prepare one iterative solver of the route. A failure that is not about memory ends the route: its small
+        factorisation is the only one that has seen the matrix, and what it says must not be passed over."""
+        route = self._route
+        t0 = time.perf_counter()
+        try:
+            fact = self._factorize_with(name, None)
+        except Exception as exc:
+            self._release_solver()
+            log.warning("linear solver %s could not be prepared: %s", name, _describe(exc))
+            self._record(name, "unavailable" if _unavailable(exc) else "factor_failed", _describe(exc), time.perf_counter() - t0, exc)
+            self._end_route_after(name, exc)
+            return False
+        self._took(name, fact, time.perf_counter() - t0)
+        route.current, route.ran = name, True
+        return True
+
+    def _end_route_after(self, name: str, exc: BaseException) -> None:
+        """End the route unless the error is about memory or something that is not installed."""
+        if not (_unavailable(exc) or getattr(exc, "code", None) in small.MEMORY_CODES):
+            self._route.ran, self._route.ended = True, f"{name}: {_describe(exc)}"
+
+    def _refactorize_low_memory(self, new: _Matrix) -> FactoredSystem:
+        """New values for the iterative solver that holds the system: the same solver, prepared again. The direct
+        solvers are not asked again; they did not fit and the pattern is the same."""
+        route, name = self._route, str(self.backend)
+        t0, seconds_before = time.perf_counter(), self.factor_seconds
+        self.free()
+        self._matrix = new
+        route.current, route.ran, self.backend = None, False, None
+        if not (self._is_held() and self._prepare_step(name)):
+            raise self._exhausted("factor the matrix")
+        self.attempts.pop()  # the same solver again: not an attempt of the chain, as for any other backend
+        seconds = time.perf_counter() - t0
+        self.factor_seconds = seconds_before + seconds
+        self.refactorizations += 1
+        self.last_refactorize = {"mode": "new_factorization", "backend": name, "seconds": seconds,
+                                 "reason": "an iterative solver is prepared anew for new values"}
+        return self
+
+    @property
+    def _tol_now(self) -> float:
+        """The relative residual an answer needs: in the low-memory route never looser than ``low_memory.TOLERANCE``."""
+        return self.tol if self._route is None or self._route.current is None else min(self.tol, small.TOLERANCE)
 
     def _free_factor(self) -> None:
         if self._fact is not None:
@@ -871,6 +1024,8 @@ class FactoredSystem:
                 code="pattern_mismatch",
                 hint="call factorize() for a new pattern; keep explicit zeros when assembling to keep one pattern",
             )
+        if self._route is not None and self._route.current is not None:
+            return self._refactorize_low_memory(new)
         t0 = time.perf_counter()
         seconds_before = self.factor_seconds
         name = str(self.backend)
@@ -901,7 +1056,7 @@ class FactoredSystem:
                 self._release_solver()
                 outcome = "unavailable" if _unavailable(exc) else "factor_failed"
                 log.warning("linear solver %s failed to factor the new values: %s", name, _describe(exc))
-                self._record(name, outcome, _describe(exc), time.perf_counter() - t0)
+                self._record(name, outcome, _describe(exc), time.perf_counter() - t0, exc)
                 self.backend = None
                 if not self._advance():
                     raise self._exhausted("factor the matrix") from exc
@@ -941,11 +1096,11 @@ class FactoredSystem:
             # backward error against the original matrix does: it must pass, whatever the residual is.
             limit = max(self.backward_tol, DIRECT_BACKWARD_TOL) if final else self.backward_tol
             if c.omega <= limit:
-                c.accepted_by = "relative_residual" if c.residual <= self.tol else "backward_error"
-            elif c.residual <= self.tol:
+                c.accepted_by = "relative_residual" if c.residual <= self._tol_now else "backward_error"
+            elif c.residual <= self._tol_now:
                 c.refused = (f"{c.perturbed} perturbed pivots: the componentwise backward error {c.omega:.2e} must be "
                              f"at or below {limit:.0e} for the answer to count, whatever the residual")
-        elif c.residual <= self.tol:
+        elif c.residual <= self._tol_now:
             c.accepted_by = "relative_residual"
         elif self.backward_tol is not None:
             limit = max(self.backward_tol, DIRECT_BACKWARD_TOL) if c.direct and final else self.backward_tol
@@ -1021,8 +1176,8 @@ class FactoredSystem:
             return _Candidate.from_info(x, f"{low}-factor+fp64-{info.method}", info, notes)
         x = np.asarray(fact.solve(b), dtype=np.float64)
         info = getattr(fact, "last_info", None)
-        if isinstance(info, KrylovInfo):  # an iterative backend (AMG-PCG)
-            return _Candidate.from_info(x, f"fp64-amg-{info.method}", info)
+        if isinstance(info, KrylovInfo):  # an iterative backend (AMG-PCG, two-level CG)
+            return _Candidate.from_info(x, f"{getattr(fact, 'label', 'fp64-amg')}-{info.method}", info)
         direct = self._judge(_Candidate(x, str(fact.stats.get("precision", "fp64")), direct=True), b, final=False)
         if direct.accepted_by or not np.all(np.isfinite(x)):
             return direct
@@ -1064,7 +1219,9 @@ class FactoredSystem:
                     self._judge(c, b)
             except Exception as exc:
                 log.warning("linear solver %s failed to solve: %s", name, _describe(exc))
-                self._record(name, "solve_failed", _describe(exc), time.perf_counter() - ts)
+                self._record(name, "solve_failed", _describe(exc), time.perf_counter() - ts, exc)
+                if self._route is not None and self._route.current is not None:
+                    self._end_route_after(name, exc)
             else:
                 c.backend, c.factor_stats = name, dict(self._fact.stats)
                 c.threads = getattr(self._solver, "threads", None) or self._wanted["threads"]
@@ -1076,17 +1233,19 @@ class FactoredSystem:
                     )
                 if c.accepted_by:
                     return self._result(c, t0, factor_before)
-                why = (f"missed the tolerance: relative residual {c.residual:.3e} (tol {self.tol:.1e}), "
+                why = (f"missed the tolerance: relative residual {c.residual:.3e} (tol {self._tol_now:.1e}), "
                        f"componentwise backward error {c.omega:.2e} (tol {self.backward_tol})"
                        + (f" after {c.iterations} iterations ({c.reason})" if c.reason else "")
                        + (f"; {c.refused}" if c.refused else ""))
                 log.warning("linear solver %s %s", name, why)
                 self._record(name, "not_converged", why, c.seconds)
+                if self._route is not None and self._route.current is not None and c.reason not in small.GO_ON:
+                    self._route.ended = f"{name} stopped with {c.reason}"
                 if np.isfinite(c.omega) and (best is None or c.omega < best.omega):
                     best = c
             self.free()
             self._advance()
-        if best is None:
+        if best is None or self._route is not None:  # in the low-memory route a missed tolerance is no result
             raise self._exhausted("solve the system")
         best.notes.append(f"NOT CONVERGED: the best result, from {best.backend}, misses the tolerance")
         return self._result(best, t0, factor_before)
@@ -1118,9 +1277,17 @@ class FactoredSystem:
         if c.history is not None:
             stats["residual_history"] = c.history
         notes = self.notes + c.notes
+        if self._route is not None and self._route.current == c.backend:
+            stats["low_memory"] = small.report(self._route, n=self.n, factor_stats=c.factor_stats, info={
+                "iterations": c.iterations, "reason": c.reason, "claimed_residual": c.history[-1] if c.history else None,
+                "relative_residual": c.residual, "componentwise_backward_error": c.omega, "rounding_floor": c.floor,
+                "accepted_by": "residual" if c.accepted_by == "relative_residual" else c.accepted_by, "tolerance": self._tol_now,
+                "backward_tolerance": self.backward_tol, "iteration_limit": self._solver.solve_options["maxiter"],
+            })
+            notes.append(small.note(self._route, c.iterations))
         if c.accepted_by == "backward_error":
             notes.append(
-                f"relative residual {c.residual:.2e} is above the tolerance asked for ({self.tol:.1e}) but at the float64 rounding floor "
+                f"relative residual {c.residual:.2e} is above the tolerance asked for ({self._tol_now:.1e}) but at the float64 rounding floor "
                 f"(about {c.floor:.1e} for this system); accepted on componentwise backward error {c.omega:.2e}"
             )
         return SolveResult(
@@ -1159,6 +1326,8 @@ def factorize(
     backward_tol: float | None = DEFAULT_BACKWARD_TOL,
     fallback: bool = True,
     keep_workers: bool = True,
+    low_memory: LowMemory | str | None = None,
+    solver_options: Mapping[str, Any] | None = None,
 ) -> FactoredSystem:
     """Factor A once for repeated solves; ``.solve(b)`` returns a ``SolveResult``. Call ``.free()`` when done.
 
@@ -1172,15 +1341,26 @@ def factorize(
     ``precision`` is one of ``PRECISIONS`` and goes to the GPU backend ("emulated": cuDSS emulated float64);
     CPU backends factor in float64 whatever it is. If the backend changes precision by itself, the result's
     ``stats["escalated_from"]`` and ``stats["arithmetic"]`` say so and ``fallback_from`` stays None.
+
+    ``low_memory`` is a ``LowMemory`` object: when no direct solver of the chain fits in memory and the matrix was
+    said to be symmetric positive definite, an iterative solver takes over (see the module text), to a tolerance no
+    looser than ``fea.solvers.low_memory.TOLERANCE``. A text instead says why that is not for this caller ("eigen",
+    "transient", "thermal_stress", "radiation", "off"); it changes the final error only. ``backend="pcg_two_level"``
+    takes its coarse space from the same object and is refused without one. ``solver_options`` has the keys of
+    ``fea.solvers.options.SOLVER_OPTIONS``: settings of cuDSS and memory limits.
     """
     _check_options(precision, tol, max_refinement_iterations, backward_tol)
     chain, requested, switched_off = _plan_chain(backend, device, symmetric=symmetric,
                                                  positive_definite=positive_definite, fallback=fallback)
+    if backend == "pcg_two_level" and getattr(low_memory, "coarse_space", None) is None:  # no fallback: it can never have run
+        raise InputError("the solver 'pcg_two_level' needs the coarse space of the mesh, and none was given", code="coarse_space_missing",
+                         hint="leave the solver out, or name cudss, mumps, cholmod or pcg_amg; a caller with a mesh passes low_memory")
     return FactoredSystem(A, chain, precision=precision, device=device, tol=tol, symmetric=symmetric,
                           positive_definite=positive_definite, near_nullspace=near_nullspace, threads=threads,
                           max_refinement_iterations=max_refinement_iterations, backward_tol=backward_tol,
                           solver=None if isinstance(backend, str) else backend, requested=requested,
-                          gpu_switched_off=switched_off, keep_workers=keep_workers)
+                          gpu_switched_off=switched_off, keep_workers=keep_workers, low_memory=low_memory,
+                          solver_options=solver_options)
 
 
 def solve_linear(
@@ -1199,6 +1379,8 @@ def solve_linear(
     backward_tol: float | None = DEFAULT_BACKWARD_TOL,
     fallback: bool = True,
     keep_workers: bool = True,
+    low_memory: LowMemory | str | None = None,
+    solver_options: Mapping[str, Any] | None = None,
 ) -> SolveResult:
     """Solve A x = b with the chosen backend chain; residual and backward error are always measured in float64.
 
@@ -1207,7 +1389,7 @@ def solve_linear(
     solver instance; an instance stays open and is the caller's to close. A MUMPS or CHOLMOD solver made here
     by name is kept idle in this process for the next call (its worker process takes 0.5 to 1.3 s to start):
     see ``close_pooled_solvers``. ``keep_workers=False`` closes it with this call. Other solvers made here are
-    closed here.
+    closed here. ``low_memory`` and ``solver_options`` are those of ``factorize``.
     """
     t0 = time.perf_counter()
     b = _host_rhs(b)
@@ -1216,7 +1398,7 @@ def solve_linear(
     system = factorize(A, backend=backend, precision=precision, device=device, tol=tol, symmetric=symmetric,
                        positive_definite=positive_definite, near_nullspace=near_nullspace, threads=threads,
                        max_refinement_iterations=max_refinement_iterations, backward_tol=backward_tol,
-                       fallback=fallback, keep_workers=keep_workers)
+                       fallback=fallback, keep_workers=keep_workers, low_memory=low_memory, solver_options=solver_options)
     with system:
         result = system.solve(b)
     result.timings["factor"] = system.factor_seconds
@@ -1240,8 +1422,10 @@ def _probe(name: str) -> str:
         return "unavailable: no NVIDIA GPU found"
     A = _probe_matrix()
     b = np.arange(1.0, A.shape[0] + 1.0)
+    # the two-level solver needs a coarse space; for a system without a mesh every unknown is one
+    spaces = LowMemory(coarse_space=lambda: sp.identity(A.shape[0], format="csr")) if name == "pcg_two_level" else None
     try:  # a one-thread worker of its own, closed with the probe: the pool keeps the workers real solves use
-        r = solve_linear(A, b, backend=name, precision="double", threads=1, fallback=False, keep_workers=False)
+        r = solve_linear(A, b, backend=name, precision="double", threads=1, fallback=False, keep_workers=False, low_memory=spaces)
     except SolverError as exc:
         attempts = exc.details.get("attempts") or [{}]
         return f"unavailable: {attempts[-1].get('reason', exc.message)}"

@@ -43,6 +43,7 @@ SOLVER_FACTORIES: dict[str, str] = {
     "mumps": "fea.solvers.oracle:MumpsSolver",  # MUMPS in the oracle environment (worker process)
     "cholmod": "fea.solvers.oracle:CholmodSolver",  # CHOLMOD in the oracle environment (worker process)
     "cudss": "fea.solvers.gpu:CudssSolver",  # cuDSS: FP64 direct, or FP32 factor + FP64 PCG/GMRES
+    "pcg_two_level": "fea.solvers.gpu.two_level:TwoLevelSolver",  # CG on the GPU, little memory; needs a coarse space
 }
 
 

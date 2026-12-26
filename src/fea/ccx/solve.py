@@ -83,7 +83,7 @@ from fea.ccx.model import MAX_SET_ENTRIES, ModelInfo, write_deck
 from fea.ccx.refusal import Refusal
 from fea.ccx.runner import BUILDS, CcxRun, ccx_version, run_ccx
 from fea.core.config import settings
-from fea.core.errors import InputError, JobCancelled, NotSupportedError, SolverError
+from fea.core.errors import FeaError, InputError, JobCancelled, NotSupportedError, SolverError
 from fea.core.materials import Material, get_material
 from fea.core.mesh import Mesh
 from fea.core.results import Check, Provenance, ResultSet, ResultStep, von_mises
@@ -106,6 +106,7 @@ from fea.core.study import (
     added_inputs,
     refuse_unhandled,
 )
+from fea.fem import prestress
 from fea.results.yield_limit import limit_text, limit_to_yield, small_strain_check, summary_entries
 
 log = logging.getLogger(__name__)
@@ -123,6 +124,8 @@ NODE_PRINT_NODE_LIMIT = 300_000
 IP_STRESS_ELEMENT_LIMIT = 250_000
 #: Name of CalculiX's element integration among the presets of ``fea.fem.shape.INTEGRATION_RULES``.
 CALCULIX_INTEGRATION = "calculix"
+#: Integration points of a C3D10 element, for the platform's own matrices of a state CalculiX found.
+CALCULIX_POINTS = 4
 CELSIUS_ZERO = 273.15  # K
 #: Largest accepted |applied + reaction| relative to the larger of the two, for forces and for heat.
 FORCE_BALANCE_LIMIT = 1e-6
@@ -399,7 +402,7 @@ def _validate(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material] | 
     if kind in STRUCTURAL_TYPES and kind != StudyType.THERMAL_STRESS and study.thermal:
         notes.append(_note("thermal_conditions_ignored",
                            f"{len(study.thermal)} thermal condition(s) are ignored in a {kind.value} study"))
-    if kind in (StudyType.THERMAL, StudyType.MODAL) and study.loads:
+    if kind in (StudyType.THERMAL, StudyType.MODAL) and study.loads and not prestress.wanted(study):
         notes.append(_note("loads_ignored", f"{len(study.loads)} structural load(s) are ignored in a {kind.value} study"))
     if kind in STRUCTURAL_TYPES:
         notes += _check_restraint(mesh, study)
@@ -439,7 +442,9 @@ def _check_restraint(mesh: Mesh, study: StudySpec) -> list[Check]:
 
     try:
         # a body held only by a contact counts as free in that check, so contact models are not refused here
-        constraints = build_constraints(mesh, study, require_restraint=False if study.contacts else None)
+        # frequencies under load start with a static solve, which needs a held part although other modal studies do not
+        held = True if prestress.wanted(study) else None
+        constraints = build_constraints(mesh, study, require_restraint=False if study.contacts else held)
     except NotSupportedError as exc:
         if exc.code != "frictionless_not_planar":
             raise
@@ -1296,6 +1301,8 @@ def _modes_check(study: StudySpec, steps: list[ResultStep], reduced: int) -> Che
 def _frequency_range(study: StudySpec) -> str:
     """The bounds a modal study sets on its frequencies, in words."""
     low, high = study.modal.min_frequency, study.modal.max_frequency
+    if not low and high is not None:
+        return f"at or below {high:g} Hz"
     return f"at or above {low:g} Hz" + (f" and at or below {high:g} Hz" if high is not None else "")
 
 
@@ -1334,13 +1341,101 @@ def _no_mode_in_range(exc: SolverError, study: StudySpec, dat: DatData | None, r
         return None
     if not any(EMPTY_MODES_WARNING in w for w in dat.warnings) or any("eigenvalue row left out" in w for w in dat.warnings):
         return None  # the table itself is missing or damaged: that is a file problem
+    return _outside_error(study, reduced)
+
+
+def _outside_error(study: StudySpec, reduced: int | None) -> SolverError:
     computed = int(study.modal.n_modes) if reduced is None else int(reduced)
     return SolverError(
         f"none of the {computed} lowest modes is {_frequency_range(study)}: CalculiX computes the lowest modes from 0 Hz on and leaves out "
         "those outside the bounds", code="ccx_no_mode_in_range",
-        hint="ask for more modes (modal.n_modes), lower modal.min_frequency, or set solver.backend to 'inhouse', which starts at the lower bound",
+        hint=("ask for more modes (modal.n_modes), lower modal.min_frequency, or set solver.backend to 'inhouse', which starts at the lower bound"
+              if study.modal.min_frequency else "raise modal.max_frequency, or leave it out"),
         details={"requested": int(study.modal.n_modes), "computed": computed, "min_frequency": study.modal.min_frequency,
                  "max_frequency": study.modal.max_frequency})
+
+
+# ------------------------------------------------------------------------------- frequencies under load
+def _loaded_state_check(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], dat: DatData | None, steps: list[ResultStep],
+                        threads: int) -> Check:
+    """Stop a modal study with ``modal.prestress`` whose loads are past the buckling load; the check of a stable one.
+
+    CalculiX does not stop there. It prints 0 Hz for a mode with a negative eigenvalue, so the eigenvalues are read from
+    the ``.dat`` table. That table can miss one: CalculiX finds the modes nearest to zero, on both sides, and a column at
+    1.9 times its buckling load asked for one mode gave a healthy 27.5 Hz (measured on 2.24; the true lowest eigenvalue
+    is -78,265). So the negative eigenvalues are counted as well, from the platform's own matrices for the same state.
+    Without a solver that counts, the check says up to where the table rules an unstable motion out.
+    """
+    from fea.solvers.prestress import beyond_buckling, count_unstable
+
+    rows = [m for m in (dat.modes if dat is not None else []) if m.eigenvalue.size]
+    if not rows:
+        raise SolverError("CalculiX wrote no eigenvalue for the loaded part, so it is not known whether it is stable", code="prestress_not_verified",
+                          hint="look at the .dat file in the work folder, or run a buckling study first")
+    values = np.concatenate([m.eigenvalue for m in rows])
+    if values.min() <= 0.0:
+        raise beyond_buckling()  # how many there are is not known: the table holds those near zero only
+    static = next((s for s in steps if s.kind == "static"), None)
+    reasons: list[str] = []
+    count, counter = None, ""
+    if static is None or "displacement" not in static.node_fields:
+        reasons.append("the static state was not in the result")
+    else:
+        try:
+            count, counter = count_unstable(_loaded_stiffness(mesh, study, table, static.node_fields["displacement"]), reasons, threads=threads)
+        except (FeaError, MemoryError) as exc:
+            reasons.append(getattr(exc, "message", None) or str(exc) or type(exc).__name__)
+    if count:
+        raise beyond_buckling(count=count)
+    if count == 0:
+        return Check(name="prestress_stable", status="pass", value=0.0, limit=0.0, details={"counted_by": counter},
+                     message=f"the part is stable under its loads: its stiffness has no negative direction (counted by {counter})")
+    reach = math.sqrt(float(values.max())) / (2.0 * math.pi)
+    return Check(name="prestress_stable", status="warn", details={"reasons": reasons, "ruled_out_to_hz": reach},
+                 message=("it was not fully checked that the part is stable under its loads"
+                          f" ({'; '.join(reasons) or 'no solver that counts negative pivots is installed'}). CalculiX finds the modes nearest to zero, "
+                          f"and none of them is unstable; a motion that grows faster than {reach:.4g} Hz would not be among them. Run a buckling study to be sure"))
+
+
+def _loaded_stiffness(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], displacement: np.ndarray) -> Any:
+    """``K + K_g + K_p`` on the unknowns, for the static state CalculiX found and with its integration rule."""
+    from fea.fem.assembly import assemble_stiffness
+    from fea.fem.constraints import build_constraints
+    from fea.fem.recovery import strain_stress_ip
+
+    constraints = build_constraints(mesh, study, require_restraint=True)
+    _, stress_ip = strain_stress_ip(mesh, table, np.asarray(displacement, dtype=np.float64).ravel(), rule_points=CALCULIX_POINTS)
+    added = prestress.prestress_stiffness(mesh, study, table, constraints, stress_ip, rule_points=CALCULIX_POINTS)
+    return constraints.reduce_matrix(assemble_stiffness(mesh, table, rule_points=CALCULIX_POINTS)) + added.matrix
+
+
+def _within_bounds(study: StudySpec, steps: list[ResultStep], dat: DatData, reduced: int | None) -> tuple[list[ResultStep], DatData]:
+    """The modes inside the study's bounds, with the numbers they had, and the mass table of just those.
+
+    The deck of a loaded part carries no bounds (``steps_linear``), so they are applied here.
+    """
+    low, high = study.modal.min_frequency, study.modal.max_frequency
+    if not low and high is None:
+        return steps, dat
+
+    def inside(frequency: float) -> bool:
+        return (not low or frequency >= low) and (high is None or frequency <= high)
+
+    kept = [s for s in steps if s.kind != "mode" or inside(float(s.value))]
+    if not any(s.kind == "mode" for s in kept):
+        raise _outside_error(study, reduced)
+    for index, step in enumerate(kept):
+        step.index = index
+    numbers = [int(s.meta["mode"]) for s in kept if s.kind == "mode"]
+    tables = []
+    for m in dat.modes:
+        rows = np.isin(m.mode, numbers)
+        fraction = m.mass_fraction
+        if m.effective_mass is not None and len(m.effective_mass) == len(rows) and m.total_effective_mass is not None:
+            total = m.total_effective_mass
+            fraction = np.divide(m.effective_mass[rows].sum(axis=0), total, out=np.zeros_like(total), where=total > 0.0)
+        tables.append(replace(m, mass_fraction=fraction))
+    return kept, replace(dat, modes=tables)
 
 
 def _energy_totals(dat: DatData | None, name: str) -> list[float]:
@@ -1634,9 +1729,8 @@ def _contact_check(study: StudySpec, steps: list[ResultStep], run: CcxRun, mesh:
         return None
     static = study.type == StudyType.NONLINEAR_STATIC
     quantity, unit = ("load factor", "") if static else ("time", " s")
-    advice = "Drive the part with a prescribed displacement in place of a force, or add a support that holds it"
-    if all(contact.kind != "frictional" for contact in study.contacts):
-        advice += ", or solve the contact in-house (solver.extra['nl_contact_method'] = 'stiffness')"
+    advice = ("Drive the part with a prescribed displacement in place of a force, or add a support that holds it, or solve the contact in-house "
+              "(solver.extra['nl_contact_method'] = 'stiffness')")
     later = ("CalculiX works the overlap it found there off until the end of its step, so the results after it are off too, by less and less; only "
              "the one at the end of the step is free of it, and with plasticity not even that")
     rows = [{"increment": int(step.meta["increment"]), "value": float(step.value), "tension": max(t for t in step.meta["contact"]["tension"] if t is not None)}
@@ -1796,9 +1890,8 @@ def _contact_advice(study: StudySpec, errors: list[str]) -> str:
             or not any(re.search(r"cutback|divergence|smaller than", e, re.I) for e in errors)):
         return ""
     # a smaller first increment is not named: CalculiX has cut it five times by then
-    ways = ["a part driven by a prescribed displacement in place of a force", "a support that holds a part only the contact holds"]
-    if all(contact.kind != "frictional" for contact in study.contacts):
-        ways.append("the in-house contact (solver.extra['nl_contact_method'] = 'stiffness')")
+    ways = ["a part driven by a prescribed displacement in place of a force", "a support that holds a part only the contact holds",
+            "the in-house contact (solver.extra['nl_contact_method'] = 'stiffness')"]
     return f"The contact did not settle in any increment. What can help: {'; '.join(ways)}."
 
 
@@ -2072,6 +2165,10 @@ def run_ccx_study(
         if stopped is not None:
             raise _run_failure(stopped, run_dir, study, mesh, keep_files, limit, timeout) from stopped
         raise _read_failure(SolverError("the .frd file holds no result block", code="frd_empty"), run, run_dir, keep_files)
+    loaded_state: list[Check] = []
+    if prestress.wanted(study):
+        loaded_state.append(_loaded_state_check(mesh, study, table, dat, steps, n_threads))
+        steps, dat = _within_bounds(study, steps, dat, reduced_modes)
     t_read = time.perf_counter()
 
     stop = None if stopped is None else _stop_facts(study, run, plan, finished, len(steps), dropped)
@@ -2081,7 +2178,7 @@ def run_ccx_study(
     loose = (study.type in EVENT_TYPES and not linear_model) or (plan.transient is not None and study.type == StudyType.THERMAL_STRESS)
     force_limit = NONLINEAR_FORCE_BALANCE_LIMIT if loose else FORCE_BALANCE_LIMIT
     balance = _balance_checks(totals, dynamic=study.type == StudyType.DYNAMIC, force_limit=force_limit)
-    extra: list[Check] = []
+    extra: list[Check] = list(loaded_state)
     if reduced_modes is not None:
         extra.append(_modes_check(study, steps, reduced_modes))
     if study.type == StudyType.MODAL:
@@ -2110,6 +2207,10 @@ def run_ccx_study(
         notes.append("a part that only a contact can hold was put into touch before the first iteration, by a rigid motion of "
                      f"({', '.join(f'{v:.3g}' for v in vector)}) m along its load. The displacements count from the geometry of the study; before "
                      "the end of the load CalculiX still has the unfinished share of the overlap this makes at the first points")
+    if prestress.wanted(study):
+        notes.append("frequencies of the loaded part: a static step under the loads, then the modes with its stress; " + prestress.LINEAR_STATE_NOTE)
+        if any(isinstance(load, PressureLoad) for load in study.loads):
+            notes.append(prestress.FOLLOWER_NOTE)
     if plan.supports is not None and plan.supports.oblique_nodes.size:
         notes.append(f"{plan.supports.oblique_nodes.size} node(s) are held along oblique normals by equations")
     if study.type in EVENT_TYPES and any("reaction_force" in s.node_fields for s in steps):

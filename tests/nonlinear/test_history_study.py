@@ -5,6 +5,7 @@ of linear solves that is written out here, with the closed form of a bar, with p
 ``history_cases``.
 """
 
+import dataclasses
 import json
 
 import event_cases as ec
@@ -318,6 +319,48 @@ def test_b10_equilibrium_is_judged_by_the_largest_load_of_the_event():
     assert verdict(peak, 1.01 * applied, 0.5) == "warn" and verdict(peak, 1.02 * applied, 0.5) == "fail"
     # the same share of the peak left on an unloaded part is found as well
     assert verdict(result.steps[-1], 0.002 * applied, 1.0) == "warn" and verdict(result.steps[-1], 0.02 * applied, 1.0) == "fail"
+
+
+@pytest.mark.parametrize("part", [1e-2, 3e-5, 1e-6])
+def test_a_small_load_beside_a_large_force_of_the_run_is_still_checked(part, monkeypatch):
+    """A bar held at one end and heated by 100 K, pulled with ``part`` of the force that the heat needs there: a reaction that is missing, halved or
+    doubled fails, as it does without the heat."""
+    seen, original = {}, adapter._equilibrium_check
+
+    def watched(mesh, step, applied, deformed, **more):
+        seen.update(step=step, applied=applied, more=more)
+        return original(mesh, step, applied, deformed, **more)
+
+    monkeypatch.setattr(adapter, "_equilibrium_check", watched)
+    mesh, heat = _bar((3, 2, 2)), TemperatureChange(bodies=BODY, delta=100.0)
+
+    def run(*loads):
+        return ec.run(mesh, ec.event_study(WARM, [Fixed(faces=faces(1))], [heat, *loads], study_type="nonlinear_static", step=1.0).model_copy(update={"transient": None}))
+
+    run()
+    scale = seen["more"]["scale"]
+    result = run(_pull(part * scale / AREA))
+    check = next(c for c in result.checks if c.name == "equilibrium")
+    step, more = seen["step"], seen["more"]
+    reaction = step.node_fields["reaction_force"]
+    print(f"\n{part:g} of {scale:.3g} N, residual {more['residual']:.1e}: {check.message}")
+    assert check.status == "pass" and "too small" not in check.message
+
+    def verdict(factor):
+        wrong = dataclasses.replace(step, node_fields={**step.node_fields, "reaction_force": factor * reaction})
+        return original(mesh, wrong, seen["applied"], False, **more).status
+
+    assert [verdict(factor) for factor in (0.0, 0.5, 1.0, 2.0)] == ["fail", "fail", "pass", "fail"]
+
+
+def test_a_load_that_cannot_be_checked_is_said():
+    """Heated and free, with nothing to carry: the loads and reactions are round-off, measured by the force of the run, and the check says so."""
+    study = ec.event_study(WARM, _sliding(), [TemperatureChange(bodies=BODY, delta=100.0)], study_type="nonlinear_static", step=1.0)
+    result = ec.run(_bar((3, 2, 2)), study.model_copy(update={"transient": None}))
+    check = next(c for c in result.checks if c.name == "equilibrium")
+    print(f"\n{check.message}")
+    assert check.status == "pass" and "too small beside the force of the run" in check.message and "would not show" in check.message
+    assert check.details["reference_is"] == "the force that the run converged against" and check.details["loads_and_reactions"] < adapter.ROUND_OFF_FORCE[1] * check.details["reference"]
 
 
 def test_a_run_that_stops_names_the_time():
