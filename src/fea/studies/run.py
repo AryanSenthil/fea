@@ -648,18 +648,30 @@ def _run_cooling(mesh: Mesh, study: StudySpec, materials: dict[int, Material], g
 def _note_for_the_card(result: ResultSet, mesh: Mesh, study: StudySpec, temperatures: Mapping[str, Any] | None) -> None:
     """Leave in the last step what the confidence card asks of the run and the study does not say, where the runner did not.
 
-    ``BONDS_TIED``: CalculiX kept every bond as a ``*TIE``; its runner can have made them as tied contact by itself. ``CHANGE_RANGE``: the range of the
+    ``BONDS_TIED``: CalculiX kept every bond as a ``*TIE`` and each tied nodes; its runner can have made them as tied contact by itself. ``CHANGE_RANGE``: the range of the
     temperature change that was passed to the solver, which tells whether it was even. The temperatures of another result are not in the study, and those in the result of
     CalculiX were read back from its file with 6 digits."""
     from fea.fem.loads import temperature_change_field
     from fea.studies.stress_error import BONDS_TIED, CHANGE_RANGE, change_ranges
 
-    made = {row.get("method") for row in getattr(result.provenance, "contact_methods", None) or []}
-    if result.steps and "tie" in made and made <= {"tie", "shared_nodes"}:
+    ties = _check_the_ties(result, mesh, study)
+    if ties and all(tie.tied for tie in ties) and {row.get("method") for row in result.provenance.contact_methods} <= {"tie", "shared_nodes"}:
         result.steps[-1].meta[BONDS_TIED] = True
     if not result.steps or not temperatures or not any(isinstance(x, TemperatureFromResult) for x in study.loads) or CHANGE_RANGE in result.steps[-1].meta:
         return
     result.steps[-1].meta[CHANGE_RANGE] = change_ranges(mesh, temperature_change_field(mesh, study, stored=temperatures))
+
+
+def _check_the_ties(result: ResultSet, mesh: Mesh, study: StudySpec) -> list[Any]:
+    """What every bond that CalculiX wrote as a ``*TIE`` did (``fea.studies.bonds.TieState``), and a check on the result where one did not hold."""
+    from fea.studies.bonds import bond_checks, tie_states
+
+    methods = getattr(result.provenance, "contact_methods", None) or []
+    if not result.steps or not any(row.get("method") == "tie" for row in methods):
+        return []
+    states = tie_states(mesh, study, methods, result.steps[-1].node_fields.get("displacement"))
+    result.checks += bond_checks(states)
+    return states
 
 
 def _accepts(function: Any, name: str) -> bool:
@@ -837,6 +849,7 @@ def _keep_partial(exc: FeaError, mesh: Mesh, study: StudySpec, materials: dict[i
                 partial.provenance.notes.append(text)
         if not any(check.name == CHECK_COMPLETED for check in partial.checks):
             partial.checks.append(_stopped_check(exc, partial))
+        _check_the_ties(partial, mesh, study)
         _name_unused_settings(partial, study, mesh, mesh_asked)
         _state_geometry(partial, study, evidence.get("geometry"))
         _name_changed_code(partial)

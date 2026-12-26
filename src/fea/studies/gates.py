@@ -121,6 +121,7 @@ CHECK_TITLES: dict[str, str] = {
     "film_correlations": "Film correlations",
     "film_uncertainty": "Film coefficient range",
     "separate_parts": "Separate parts",
+    "bond_held": "Bonds between parts",
     "solvers_compared": "Two solvers compared",
     "confidence_card": "Confidence card",
 }
@@ -1198,7 +1199,7 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      zero_within: Literal["", "mesh", "rounding"] = "", largest_component: float | None = None,
                      hidden_by: float | None = None, stress_free: bool = False, unsolved: float | None = None,
                      solve_error: float | None = None, solve_not_checked: str = "", cautious_error: float | None = None,
-                     lost_beside: float | None = None,
+                     lost_beside: float | None = None, loaded: bool = False, steep: bool = False,
                      defaults: GateDefaults | None = None) -> Check:
     """Say whether the headline stress can be trusted, or sits on a suspected singularity.
 
@@ -1238,10 +1239,12 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
     ``stress_free``: with ``zero_within``, the study itself shows that the true stress is zero, so the largest value is the error of the
     calculation, however large. ``unsolved`` is the relative error that the solve left in the peak, estimated
     from the forces out of balance at the nodes, when it is above ``fea.studies.evidence.SOLVE_LIMIT``: the value can be the error of the solve alone, and nobody can tell. A warning without an error, as above, also
-    where the error of the mesh fails by itself: that estimate is read from the same stress. The message gives its number.
+    where the error of the mesh fails by itself: that estimate is read from the same stress. The message gives its number. ``steep`` says that the stress also climbs steeply into the
+    peak: a singularity if the climb is real, which only a better solve shows, so the message says that and the grade stays.
 
     ``lost_beside`` is the stress (Pa) that the heating of the part would make in it if it were held, when the peak is no more than what rounding leaves
     of that and nothing else tells whether the part is free of stress. A warning without an error, at a suspected singularity too: no finding holds there.
+    ``loaded`` says that a mechanical load acts, for the words: there is a stress then, and only its size is not known.
 
     ``cautious_error`` is a second, wider reading of the error of the mesh at the peak, when it is larger than ``discretisation_error_at_peak``: how
     far the stress misses the load on the surface there, or the estimate widened for a nearly incompressible material. It is stated as the error and
@@ -1296,9 +1299,11 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
                      message=f"The {label} is zero to within the error of this result: its largest value, {_stress_text(peak)}{where}, "
                              f"{left}. There is no peak to judge, and no stress band is given.{carried}")
     if lost_beside is not None:
+        why = ("A load acts as well, and the stress it makes may be as small as this, but the result does not show it" if loaded else
+               "The study does not show whether the part is free of stress")
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=None,
                      message=f"{head} cannot be told from zero: the heating of the part would make {_stress_text(lost_beside)} in it if it were held, and the "
-                             "peak is no more than what rounding leaves of that. The study does not show whether the part is free of stress, so "
+                             f"peak is no more than what rounding leaves of that. {why}, so "
                              "there is no peak to judge, and no stress band is given.")
     hidden = "" if hidden_by is None else (
         f" It is only {percent_text(peak / hidden_by)} of the pressure in the material there ({_stress_text(hidden_by)}). The error of the pressure on this "
@@ -1335,9 +1340,12 @@ def stress_peak_gate(peak_value: float, peak_location_info: str | Mapping[str, A
         f"{percent_text(err)}, says how far the stress misses the load on the surface there, or is made larger for a nearly incompressible material.")
     if hidden:
         advice = "Use a direct solver in double precision, or move the part by less." if unsolved is not None else "If the peak falls on a finer mesh, it was error."
+        if unsolved is not None and steep:
+            advice += (" The stress also climbs steeply into this point. If it still does after that, it is a singularity, as at a point load or a point support: "
+                       f"it then keeps rising as the mesh is refined and is not a usable number. {SINGULAR_ADVICE['point']}")
         if unsolved is not None and err is not None and _grade(err, lo, hi) != "pass":
             advice += (f" The estimated error of the mesh is {percent_text(err)} (limit {percent_text(lo)}), but it is read from the same stress. If it is still "
-                       "above the limit after that, refine the mesh at the peak.")
+                       f"above the limit after that{', and the climb is gone' if steep else ''}, refine the mesh at the peak.")
         return Check(name=STRESS_PEAK, unit=RATIO, status="warn", value=None, limit=lo,
                      message=f"{head} is unverified.{hidden} No stress band is given. {advice}")
     if usual is None or err is None:

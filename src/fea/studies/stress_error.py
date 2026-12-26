@@ -45,8 +45,8 @@ __all__ = ["BONDS_TIED", "CHANGE_RANGE", "change_ranges", "free_imbalance", "fre
 #: they were passed to the solver (``change_ranges``). The temperatures of another result are not in the study, and a result file rounds them (CalculiX writes 6 digits, 1 mK at 343 K, which is 3 kPa in
 #: steel), so the card cannot look them up.
 CHANGE_RANGE = "temperature_change_range"
-#: Entry of ``ResultStep.meta``, true where CalculiX kept every bond of the run as a ``*TIE``. The study does not say it: a run whose result no longer
-#: fits the mesh is made again with tied contact. Without the entry the bonds are taken as tied contact, the one that can strain a part.
+#: Entry of ``ResultStep.meta``, true where CalculiX kept every bond of the run as a ``*TIE`` and each of them tied nodes (``fea.studies.bonds``). The study
+#: does not say it: a run whose result no longer fits the mesh is made again with tied contact. Without the entry the bonds are taken as tied contact, the one that can strain a part.
 BONDS_TIED = "bonds_tied"
 #: A temperature field counts as linear, and supports as fitting the free expansion, to within this share of the thermal strain or of the
 #: expansion: what is left makes a stress of that share of ``E alpha dT``, the share below which no number is stated (``round_off_band``).
@@ -178,36 +178,6 @@ def _on_flat_triangles(x: np.ndarray, corners: np.ndarray, middles: np.ndarray, 
     return out
 
 
-def _nearest_on(x: np.ndarray, tris: np.ndarray) -> np.ndarray:
-    """(n, 3) the point nearest to each ``x`` on the curved triangles ``tris`` (m, 6, 3), of the 16 whose centres are nearest."""
-    from scipy.spatial import cKDTree
-
-    near = cKDTree(tris[:, :3].mean(axis=1)).query(x, k=min(16, len(tris)))[1].reshape(len(x), -1)
-    ways = [(np.full(3, 1.0 / 3.0), np.array([[-1.0, 1.0, 0.0], [-1.0, 0.0, 1.0]]))]  # inside the triangle, and along each of its sides
-    ways += [(np.array(start), np.array([way])) for start, way in (((0.5, 0.5, 0), (-1.0, 1, 0)), ((0, 0.5, 0.5), (0, -1.0, 1)), ((0.5, 0, 0.5), (1.0, 0, -1)))]
-    best, out = np.full(len(x), np.inf), x.copy()
-    for t in near.T:
-        p = tris[t]
-        for start, way in ways:
-            w = np.tile(start, (len(x), 1))
-            for _ in range(12):  # Gauss and Newton, kept inside
-                slope = np.stack([4.0 * w[:, [i]] * p[:, i] - p[:, i] + 4.0 * (w[:, [j]] * p[:, 3 + i] + w[:, [k]] * p[:, 3 + k])
-                                  for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1))], axis=1)
-                step = np.einsum("nik,ni->nk", np.linalg.pinv(np.einsum("ka,nai->nik", way, slope)).transpose(0, 2, 1), x - _on_curved(p, w))
-                w = np.maximum(w + step @ way, 0.0)
-                w /= w.sum(axis=1, keepdims=True)
-            at = _on_curved(p, w)
-            off = np.linalg.norm(at - x, axis=1)
-            out, best = np.where((off < best)[:, None], at, out), np.minimum(off, best)
-    return out
-
-
-def _on_curved(p: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """(n, 3) the points of the curved triangles ``p`` (n, 6, 3) with the corner weights ``w`` (n, 3)."""
-    shape = np.column_stack([w * (2.0 * w - 1.0), 4.0 * w * w[:, [1, 2, 0]]])
-    return np.einsum("na,nai->ni", shape, p)
-
-
 def _bond_sides(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material]) -> list[tuple[np.ndarray, np.ndarray]]:
     """For every bonded contact between separate meshes: the nodes of the dependent side, and the triangles of the other one as rows of ``mesh.tris``."""
     from fea.ccx.contact import plan_contacts
@@ -269,8 +239,8 @@ def free_of_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materia
     well. Tied contact strains nothing only where the two sides lie on each other (``_bonds_close``), and a shape that is not a stretching alone
     (``g`` above) is kept by either only there.
     """
-    from fea.ccx.frd import COORD_ATOL_REL, COORD_RTOL
     from fea.fem.constraints import build_constraints
+    from fea.studies.bonds import nearest_on, tie_reach
 
     if study.type not in AT_REST or study.rigid_walls or study.general_contact is not None or any(c.kind != "bonded" for c in study.contacts):
         return False
@@ -301,11 +271,12 @@ def free_of_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materia
     for tied, other in ([] if close else sides):  # the supported nodes that the tie moved, once more, where they are then
         again = np.flatnonzero(np.isin(rows.node, tied))
         if len(again):
-            there = _nearest_on(at_node[again], mesh.nodes[mesh.tris[other]])
-            reach = 4.0 * (COORD_RTOL * float(np.abs(mesh.nodes).max()) + COORD_ATOL_REL * size)  # farther off, the result would not fit the mesh
-            near = np.linalg.norm(there - at_node[again], axis=1) <= reach
+            found = nearest_on(at_node[again], mesh.nodes[mesh.tris[other]], tie_reach(mesh))
+            near = found.tri >= 0
+            if not (near | found.none).all():
+                return False  # neither found nor shown to be too far off to have been tied
             node, normals, values = np.r_[node, rows.node[again[near]]], np.vstack([normals, rows.direction[again[near]]]), np.r_[values, rows.value[again[near]]]
-            at_node = np.vstack([at_node, there[near]])
+            at_node = np.vstack([at_node, found.point[near]])
     part = _bonded_parts(mesh, study)
     of_tet = part[mesh.tets[:, 0]]
     straight = None
@@ -344,24 +315,27 @@ def free_of_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Materia
 
 
 def heat_stress(mesh: Mesh, study: StudySpec, materials: Mapping[int, Material], step: ResultStep, own: np.ndarray) -> float:
-    """The largest E alpha dT (Pa) of the elements ``own``: the size of the stresses that cancel in them where a heated part grows freely."""
+    """The largest E alpha dT (Pa) of the elements ``own``: the size of the stresses that cancel in them where a heated part grows freely.
+
+    The changes of all temperature loads are added with their signs. A record of ``CHANGE_RANGE`` in the old form, one range for all bodies, says
+    enough here: it is taken for each of them."""
     from fea.fem.loads import temperature_change_field, uniform_temperature_change
 
-    change, nodal, body = np.zeros(len(own)), None, mesh.tet_body[own]
+    change, body = np.zeros((len(own), 2, 10)), mesh.tet_body[own]  # the lowest and the highest at the nodes of each element
     try:
         uniform = uniform_temperature_change(mesh, study)
         if any(isinstance(load, TemperatureFromResult) for load in study.loads):
             ranges = step.meta.get(CHANGE_RANGE)
-            change += [float(np.abs(ranges[str(int(b))]).max()) if isinstance(ranges, Mapping) else 0.0 for b in body]
-        else:
-            nodal = temperature_change_field(mesh, study)
+            if ranges is not None:
+                change += np.array([ranges[str(int(b))] if isinstance(ranges, Mapping) else ranges for b in body], dtype=np.float64)[:, :, None]
+        elif (nodal := temperature_change_field(mesh, study)) is not None:
+            change += nodal[mesh.tets[own]][:, None]
     except FeaError:
         return 0.0
-    change += 0.0 if uniform is None else np.abs(uniform[own])
-    change += 0.0 if nodal is None else np.abs(nodal[mesh.tets[own]]).max(axis=1)
+    change += 0.0 if uniform is None else uniform[own][:, None, None]
     if study.type == StudyType.THERMAL_STRESS and step.node_fields.get("temperature") is not None:
-        change += np.abs(np.asarray(step.node_fields["temperature"], dtype=np.float64)[mesh.tets[own]] - study.reference_temperature).max(axis=1)
-    return float((change * [materials[int(b)].youngs_modulus * abs(materials[int(b)].thermal_expansion or 0.0) for b in body]).max())
+        change += (np.asarray(step.node_fields["temperature"], dtype=np.float64)[mesh.tets[own]] - study.reference_temperature)[:, None]
+    return float((np.abs(change).max(axis=(1, 2)) * [materials[int(b)].youngs_modulus * abs(materials[int(b)].thermal_expansion or 0.0) for b in body]).max())
 
 
 def _nodal_forces(mesh: Mesh, stress_ip: np.ndarray, own: np.ndarray) -> tuple[np.ndarray, float]:

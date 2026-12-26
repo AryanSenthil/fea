@@ -79,6 +79,7 @@ from fea.studies.errorband import (
     temperature_band,
     unknown_band,
 )
+from fea.studies.extras import acts_from_extra
 from fea.studies.gates import (
     BUCKLING_PLACE,
     BUCKLING_YIELD,
@@ -501,7 +502,9 @@ class PeakStressEvidence:
     unsolved: float | None = None  # the estimated error that the solve left in the peak, when above ``SOLVE_LIMIT``: cannot tell
     largest_component: float | None = None  # Pa, the largest stress component, when ``zero_within``
     hidden_by: float | None = None  # Pa, the pressure at the peak when the von Mises stress may be error beside it (``HIDDEN_STRESS``)
+    steep: bool = False  # with ``unsolved``: the stress climbs steeply into the peak, which is a singularity if it is no error of the solve
     lost_beside: float | None = None  # Pa, E alpha dT at the peak, when the peak is a ``round_off_band`` of it or less and nothing tells it from zero
+    loaded: bool = False  # with ``lost_beside``: a mechanical load acts, so the study does not say that the true stress is zero
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -523,12 +526,12 @@ class PeakStressEvidence:
                                  fidelity=fidelity, singular_kind=self.singular_kind or "geometry", at_yield=self.at_yield,
                                  plastic_strain=self.plastic_strain, cut_from=self.cut_from, zero_within=self.zero_within,
                                  largest_component=self.largest_component, hidden_by=self.hidden_by, stress_free=self.stress_free,
-                                 unsolved=self.unsolved, lost_beside=self.lost_beside, defaults=defaults)
+                                 unsolved=self.unsolved, steep=self.steep, lost_beside=self.lost_beside, loaded=self.loaded, defaults=defaults)
         zero = {"zero_within": self.zero_within, "largest_component": self.largest_component} if self.zero_within else {}
         if self.hidden_by is not None:
             zero = {"pressure_at_peak": self.hidden_by}
         if self.unsolved is not None:
-            zero = {**zero, "unsolved": True}
+            zero = {**zero, "unsolved": True, **({"steep_peak": True} if self.steep else {})}
         if self.lost_beside is not None:
             zero = {"heat_stress": self.lost_beside}
         more = ({PEAK_STRESS_SOURCE: self.peak_source or AT_INTEGRATION_POINTS, "max_plastic_strain": self.plastic_strain,
@@ -1586,10 +1589,11 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
         unsolved = left if left is not None and not left <= SOLVE_LIMIT else None
         if left is not None:
             notes["solve_error"] = left
-        lost = None
+        lost, loaded = None, False
         if not zero and left is None and thermal and not capped:  # where the forces were balanced they tell a small stress from an error
             held = heat_stress(mesh, study, materials, step, around)
             lost = held if peak <= d.round_off_band * held else None
+            loaded = lost is not None and (bool(np.any(_mechanical_loads(mesh, study, materials, step))) or bool(acts_from_extra(study)))
         unchecked = "" if zero else _forces_known(mesh, step, study) or ""
         if unchecked:
             notes["solve_not_checked"] = unchecked
@@ -1622,14 +1626,14 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
             return PeakStressEvidence(unusable=_why(exc), details={"code": NON_FINITE_STRESS})
         return PeakStressEvidence(reason=f"the stress could not be examined ({_why(exc)})")
 
-    singular = kind = ""
+    singular, kind, steep = "", "", False
     if suspects.peak_in_zone and len(suspects.nodes) and not zero and lost is None:
         gap = np.linalg.norm(mesh.nodes[suspects.nodes] - mesh.nodes[suspects.peak_node], axis=1)
         nearest = int(np.argmin(gap))
         near, bits = int(suspects.nodes[nearest]), int(suspects.reason[nearest])
         singular, kind = _suspect(mesh, study, edges, near, bits)
         if singular == _STEEP_TEXT and unsolved is not None:  # nothing in the shape or the loads says so: it is read from the stress that may be error
-            singular = kind = ""
+            singular, kind, steep = "", "", True  # so it is no finding, but the message says it: the estimate of the error is cautious
         growth = float(suspects.growth[nearest])
         notes.update(suspect_node=near, suspect_distance=float(gap[nearest]),
                      suspect_growth=growth if math.isfinite(growth) else None)
@@ -1643,7 +1647,7 @@ def peak_stress_evidence(mesh: Mesh, materials: Mapping[int, Material], step: Re
     return PeakStressEvidence(peak=float(found["value"]), location=_location(found), error_at_peak=local, mesh_error_at_peak=of_mesh, energy_error_at_peak=by_energy,
                               solve_not_checked=unchecked,
                               no_displacement_band=STRESS_FREE_NO_DISPLACEMENT if free else UNSOLVED_NO_BAND if unsolved is not None else LOST_NO_BAND if lost is not None else "",
-                              stress_free=free, unsolved=unsolved, lost_beside=lost,
+                              stress_free=free, unsolved=unsolved, steep=steep, lost_beside=lost, loaded=loaded,
                               relative_error=total, no_estimate=why_none, singular=singular, singular_kind=kind,
                               zero_within=zero, largest_component=top if zero else None, hidden_by=hidden, details=_plain(notes))
 

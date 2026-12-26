@@ -47,12 +47,14 @@ from fea.core.study import (
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.explicit.extras import EXTRA_OPTIONS
 from fea.results.derive import von_mises
+from fea.studies import bonds
 from fea.studies import evidence as ev
+from fea.studies.bonds import BOND_HELD, bond_checks, nearest_on, tie_states
 from fea.studies.evidence import _missed_traction, collect_evidence, peak_stress_evidence
 from fea.studies.extras import ACTING_KEYS, TOUCHING_KEYS, acts_from_extra, can_touch
 from fea.studies.gates import percent_text, stress_peak_gate
 from fea.studies.run import run_study
-from fea.studies.stress_error import BONDS_TIED, _nearest_on, free_of_stress, share_nodes
+from fea.studies.stress_error import BONDS_TIED, CHANGE_RANGE, free_of_stress, heat_stress, share_nodes
 
 HOT = STEEL.model_copy(update={"conductivity": 50.0})
 BACKENDS = ["inhouse", pytest.param("ccx", marks=pytest.mark.ccx)]
@@ -181,6 +183,160 @@ def test_what_rounding_leaves_where_nothing_is_shown_is_a_warning():
     assert told.error_band["stress"] is None and told.error_band["displacement"] is None
 
 
+def graded(edges, size=(0.05, 0.04)) -> Mesh:
+    """One cell thick in x and z, with cells along y that end at ``edges`` (m)."""
+    mesh = box_mesh((size[0], 1.0, size[1]), (1, len(edges) - 1, 1))
+    x = mesh.nodes.copy()
+    x[:, 1] = np.interp(x[:, 1], np.linspace(0.0, 1.0, len(edges)), edges)
+    return dataclasses.replace(mesh, nodes=x)
+
+
+REFINED = graded(np.r_[np.arange(21) * 5e-4, 0.05])  # 20 cells of 0.5 mm beside one of 40 mm
+
+
+@pytest.mark.ccx
+@pytest.mark.parametrize(("at", "gap", "length"), [(0.0, 4e-7, 0.05), (1.0, 1e-5, 0.02)], ids=["at the origin", "1 m from it"])
+def test_a_tied_node_on_a_large_triangle_beside_a_refined_patch_is_not_lost(at, gap, length):
+    """A slab 1 mm wide, 0.2 mm beside the refined patch, held at both ends by what fits it before the tie moves its near end: E alpha dT gap / length =
+    1.0 and 63 kPa. The search looked at the 16 triangles with the nearest centres, all of them in the patch, and the card called both zero."""
+    grows = 1.2e-5 * 50.0
+    mesh = side_by_side(REFINED, box_mesh((length, 1e-3, 0.02), (2, 1, 6), origin=(0.05 + gap, 0.0102, 0.01)))
+    mesh = dataclasses.replace(mesh, nodes=mesh.nodes + np.array([at, 0.0, 0.0]))
+    held = [Displacement(faces=FacesById(ids=[1]), ux=grows * at), Displacement(faces=FacesById(ids=[9]), uy=grows * 0.0102), Displacement(faces=FacesById(ids=[11]), uz=grows * 0.01),
+            *(Displacement(faces=FacesById(ids=[face]), ux=grows * (at + 0.05 + gap + x)) for face, x in ((7, 0.0), (8, length)))]
+    spec = tied((3, 5), "b", held)
+    peak, free, told, asked = run_tied(mesh, spec.model_copy(update={"solver": SolverOptions()}))  # the default choice of the side that is moved
+    by_hand = 2.1e11 * grows * gap / length
+    assert 0.9 * by_hand < peak < 1.4 * by_hand and asked[3].meta[BONDS_TIED]
+    assert not free and check(told, "stress_peak").status != "info" and check(told, BOND_HELD) is None
+
+
+def test_the_nearest_point_is_found_by_distance_and_what_is_not_found_is_shown():
+    face = REFINED.nodes[REFINED.tris[REFINED.face_tris([2])]]
+    x = np.array([[0.05 + 3e-7, y, z] for y in (0.0102, 0.0107, 0.03) for z in (0.01, 0.02, 0.03)] + [[0.05, -1e-5, 0.02], [0.0503, 0.02, 0.02]])
+    near = nearest_on(x, face, 1e-6)
+    assert near.off[:9] == pytest.approx(3e-7, rel=1e-6) and (near.tri[:9] >= 0).all() and not near.none[:9].any()
+    assert near.none[9:].all() and np.isinf(near.off[9:]).all()  # beyond the edge, and across a gap
+    # a curved face with fine and coarse cells, from both sides of it: found where it is within reach, and shown not to be where it is not
+    bent = box_mesh((1.0, 1.0, 0.02), (1, 24, 2))
+    r, y, z = bent.nodes.T
+    a = 0.5 * np.pi * np.interp(y, np.linspace(0.0, 1.0, 25), np.r_[np.linspace(0.0, 0.1, 23), 0.55, 1.0])
+    bent = dataclasses.replace(bent, nodes=np.column_stack([(0.03 + 0.02 * r) * np.cos(a), (0.03 + 0.02 * r) * np.sin(a), z]))
+    face = bent.nodes[bent.tris[bent.face_tris([2])]]
+    rng = np.random.default_rng(1)
+    w = rng.dirichlet(np.ones(3), 500)
+    on = np.einsum("na,nai->ni", np.column_stack([w * (2 * w - 1), 4 * w * w[:, [1, 2, 0]]]), face[rng.integers(0, len(face), 500)])
+    way = on * [1.0, 1.0, 0.0] / np.linalg.norm(on[:, :2], axis=1)[:, None]
+    for off, found in ((0.0, True), (5e-7, True), (-5e-7, True), (3e-6, False), (-3e-6, False), (1e-3, False)):
+        near = nearest_on(on + off * way, face, 1e-6)
+        assert ((near.tri >= 0) == found).all() and (near.none != found).all()
+        assert not found or (near.off <= abs(off) + 1e-14).all()
+
+
+@pytest.mark.ccx
+def test_a_tied_node_whose_place_is_not_known_shows_nothing(monkeypatch):
+    peak, free, _, asked = run_tied(blocks((3, 3, 3), (4, 4, 4), gap=3e-7), tied(SIDES, "b"))
+    assert peak < 1e-3 and free
+    monkeypatch.setattr(bonds, "nearest_on", lambda x, *_: bonds.Nearest(x, np.full(len(x), np.inf), np.full(len(x), -1), np.zeros((len(x), 3)), np.zeros(len(x), dtype=bool)))
+    assert not free_of_stress(*asked)
+
+
+def test_a_curved_triangle_that_is_not_shown_to_be_far_off_is_not_known(monkeypatch):
+    mesh = tube(0.05, 0.02, 0.02, (2, 3, 1))
+    face = mesh.nodes[mesh.tris[mesh.face_tris([2])]]
+    x = face[:, 3:].mean(axis=1) * [1.0 + 1e-4, 1.0 + 1e-4, 1.0]  # 5 micrometres outside
+    assert nearest_on(x, face, 1e-6).none.all()
+    monkeypatch.setattr(bonds, "_beyond", lambda x, *_: np.zeros(len(x), dtype=bool))
+    near = nearest_on(x, face, 1e-6)
+    assert (near.tri == -1).all() and not near.none.any()
+
+
+# ----------------------------------------------------------------------------- a bond that is written and does not hold
+WARMER = STEEL.model_copy(update={"thermal_expansion": 2.4e-5})
+
+
+@pytest.mark.ccx
+@pytest.mark.parametrize("second", [WARMER, STEEL], ids=["two materials", "one material"])
+def test_a_bond_that_tied_nothing_fails_the_card(second):
+    """Faces 0.5 mm apart: CalculiX ties none of the 81 nodes and only says so in its log. Each block grows freely, where the bond makes 154 MPa in two
+    materials. The card had no failed check, and the assumptions said that the nodes follow the other side."""
+    materials = {1: STEEL, 2: second}
+    apart, together = (run_tied(blocks((3, 3, 3), (4, 4, 4), gap=gap), tied(SIDES, "b"), materials) for gap in (5e-4, 0.0))
+    said = check(apart[2], BOND_HELD)
+    assert apart[0] < 1.0 and apart[2].status == "fail" and BONDS_TIED not in apart[3][3].meta
+    assert said.status == "fail" and "none of the 81 nodes of side b, up to 0.5 mm" in said.message and "as if they were not joined" in said.message
+    assert said.details["bonds"] == [{"contact": 0, "side": "b", "nodes": 81, "tied_at_most": 0, "loose": 81, "gap": pytest.approx(5e-4)}]
+    assert check(together[2], BOND_HELD) is None and together[3][3].meta[BONDS_TIED] and (together[0] > 1e8) == (second is WARMER)
+
+
+@pytest.mark.ccx
+def test_a_bond_whose_nodes_all_lie_beside_the_other_side_is_named():
+    """A small block on one large cell: no node of the plate is under it, so tying the nodes of the plate ties nothing."""
+    mesh = blocks((1, 1, 1), (2, 1, 1), (0.02, 0.1, 0.1), (0.05, 0.03, 0.03), (0.055, 0.01))
+    wrong, right = (check(run_tied(mesh, tied((1, 3, 5), side, [Fixed(faces=FacesById(ids=[8]))]))[2], BOND_HELD) for side in "ab")
+    assert right is None and wrong.status == "fail" and wrong.details["bonds"][0]["loose"] == 0
+    assert "lies opposite the other side" in wrong.message and "ccx_contact_dependent'] to 'b'" in wrong.message
+
+
+@pytest.mark.ccx
+def test_a_node_near_enough_and_still_not_tied_is_seen_by_how_it_moves():
+    """A gap of 0.3 micrometres is below the rounding of the result file, but the study allows CalculiX 0.01 only."""
+    mesh = blocks((3, 3, 3), (4, 4, 4), gap=3e-7)
+    spec = tied(SIDES, "b")
+    strict = spec.model_copy(update={"solver": SolverOptions(extra={**spec.solver.extra, "ccx_contact_tie_position_tolerance": 1e-8})})
+    materials = {1: STEEL, 2: WARMER}
+    loose, held = run_tied(mesh, strict, materials), run_tied(mesh, spec, materials)
+    assert loose[0] < 1.0 and check(loose[2], BOND_HELD).status in ("fail", "warn") and held[0] > 1e8 and check(held[2], BOND_HELD) is None
+    if check(loose[2], BOND_HELD).status == "warn":  # the nodes with a support cannot be asked
+        assert check(loose[2], BOND_HELD).details["bonds"][0]["loose"] > 40
+
+
+@pytest.mark.ccx
+def test_a_bond_that_left_out_some_of_its_nodes_is_a_warning():
+    """The second block has a step of 1 mm in the bonded face."""
+    mesh = blocks((3, 3, 3), (4, 4, 4))
+    x = mesh.nodes.copy()
+    back = (np.arange(len(x)) >= box_mesh((0.05,) * 3, (3, 3, 3)).n_nodes) & (x[:, 0] < 0.05 + 1e-9) & (x[:, 2] > 0.03)
+    x[back, 0] += 1e-3
+    _, _, told, asked = run_tied(dataclasses.replace(mesh, nodes=x), tied(SIDES, "b"), {1: STEEL, 2: WARMER})
+    said = check(told, BOND_HELD)
+    row, = said.details["bonds"]
+    assert said.status == "warn" and row["loose"] == int(back.sum()) == row["nodes"] - row["tied_at_most"] and row["gap"] == pytest.approx(1e-3)
+    assert asked[3].meta[BONDS_TIED] and "the bond is weaker there" in said.message
+
+
+def test_a_bond_that_holds_gets_no_check():
+    mesh = blocks((3, 3, 3), (4, 4, 4))
+    assert tie_states(mesh, tied(SIDES, "b"), [{"index": 0, "method": "tied_contact", "dependent": "b"}], None) == []
+    state, = tie_states(mesh, tied(SIDES, "b"), [{"index": 0, "method": "tie", "dependent": "b"}], None)
+    assert (state.nodes, state.tied, state.loose, state.gap) == (81, 81, 0, 0.0) and bond_checks([state]) == []
+
+
+# ----------------------------------------------------------------------------- a stress lost beside the heat
+def test_an_old_record_of_the_temperatures_still_gives_the_size_of_the_heat_stress():
+    """One range for all bodies, as results were stored before: not enough for a proof, but a true zero must not fail with it."""
+    spec = study(supports=BARS_SLIDE, loads=[TemperatureFromResult(bodies=BodiesById(ids=[1, 2]), result_id="heat")])
+    materials = {1: STEEL, 2: STEEL}
+    spec, result = solved(BARS, spec, materials, temperatures={"heat": np.full(BARS.n_nodes, 343.15)}, confidence=False)
+    step, every = result.steps[-1], np.arange(BARS.n_tets)
+    for record, proof, held in (({"1": [50.0, 50.0], "2": [50.0, 50.0]}, True, 126e6), ([50.0, 50.0], False, 126e6), ([-60.0, 50.0], False, 151.2e6), (None, False, 0.0)):
+        step.meta[CHANGE_RANGE] = record
+        assert free_of_stress(BARS, spec, materials, step) == proof
+        assert heat_stress(BARS, spec, materials, step, every) == pytest.approx(held)
+
+
+@pytest.mark.ccx
+def test_the_words_beside_a_lost_stress_say_whether_a_load_acts():
+    pull = ForceLoad(faces=F("x1"), vector=(0.1 * BOX[1] * BOX[2], 0, 0))  # 0.1 Pa
+    mesh = box_mesh(BOX, (3, 2, 2))
+    peak, _, told = run(mesh, study(supports=SLIDING, loads=[heated(), pull]), {1: STEEL}, "ccx")
+    assert peak == pytest.approx(0.1, rel=0.01) and told.status == "warn" and "cannot be told from zero" in told.message
+    assert "A load acts as well" in told.message and "does not show whether the part is free" not in told.message
+    # heating and cooling by the same amount leave nothing that could hide it: the right result keeps its pass
+    peak, _, told = run(mesh, study(supports=SLIDING, loads=[heated(), heated(by=-50.0), pull]), {1: STEEL}, "ccx")
+    assert peak == pytest.approx(0.1, rel=0.01) and told.status == "pass"
+
+
 def test_the_nearest_point_of_a_curved_face():
     """Against 30,000 points of the face, 0.1 mm apart, from places up to 0.03 mm off it."""
     mesh = tube(0.05, 0.02, 0.02, (2, 3, 1))
@@ -191,8 +347,8 @@ def test_the_nearest_point_of_a_curved_face():
     rng = np.random.default_rng(0)
     x = points[rng.integers(0, len(points), 1000)] + rng.normal(size=(1000, 3)) * 1e-5
     least = np.array([np.linalg.norm(points - p, axis=1).min() for p in x])
-    found = np.linalg.norm(_nearest_on(x, tris) - x, axis=1)
-    assert (found <= least + 1e-12).all() and np.abs(_nearest_on(points[::97], tris) - points[::97]).max() < 1e-12
+    found = nearest_on(x, tris).off
+    assert (found <= least + 1e-12).all() and np.abs(nearest_on(points[::97], tris).point - points[::97]).max() < 1e-12
 
 
 # ----------------------------------------------------------------------------- the proof: what stands in solver.extra
@@ -351,6 +507,19 @@ def test_a_steep_peak_in_a_stress_that_may_be_error_is_no_singularity(monkeypatc
     monkeypatch.setattr(ev, "_suspect", lambda *_: (ev._STEEP_TEXT, "point"))
     after = check(card(mesh, SPOT), "stress_peak")
     assert before.status == "fail" and after.status == "warn" and "cannot tell" in after.message
+    assert after.details["singular"] is False and after.details["steep_peak"] is True  # no finding, and not lost either
+
+
+def test_a_real_singularity_after_a_rough_solve_is_still_named():
+    """1000 N on one triangle of a cube that is moved by 3 mm: 4.323 MPa, right to 1e-4, but ``pcg_amg`` at 1e-6 may have left 33 percent by the cautious
+    estimate. The card did not speak of the climb into the node any more."""
+    mesh = with_patch(box_mesh((0.05,) * 3, (4, 4, 4)), "z1", 1)
+    spec = moved(3e-3, ForceLoad(faces=FacesById(ids=[7]), vector=(0, 0, -1000)))
+    right, rough = (check(solved(mesh, spec, {1: STEEL}, o)[1].confidence, "stress_peak") for o in (DIRECT, {**ITERATIVE, "tolerance": 1e-6}))
+    assert rough.details["peak"] == pytest.approx(right.details["peak"], rel=1e-3) and rough.details["solve_error"] > ev.SOLVE_LIMIT
+    assert right.status == "fail" and "suspected singularity" in right.message and "steep_peak" not in right.details
+    assert rough.status == "warn" and "cannot tell" in rough.message and "it is a singularity" in rough.message
+    assert "climbs" not in stress_peak_gate(1e4, "", 0.3, unsolved=0.4).message
 
 
 def test_an_in_house_nonlinear_result_says_that_its_solve_was_not_checked():
