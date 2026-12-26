@@ -66,8 +66,11 @@ MEASURED = {
     "medium": {"points": (1.0274, 0.979, 0.9833, 0.9735, 0.9848), "nodes": (1.0308, 0.982, 0.9875, 1.1014, 1.0018)},
     "fine": {"points": (1.0243, 0.980, 0.9839, 0.9829, 1.0010), "nodes": (1.0271, 0.983, 0.9880, 1.1042, 1.0576)},
 }
-#: A run repeats its numbers to the last digit written above; the contact time is read to a thousandth.
-REPEATS = 3.0e-3
+#: Four runs gave the numbers above to the last digit written, and double precision gives them too. The limits are ten times
+#: that digit and, for the contact time, which is read to one record of the force (a thousandth), two records and a half.
+REPEATS, TIME_REPEATS = 1.0e-3, 2.5e-3
+#: What the numbers above may move between single and double precision: measured 1e-6 at most (a stress, coarse mesh, nodes).
+PRECISION = 1.0e-5
 #: Element edges across the contact radius on the two sides (corner nodes along the surface, counted from the first point).
 ACROSS = {"coarse": (1.31, 1.55), "medium": (2.07, 2.38), "fine": (2.75, 3.21)}
 #: Stress xx = yy at the first point of contact over minus Hertz's peak pressure, with contact at points, upper and lower ball.
@@ -186,7 +189,8 @@ def test_the_reference_is_hertz_for_two_bodies():
 
     for part in (0.0, 0.5, 0.9):  # the two surfaces sink by their shares of one integral
         r = part * a
-        assert sink(r, sum(compliance)) == pytest.approx(d - r * r / (2.0 * RADII[0]) - r * r / (2.0 * RADII[1]), rel=1e-7)  # measured 1e-13 apart
+        # measured 2e-16 apart; the limit is ten times what the integral is asked for
+        assert sink(r, sum(compliance)) == pytest.approx(d - r * r / (2.0 * RADII[0]) - r * r / (2.0 * RADII[1]), rel=1e-8)
     assert compliance[0] / sum(compliance) == pytest.approx(0.7913, abs=1e-4)  # the softer ball gives 79 % of the approach
 
     m1, m2 = (4.0 / 3.0 * math.pi * m.density * r**3 for m, r in zip((UPPER, LOWER), RADII, strict=True))
@@ -203,11 +207,12 @@ def test_the_reference_is_hertz_for_two_bodies():
     v1, v2 = -SPEED * m2 / (m1 + m2), SPEED * m1 / (m1 + m2)
     path = solve_ivp(motion, (0.0, 2.0 * ref["contact_time"]), [0.0, 0.0, v1, v2], events=apart, rtol=1e-10, atol=1e-16,
                      max_step=ref["contact_time"] / 500, dense_output=True)
-    assert path.t[-1] == pytest.approx(ref["contact_time"], rel=1e-6)  # measured the same to eight digits
+    # measured: contact time 2e-10 off, approach 8e-10, force 1.3e-9, speeds 1.9e-9, impulse 1e-9 (the integration is asked for 1e-10)
+    assert path.t[-1] == pytest.approx(ref["contact_time"], rel=2e-8)
     overlap = np.diff(path.sol(np.linspace(0.0, path.t[-1], 20001))[:2], axis=0)[0]
-    assert overlap.max() == pytest.approx(d, rel=1e-6) and stiffness * overlap.max() ** 1.5 == pytest.approx(force, rel=1e-6)
-    assert path.y[2:, -1] == pytest.approx([-v1, -v2], rel=1e-6)  # each leaves with the speed it came with, turned round
-    assert m1 * (path.y[2, -1] - v1) == pytest.approx(ref["impulse"], rel=1e-6)
+    assert overlap.max() == pytest.approx(d, rel=2e-8) and stiffness * overlap.max() ** 1.5 == pytest.approx(force, rel=2e-8)
+    assert path.y[2:, -1] == pytest.approx([-v1, -v2], rel=2e-8)  # each leaves with the speed it came with, turned round
+    assert m1 * (path.y[2, -1] - v1) == pytest.approx(ref["impulse"], rel=2e-8)
 
 
 @pytest.mark.parametrize(("divisions", "focus"), [(4, 0.0), (6, FOCUS)])
@@ -240,7 +245,9 @@ def test_two_balls_against_hertz_in_force_time_approach_and_stress_at_the_first_
           f"stress zz at the first point {found[3]:.4f} (upper) and {found[4]:.4f} (lower) of the peak pressure; "
           f"{got['across'][0]:.2f} and {got['across'][1]:.2f} element edges across the contact radius")
     assert got["scheme"] == scheme and got["across"] == pytest.approx(ACROSS[level], abs=0.01)
-    assert found == pytest.approx(MEASURED[level][scheme], abs=REPEATS)
+    held = MEASURED[level][scheme]
+    assert found[1] == pytest.approx(held[1], abs=TIME_REPEATS)
+    assert (found[0], *found[2:]) == pytest.approx((held[0], *held[2:]), abs=REPEATS)
     assert got["released"] == 0 and got["missed"] == 0 and got["touching_at_the_end"] == 0 and got["active"] > 10
     assert got["depth"] < 0.05  # the surfaces overlap by 4.4 % of the approach at most (nodes, coarse), 1.6 % with points on the fine mesh
 
@@ -290,7 +297,8 @@ def test_at_three_times_the_speed_both_methods_are_further_off_hertz_alike():
         got = meet("medium", scheme, 3.0 * SPEED)
         found = (got["force"], got["time"], got["approach"])
         print(f"[measured] two balls at three times the speed, medium, {scheme}: force {found[0]:.4f}, contact time {found[1]:.3f}, approach {found[2]:.4f} of Hertz")
-        assert found == pytest.approx(FASTER[scheme], abs=REPEATS)
+        assert found[1] == pytest.approx(FASTER[scheme][1], abs=TIME_REPEATS)
+        assert (found[0], found[2]) == pytest.approx((FASTER[scheme][0], FASTER[scheme][2]), abs=REPEATS)
         slow = meet("medium", scheme)
         # 1.7 and 1.6 times as far above in force, 1.8 and 1.9 times as far below in approach; the contact radius is 1.55 times as large
         assert found[0] - 1.0 > 1.4 * (slow["force"] - 1.0) and 1.0 - found[2] > 1.4 * (1.0 - slow["approach"])
@@ -335,6 +343,8 @@ def test_in_double_precision_the_two_balls_push_each_other_to_round_off(scheme):
     # measured 2e-16 and 3e-16, a unit in the last place of sums over 40,000 nodes; a hundred of them are let through
     assert max(got["felt"]) < 2e-14 and abs(got["gained"][0] + got["gained"][1]) < 2e-14
     assert got["gained"][0] == pytest.approx(1.0, abs=5e-9)  # the impulse the contact sums step by step: measured 1e-10 and 4e-10 off
-    for key in ("force", "time", "approach"):  # and the numbers held above do not depend on the precision
-        assert got[key] == pytest.approx(single[key], abs=1e-4)
-    assert got["stress"] == pytest.approx(single["stress"], abs=1e-4)
+    # and the numbers held above do not depend on the precision
+    moved = [abs(got[key] - single[key]) for key in ("force", "time", "approach")] + list(np.abs(np.subtract(got["stress"], single["stress"])))
+    print(f"[measured] two balls, coarse, {scheme}: double against single precision, force, time, approach and the two stresses over "
+          f"Hertz's move by " + ", ".join(f"{value:.1e}" for value in moved))
+    assert max(moved) < PRECISION
