@@ -182,8 +182,8 @@ def test_the_values_of_the_record_change_with_the_units_of_the_scene_as_the_unit
 
 
 # ------------------------------------------------------------------------------------------------ the rollback
-#: Steps after the chunk that was taken twice at which a run is looked at again: what was restored wrongly may show only when a
-#: contact that was passed over closes again.
+#: Steps a run goes on after the chunk that was taken twice, in turn, with a look after each: 10 and 40 steps after that chunk.
+#: What was restored wrongly may show only when a contact that was passed over closes again.
 LATER = (10, 30)
 
 
@@ -284,10 +284,10 @@ def test_in_the_scene_with_a_start_overlap_the_offset_on_the_wall_shrinks_in_the
 #: Why ``falling`` is run with ten steps and "points": ``w_stat`` was once not in ``state``. With "points" the kernel of the walls
 #: (``wall_points``) passes over a point that is open and was open in the step before, so a point that opened in the first step
 #: of the repeat kept the stick spring and the force it was restored with. Measured then, each against the run without the
-#: detour: at the end of the repeated chunk the stored energy of the record 3.4e-3 too high and the work of the wall 8.4e-3,
-#: displacement, velocity and nodal forces still the same bits; 10 steps on, with 40 of those points closed again, the nodal
-#: force off by 5.4 N of 2140 N and the displacement by 8.5e-9 m of 1.1e-3 m; 30 steps on by 11 N of 2030 N and 7.9e-8 m. That
-#: is why the cases below look again ``LATER``.
+#: detour, with ``w_stat`` left out of what is copied back: at the end of the repeated chunk the stored energy of the record
+#: 3.4e-3 too high and the work of the wall 8.4e-3, displacement, velocity and nodal forces still the same bits; 10 steps on,
+#: with 40 of those points closed again, the nodal force off by 5.4 N of 2140 N and the displacement by 8.5e-9 m of 1.1e-3 m;
+#: 40 steps on by 8.5 N of 2220 N and 1.4e-7 m of 2.5e-3 m. That is why the cases below look again ``LATER``.
 @pytest.mark.parametrize("scene, scheme, chunk", ROLLBACKS)
 def test_a_chunk_that_is_taken_back_with_the_state_leaves_no_trace(scene, scheme, chunk):
     """``state`` holds everything a later step or a record reads again: the bits after a chunk that was taken back and repeated,
@@ -382,7 +382,8 @@ def test_step_of_the_contact_module_raises_the_bound_by_no_more_than_rounding(sc
         assert left.max() < 8.0e-15 and left.min() > -8.0e-15
         assert (left > 0.0).any()  # it does happen: "never raises" would not be true of this case
     # With the floor the contact module sets itself every call lowers the bound, by far more than rounding. Measured, the
-    # least of 300 calls: 8.1e-5 of the bound with "nodes" and 1.3e-4 with "points" (1.6e-3 and 2.6e-3 with the damping).
+    # least of 300 calls: 8.1e-5 of the bound with "nodes" and 1.3e-4 with "points" (1.6e-3 and 2.6e-3 with the damping); of
+    # 4000 calls, not repeated here, 7.8e-5 with "nodes". It is least where the bound is shortest, here 0.05 of the stable step.
     for damping in (0.0, 0.3):
         assert changes(None, damping).max() < -1.0e-5
 
@@ -458,6 +459,15 @@ class Bare(FakeContact):
 
     def record(self):
         return {key: value for key, value in super().record().items() if contract.RECORD_KEYS[key].without == contract.NEEDED}
+
+
+class Unexplained(Bare):
+    """The needed keys and a search that missed: the record gives none of the reasons for it."""
+
+    missed = 2
+
+    def record(self):
+        return super().record() | {MISSED: self.missed}
 
 
 def without(key: str):
@@ -653,6 +663,19 @@ def test_a_record_with_the_needed_keys_alone_is_enough_and_the_solver_takes_what
     for key in needed:
         with pytest.raises(KeyError, match=key):
             run_explicit(block(), {1: MAT}, contact=noting([], without(key)), device="cpu", **COMMON)
+
+
+def test_a_run_that_stops_for_a_missed_contact_takes_a_reason_the_record_leaves_out_as_the_contract_says():
+    """The keys the solver reads only to say why it stops have no place in a result, so the run above does not show what
+    is taken without them. The error of the stop does: it has each of them in its details."""
+    made = []
+    with pytest.raises(SolverError) as stopped:
+        run_explicit(block(), {1: MAT}, contact=noting(made, Unexplained), device="cpu", **COMMON)
+    assert stopped.value.code == "contact_search" and stopped.value.details[MISSED] == Unexplained.missed
+    assert STOP_REASONS and made[0].read == read_by_the_solver()  # it asked for every one of them, and went without
+    for key in STOP_REASONS:
+        assert contract.RECORD_KEYS[key].without == "0", key
+        assert stopped.value.details[key] == 0 and isinstance(stopped.value.details[key], int), key
 
 
 class Pushing(FakeContact):

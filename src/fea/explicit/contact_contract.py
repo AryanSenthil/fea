@@ -95,12 +95,15 @@ than this rule gives. ``step`` never writes the other slots, and it lowers ``sca
 raise it, but for rounding in one case: when the options of the contact module set its frequency floor to zero and
 nothing is in contact, its rule adds nothing, and the bound comes back from the rule a few units in the last place
 higher or lower than it went in (measured: at most 2.2e-16 of it higher without stiffness damping and 8.9e-16 with).
-With the floor the contact module sets itself, and in the two stand-ins, every call lowers it. The solver reads
-``scal[2]`` after the forces at t = 0 and after every chunk, and takes ``dt_safety`` times it as the next step
-(unless ``dt_fixed`` sets the step); ``scal[3]`` is the smallest value any step of the chunk started from, and a
-chunk whose step was above ``dt_safety + CHUNK_SAFETY_BLEND (1 - dt_safety)`` (``fea.explicit.solver``) times that
-is the one that is repeated. So contact limits the step through ``scal[2]`` alone. ``limit_dt`` (``WithStepLimit``)
-is the same rule on the host, for a caller that picks a step before the first step; the solver does not call it.
+With the floor the contact module sets itself, and in the two stand-ins, the rule adds a frequency in every call and
+the call lowers the bound (measured for the contact module with bounds from 0.05 to 1 of the stable step of the
+start: by 7.8e-5 of the bound at least, and by less the shorter the bound; at 1e-8 of that stable step the fall is
+below rounding and the bound is left as it is). The solver reads ``scal[2]`` after the forces at t = 0 and after
+every chunk, and takes ``dt_safety`` times it as the next step (unless ``dt_fixed`` sets the step); ``scal[3]`` is
+the smallest value any step of the chunk started from, and a chunk whose step was above
+``dt_safety + CHUNK_SAFETY_BLEND (1 - dt_safety)`` (``fea.explicit.solver``) times that is the one that is repeated.
+So contact limits the step through ``scal[2]`` alone. ``limit_dt`` (``WithStepLimit``) is the same rule on the host,
+for a caller that picks a step before the first step; the solver does not call it.
 
 Energy. The solver takes the key ``nodal_work`` of the record as the work the contact forces have done on the free
 dofs and takes it off its total, like the external work. It must be summed in every step by the rule the solver
