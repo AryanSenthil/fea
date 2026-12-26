@@ -4503,7 +4503,7 @@ cases:
       tests'
   targets:
   - name: ur_outer_loaded
-    quantity: radial displacement (x) of the outside at the peak pressure, on the y = 0 plane
+    quantity: radial displacement (x) of the outside at the peak pressure, read at one point on the y = 0 plane
     value: 0.00012395372799661787
     unit: m
     tolerances:
@@ -4641,8 +4641,9 @@ cases:
       at: 0.017
     formula: (sqrt(4 Y^2 - 3 p^2) - p) / 2 (the yield condition with sigma_r = -p)
   - name: plastic_strain_elastic_zone
-    quantity: 'equivalent plastic strain at the peak pressure 10 mm (half a coarse element) beyond the plastic radius
-      (none: the plastic zone ends at the plastic radius)'
+    quantity: 'equivalent plastic strain at the peak pressure 10 mm (half a coarse element) beyond the plastic radius.
+      A guard against yield far beyond that radius, not a check: it still passes with 5 % too much pressure and
+      cannot see too small a zone'
     value: 0.0
     unit: '1'
     tolerances:
@@ -4779,7 +4780,7 @@ cases:
       at: last
     formula: 2 (A - K), A = Y c^2 / sqrt(c^4 + 3 b^4), K = p a^2 / (b^2 - a^2)
   - name: residual_ur_outer
-    quantity: radial displacement (x) of the outside after unloading, on the y = 0 plane
+    quantity: radial displacement (x) of the outside after unloading, read at one point on the y = 0 plane
     value: 2.2366426409316262e-05
     unit: m
     tolerances:
