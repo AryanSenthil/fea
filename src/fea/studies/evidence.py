@@ -589,6 +589,7 @@ class TemperatureRangeEvidence:
     element_size: float | None = None
     smaller_size: float | None = None  # m, the element depth that suits ``time_step`` in the same material
     where: str = ""
+    time_scheme: str | None = None  # the scheme of the temperatures where the run names one ("bdf2"); None: backward Euler
 
     @property
     def available(self) -> bool:
@@ -601,8 +602,10 @@ class TemperatureRangeEvidence:
         check = temperature_range_gate(self.lowest, self.highest, self.low_limit, self.high_limit, low_from=self.low_from,
                                        high_from=self.high_from, lowest_at=self.lowest_at, highest_at=self.highest_at,
                                        time_step=self.time_step, critical_step=self.critical_step, element_size=self.element_size,
-                                       smaller_size=self.smaller_size, where=self.where, defaults=defaults)
-        return [] if check.status == "pass" else [_with(check, {k: v for k, v in _plain(self).items() if k != "reason"})]
+                                       smaller_size=self.smaller_size, where=self.where, time_scheme=self.time_scheme,
+                                       defaults=defaults)
+        details = {k: v for k, v in _plain(self).items() if k != "reason" and (k != "time_scheme" or v)}
+        return [] if check.status == "pass" else [_with(check, details)]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1332,7 +1335,9 @@ def temperature_range_evidence(mesh: Mesh, study: StudySpec, materials: Mapping[
     floor, ceiling = min(bounds, key=lambda b: b[0]), max(bounds, key=lambda b: b[0])
     step_size = _number(result.summary.get("time_step")) or _number(steps[-1].meta.get("time_step"))
     critical, depth, face, diffusivity = short if short is not None else (None, None, None, None)
+    scheme = result.summary.get("time_scheme")  # a run names its scheme only where it is not backward Euler
     return TemperatureRangeEvidence(
+        time_scheme=str(scheme) if scheme else None,
         lowest=low[0], highest=high[0], lowest_at=low[1], highest_at=high[1],
         low_limit=None if cools else floor[0], high_limit=None if heats else ceiling[0],
         low_from="" if cools else floor[1], high_from="" if heats else ceiling[1],

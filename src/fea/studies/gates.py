@@ -761,7 +761,7 @@ def temperature_range_gate(lowest: float, highest: float, low_limit: float | Non
                            low_from: str = "", high_from: str = "", lowest_at: str = "", highest_at: str = "",
                            time_step: float | None = None, critical_step: float | None = None,
                            element_size: float | None = None, smaller_size: float | None = None, where: str = "",
-                           defaults: GateDefaults | None = None) -> Check:
+                           time_scheme: str | None = None, defaults: GateDefaults | None = None) -> Check:
     """Grade the temperatures of a transient heat run against the range that its start and boundary values allow. K.
 
     Heat flows from warm to cold only. A part that starts at one temperature and is driven by fixed temperatures, films
@@ -777,6 +777,14 @@ def temperature_range_gate(lowest: float, highest: float, low_limit: float | Non
     film and a heat flow: no swing at or above that step, 0.1 percent of the jump at half of it, 4 percent at a
     fiftieth). ``critical_step`` is that step for the elements at ``where`` (``element_size`` deep), ``time_step`` the
     step of the run, ``smaller_size`` the element depth that would suit ``time_step``.
+
+    ``time_scheme`` is the scheme of the run where it is not backward Euler. BDF2 ("bdf2") can pass a value a
+    temperature is heading for with a step that is not short at all (a slab with a face held hot went 1.0 percent of
+    the jump above it with steps of ``L^2 / alpha``); a longer step or smaller elements do not take that away, a
+    step of a fifth of that or backward Euler does. A BDF2 run whose step is not shown to be below ``critical_step``
+    is told of both causes, each with its ways out. Below it BDF2 swings as backward Euler does (its first steps are
+    backward Euler) and gets the same words. (A time step that adapts is not advised for it: on that slab its first
+    steps are so short that the elements swing below the start, by 4.5 K with backward Euler and 4.7 K with BDF2.)
     """
     d = _d(defaults)
     values = [float(v) for v in (lowest, highest, low_limit, high_limit) if v is not None]
@@ -823,9 +831,17 @@ def temperature_range_gate(lowest: float, highest: float, low_limit: float | Non
             depth = "" if element_size is None else f" for the {_length_text(element_size)} deep elements at {place}"
             step = "" if time_step is None else f"; the time step of this run was {_time_text(time_step)}"
             here = f" (here about {_time_text(critical_step)}{depth}{step})"
-        msg += (" The usual cause is a temperature that changes steeply within one element: behind a face whose temperature or heat "
+        usual, ways = " The usual cause is", "Two ways out"
+        if time_scheme == "bdf2":
+            msg += (" Two causes are known. The first is the scheme of this run, BDF2 (solver.extra heat_time_scheme): it can take a "
+                    "temperature past the value it is heading for, by a percent or two of a sudden change, when the time step is "
+                    "near the time the part needs to follow that change. A longer time step or smaller elements do not take that "
+                    "away; a shorter time step does (transient.initial_increment), and so does backward Euler, the default of "
+                    "heat_time_scheme, which never passes such a value.")
+            usual, ways = " The second is", "The ways out of that one"
+        msg += (f"{usual} a temperature that changes steeply within one element: behind a face whose temperature or heat "
                 f"flow jumps, when the time step is shorter than about {SHORT_STEP_RULE} for the element depth h there{here}. "
-                "Two ways out: a longer first time step (transient.initial_increment), or smaller elements where the temperature "
+                f"{ways}: a longer first time step (transient.initial_increment), or smaller elements where the temperature "
                 "changes steeply.")
     return Check(name=TEMPERATURE_RANGE, unit="K", status="warn", message=msg, value=_num(worst), limit=tolerance)
 

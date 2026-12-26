@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from fea.core.geometry import BodiesById, FacesById
-from fea.core.materials import get_material
+from fea.core.materials import Material, get_material
 from fea.core.study import (
     Amplitude,
     Convection,
@@ -22,6 +22,7 @@ from fea.core.study import (
     InternalHeat,
     MaterialAssignment,
     Radiation,
+    SolverOptions,
     StudySpec,
     ThermalOptions,
     TransientOptions,
@@ -209,3 +210,85 @@ def test_the_cause_is_named_only_when_the_numbers_show_it():
     assert "for the element depth h there. Two ways out:" in bare.message
     both = temperature_range_gate(290.0, 380.0, 293.15, 373.15)
     assert "below the lowest" in both.message and "; the highest temperature of the run is" in both.message and both.value == pytest.approx(6.85)
+
+
+# ----------------------------------------------------------------------------- a run with BDF2 (solver.extra heat_time_scheme)
+def slab(scheme: str, steps_of: float, deep: int = 16, n_steps: int = 12, **extra):
+    """A steel slab 0.1 m deep at 300 K whose face x0 is held at 400 K, in equal steps of ``steps_of`` times L^2 / alpha (722 s)."""
+    metal = Material(name="metal", youngs_modulus=210e9, poisson_ratio=0.3, density=7850.0, conductivity=50.0, specific_heat=460.0)
+    step = steps_of * 0.1**2 * 7850.0 * 460.0 / 50.0
+    spec = StudySpec(name="slab", type="thermal", materials=[MaterialAssignment(bodies=BodiesById(ids=[1]), material=metal)],
+                     thermal=[FixedTemperature(faces=faces("x0"), temperature=400.0)],
+                     thermal_options=ThermalOptions(transient=True, initial_temperature=300.0),
+                     transient=TransientOptions(duration=n_steps * step, initial_increment=step),
+                     solver=SolverOptions(extra={"heat_time_scheme": scheme, **extra}))
+    result = run_study(box_mesh((0.1, 0.02, 0.02), (deep, 1, 1)), spec, {1: metal}, backend="inhouse")
+    return result, result.summary["max_temperature_over_time"] - 400.0
+
+
+def test_a_bdf2_run_that_passes_the_wall_temperature_is_told_what_bdf2_does_and_what_helps():
+    """BDF2 with steps of L^2 / alpha takes the far face 0.97 K above the wall that heats it: no short step, no steep change.
+
+    The warning used to give only the cause and the ways out of a step too short for the elements (a longer first time
+    step, smaller elements). Neither takes this away, measured below. It names BDF2 first now, and what it advises for
+    it works: a shorter step, or backward Euler. A time step that adapts is not advised: its first steps are so short
+    here that the elements swing below the start, which is the other cause, with either scheme.
+    """
+    result, above = slab("bdf2", 1.0)
+    found = warning(result.confidence)
+    assert above == pytest.approx(0.972, abs=0.002) and found is not None and found.status == "warn"  # 400.972 K
+    text = found.message
+    assert "0.972 K above the highest of its start and boundary values (126.9 degC, the temperature that face 1 is held at)" in text
+    assert "it is an error of the time stepping, not a temperature the part has. Two causes are known. The first is the scheme" in text
+    assert ("the scheme of this run, BDF2 (solver.extra heat_time_scheme): it can take a temperature past the value it is heading "
+            "for, by a percent or two of a sudden change, when the time step is near the time the part needs to follow that change. "
+            "A longer time step or smaller elements do not take that away; a shorter time step does (transient.initial_increment), "
+            "and so does backward Euler, the default of heat_time_scheme, which never passes such a value.") in text
+    # the other cause stays named, with the numbers that show it is not the one here: 722 s against 470 ms
+    assert ("The second is a temperature that changes steeply within one element: behind a face whose temperature or heat flow jumps, "
+            "when the time step is shorter than about h^2 rho c / (6 k) for the element depth h there (here about 470 ms for the "
+            "6.25 mm deep elements at face 1; the time step of this run was 722 s). The ways out of that one: a longer first time "
+            "step (transient.initial_increment), or smaller elements where the temperature changes steeply.") in text
+    assert text.endswith("or smaller elements where the temperature changes steeply.") and "adaptive_time_step" not in text
+    assert found.details["time_scheme"] == "bdf2" and found.details["time_step"] == pytest.approx(722.2)
+    # what the warning said before does not help
+    longer, finer = slab("bdf2", 2.0), slab("bdf2", 1.0, deep=32)
+    assert longer[1] == pytest.approx(0.535, abs=0.002) and finer[1] == pytest.approx(0.972, abs=0.002)
+    assert warning(longer[0].confidence) is not None and warning(finer[0].confidence) is not None
+    # the two ways out it names for BDF2 do
+    shorter, euler = slab("bdf2", 0.2, n_steps=60), slab("backward_euler", 1.0)
+    for run, over in (shorter, euler):
+        assert over < 1e-9 and warning(run.confidence) is None  # measured: nothing above the wall
+    # a time step that adapts leaves 0.008 K above the wall, and swings 4.7 K below the start in its first steps (4 ms,
+    # against the 470 ms the elements can follow); backward Euler with a step that adapts does the same, 4.5 K
+    adapts = {scheme: slab(scheme, 1.0, adaptive_time_step=True) for scheme in ("bdf2", "backward_euler")}
+    below = {scheme: 300.0 - run.summary["min_temperature_over_time"] for scheme, (run, _) in adapts.items()}
+    print(f"[measured] above the wall: BDF2 {above:.4f} K; twice the step {longer[1]:.4f} K; twice the elements {finer[1]:.4f} K; a "
+          f"fifth of the step {shorter[1]:.2e} K; backward Euler {euler[1]:.2e} K; a step that adapts {adapts['bdf2'][1]:.2e} K above "
+          f"({adapts['bdf2'][0].summary['n_steps']} steps) and {below['bdf2']:.2f} K below the start (backward Euler {below['backward_euler']:.2f} K)")
+    assert 0.004 < adapts["bdf2"][1] < 0.02 and below["bdf2"] == pytest.approx(4.73, abs=0.05) and below["backward_euler"] == pytest.approx(4.51, abs=0.05)
+    assert all(warning(run.confidence) is not None for run, _ in adapts.values())
+
+
+def test_a_bdf2_run_with_a_step_too_short_for_the_elements_gets_the_words_of_the_short_step():
+    """Below ``h^2 rho c / (6 k)`` BDF2 swings below the start as backward Euler does: its first steps are backward Euler."""
+    below = {}
+    for scheme in ("backward_euler", "bdf2"):
+        result, _ = slab(scheme, 0.1 * (0.1 / 16) ** 2 / (6.0 * 0.1**2))  # a tenth of the 0.47 s the 6.25 mm elements can follow
+        found = warning(result.confidence)
+        below[scheme] = 300.0 - result.summary["min_temperature_over_time"]
+        assert found is not None and "The cause: the time step of 47 ms is shorter than about 470 ms" in found.message
+        assert found.message.endswith("or smaller elements at that face (about 1.98 mm deep for a step of 47 ms).")
+        assert "BDF2" not in found.message
+        assert ("time_scheme" in found.details) is (scheme == "bdf2")  # a run with the default scheme has the details it had
+    assert below["bdf2"] == pytest.approx(below["backward_euler"], rel=1e-9) and below["bdf2"] == pytest.approx(3.44, abs=0.01)
+    # the gate alone: the scheme changes the words only where the short step is not shown to be the cause
+    short = temperature_range_gate(290.0, 373.15, 293.15, 373.15, time_step=0.002, critical_step=0.031)
+    assert temperature_range_gate(290.0, 373.15, 293.15, 373.15, time_step=0.002, critical_step=0.031, time_scheme="bdf2").message == short.message
+    plain = temperature_range_gate(293.15, 374.0, 293.15, 373.15, time_step=0.2, critical_step=0.031)
+    long = temperature_range_gate(293.15, 374.0, 293.15, 373.15, time_step=0.2, critical_step=0.031, time_scheme="bdf2")
+    assert "BDF2" not in plain.message and " The usual cause is a temperature that changes steeply" in plain.message
+    assert "Two causes are known. The first is the scheme of this run, BDF2" in long.message and "The usual cause" not in long.message
+    assert long.message.endswith(plain.message[plain.message.index("a temperature that changes steeply"):].replace("Two ways out", "The ways out of that one"))
+    bare = temperature_range_gate(293.15, 374.0, 293.15, 373.15, time_scheme="bdf2")  # nothing known of the step or the elements
+    assert "The first is the scheme of this run, BDF2" in bare.message and "for the element depth h there. The ways out of that one:" in bare.message
