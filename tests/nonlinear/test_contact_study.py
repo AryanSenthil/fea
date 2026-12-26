@@ -33,6 +33,7 @@ from fea.core.study import (
     PressureLoad,
     RigidWall,
     StudySpec,
+    TemperatureChange,
     TransientOptions,
 )
 from fea.core.testing import box_mesh
@@ -141,7 +142,6 @@ def _arc():
 
 
 REFUSED = {
-    "contact_friction": lambda: (tc.two_blocks(), pressed([cc.touching(*cc.JOINT, kind="frictional", friction=0.2)])),
     "contact_general": lambda: (tc.two_blocks(), pressed().model_copy(update={"general_contact": EVERYTHING})),
     "contact_self": lambda: (tc.two_blocks(), pressed([cc.touching((6,), (5,))])),
     "contact_same_face": lambda: (tc.two_blocks(), pressed([cc.touching(*cc.JOINT), cc.touching((6,), (8,))])),
@@ -189,17 +189,25 @@ def test_arc_length_from_the_controls_of_the_caller_is_refused_too():
     assert err.value.code == "contact_arc_length"
 
 
+def test_a_contact_with_friction_is_accepted():
+    """It was refused before friction was built; how it is solved is the matter of ``test_friction_study.py``."""
+    mesh, study = tc.two_blocks(), csc.asking(pressed([cc.touching(*cc.JOINT, kind="frictional", friction=0.2)]))
+    assert says(study) == says(study, mesh) == (True, "") and refusal(study, mesh=mesh) is None
+    assert csc.run(mesh, study).summary["contact"]["pairs"][0]["friction"] == 0.2
+
+
 def test_more_than_one_problem():
     mesh = tc.two_blocks()
-    friction = Contact(kind="frictional", faces_a=faces(2), faces_b=faces(8), friction=0.1)
     # two contacts with a problem each: the code of the first, and the words of both
-    study = csc.asking(pressed([cc.touching(*cc.JOINT, kind="frictional", friction=0.2), friction]))
+    study = csc.asking(pressed([cc.touching((6,), (5,)), cc.touching((2,), (1,))]))
     error = refusal(study, mesh=mesh)
-    assert error.code == "contact_friction" and "contact 0 is" in error.message and "contact 1 is" in error.message and len(error.details["reasons"]) == 2
+    assert error.code == "contact_self" and len(error.details["reasons"]) == 2
+    itself = "contact {}: both sides belong to body(ies) [{}], and a body that touches itself is not built here"
+    assert itself.format(0, 1) in error.message and itself.format(1, 1) in error.message
     # a problem of another kind beside it: the general refusal with both
-    study = csc.asking(pressed([friction]), nl_colour="red")
+    study = csc.asking(pressed([cc.touching((6,), (5,))]), nl_colour="red")
     error = refusal(study, mesh=mesh)
-    assert error.code == NOT_SUPPORTED and "contact 0 is frictional" in error.message and "nl_colour" in error.message
+    assert error.code == NOT_SUPPORTED and itself.format(0, 1) in error.message and "nl_colour" in error.message
     # general contact and a wall: each is said once
     both = csc.asking(pressed().model_copy(update={"general_contact": EVERYTHING, "rigid_walls": [RigidWall(point=(0, 0, 0), normal=(0, 0, 1))]}))
     reason = says(both, mesh)[1]
@@ -370,6 +378,27 @@ def test_nodes_that_are_tied_and_in_contact(dependent):
     assert off < UNIFORM_TOL and csc.statuses(result)["equilibrium"] == "pass"
 
 
+@pytest.mark.parametrize("rise", [40.0, -40.0])
+def test_a_temperature_beside_a_tie_and_a_contact(rise):
+    """Three blocks between two smooth walls, the upper two tied, the lower joint free to open. By hand: heated, they press on each other with the
+    expansion that has no room, ``alpha dT L = p (L / E + 1 / K)``; cooled, the joint opens by the whole shrinkage and nothing is stressed."""
+    mesh, stiffness, alpha, length = cc.stack(0.0, 0.0), 4.0e14, 12e-6, 3 * tc.HEIGHT
+    material = cc.NO_LATERAL.model_copy(update={"thermal_expansion": alpha})
+    supports = [Frictionless(faces=faces(1, 7, 13, 3, 9, 15, 5, 18))]
+    study = cc.study(supports, [cc.touching(*cc.JOINT), Contact(kind="bonded", faces_a=faces(12), faces_b=faces(17))], {body: material for body in (1, 2, 3)},
+                     loads=[TemperatureChange(bodies=BodiesById(ids=[1, 2, 3]), delta=rise)], nonlinear=cc.steps_of(0.5, large_deformation=False))
+    result = csc.run(mesh, csc.asking(study, nl_tie_method="mortar", nl_contact_stiffness=stiffness, nl_contact_following="a"))
+    last, (row,) = result.steps[-1], result.summary["contact"]["pairs"]
+    moved, pressure = alpha * rise * length, max(0.0, alpha * rise * length / (length / cc.E + 1.0 / stiffness))
+    size = cc.E * alpha * abs(rise)
+    off = np.abs(cc.stress_of(last) + pressure * np.outer([0, 0, 1], [0, 0, 1])).max() / size
+    opening = last.node_fields["contact_opening"][mesh.face_nodes(tc.LOWER_TOP)]
+    print(f"\n{rise:+} K: pressure {pressure:.4g} Pa, stress off by {off:.1e}, opening {opening.min():.4g} to {opening.max():.4g} m")
+    assert off < 1e-8 and row["status"] == ("closed" if rise > 0.0 else "open")
+    assert opening == pytest.approx(-pressure / stiffness if rise > 0.0 else -moved, rel=1e-8)
+    assert row["force"][2] == pytest.approx(-pressure * AREA, abs=1e-8 * size * AREA) and csc.statuses(result)["equilibrium"] == "pass"
+
+
 def test_a_bonded_contact_on_shared_nodes_is_counted_alone():
     parts = [box_mesh((tc.SIDE, tc.SIDE, tc.HEIGHT), (2, 2, 1), origin=(0.0, 0.0, k * tc.HEIGHT), body=k + 1) for k in range(2)]
     pair, _ = tc.welded(tc.merge_meshes([parts[0], tc.shift_faces(parts[1], 6)]))
@@ -434,6 +463,77 @@ def test_an_event_that_pulls_a_body_off_stops_at_a_time():
     assert "load_factor" not in error.details
     partial = error.partial
     assert partial.summary["completed"] is False and partial.summary["restart"] is not None and partial.summary["contact"]["pairs"][0]["peak_time"] == 5.0
+
+
+def overlapping(overlap: float, up: float, first: float, *, plastic: bool = True, corner: float = 1.0) -> tuple:
+    """Two blocks between smooth walls that overlap by ``overlap`` yield strains of their height at the start; the top moves up by ``up`` of them
+    until ``corner`` of the event. ``up`` 0: it is held still."""
+    strain, height = tc.SY / tc.E, 2 * tc.HEIGHT
+    top = Displacement(faces=faces(TOP), uz=up * strain * height, **({"amplitude": "up"} if up else {}))
+    study = cc.study([Frictionless(faces=faces(*cc.GUIDES)), top], materials={1: tc.HARDENING, 2: tc.HARDENING}, type="quasi_static",
+                     amplitudes=[ec.amplitude("up", (0.0, 0.0), (corner * 12.0, 1.0), (12.0 + corner, 1.0))] if up else [],
+                     transient=TransientOptions(duration=12.0, output_interval=3.0), nonlinear=cc.steps_of(first, plasticity=plastic, large_deformation=False))
+    result = csc.run(tc.two_blocks(gap=-overlap * strain * height), csc.asking(study))
+    return result, float(result.steps[-1].elem_fields["plastic_strain_ip"].max()), next((c for c in result.checks if c.name == "load_at_time_zero"), None)
+
+
+def test_an_overlap_at_the_start_counts_as_a_load_of_time_zero():
+    """The overlap presses in full from time zero, and the top that goes up takes it away: the first increment never sees all of it, and what is
+    left of the plastic strain depends on its size. With the top held still nothing is passed over, and every size gives the same."""
+    left, still = [], []
+    for first in (0.25, 0.1, 0.02):
+        result, strain, check = overlapping(1.8, 1.7, first)
+        left.append(strain)
+        assert check.status == "warn" and "contacts[0] (its starting overlap) has 1 at time 0 and 1" in check.message
+        assert check.details["factors"] == {"supports[1]": pytest.approx([0.0, first]), "contacts[0] (its starting overlap)": [1.0, 1.0]}
+        assert any("contacts[0] (its starting overlap)" in note for note in result.provenance.notes)
+        result, strain, check = overlapping(1.8, 0.0, first)
+        still.append(strain)
+        assert check is None and not any("starting overlap)" in note for note in result.provenance.notes)
+    print(f"\nplastic strain at the end: {left} with the top going up, {still} with it held")
+    assert left[0] < 0.7 * left[1] < 0.7 * left[2] < 0.7 * still[0] and np.ptp(still) < 1e-9 * still[0]
+
+
+def test_an_overlap_that_is_gone_after_the_first_increment():
+    """The part is elastic in every state of the run, so the state of time zero, in which no load acts, is solved for: past yield or below it."""
+    for overlap, warned in ((1.8, True), (1.0, False)):
+        result, strain, check = overlapping(overlap, 1.7, 0.25, corner=0.25)
+        assert strain == 0.0 and (check is not None) == warned
+        assert any("contacts[0] (its starting overlap)" in note for note in result.provenance.notes)
+    result, _, check = overlapping(1.8, 1.7, 0.25, plastic=False)  # an elastic part forgets it: the note stays, the warning does not
+    assert check is None and any("contacts[0] (its starting overlap)" in note for note in result.provenance.notes)
+
+
+def test_a_field_that_leaves_out_a_part_of_the_force_is_said():
+    """A light load on curved faces: the row has the share, a note says it, and the force of the row is that of the load. On faces in full contact
+    the share is 1 and nothing is said."""
+    mesh, pressure = cc.rings((2, 5, 2), (3, 8, 3)), 1e7
+    study = cc.study([Frictionless(faces=faces(*cc.PLANES))], [cc.touching((cc.INNER_SIDE,), (cc.OUTER_SIDE,))],
+                     loads=[PressureLoad(faces=faces(cc.BORE_FACE), magnitude=pressure)], nonlinear=cc.steps_of(1.0, large_deformation=False))
+    for case, said in ((csc.run(mesh, csc.asking(study)), True), (csc.run(tc.two_blocks(), csc.asking(pressed())), False)):
+        row, = case.summary["contact"]["pairs"]
+        notes = [note for note in case.provenance.notes if "the nodal pressures that are shown add up to" in note]
+        assert (abs(row["pressure_force_share"] - 1.0) > adapter.PRESSURE_FORCE_SAID) == said == bool(notes)
+        assert case.summary["contact_units"]["pressure_force_share"] == "1" and row["max_pressure"] > 0.0
+        assert not said or f"{100.0 * row['pressure_force_share']:.3g} %" in notes[0]
+
+
+def test_a_tangent_that_goes_through_the_host_is_said(monkeypatch):
+    """A stand-in for a card without room: the first two tangents with contact are refused, made on the host, and the answer is the same."""
+    mesh, study = tc.two_blocks(gap=1e-5), csc.asking(pressed())
+    want, join, calls = csc.run(mesh, study), kernel.ContactLink.join, []
+
+    def crowded(self, tangent, ev):
+        calls.append(1)
+        if len(calls) in (1, 3):  # the second call is the one on the host
+            raise MemoryError("no room")
+        return join(self, tangent, ev)
+
+    monkeypatch.setattr(kernel.ContactLink, "join", crowded)
+    got = csc.run(mesh, study)
+    assert np.array_equal(got.steps[-1].node_fields["displacement"], want.steps[-1].node_fields["displacement"])
+    said = [note for note in got.provenance.notes if "the card had no room" in note]
+    assert len(said) == 1 and "2 time(s)" in said[0] and not any("the card had no room" in note for note in want.provenance.notes)
 
 
 # --------------------------------------------------------------------------------- stops that keep what was reached

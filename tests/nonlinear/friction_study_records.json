@@ -1,0 +1,4490 @@
+{
+ "made": "2026-12-25, with the code of commit 8d10d97 and package A of the friction work, before fea.nonlinear.study took friction: friction_study_cases.friction_record_of(outcome(*case()), mesh) for every study of RECORDED_STUDIES. CPU, one solver thread, four BLAS threads as tests/conftest.py sets them. Floats of 'picked' are in hexadecimal.",
+ "machine": {
+  "processor": "AMD64 Family 23 Model 49 Stepping 0, AuthenticAMD",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1"
+ },
+ "runs": {
+  "blocks": {
+   "sha256": "9eb927749096084336cea9a7040f06ad3cdf3912366fdd1dd085731bdc5c9c71",
+   "picked": {
+    "displacement": [
+     [
+      248,
+      "-0x1.558dc299b971cp-16"
+     ],
+     [
+      266,
+      "-0x1.558dc299b9714p-16"
+     ],
+     [
+      296,
+      "-0x1.558dc299b9717p-16"
+     ],
+     [
+      320,
+      "-0x1.558dc299b9743p-16"
+     ],
+     [
+      512,
+      "-0x1.558dc299b9713p-16"
+     ],
+     [
+      608,
+      "-0x1.558dc299b9713p-16"
+     ],
+     [
+      614,
+      "-0x1.558dc299b9722p-16"
+     ],
+     [
+      626,
+      "-0x1.558dc299b9734p-16"
+     ]
+    ],
+    "reaction_force": [
+     [
+      71,
+      "0x1.a0aaaaaaaaa75p+11"
+     ],
+     [
+      95,
+      "0x1.a0aaaaaaaaaf0p+11"
+     ],
+     [
+      101,
+      "0x1.a0aaaaaaaa9cep+11"
+     ],
+     [
+      131,
+      "0x1.a0aaaaaaaaa9ep+11"
+     ],
+     [
+      143,
+      "0x1.a0aaaaaaaaad8p+11"
+     ],
+     [
+      161,
+      "0x1.a0aaaaaaaaa3ep+11"
+     ],
+     [
+      167,
+      "0x1.a0aaaaaaaaa29p+11"
+     ],
+     [
+      173,
+      "0x1.a0aaaaaaaaa02p+11"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.0000000000000p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     1
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_units",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain"
+   ],
+   "summary": {
+    "applied_force": [
+     9.301757436924515e-13,
+     2.19180810767968e-12,
+     -40000.00000000002
+    ],
+    "applied_moment": [
+     -1.3322676295501878e-14,
+     -9.769962616701378e-15,
+     -7.155124545809642e-16
+    ],
+    "applied_total": [
+     9.301757436924515e-13,
+     2.19180810767968e-12,
+     -40000.00000000002
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -6.576756799435785e-13,
+        -8.731895329178024e-13,
+        -40000.00000000003
+       ],
+       "force_b": [
+        6.576756799435785e-13,
+        8.731895329178026e-13,
+        40000.00000000002
+       ],
+       "max_pressure": 100000000.00032802,
+       "max_point_pressure": 100000000.00131027,
+       "max_overlap": 3.5818997727920723e-07,
+       "min_gap": -3.5818997727920723e-07,
+       "closed_area": 0.0004000000000000008,
+       "max_slip": 1.0551910960100405e-17,
+       "slip_over_edge": 1.5827866440150609e-15,
+       "slip_limit": 0.03,
+       "status": "closed",
+       "stiffness": 279181457730629.88,
+       "following": "b",
+       "n_points": 288,
+       "n_closed": 288,
+       "edge": 0.00716379954549028,
+       "reach": 0.00716379954549028,
+       "roughness": 4.9996594470122335e-12,
+       "peak_force": 40000.00000000003,
+       "peak_force_vector": [
+        -6.576756799435785e-13,
+        -8.731895329178024e-13,
+        -40000.00000000003
+       ],
+       "peak_load_factor": 1.0
+      }
+     ],
+     "max_pressure": 100000000.00032802,
+     "max_point_pressure": 100000000.00131027,
+     "max_overlap": 3.5818997727920723e-07,
+     "max_slip": 1.0971374238606803e-17,
+     "slip_over_edge": 1.6457061357910206e-15,
+     "held_by_contact": [
+      "body 2: translation along z"
+     ],
+     "n_points": 288,
+     "closing_evaluations": 1,
+     "tangent_entries": 36411,
+     "large_deformation": false
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 2,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 2,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.5,
+     1.0
+    ],
+    "load_stiffness": null,
+    "max_displacement": 2.079557402792234e-05,
+    "max_displacement_node": 106,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 100000000.0000476,
+    "max_von_mises_ip": 100000000.00008558,
+    "max_von_mises_ip_element": 38,
+    "max_von_mises_node": 129,
+    "model": "linear_elastic",
+    "n_dof": 666,
+    "n_elements": 78,
+    "n_free": 569,
+    "n_nodes": 222,
+    "n_steps": 2,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": "dead",
+    "reaction_force": [
+     -2.2664876648539805e-11,
+     -1.8439451038070742e-11,
+     40000.00000000006
+    ],
+    "reaction_total": [
+     -2.2664876648539805e-11,
+     -1.8439451038070742e-11,
+     40000.00000000006
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      -2.266487664853984e-11,
+      -1.8439451038070732e-11,
+      40000.00000000005
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 288 points on side b (finer mesh) are measured against side a. The stiffness is 2.792e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00716 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00716 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the model is held by contact alone (the supports do not hold these motions): body 2: translation along z",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "contact 0 at the end: closed, force on side a (-6.57676e-13, -8.7319e-13, -40000) N, largest nodal pressure 1e+08 Pa (1e+08 Pa at a point), largest overlap 3.58e-07 m (1.7 % of the largest displacement), largest slide 1.6e-15 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 2 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "info",
+     "The supports leave 1 rigid-body motion(s) free: body 2: translation along z (97 of 666 degrees of freedom are prescribed by the supports). Contact holds them, as long as it is closed."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 1.8e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 1.65e-15 of an element edge along each other (1.1e-17 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -3.2883783997056524e-13,
+       -4.36594766458212e-13,
+       -19999.999999999985
+      ],
+      "force_b": [
+       3.288378399705653e-13,
+       4.365947664582122e-13,
+       19999.999999999985
+      ],
+      "max_pressure": 50000000.00032849,
+      "max_point_pressure": 50000000.00131159,
+      "max_overlap": 1.7909498864195498e-07,
+      "min_gap": -1.7909498864195498e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0971374238606803e-17,
+      "slip_over_edge": 1.6457061357910206e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.0001244366400434e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -6.576756799435785e-13,
+       -8.731895329178024e-13,
+       -40000.00000000003
+      ],
+      "force_b": [
+       6.576756799435785e-13,
+       8.731895329178026e-13,
+       40000.00000000002
+      ],
+      "max_pressure": 100000000.00032802,
+      "max_point_pressure": 100000000.00131027,
+      "max_overlap": 3.5818997727920723e-07,
+      "min_gap": -3.5818997727920723e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0551910960100405e-17,
+      "slip_over_edge": 1.5827866440150609e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 4.9996594470122335e-12
+     }
+    ]
+   ],
+   "options": {
+    "model": "linear_elastic",
+    "pressure": "dead",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "9a747e0f9539b4341d3dda3a09979988e3d295526d07f3d000af6c57b1033cfc"
+  },
+  "dome": {
+   "sha256": "12473cbe5e1839146ab55f50b26b6beca8921cab27381789c27aab9cb69e480e",
+   "picked": {
+    "displacement": [
+     [
+      1277,
+      "-0x1.fab2d90e0029ap-20"
+     ],
+     [
+      1592,
+      "-0x1.0018ce46e2849p-19"
+     ],
+     [
+      1646,
+      "-0x1.00186cb913f55p-19"
+     ],
+     [
+      1655,
+      "-0x1.0e8b0e5ccf7f5p-19"
+     ],
+     [
+      3596,
+      "-0x1.017e37077bb3fp-19"
+     ],
+     [
+      3617,
+      "-0x1.07d584a724af8p-19"
+     ],
+     [
+      3743,
+      "-0x1.07d56a9f83201p-19"
+     ],
+     [
+      3749,
+      "-0x1.fddcfb5dd6729p-20"
+     ]
+    ],
+    "reaction_force": [
+     [
+      518,
+      "0x1.b1f4d22def625p+6"
+     ],
+     [
+      563,
+      "0x1.bff14803319d7p+6"
+     ],
+     [
+      569,
+      "0x1.bbba05fc49a12p+6"
+     ],
+     [
+      731,
+      "0x1.bff18a9566dc6p+6"
+     ],
+     [
+      743,
+      "0x1.bbba695d86054p+6"
+     ],
+     [
+      782,
+      "0x1.c88f4222db386p+6"
+     ],
+     [
+      788,
+      "0x1.c88f5e3f71b2ap+6"
+     ],
+     [
+      794,
+      "0x1.c3f3d68427880p+6"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.0000000000000p-1",
+     true,
+     8
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     6
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_units",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain"
+   ],
+   "summary": {
+    "applied_force": [
+     4.3666441522175733e-13,
+     -6.692975898410698e-13,
+     -3999.9999999999973
+    ],
+    "applied_moment": [
+     7.716050021144838e-15,
+     -7.494005416219807e-16,
+     4.3199326754156917e-16
+    ],
+    "applied_total": [
+     4.3666441522175733e-13,
+     -6.692975898410698e-13,
+     -3999.9999999999973
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -1.342455637833721e-14,
+        -3.4047422913610026e-14,
+        -4000.000000000001
+       ],
+       "force_b": [
+        1.3424556378337196e-14,
+        3.4047422913609994e-14,
+        4000.0000000000023
+       ],
+       "max_pressure": 18153108.250288893,
+       "max_point_pressure": 18764590.590332244,
+       "max_overlap": 3.3606441411721674e-08,
+       "min_gap": -3.3606441411721674e-08,
+       "closed_area": 0.0003109119587178712,
+       "max_slip": 1.2252425450669457e-07,
+       "slip_over_edge": 3.675727584149065e-05,
+       "slip_limit": 0.03,
+       "status": "partly closed",
+       "stiffness": 558362915026977.4,
+       "following": "b",
+       "n_points": 1452,
+       "n_closed": 1140,
+       "edge": 0.0035818997755310625,
+       "reach": 0.0035818997959611563,
+       "roughness": 0.16107754278068262,
+       "peak_force": 4000.000000000001,
+       "peak_force_vector": [
+        -1.342455637833721e-14,
+        -3.4047422913610026e-14,
+        -4000.000000000001
+       ],
+       "peak_load_factor": 1.0
+      }
+     ],
+     "max_pressure": 18153108.250288893,
+     "max_point_pressure": 18764590.590332244,
+     "max_overlap": 3.3606441411721674e-08,
+     "max_slip": 1.2252425450669457e-07,
+     "slip_over_edge": 3.675727584149065e-05,
+     "held_by_contact": [
+      "body 2: translation along z"
+     ],
+     "n_points": 1452,
+     "closing_evaluations": 1,
+     "tangent_entries": 257375,
+     "large_deformation": false
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 2,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 14,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.5,
+     1.0
+    ],
+    "load_stiffness": null,
+    "max_displacement": 2.1087950238047265e-06,
+    "max_displacement_node": 551,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 17309655.333831288,
+    "max_von_mises_ip": 16232177.475229733,
+    "max_von_mises_ip_element": 78,
+    "max_von_mises_node": 37,
+    "model": "linear_elastic",
+    "n_dof": 3750,
+    "n_elements": 624,
+    "n_free": 3449,
+    "n_nodes": 1250,
+    "n_steps": 2,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": "dead",
+    "reaction_force": [
+     -4.771738559838923e-13,
+     4.076738946423575e-13,
+     4000.0
+    ],
+    "reaction_total": [
+     -4.771738559838923e-13,
+     4.076738946423575e-13,
+     4000.0
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      -4.890532423473815e-13,
+      4.2732484217822275e-13,
+      4000.0000000000005
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 1452 points on side b (finer mesh) are measured against side a. The stiffness is 5.584e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00358 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00358 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the model is held by contact alone (the supports do not hold these motions): body 2: translation along z",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "contact 0 at the end: partly closed, force on side a (-1.34246e-14, -3.40474e-14, -4000) N, largest nodal pressure 1.815e+07 Pa (1.876e+07 Pa at a point), largest overlap 3.36e-08 m (1.6 % of the largest displacement), largest slide 3.7e-05 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 2 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "info",
+     "The supports leave 1 rigid-body motion(s) free: body 2: translation along z (301 of 3750 degrees of freedom are prescribed by the supports). Contact holds them, as long as it is closed."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 3.4e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 3.68e-05 of an element edge along each other (1.23e-07 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.90117358899436e-14,
+       -8.481234206186942e-15,
+       -1999.9999999999995
+      ],
+      "force_b": [
+       1.9011735889943603e-14,
+       8.481234206186958e-15,
+       1999.9999999999993
+      ],
+      "max_pressure": 12836582.626387315,
+      "max_point_pressure": 13508516.573391812,
+      "max_overlap": 2.4193076240994884e-08,
+      "min_gap": -2.4193076240994884e-08,
+      "closed_area": 0.0002139739686668226,
+      "max_slip": 1.0656608485102991e-07,
+      "slip_over_edge": 3.196982529545986e-05,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 558362915026977.4,
+      "following": "b",
+      "n_points": 1452,
+      "n_closed": 842,
+      "edge": 0.0035818997755310625,
+      "reach": 0.0035818997959611563,
+      "roughness": 0.17929376872754485
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.342455637833721e-14,
+       -3.4047422913610026e-14,
+       -4000.000000000001
+      ],
+      "force_b": [
+       1.3424556378337196e-14,
+       3.4047422913609994e-14,
+       4000.0000000000023
+      ],
+      "max_pressure": 18153108.250288893,
+      "max_point_pressure": 18764590.590332244,
+      "max_overlap": 3.3606441411721674e-08,
+      "min_gap": -3.3606441411721674e-08,
+      "closed_area": 0.0003109119587178712,
+      "max_slip": 1.2252425450669457e-07,
+      "slip_over_edge": 3.675727584149065e-05,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 558362915026977.4,
+      "following": "b",
+      "n_points": 1452,
+      "n_closed": 1140,
+      "edge": 0.0035818997755310625,
+      "reach": 0.0035818997959611563,
+      "roughness": 0.16107754278068262
+     }
+    ]
+   ],
+   "options": {
+    "model": "linear_elastic",
+    "pressure": "dead",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "e2738930c0c03cb18058f8258089bfddd654d0b54ec125efd94b746b37dee0a0"
+  },
+  "large deformation": {
+   "sha256": "2c16d1a051ec42df4e67fc23fb9476d4ecec9b26af2d57c244ebc4c6efe8ea64",
+   "picked": {
+    "displacement": [
+     [
+      771,
+      "0x1.61b1c5007d2fbp-16"
+     ],
+     [
+      777,
+      "0x1.61f84d6feae28p-16"
+     ],
+     [
+      783,
+      "0x1.6361ab03dd3dap-16"
+     ],
+     [
+      933,
+      "0x1.5c153f45bbcc2p-16"
+     ],
+     [
+      936,
+      "0x1.62592e03c65a8p-16"
+     ],
+     [
+      939,
+      "0x1.5b1f0b25ed515p-16"
+     ],
+     [
+      948,
+      "0x1.62b3fa70f3255p-16"
+     ],
+     [
+      951,
+      "0x1.5ac563b9afc0bp-16"
+     ]
+    ],
+    "reaction_force": [
+     [
+      323,
+      "0x1.807620a1ceb59p+8"
+     ],
+     [
+      335,
+      "0x1.d370505e2dc00p+8"
+     ],
+     [
+      374,
+      "0x1.151599abd59b4p+9"
+     ],
+     [
+      380,
+      "0x1.30cd0d3d762fbp+9"
+     ],
+     [
+      386,
+      "0x1.58efcbfad4f14p+9"
+     ],
+     [
+      431,
+      "0x1.ec7ac7b381b7cp+8"
+     ],
+     [
+      548,
+      "0x1.112415d4271d0p+9"
+     ],
+     [
+      560,
+      "0x1.80fb3e1daf9a2p+8"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.0000000000000p-1",
+     true,
+     3
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     3
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_units",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain"
+   ],
+   "summary": {
+    "applied_force": [
+     0.007535518119229673,
+     0.022151861264337158,
+     -10000.000000000016
+    ],
+    "applied_moment": [
+     9.899833965786547,
+     0.20005647932017334,
+     1.438527613242959e-05
+    ],
+    "applied_total": [
+     0.007535518119229673,
+     0.022151861264337158,
+     -10000.000000000016
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -0.023916406441583188,
+        -0.09402252896920214,
+        -10000.00000000843
+       ],
+       "force_b": [
+        0.02391640644158302,
+        0.0940225289692021,
+        10000.000000008431
+       ],
+       "max_pressure": 141337462.48509148,
+       "max_point_pressure": 158692455.46606493,
+       "max_overlap": 5.684381563983924e-07,
+       "min_gap": -5.684381563983924e-07,
+       "closed_area": 9.999443522214171e-05,
+       "max_slip": 2.4078479539276823e-05,
+       "slip_over_edge": 0.004815695907855366,
+       "slip_limit": 0.03,
+       "status": "closed",
+       "stiffness": 279181457730629.88,
+       "following": "a",
+       "n_points": 348,
+       "n_closed": 348,
+       "edge": 0.00716379954549028,
+       "reach": 0.00716379954549028,
+       "roughness": 0.1712204405934279,
+       "peak_force": 10000.00000047904,
+       "peak_force_vector": [
+        -0.023916406441583188,
+        -0.09402252896920214,
+        -10000.00000000843
+       ],
+       "peak_load_factor": 1.0
+      }
+     ],
+     "max_pressure": 141337462.48509148,
+     "max_point_pressure": 158692455.46606493,
+     "max_overlap": 5.684381563983924e-07,
+     "max_slip": 2.4078479539276823e-05,
+     "slip_over_edge": 0.004815695907855366,
+     "held_by_contact": [
+      "body 2: translation along z",
+      "body 2: rotation about x",
+      "body 2: rotation about y"
+     ],
+     "n_points": 348,
+     "closing_evaluations": 0,
+     "tangent_entries": 50281,
+     "large_deformation": true
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 2,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 6,
+    "large_deformation": true,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.5,
+     1.0
+    ],
+    "load_stiffness": [
+     "symmetric"
+    ],
+    "max_displacement": 2.3997823267508874e-05,
+    "max_displacement_node": 261,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 134140254.57442215,
+    "max_von_mises_ip": 123701057.2714074,
+    "max_von_mises_ip_element": 116,
+    "max_von_mises_node": 245,
+    "model": "svk",
+    "n_dof": 960,
+    "n_elements": 132,
+    "n_free": 763,
+    "n_nodes": 320,
+    "n_steps": 2,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": "follower",
+    "reaction_force": [
+     -0.007535518117393281,
+     -0.02215186126378399,
+     10000.000000000016
+    ],
+    "reaction_total": [
+     -0.007535518117393281,
+     -0.02215186126378399,
+     10000.000000000016
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      0.023916406442545224,
+      0.09402252896973096,
+      10000.000000000016
+     ],
+     [
+      -0.0314519245599314,
+      -0.11617439023351495,
+      0.0
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 348 points on side a (set by nl_contact_following) are measured against side b. The stiffness is 2.792e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00716 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00716 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the model is held by contact alone (the supports do not hold these motions): body 2: translation along z; body 2: rotation about x; body 2: rotation about y",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "contact 0 at the end: closed, force on side a (-0.0239164, -0.0940225, -10000) N, largest nodal pressure 1.413e+08 Pa (1.587e+08 Pa at a point), largest overlap 5.68e-07 m (2.4 % of the largest displacement), largest slide 0.0048 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 2 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "info",
+     "The supports leave 3 rigid-body motion(s) free: body 2: translation along z; body 2: rotation about x; body 2: rotation about y (197 of 960 degrees of freedom are prescribed by the supports). Contact holds them, as long as it is closed."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 1.8e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 0.00482 of an element edge along each other (2.41e-05 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0041142586165735,
+       -0.022103389671373673,
+       -5000.000000167634
+      ],
+      "force_b": [
+       0.004114258616573552,
+       0.02210338967137367,
+       5000.000000167634
+      ],
+      "max_pressure": 70274067.70372927,
+      "max_point_pressure": 79736073.41175552,
+      "max_overlap": 2.856110666591915e-07,
+      "min_gap": -2.856110666591915e-07,
+      "closed_area": 9.999721957720929e-05,
+      "max_slip": 1.2043134956468977e-05,
+      "slip_over_edge": 0.002408626991293796,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 348,
+      "n_closed": 348,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.1708442872720256
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.023916406441583188,
+       -0.09402252896920214,
+       -10000.00000000843
+      ],
+      "force_b": [
+       0.02391640644158302,
+       0.0940225289692021,
+       10000.000000008431
+      ],
+      "max_pressure": 141337462.48509148,
+      "max_point_pressure": 158692455.46606493,
+      "max_overlap": 5.684381563983924e-07,
+      "min_gap": -5.684381563983924e-07,
+      "closed_area": 9.999443522214171e-05,
+      "max_slip": 2.4078479539276823e-05,
+      "slip_over_edge": 0.004815695907855366,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 348,
+      "n_closed": 348,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.1712204405934279
+     }
+    ]
+   ],
+   "options": {
+    "model": "svk",
+    "pressure": "follower",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [
+     "symmetric"
+    ],
+    "contact": {
+     "method": "stiffness",
+     "following": "a"
+    }
+   },
+   "mesh": "fb11ba81b0c8ffafa003a3314ba3d8b51c6b2a46d7460cb762f679136d034795"
+  },
+  "beside a tie": {
+   "sha256": "854d9c5a43234dd4cc2a765dd4a096ae049b43c1341572cc232f4d932c9bed02",
+   "picked": {
+    "displacement": [
+     [
+      713,
+      "-0x1.a9b4d03845a7ep-16"
+     ],
+     [
+      737,
+      "-0x1.a9b4d03845a18p-16"
+     ],
+     [
+      827,
+      "-0x1.a9b4d038459c9p-16"
+     ],
+     [
+      839,
+      "-0x1.a9b4d038459ffp-16"
+     ],
+     [
+      923,
+      "-0x1.a9b4d03845a13p-16"
+     ],
+     [
+      929,
+      "-0x1.a9b4d03845a05p-16"
+     ],
+     [
+      941,
+      "-0x1.a9b4d03845a60p-16"
+     ],
+     [
+      977,
+      "-0x1.a9b4d03845a17p-16"
+     ]
+    ],
+    "reaction_force": [
+     [
+      71,
+      "0x1.a0cab13ad3d45p+11"
+     ],
+     [
+      95,
+      "0x1.a0cab13ad3d0ep+11"
+     ],
+     [
+      101,
+      "0x1.a0cab13ad3ce9p+11"
+     ],
+     [
+      131,
+      "0x1.a0cab13ad3d3ep+11"
+     ],
+     [
+      143,
+      "0x1.a0cab13ad3d50p+11"
+     ],
+     [
+      161,
+      "0x1.a0cab13ad3d06p+11"
+     ],
+     [
+      167,
+      "0x1.a0cab13ad3d2ap+11"
+     ],
+     [
+      173,
+      "0x1.a0cab13ad3ce3p+11"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.999999999999ap-4",
+     true,
+     2
+    ],
+    [
+     "0x1.0000000000000p-2",
+     true,
+     2
+    ],
+    [
+     "0x1.e666666666667p-2",
+     true,
+     2
+    ],
+    [
+     "0x1.a000000000000p-1",
+     true,
+     2
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     2
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_units",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain",
+    "tie",
+    "ties"
+   ],
+   "summary": {
+    "applied_force": [
+     1.4500186089560799e-12,
+     -1.3694632469714887e-11,
+     -40012.00961400651
+    ],
+    "applied_moment": [
+     -0.06006159099547226,
+     0.06006159099569075,
+     2.0872516800136623e-14
+    ],
+    "applied_total": [
+     1.4500186089560799e-12,
+     -1.3694632469714887e-11,
+     -40012.00961400651
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        2.4798729978647517e-12,
+        -8.993845328491756e-13,
+        -40012.00961389201
+       ],
+       "force_b": [
+        -2.479872997864754e-12,
+        8.993845328491766e-13,
+        40012.009613892005
+       ],
+       "max_pressure": 100000000.00069723,
+       "max_point_pressure": 100000000.00269389,
+       "max_overlap": 3.5829752036836693e-07,
+       "min_gap": -3.5829752036836693e-07,
+       "closed_area": 0.000400120096140065,
+       "max_slip": 1.0971354589302191e-17,
+       "slip_over_edge": 1.6457031883953288e-15,
+       "slip_limit": 0.03,
+       "status": "closed",
+       "stiffness": 279181457730629.88,
+       "following": "a",
+       "n_points": 252,
+       "n_closed": 252,
+       "edge": 0.00716379954549028,
+       "reach": 0.00716379954549028,
+       "roughness": 9.090173373084668e-12,
+       "peak_force": 40012.00961389201,
+       "peak_force_vector": [
+        2.4798729978647517e-12,
+        -8.993845328491756e-13,
+        -40012.00961389201
+       ],
+       "peak_load_factor": 1.0
+      }
+     ],
+     "max_pressure": 100000000.00069723,
+     "max_point_pressure": 100000000.00269389,
+     "max_overlap": 3.5829752036836693e-07,
+     "max_slip": 1.2509268882799297e-17,
+     "slip_over_edge": 1.8763903324198948e-15,
+     "held_by_contact": [
+      "body 3: translation along z"
+     ],
+     "n_points": 252,
+     "closing_evaluations": 1,
+     "tangent_entries": 65931,
+     "large_deformation": true
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 5,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 10,
+    "large_deformation": true,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.1,
+     0.25,
+     0.47500000000000003,
+     0.8125,
+     1.0
+    ],
+    "load_stiffness": [
+     "full"
+    ],
+    "max_displacement": 2.572682887855351e-05,
+    "max_displacement_node": 245,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 100000000.00001726,
+    "max_von_mises_ip": 100000000.00001173,
+    "max_von_mises_ip_element": 33,
+    "max_von_mises_node": 228,
+    "model": "svk",
+    "n_dof": 981,
+    "n_elements": 114,
+    "n_free": 715,
+    "n_nodes": 327,
+    "n_steps": 5,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": "follower",
+    "reaction_force": [
+     -1.20638419423879e-08,
+     -1.2063932338629336e-08,
+     40012.009613956914
+    ],
+    "reaction_total": [
+     -1.20638419423879e-08,
+     -1.2063932338629336e-08,
+     40012.009613956914
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      -1.2063841942387898e-08,
+      -1.2063932338629338e-08,
+      40012.00961395689
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false,
+    "ties": [
+     {
+      "n_dependent_nodes": 49,
+      "n_master_nodes": 25,
+      "area": 0.0004000000000000009,
+      "max_shift": 1.7865335880841073e-17,
+      "index": 1,
+      "method": "mortar",
+      "dependent": "b",
+      "reason": "finer mesh",
+      "swapped": false,
+      "n_tied": 49,
+      "n_total": 49,
+      "least_cover": 0.9999999999999997,
+      "edge": 0.00716379954549028,
+      "tolerance": 0.000179094988637257,
+      "shift_spread": 4.6347074955369246e-17,
+      "transfer_defect": 1.8935917546860875e-15,
+      "weights_per_row": [
+       1,
+       22
+      ],
+      "largest_weight": 1.0,
+      "warnings": [],
+      "notes": []
+     }
+    ]
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "bonded contact 1 joins separate meshes and was tied by mortar (nl_tie_method): 49 of the 49 nodes of side b follow side a (finer mesh); the largest distance a node bridges is 1.79e-17 m (position tolerance 0.000179 m)",
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 252 points on side a (finer mesh) are measured against side b. The stiffness is 2.792e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00716 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00716 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the model is held by contact alone (the supports do not hold these motions): body 3: translation along z",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "tie: with a tie the tangent is reduced to its unknowns on the host (four gathers and three small sparse products per tangent), also when the elements are evaluated on the GPU",
+    "contact 0 at the end: closed, force on side a (2.47987e-12, -8.99385e-13, -40012) N, largest nodal pressure 1e+08 Pa (1e+08 Pa at a point), largest overlap 3.58e-07 m (1.4 % of the largest displacement), largest slide 1.6e-15 of an element edge",
+    "the full load stiffness of the follower pressure is in the tangent (it is not symmetric on this model (unsymmetric part 2 of its largest entry: a free edge of the loaded surface, or a pressure that varies over it)): the tangent is unsymmetric and the linear solver factors it as a general matrix"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 5 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "info",
+     "The supports leave 1 rigid-body motion(s) free: body 3: translation along z (133 of 981 degrees of freedom are prescribed by the supports). Contact holds them, as long as it is closed."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the applied load (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 1.8e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 1.88e-15 of an element edge along each other (1.25e-17 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -4.353767080874237e-13,
+       9.770577682817933e-14,
+       -4000.120009625751
+      ],
+      "force_b": [
+       4.353767080874237e-13,
+       -9.770577682817925e-14,
+       4000.1200096257508
+      ],
+      "max_pressure": 10000000.000771035,
+      "max_point_pressure": 10000000.003062846,
+      "max_overlap": 3.582007239433249e-08,
+      "min_gap": -3.582007239433249e-08,
+      "closed_area": 0.00040001200096014065,
+      "max_slip": 1.0971360484155786e-17,
+      "slip_over_edge": 1.645704072623368e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 252,
+      "n_closed": 252,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 9.591594532235202e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -5.444426208276032e-13,
+       7.678042286821357e-13,
+       -10000.750150041862
+      ],
+      "force_b": [
+       5.444426208276032e-13,
+       -7.678042286821356e-13,
+       10000.750150041857
+      ],
+      "max_pressure": 25000000.00116954,
+      "max_point_pressure": 25000000.00261988,
+      "max_overlap": 8.955421173378886e-08,
+      "min_gap": -8.955421173378886e-08,
+      "closed_area": 0.00040003000600218616,
+      "max_slip": 1.1636820659874695e-17,
+      "slip_over_edge": 1.7455230989812041e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 252,
+      "n_closed": 252,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 3.738818806307594e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.29584259822662e-13,
+       9.303692024777672e-13,
+       -19002.708529610987
+      ],
+      "force_b": [
+       1.2958425982266218e-13,
+       -9.303692024777674e-13,
+       19002.708529610984
+      ],
+      "max_pressure": 47500000.0010462,
+      "max_point_pressure": 47500000.00297511,
+      "max_overlap": 1.7016449341961115e-07,
+      "min_gap": -1.7016449341961115e-07,
+      "closed_area": 0.00040005702167499665,
+      "max_slip": 1.2509268882799297e-17,
+      "slip_over_edge": 1.8763903324198948e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 252,
+      "n_closed": 252,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 2.0020965797292684e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.7147052168885283e-12,
+       1.491651088118109e-12,
+       -32507.927030308616
+      ],
+      "force_b": [
+       1.714705216888528e-12,
+       -1.4916510881181087e-12,
+       32507.927030308612
+      ],
+      "max_pressure": 81250000.00088444,
+      "max_point_pressure": 81250000.00308232,
+      "max_overlap": 2.9110034111684557e-07,
+      "min_gap": -2.9110034111684557e-07,
+      "closed_area": 0.00040009756345010046,
+      "max_slip": 1.1275220988492017e-17,
+      "slip_over_edge": 1.6912831482738027e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 252,
+      "n_closed": 252,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.1338717471174396e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       2.4798729978647517e-12,
+       -8.993845328491756e-13,
+       -40012.00961389201
+      ],
+      "force_b": [
+       -2.479872997864754e-12,
+       8.993845328491766e-13,
+       40012.009613892005
+      ],
+      "max_pressure": 100000000.00069723,
+      "max_point_pressure": 100000000.00269389,
+      "max_overlap": 3.5829752036836693e-07,
+      "min_gap": -3.5829752036836693e-07,
+      "closed_area": 0.000400120096140065,
+      "max_slip": 1.0971354589302191e-17,
+      "slip_over_edge": 1.6457031883953288e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "a",
+      "n_points": 252,
+      "n_closed": 252,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 9.090173373084668e-12
+     }
+    ]
+   ],
+   "options": {
+    "model": "svk",
+    "pressure": "follower",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [
+     "full"
+    ],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "634488e3894466d7231bcfe370592fe92fd7a1120d06c994b55018ce6b392c4d"
+  },
+  "event": {
+   "sha256": "8791a22f0182a6a94d7937bef5b09d2e8d62a5ae959cacfc40cb75bd587f5ab9",
+   "picked": {
+    "displacement": [
+     [
+      230,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      236,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      242,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      248,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      254,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      260,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      266,
+      "-0x1.f75104d551d69p-15"
+     ],
+     [
+      272,
+      "-0x1.f75104d551d69p-15"
+     ]
+    ],
+    "reaction_force": [
+     [
+      71,
+      "0x1.12d42fb02e81ep+13"
+     ],
+     [
+      95,
+      "0x1.12d42fb02e83ap+13"
+     ],
+     [
+      101,
+      "0x1.12d42fb02e7f8p+13"
+     ],
+     [
+      131,
+      "0x1.12d42fb02e832p+13"
+     ],
+     [
+      143,
+      "0x1.12d42fb02e81cp+13"
+     ],
+     [
+      161,
+      "0x1.12d42fb02e816p+13"
+     ],
+     [
+      167,
+      "0x1.12d42fb02e828p+13"
+     ],
+     [
+      173,
+      "0x1.12d42fb02e834p+13"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.999999999999ap-5",
+     true,
+     1
+    ],
+    [
+     "0x1.999999999999ap-4",
+     true,
+     2
+    ],
+    [
+     "0x1.3333333333333p-3",
+     true,
+     1
+    ],
+    [
+     "0x1.999999999999ap-3",
+     true,
+     1
+    ],
+    [
+     "0x1.0000000000000p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.6666666666666p-2",
+     true,
+     2
+    ],
+    [
+     "0x1.999999999999ap-2",
+     true,
+     1
+    ],
+    [
+     "0x1.ccccccccccccdp-2",
+     true,
+     1
+    ],
+    [
+     "0x1.0000000000000p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.199999999999ap-1",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-1",
+     true,
+     2
+    ],
+    [
+     "0x1.4cccccccccccdp-1",
+     true,
+     1
+    ],
+    [
+     "0x1.6666666666666p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.8000000000000p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.999999999999ap-1",
+     true,
+     1
+    ],
+    [
+     "0x1.b333333333333p-1",
+     true,
+     2
+    ],
+    [
+     "0x1.ccccccccccccdp-1",
+     true,
+     1
+    ],
+    [
+     "0x1.e666666666666p-1",
+     true,
+     2
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     1
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_history",
+    "contact_units",
+    "cuts",
+    "duration",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_histories",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_displacement",
+    "peak_displacement_time",
+    "peak_stress_source",
+    "peak_von_mises_ip",
+    "peak_von_mises_ip_time",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "tangent_refreshes",
+    "target",
+    "thermal_strain",
+    "times",
+    "yield_limit"
+   ],
+   "summary": {
+    "applied_force": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "applied_moment": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "applied_total": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -1.7351832244293968e-12,
+        -2.3317428882142272e-12,
+        -105534.27942310373
+       ],
+       "force_b": [
+        1.7351832244293966e-12,
+        2.3317428882142272e-12,
+        105534.27942310367
+       ],
+       "max_pressure": 263835698.55794996,
+       "max_point_pressure": 263835698.55916715,
+       "max_overlap": 9.45033028711136e-07,
+       "min_gap": -9.45033028711136e-07,
+       "closed_area": 0.0004000000000000008,
+       "max_slip": 1.0971536038125131e-17,
+       "slip_over_edge": 1.6457304057187698e-15,
+       "slip_limit": 0.03,
+       "status": "closed",
+       "stiffness": 279181457730629.88,
+       "following": "b",
+       "n_points": 288,
+       "n_closed": 288,
+       "edge": 0.00716379954549028,
+       "reach": 0.00716379954549028,
+       "roughness": 1.716177200376201e-12,
+       "peak_force": 105534.27942310373,
+       "peak_force_vector": [
+        -1.7351832244293968e-12,
+        -2.3317428882142272e-12,
+        -105534.27942310373
+       ],
+       "peak_time": 10.0
+      }
+     ],
+     "max_pressure": 263835698.55794996,
+     "max_point_pressure": 263835698.55916715,
+     "max_overlap": 9.45033028711136e-07,
+     "max_slip": 1.3985787785349405e-17,
+     "slip_over_edge": 2.097868167802411e-15,
+     "held_by_contact": [],
+     "n_points": 288,
+     "closing_evaluations": 0,
+     "tangent_entries": 31816,
+     "large_deformation": false
+    },
+    "contact_history": {
+     "time": [
+      0.5,
+      1.0,
+      1.5,
+      2.0,
+      2.5,
+      3.0,
+      3.5,
+      4.0,
+      4.5,
+      5.0,
+      5.5,
+      6.0,
+      6.5,
+      7.0,
+      7.5,
+      8.0,
+      8.5,
+      9.0,
+      9.5,
+      10.0
+     ],
+     "pair_force": [
+      [
+       [
+        -8.963245752523308e-25,
+        -2.298768120663682e-25,
+        -1.08552406388115e-07
+       ]
+      ],
+      [
+       [
+        -3.174665078488807e-13,
+        -4.2661216492828807e-13,
+        -19308.39272486877
+       ]
+      ],
+      [
+       [
+        -6.349330156986821e-13,
+        -8.532243298590322e-13,
+        -38616.785449735944
+       ]
+      ],
+      [
+       [
+        -9.523995235484848e-13,
+        -1.2798364947897767e-12,
+        -57925.17817460325
+       ]
+      ],
+      [
+       [
+        -1.2698660313982839e-12,
+        -1.706448659720525e-12,
+        -77233.5708994705
+       ]
+      ],
+      [
+       [
+        -1.5873325392480886e-12,
+        -2.133060824651267e-12,
+        -96541.96362433764
+       ]
+      ],
+      [
+       [
+        -1.6570218179233475e-12,
+        -2.2267094247808165e-12,
+        -100780.48305269351
+       ]
+      ],
+      [
+       [
+        -1.672654099224572e-12,
+        -2.2477161174675183e-12,
+        -101731.24232677555
+       ]
+      ],
+      [
+       [
+        -1.1435432528082263e-12,
+        -1.5366958425829434e-12,
+        -69550.58778533022
+       ]
+      ],
+      [
+       [
+        -6.14432406391897e-13,
+        -8.256755676983663e-13,
+        -37369.93324388482
+       ]
+      ],
+      [
+       [
+        -8.532155997556402e-14,
+        -1.1465529281379202e-13,
+        -5189.278702439417
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -7.202545756751696e-13,
+        -9.678796226752758e-13,
+        -43806.0641521738
+       ]
+      ],
+      [
+       [
+        -1.4610097606580375e-12,
+        -1.9633080075136887e-12,
+        -88858.98051019746
+       ]
+      ],
+      [
+       [
+        -1.6987079013932465e-12,
+        -2.2827272719453266e-12,
+        -103315.84111691228
+       ]
+      ],
+      [
+       [
+        -1.7351832244293968e-12,
+        -2.3317428882142272e-12,
+        -105534.27942310373
+       ]
+      ]
+     ]
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "duration": 10.0,
+    "element_device": "cpu",
+    "increments": 20,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 25,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 1.0,
+    "load_histories": [
+     "push"
+    ],
+    "load_stiffness": null,
+    "max_displacement": 6.742545475519688e-05,
+    "max_displacement_node": 106,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0013835698557765812,
+    "max_von_mises": 263835698.55776295,
+    "max_von_mises_ip": 263835698.5577658,
+    "max_von_mises_ip_element": 38,
+    "max_von_mises_node": 129,
+    "model": "j2_small",
+    "n_dof": 666,
+    "n_elements": 78,
+    "n_free": 520,
+    "n_nodes": 222,
+    "n_steps": 20,
+    "peak_displacement": 6.742545475519688e-05,
+    "peak_displacement_time": 10.0,
+    "peak_stress_source": "nodes",
+    "peak_von_mises_ip": 263835698.5577658,
+    "peak_von_mises_ip_time": 10.0,
+    "plasticity": true,
+    "pressure": null,
+    "reaction_force": [
+     4.6716489835852855e-11,
+     1.004099908262216e-11,
+     -4.2518877307884395e-11
+    ],
+    "reaction_total": [
+     4.6716489835852855e-11,
+     1.004099908262216e-11,
+     -4.2518877307884395e-11
+    ],
+    "study_type": "quasi_static",
+    "support_reactions": [
+     [
+      4.671648983585284e-11,
+      1.0040999082622105e-11,
+      105534.27942310365
+     ],
+     [
+      0.0,
+      0.0,
+      -105534.27942310371
+     ]
+    ],
+    "tangent_refreshes": 2,
+    "target": 10.0,
+    "thermal_strain": false,
+    "times": [
+     0.5,
+     1.0,
+     1.5,
+     2.0,
+     2.5,
+     3.0,
+     3.5,
+     4.0,
+     4.5,
+     5.0,
+     5.5,
+     6.0,
+     6.5,
+     7.0,
+     7.5,
+     8.0,
+     8.5,
+     9.0,
+     9.5,
+     10.0
+    ],
+    "yield_limit": {
+     "yielded": true,
+     "plastic_strain": 0.0013835698557765812,
+     "nodes_limited": 17,
+     "limit": {
+      "1": 263835698.55776185,
+      "2": 263835698.5577658
+     },
+     "limit_from": {
+      "1": "integration_points",
+      "2": "integration_points"
+     },
+     "nodal_peak_before": 263835698.55776295,
+     "nodal_peak": 263835698.55776295,
+     "peak_stress_source": "nodes"
+    }
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "event_fraction",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "load_factors",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "time",
+    "yield_limit",
+    "yielding_points"
+   ],
+   "notes": [
+    "the event lasts 10 s and is solved without inertia: time only orders the states. Increments end on 3 corner(s) of the load histories, and the result holds the states at 20 times",
+    "Body 1 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "Body 2 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 288 points on side b (finer mesh) are measured against side a. The stiffness is 2.792e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00716 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00716 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "Material has yielded, and the fit that carries stresses to the nodes overshoots there: 17 nodal von Mises stresses, the largest 263.8 MPa, were above what the material can carry and were cut back to 263.8 MPa in body 1 (the largest stress at its integration points); 263.8 MPa in body 2 (the largest stress at its integration points), or to what the elements at the node can carry where that is less (at the edge of the yielded zone). Nodal stresses below that are unchanged.",
+    "contact 0 at the end: closed, force on side a (-1.73518e-12, -2.33174e-12, -105534) N, largest nodal pressure 2.638e+08 Pa (2.638e+08 Pa at a point), largest overlap 9.45e-07 m (1.4 % of the largest displacement), largest slide 1.6e-15 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 20 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (146 of 666 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "small_strain_range",
+     "pass",
+     "The plastic strain reached 0.14 % at most, within the 5 % that plasticity without large deformation holds for."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 5.5e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 2.1e-15 of an element edge along each other (1.4e-17 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -8.963245752523308e-25,
+       -2.298768120663682e-25,
+       -1.08552406388115e-07
+      ],
+      "force_b": [
+       8.963245752523315e-25,
+       2.2987681206636874e-25,
+       1.0855240638811502e-07
+      ],
+      "max_pressure": 0.0008197588058917814,
+      "max_point_pressure": 0.0015098985765516898,
+      "max_overlap": 5.408305368218708e-18,
+      "min_gap": -5.408305368218708e-18,
+      "closed_area": 0.00027671067406460215,
+      "max_slip": 1.0551910960100405e-17,
+      "slip_over_edge": 1.5827866440150609e-15,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 199,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.9239913971393439
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -3.174665078488807e-13,
+       -4.2661216492828807e-13,
+       -19308.39272486877
+      ],
+      "force_b": [
+       3.174665078488807e-13,
+       4.2661216492828807e-13,
+       19308.392724868765
+      ],
+      "max_pressure": 48270981.812488586,
+      "max_point_pressure": 48270981.81358079,
+      "max_overlap": 1.729018187882498e-07,
+      "min_gap": -1.729018187882498e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0551910960100405e-17,
+      "slip_over_edge": 1.5827866440150609e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 9.69837383857774e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -6.349330156986821e-13,
+       -8.532243298590322e-13,
+       -38616.785449735944
+      ],
+      "force_b": [
+       6.349330156986823e-13,
+       8.532243298590321e-13,
+       38616.78544973594
+      ],
+      "max_pressure": 96541963.62465623,
+      "max_point_pressure": 96541963.62574817,
+      "max_overlap": 3.458036375714369e-07,
+      "min_gap": -3.458036375714369e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0551910960100405e-17,
+      "slip_over_edge": 1.5827866440150609e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 4.848434860116036e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -9.523995235484848e-13,
+       -1.2798364947897767e-12,
+       -57925.17817460325
+      ],
+      "force_b": [
+       9.523995235484848e-13,
+       1.2798364947897767e-12,
+       57925.17817460324
+      ],
+      "max_pressure": 144812945.43682423,
+      "max_point_pressure": 144812945.437916,
+      "max_overlap": 5.187054563546257e-07,
+      "min_gap": -5.187054563546257e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 7.758080192316538e-18,
+      "slip_over_edge": 1.1637120288474809e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 3.2318407171619686e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.2698660313982839e-12,
+       -1.706448659720525e-12,
+       -77233.5708994705
+      ],
+      "force_b": [
+       1.269866031398284e-12,
+       1.7064486597205254e-12,
+       77233.5708994705
+      ],
+      "max_pressure": 193083927.24899185,
+      "max_point_pressure": 193083927.25008434,
+      "max_overlap": 6.916072751378162e-07,
+      "min_gap": -6.916072751378162e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0551792617766625e-17,
+      "slip_over_edge": 1.5827688926649939e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 2.4232467070470674e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.5873325392480886e-12,
+       -2.133060824651267e-12,
+       -96541.96362433764
+      ],
+      "force_b": [
+       1.5873325392480886e-12,
+       2.1330608246512665e-12,
+       96541.96362433766
+      ],
+      "max_pressure": 241354909.06116098,
+      "max_point_pressure": 241354909.06225172,
+      "max_overlap": 8.645090939210033e-07,
+      "min_gap": -8.645090939210033e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0971639134786617e-17,
+      "slip_over_edge": 1.6457458702179928e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.938466104126077e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.6570218179233475e-12,
+       -2.2267094247808165e-12,
+       -100780.48305269351
+      ],
+      "force_b": [
+       1.6570218179233473e-12,
+       2.226709424780817e-12,
+       100780.48305269353
+      ],
+      "max_pressure": 251951207.63200578,
+      "max_point_pressure": 251951207.63313988,
+      "max_overlap": 9.024639733640072e-07,
+      "min_gap": -9.024639733640072e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0971577367729252e-17,
+      "slip_over_edge": 1.6457366051593876e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.8352035013475205e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.672654099224572e-12,
+       -2.2477161174675183e-12,
+       -101731.24232677555
+      ],
+      "force_b": [
+       1.672654099224572e-12,
+       2.247716117467519e-12,
+       101731.24232677558
+      ],
+      "max_pressure": 254328105.81719065,
+      "max_point_pressure": 254328105.81834552,
+      "max_overlap": 9.109777844334337e-07,
+      "min_gap": -9.109777844334337e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0552222718816482e-17,
+      "slip_over_edge": 1.5828334078224724e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.8078493757664744e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.1435432528082263e-12,
+       -1.5366958425829434e-12,
+       -69550.58778533022
+      ],
+      "force_b": [
+       1.1435432528082267e-12,
+       1.5366958425829438e-12,
+       69550.58778533025
+      ],
+      "max_pressure": 173876469.46357772,
+      "max_point_pressure": 173876469.46473297,
+      "max_overlap": 6.228080864614543e-07,
+      "min_gap": -6.228080864614543e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.097142292170081e-17,
+      "slip_over_edge": 1.6457134382551216e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 2.645511451932753e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -6.14432406391897e-13,
+       -8.256755676983663e-13,
+       -37369.93324388482
+      ],
+      "force_b": [
+       6.144324063918972e-13,
+       8.256755676983664e-13,
+       37369.933243884814
+      ],
+      "max_pressure": 93424833.10996492,
+      "max_point_pressure": 93424833.11111952,
+      "max_overlap": 3.346383884894716e-07,
+      "min_gap": -3.346383884894716e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.3985787785349405e-17,
+      "slip_over_edge": 2.097868167802411e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 4.924564133443777e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -8.532155997556402e-14,
+       -1.1465529281379202e-13,
+       -5189.278702439417
+      ],
+      "force_b": [
+       8.53215599755641e-14,
+       1.1465529281379204e-13,
+       5189.278702439418
+      ],
+      "max_pressure": 12973196.756351246,
+      "max_point_pressure": 12973196.75750628,
+      "max_overlap": 4.646869051748973e-08,
+      "min_gap": -4.646869051748973e-08,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0551910960100405e-17,
+      "slip_over_edge": 1.5827866440150609e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 3.547513829942683e-11
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 6.989544967206049e-06,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 1.5322878300539387e-05,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 2.365621163387271e-05,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 1.1989544967206036e-05,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 3.22878300539363e-07,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -7.202545756751696e-13,
+       -9.678796226752758e-13,
+       -43806.0641521738
+      ],
+      "force_b": [
+       7.202545756751697e-13,
+       9.678796226752758e-13,
+       43806.064152173785
+      ],
+      "max_pressure": 109515160.38068627,
+      "max_point_pressure": 109515160.3818415,
+      "max_overlap": 3.922723280838656e-07,
+      "min_gap": -3.922723280838656e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.3877787807814457e-17,
+      "slip_over_edge": 2.0816681711721685e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 4.201143911646632e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.4610097606580375e-12,
+       -1.9633080075136887e-12,
+       -88858.98051019746
+      ],
+      "force_b": [
+       1.4610097606580375e-12,
+       1.963308007513689e-12,
+       88858.98051019745
+      ],
+      "max_pressure": 222147451.2757461,
+      "max_point_pressure": 222147451.2768992,
+      "max_overlap": 7.957099052446372e-07,
+      "min_gap": -7.957099052446372e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0552024426301322e-17,
+      "slip_over_edge": 1.5828036639451984e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 2.0700577240704405e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.6987079013932465e-12,
+       -2.2827272719453266e-12,
+       -103315.84111691228
+      ],
+      "force_b": [
+       1.6987079013932465e-12,
+       2.282727271945326e-12,
+       103315.8411169123
+      ],
+      "max_pressure": 258289602.7925045,
+      "max_point_pressure": 258289602.7936888,
+      "max_overlap": 9.251674695491464e-07,
+      "min_gap": -9.251674695491464e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.3985787785349405e-17,
+      "slip_over_edge": 2.097868167802411e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.767356271829928e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.7351832244293968e-12,
+       -2.3317428882142272e-12,
+       -105534.27942310373
+      ],
+      "force_b": [
+       1.7351832244293966e-12,
+       2.3317428882142272e-12,
+       105534.27942310367
+      ],
+      "max_pressure": 263835698.55794996,
+      "max_point_pressure": 263835698.55916715,
+      "max_overlap": 9.45033028711136e-07,
+      "min_gap": -9.45033028711136e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0971536038125131e-17,
+      "slip_over_edge": 1.6457304057187698e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.716177200376201e-12
+     }
+    ]
+   ],
+   "options": {
+    "model": "j2_small",
+    "pressure": "dead",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "8f005bb230262dcf2fac446775b4f28e79efb27a22848c8ca06d246a3aa43f19"
+  },
+  "stopped event": {
+   "sha256": "50c91a276ae56605f3a3fe2acb75fb40711b21090dd5d791988c82c97014a50a",
+   "picked": {
+    "displacement": [
+     [
+      230,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      236,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      242,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      248,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      254,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      260,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      266,
+      "-0x1.bf647612f3690p-17"
+     ],
+     [
+      272,
+      "-0x1.bf647612f3690p-17"
+     ]
+    ],
+    "reaction_force": [
+     [
+      32,
+      "-0x1.80ae38a60dd55p-34"
+     ],
+     [
+      60,
+      "0x1.ce41da71bb91ep-34"
+     ],
+     [
+      67,
+      "0x1.cc2bfeab05d2bp-34"
+     ],
+     [
+      327,
+      "0x1.934c41b67ee16p-34"
+     ],
+     [
+      334,
+      "0x1.291a625f69b12p-33"
+     ],
+     [
+      381,
+      "-0x1.b7a7b02f31ce5p-34"
+     ],
+     [
+      387,
+      "0x1.5579fcd20b2d8p-33"
+     ],
+     [
+      422,
+      "0x1.760ff0df233f3p-34"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.999999999999ap-4",
+     true,
+     2
+    ],
+    [
+     "0x1.999999999999ap-3",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333334p-2",
+     true,
+     1
+    ],
+    [
+     "0x1.999999999999ap-2",
+     true,
+     2
+    ],
+    [
+     "0x1.0000000000000p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.3333333333333p-1",
+     true,
+     2
+    ],
+    [
+     "0x1.6666666666666p-1",
+     true,
+     1
+    ],
+    [
+     "0x1.9999999999999p-1",
+     true,
+     1
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_history",
+    "contact_units",
+    "cuts",
+    "duration",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_histories",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_displacement",
+    "peak_displacement_time",
+    "peak_stress_source",
+    "peak_von_mises_ip",
+    "peak_von_mises_ip_time",
+    "plasticity",
+    "pressure",
+    "reached",
+    "reached_quantity",
+    "reaction_force",
+    "reaction_total",
+    "restart",
+    "stop_reason",
+    "study_type",
+    "support_reactions",
+    "tangent_refreshes",
+    "target",
+    "thermal_strain",
+    "times",
+    "yield_limit"
+   ],
+   "summary": {
+    "applied_force": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "applied_moment": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "applied_total": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "backend": "inhouse-cpu",
+    "completed": false,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -0.0,
+        -0.0,
+        -0.0
+       ],
+       "force_b": [
+        -0.0,
+        -0.0,
+        -0.0
+       ],
+       "max_pressure": 0.0,
+       "max_point_pressure": 0.0,
+       "max_overlap": 0.0,
+       "min_gap": 3.228783005393918e-07,
+       "closed_area": 0.0,
+       "max_slip": 0.0,
+       "slip_over_edge": 0.0,
+       "slip_limit": 0.03,
+       "status": "open",
+       "stiffness": 279181457730629.88,
+       "following": "b",
+       "n_points": 288,
+       "n_closed": 0,
+       "edge": 0.00716379954549028,
+       "reach": 0.00716379954549028,
+       "roughness": 0.0,
+       "peak_force": 101731.2423267757,
+       "peak_force_vector": [
+        -1.6726540992245572e-12,
+        -2.247716117467514e-12,
+        -101731.2423267757
+       ],
+       "peak_time": 4.0
+      }
+     ],
+     "max_pressure": 254328105.8171932,
+     "max_point_pressure": 254328105.81834576,
+     "max_overlap": 9.109777844334345e-07,
+     "max_slip": 1.3985787785349405e-17,
+     "slip_over_edge": 2.097868167802411e-15,
+     "held_by_contact": [],
+     "n_points": 288,
+     "closing_evaluations": 0,
+     "tangent_entries": 31816,
+     "large_deformation": false
+    },
+    "contact_history": {
+     "time": [
+      4.0,
+      5.0,
+      7.0,
+      7.999999999999999
+     ],
+     "pair_force": [
+      [
+       [
+        -1.6726540992245572e-12,
+        -2.247716117467514e-12,
+        -101731.2423267757
+       ]
+      ],
+      [
+       [
+        -6.144324063918849e-13,
+        -8.256755676983609e-13,
+        -37369.93324388481
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ],
+      [
+       [
+        -0.0,
+        -0.0,
+        -0.0
+       ]
+      ]
+     ]
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "duration": 10.0,
+    "element_device": "cpu",
+    "increments": 8,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 11,
+    "large_deformation": false,
+    "linear_solver": "superlu",
+    "load_factor": 0.7999999999999999,
+    "load_histories": [
+     "push"
+    ],
+    "load_stiffness": null,
+    "max_displacement": 1.4671154613833911e-05,
+    "max_displacement_node": 106,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.00043281058169446137,
+    "max_von_mises": 4.4165343925619376e-05,
+    "max_von_mises_ip": 6.158085653411443e-05,
+    "max_von_mises_ip_element": 38,
+    "max_von_mises_node": 105,
+    "model": "j2_small",
+    "n_dof": 666,
+    "n_elements": 78,
+    "n_free": 520,
+    "n_nodes": 222,
+    "n_steps": 4,
+    "peak_displacement": 4.3427929816698696e-05,
+    "peak_displacement_time": 4.0,
+    "peak_stress_source": "nodes",
+    "peak_von_mises_ip": 254328105.81694466,
+    "peak_von_mises_ip_time": 4.0,
+    "plasticity": true,
+    "pressure": null,
+    "reached": 7.999999999999999,
+    "reached_quantity": "time",
+    "reaction_force": [
+     4.192597908058973e-11,
+     1.1441556241674214e-11,
+     6.533118697797145e-11
+    ],
+    "reaction_total": [
+     4.192597908058973e-11,
+     1.1441556241674214e-11,
+     6.533118697797145e-11
+    ],
+    "restart": {
+     "load_factor": 0.7999999999999999,
+     "next_increment": 2.562890625,
+     "force_scale": 32548.6331867777,
+     "plastic_strain_field": "plastic_strain_tensor_ip",
+     "model": "j2_small",
+     "integration_points": 4,
+     "inputs": {
+      "loads": "loads_5dd605a14c4c",
+      "supports": "supports_cb3623035e45",
+      "contacts": "contacts_087c87858cc0",
+      "materials": "materials_d267a58820c6"
+     },
+     "option": "nl_restart_from",
+     "study_type": "quasi_static",
+     "step_value": 7.999999999999999,
+     "first_increment": {
+      "load_factor": 0.1,
+      "yielded": false
+     }
+    },
+    "stop_reason": "nonlinear solve did not converge: the fraction of the event reached only 0.8 after 8 increments (max_increments) (the last converged state is at 8 s of the 10 s of the event)",
+    "study_type": "quasi_static",
+    "support_reactions": [
+     [
+      4.19259790805897e-11,
+      1.1441556241674204e-11,
+      -8.981157585265174e-13
+     ],
+     [
+      0.0,
+      0.0,
+      6.622930273649795e-11
+     ]
+    ],
+    "tangent_refreshes": 2,
+    "target": 10.0,
+    "thermal_strain": false,
+    "times": [
+     4.0,
+     5.0,
+     7.0,
+     7.999999999999999
+    ],
+    "yield_limit": {
+     "yielded": true,
+     "plastic_strain": 0.00043281058169446137,
+     "nodes_limited": 14,
+     "limit": {
+      "1": 254328105.81694108,
+      "2": 254328105.81694466
+     },
+     "limit_from": {
+      "1": "integration_points",
+      "2": "integration_points"
+     },
+     "nodal_peak_before": 254328105.81694213,
+     "nodal_peak": 254328105.81694213,
+     "peak_stress_source": "nodes"
+    }
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "event_fraction",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "load_factors",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "plastic_strain_tensor_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "time",
+    "yield_limit",
+    "yielding_points"
+   ],
+   "notes": [
+    "the event lasts 10 s and is solved without inertia: time only orders the states. Increments end on 3 corner(s) of the load histories, and the result holds the states at 4 times",
+    "nonlinear.max_increments (6) was raised to 8, twice the number of result times: a smaller limit would end the event early",
+    "Body 1 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "Body 2 ('hardening steel'): hardens along its plastic curve, from 250 MPa to 10250 MPa at 1 plastic strain; past the last point the stress stays constant.",
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 288 points on side b (finer mesh) are measured against side a. The stiffness is 2.792e+14 Pa/m (10 times the softer Young's modulus over the edge length 0.00716 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00716 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "the last step is the state the run stopped in, at time 8 s: once this result is stored, a run of this study on this mesh goes on from it with solver.extra['nl_restart_from'], the folder of the stored result",
+    "Material has yielded, and the fit that carries stresses to the nodes overshoots there: 14 nodal von Mises stresses, the largest 254.3 MPa, were above what the material can carry and were cut back to 254.3 MPa in body 1 (the largest stress at its integration points); 254.3 MPa in body 2 (the largest stress at its integration points), or to what the elements at the node can carry where that is less (at the edge of the yielded zone). Nodal stresses below that are unchanged.",
+    "contact 0 at the end: open, force on side a (-0, -0, -0) N, largest nodal pressure 0 Pa (0 Pa at a point), largest overlap 0 m (0 % of the largest displacement), largest slide 0 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "fail",
+     "The nonlinear solve stopped at 80 percent of the load: the result is not the requested load case."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "pass",
+     "The supports hold every rigid-body motion (146 of 666 degrees of freedom are prescribed by the supports)."
+    ],
+    [
+     "small_strain_range",
+     "pass",
+     "The plastic strain reached 0.043 % at most, within the 5 % that plasticity without large deformation holds for."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 1.4e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 2.1e-15 of an element edge along each other (1.4e-17 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.6726540992245572e-12,
+       -2.247716117467514e-12,
+       -101731.2423267757
+      ],
+      "force_b": [
+       1.6726540992245578e-12,
+       2.2477161174675142e-12,
+       101731.24232677568
+      ],
+      "max_pressure": 254328105.8171932,
+      "max_point_pressure": 254328105.81834576,
+      "max_overlap": 9.109777844334345e-07,
+      "min_gap": -9.109777844334345e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.0552222718816482e-17,
+      "slip_over_edge": 1.5828334078224724e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 1.809042311562665e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -6.144324063918849e-13,
+       -8.256755676983609e-13,
+       -37369.93324388481
+      ],
+      "force_b": [
+       6.144324063918847e-13,
+       8.256755676983609e-13,
+       37369.9332438848
+      ],
+      "max_pressure": 93424833.10996653,
+      "max_point_pressure": 93424833.11111975,
+      "max_overlap": 3.3463838848947245e-07,
+      "min_gap": -3.3463838848947245e-07,
+      "closed_area": 0.0004000000000000008,
+      "max_slip": 1.3985787785349405e-17,
+      "slip_over_edge": 2.097868167802411e-15,
+      "slip_limit": 0.03,
+      "status": "closed",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 288,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 4.927223972147149e-12
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 2.3656211633872707e-05,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "force_b": [
+       -0.0,
+       -0.0,
+       -0.0
+      ],
+      "max_pressure": 0.0,
+      "max_point_pressure": 0.0,
+      "max_overlap": 0.0,
+      "min_gap": 3.228783005393918e-07,
+      "closed_area": 0.0,
+      "max_slip": 0.0,
+      "slip_over_edge": 0.0,
+      "slip_limit": 0.03,
+      "status": "open",
+      "stiffness": 279181457730629.88,
+      "following": "b",
+      "n_points": 288,
+      "n_closed": 0,
+      "edge": 0.00716379954549028,
+      "reach": 0.00716379954549028,
+      "roughness": 0.0
+     }
+    ]
+   ],
+   "options": {
+    "model": "j2_small",
+    "pressure": "dead",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "8f005bb230262dcf2fac446775b4f28e79efb27a22848c8ca06d246a3aa43f19"
+  },
+  "hertz": {
+   "sha256": "fdb2ac47d381222eb11b0079b34e31ec6d89dea158c34c225e38f4cf9cf29a85",
+   "picked": {
+    "displacement": [
+     [
+      2,
+      "-0x1.6d6451cad2f29p-15"
+     ],
+     [
+      8,
+      "-0x1.6d6467e692167p-15"
+     ],
+     [
+      344,
+      "-0x1.6d644acc533a1p-15"
+     ],
+     [
+      347,
+      "-0x1.6d644a6cc329dp-15"
+     ],
+     [
+      350,
+      "-0x1.6d645aebca68ap-15"
+     ],
+     [
+      359,
+      "-0x1.6d644bcaea94bp-15"
+     ],
+     [
+      371,
+      "-0x1.6d647a2c81196p-15"
+     ],
+     [
+      377,
+      "-0x1.6d645c0db90d6p-15"
+     ]
+    ],
+    "reaction_force": [
+     [
+      13034,
+      "0x1.3fb4342d7c500p+6"
+     ],
+     [
+      13043,
+      "0x1.5d80c5152b362p+6"
+     ],
+     [
+      13052,
+      "0x1.5fc2248459ec2p+6"
+     ],
+     [
+      13064,
+      "0x1.6bba03943c648p+6"
+     ],
+     [
+      13088,
+      "0x1.5b6a329dc614fp+6"
+     ],
+     [
+      13100,
+      "0x1.6e31e2589ebaap+6"
+     ],
+     [
+      13103,
+      "0x1.b5876566778a7p+6"
+     ],
+     [
+      13106,
+      "0x1.6cf4381192868p+6"
+     ]
+    ]
+   },
+   "increments": [
+    [
+     "0x1.999999999999ap-5",
+     true,
+     6
+    ],
+    [
+     "0x1.999999999999ap-4",
+     true,
+     6
+    ],
+    [
+     "0x1.3333333333334p-3",
+     true,
+     5
+    ],
+    [
+     "0x1.ccccccccccccep-3",
+     true,
+     5
+    ],
+    [
+     "0x1.599999999999ap-2",
+     true,
+     6
+    ],
+    [
+     "0x1.ccccccccccccep-2",
+     true,
+     5
+    ],
+    [
+     "0x1.3cccccccccccep-1",
+     true,
+     6
+    ],
+    [
+     "0x1.9333333333334p-1",
+     true,
+     5
+    ],
+    [
+     "0x1.f99999999999ap-1",
+     true,
+     5
+    ],
+    [
+     "0x1.0000000000000p+0",
+     true,
+     3
+    ]
+   ],
+   "summary_names": [
+    "applied_force",
+    "applied_moment",
+    "applied_total",
+    "backend",
+    "completed",
+    "contact",
+    "contact_units",
+    "cuts",
+    "element_device",
+    "increment_history",
+    "increments",
+    "increments_at_iteration_limit",
+    "integration_points",
+    "iterations",
+    "large_deformation",
+    "linear_solver",
+    "linear_solves",
+    "load_factor",
+    "load_factors_reached",
+    "load_stiffness",
+    "max_displacement",
+    "max_displacement_node",
+    "max_iterations",
+    "max_plastic_strain",
+    "max_von_mises",
+    "max_von_mises_ip",
+    "max_von_mises_ip_element",
+    "max_von_mises_node",
+    "model",
+    "n_dof",
+    "n_elements",
+    "n_free",
+    "n_nodes",
+    "n_steps",
+    "peak_stress_source",
+    "plasticity",
+    "pressure",
+    "reaction_force",
+    "reaction_total",
+    "study_type",
+    "support_reactions",
+    "target",
+    "thermal_strain"
+   ],
+   "summary": {
+    "applied_force": [
+     0.0,
+     0.0,
+     -2500.0
+    ],
+    "applied_moment": [
+     9.448385892383909,
+     -9.448385892383907,
+     0.0
+    ],
+    "applied_total": [
+     0.0,
+     0.0,
+     -2500.0
+    ],
+    "backend": "inhouse-cpu",
+    "completed": true,
+    "contact": {
+     "pairs": [
+      {
+       "name": "contacts[0] (frictionless)",
+       "index": 0,
+       "contact": 0,
+       "force": [
+        -27.884236723539207,
+        -27.883658085715172,
+        2500.0000000000014
+       ],
+       "force_b": [
+        27.88423672353923,
+        27.883658085715183,
+        -2500.0000000000023
+       ],
+       "max_pressure": 2141400551.5314667,
+       "max_point_pressure": 2148202989.7927804,
+       "max_overlap": 3.32967837832494e-07,
+       "min_gap": -3.32967837832494e-07,
+       "closed_area": 1.6755858836935356e-06,
+       "max_slip": 8.183868857440486e-07,
+       "slip_over_edge": 0.002666490526559289,
+       "slip_limit": 0.03,
+       "status": "partly closed",
+       "stiffness": 6451683152873990.0,
+       "following": "b",
+       "n_points": 14460,
+       "n_closed": 1515,
+       "edge": 0.0003254964557682171,
+       "reach": 0.002048379729068683,
+       "roughness": 0.07614941487503421,
+       "peak_force": 2500.310986466664,
+       "peak_force_vector": [
+        -27.884236723539207,
+        -27.883658085715172,
+        2500.0000000000014
+       ],
+       "peak_load_factor": 1.0
+      }
+     ],
+     "max_pressure": 2141400551.5314667,
+     "max_point_pressure": 2148202989.7927804,
+     "max_overlap": 3.32967837832494e-07,
+     "max_slip": 8.183868857440486e-07,
+     "slip_over_edge": 0.002666490526559289,
+     "held_by_contact": [
+      "body 1: translation along z"
+     ],
+     "n_points": 14460,
+     "closing_evaluations": 1,
+     "tangent_entries": 2630549,
+     "large_deformation": false
+    },
+    "contact_units": {
+     "time": "s",
+     "pair_force": "N",
+     "force": "N",
+     "force_b": "N",
+     "peak_force": "N",
+     "max_pressure": "Pa",
+     "max_point_pressure": "Pa",
+     "max_overlap": "m",
+     "min_gap": "m",
+     "closed_area": "m^2",
+     "max_slip": "m",
+     "slip_over_edge": "1",
+     "stiffness": "Pa/m",
+     "edge": "m",
+     "reach": "m",
+     "roughness": "1"
+    },
+    "cuts": 0,
+    "element_device": "cpu",
+    "increments": 10,
+    "increments_at_iteration_limit": [],
+    "integration_points": 4,
+    "iterations": 52,
+    "large_deformation": false,
+    "linear_solver": "mumps",
+    "load_factor": 1.0,
+    "load_factors_reached": [
+     0.05,
+     0.1,
+     0.15000000000000002,
+     0.22500000000000003,
+     0.3375,
+     0.45000000000000007,
+     0.6187500000000001,
+     0.7875000000000001,
+     0.9875,
+     1.0
+    ],
+    "load_stiffness": null,
+    "max_displacement": 4.355907091436198e-05,
+    "max_displacement_node": 123,
+    "max_iterations": 20,
+    "max_plastic_strain": 0.0,
+    "max_von_mises": 1353348447.1399164,
+    "max_von_mises_ip": 1333551632.722926,
+    "max_von_mises_ip_element": 1733,
+    "max_von_mises_node": 130,
+    "model": "linear_elastic",
+    "n_dof": 36228,
+    "n_elements": 7133,
+    "n_free": 33009,
+    "n_nodes": 12076,
+    "n_steps": 10,
+    "peak_stress_source": "nodes",
+    "plasticity": false,
+    "pressure": null,
+    "reaction_force": [
+     -1.80935266769211e-11,
+     2.573719015686038e-11,
+     2500.0000000000005
+    ],
+    "reaction_total": [
+     -1.80935266769211e-11,
+     2.573719015686038e-11,
+     2500.0000000000005
+    ],
+    "study_type": "nonlinear_static",
+    "support_reactions": [
+     [
+      27.88423672352117,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      27.88365808573991,
+      0.0
+     ],
+     [
+      -27.884236723539274,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      -27.88365808571394,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      2500.000000000001
+     ]
+    ],
+    "target": 1.0,
+    "thermal_strain": false
+   },
+   "step_names": [
+    "contact_opening",
+    "contact_pressure",
+    "contacts",
+    "converged",
+    "cut_backs",
+    "displacement",
+    "increment",
+    "increment_size",
+    "iteration_limit",
+    "iterations",
+    "line_search_steps",
+    "model",
+    "negative_pivots",
+    "plastic_points",
+    "plastic_strain",
+    "plastic_strain_ip",
+    "reaction_force",
+    "residual",
+    "stiffness_sign",
+    "strain",
+    "strain_ip",
+    "stress",
+    "stress_ip",
+    "yielding_points"
+   ],
+   "notes": [
+    "contact 0 is frictionless and was solved with a finite stiffness (nl_contact_method): 14460 points on side b (finer mesh) are measured against side a. The stiffness is 6.452e+15 Pa/m (10 times the softer Young's modulus over the edge length 0.000325 m of the contact mesh); the sides overlap by the pressure over it. Faces up to 0.00205 m apart at the start are paired",
+    "the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one (nl_contact_stiffness here, ccx_contact_normal_stiffness there)",
+    "the model is held by contact alone (the supports do not hold these motions): body 1: translation along z",
+    "the Newton tangent was factorised on the CPU in native float64; the study's precision 'mixed' applies to the linear engines and was not used",
+    "contact 0 at the end: partly closed, force on side a (-27.8842, -27.8837, 2500) N, largest nodal pressure 2.141e+09 Pa (2.148e+09 Pa at a point), largest overlap 3.33e-07 m (0.76 % of the largest displacement), largest slide 0.0027 of an element edge"
+   ],
+   "checks": [
+    [
+     "nonlinear_converged",
+     "pass",
+     "The nonlinear solve converged and reached the full load in 10 increment(s)."
+    ],
+    [
+     "nonlinear_cutbacks",
+     "pass",
+     "No increment had to be cut back."
+    ],
+    [
+     "nonlinear_iteration_limit",
+     "pass",
+     "No accepted increment needed the iteration limit (20)."
+    ],
+    [
+     "rigid_body_restraint",
+     "info",
+     "The supports leave 1 rigid-body motion(s) free: body 1: translation along z (3219 of 36228 degrees of freedom are prescribed by the supports). Contact holds them, as long as it is closed."
+    ],
+    [
+     "equilibrium",
+     "pass",
+     "Loads and reactions balance: force imbalance less than 0.001 percent, moment imbalance less than 0.001 percent of the reference load (sum of nodal force magnitudes) (limit 0.1 percent)."
+    ],
+    [
+     "contact_force_balance",
+     "pass",
+     "The forces on the two sides of every contact cancel to 3.6e-16 of the largest force of that contact."
+    ],
+    [
+     "contact_slip",
+     "pass",
+     "The closed sides slid at most 0.00267 of an element edge along each other (8.18e-07 m)."
+    ]
+   ],
+   "rows": [
+    [
+     {
+      "contact": 0,
+      "force": [
+       -0.5153142547152865,
+       -0.5129977647562938,
+       125.00000000000082
+      ],
+      "force_b": [
+       0.5153142547152866,
+       0.5129977647562938,
+       -125.00000000000087
+      ],
+      "max_pressure": 751532654.029165,
+      "max_point_pressure": 897782405.1402076,
+      "max_overlap": 1.3915475758295388e-07,
+      "min_gap": -1.3915475758295388e-07,
+      "closed_area": 2.221149148184142e-07,
+      "max_slip": 5.898422307245913e-08,
+      "slip_over_edge": 0.00021077923605808605,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 140,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.2685258473701819
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -1.2958347130970398,
+       -1.2955359075100934,
+       249.99999999999943
+      ],
+      "force_b": [
+       1.2958347130970396,
+       1.2955359075100934,
+       -249.9999999999994
+      ],
+      "max_pressure": 961359000.2085184,
+      "max_point_pressure": 977273110.8804327,
+      "max_overlap": 1.5147568281388604e-07,
+      "min_gap": -1.5147568281388604e-07,
+      "closed_area": 3.4873748942300437e-07,
+      "max_slip": 8.969952925906377e-08,
+      "slip_over_edge": 0.0003205399218155227,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 301,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.1488437168722858
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -2.21884681859878,
+       -2.222482548846009,
+       375.00000000000136
+      ],
+      "force_b": [
+       2.218846818598779,
+       2.22248254884601,
+       -375.00000000000136
+      ],
+      "max_pressure": 1109635914.9477506,
+      "max_point_pressure": 1124135940.7334392,
+      "max_overlap": 1.7423917357638334e-07,
+      "min_gap": -1.7423917357638334e-07,
+      "closed_area": 4.5379270013036805e-07,
+      "max_slip": 1.215560921894908e-07,
+      "slip_over_edge": 0.0004478182482075994,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 390,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.16717983293758354
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -3.8102619415293018,
+       -3.819315583013086,
+       562.5000000000009
+      ],
+      "force_b": [
+       3.8102619415293013,
+       3.8193155830130867,
+       -562.5000000000009
+      ],
+      "max_pressure": 1279267446.035163,
+      "max_point_pressure": 1295084083.6662996,
+      "max_overlap": 2.0073584721676648e-07,
+      "min_gap": -2.0073584721676648e-07,
+      "closed_area": 6.073174301878554e-07,
+      "max_slip": 1.9374699494056412e-07,
+      "slip_over_edge": 0.0006950755832042786,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 450,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.18855436530742417
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -6.5580568818943075,
+       -6.560314858033781,
+       843.7500000000007
+      ],
+      "force_b": [
+       6.5580568818943075,
+       6.560314858033781,
+       -843.7500000000011
+      ],
+      "max_pressure": 1472605446.0428479,
+      "max_point_pressure": 1482294452.4101956,
+      "max_overlap": 2.2975313841162323e-07,
+      "min_gap": -2.2975313841162323e-07,
+      "closed_area": 8.112893054533628e-07,
+      "max_slip": 2.8981529814190594e-07,
+      "slip_over_edge": 0.0008831796368319771,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 735,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.08884921346882596
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -9.623991538944804,
+       -9.621714132894937,
+       1124.9999999999993
+      ],
+      "force_b": [
+       9.623991538944805,
+       9.621714132894933,
+       -1124.9999999999993
+      ],
+      "max_pressure": 1626603156.231725,
+      "max_point_pressure": 1635800578.685415,
+      "max_overlap": 2.535463289074767e-07,
+      "min_gap": -2.535463289074767e-07,
+      "closed_area": 9.75744815755307e-07,
+      "max_slip": 3.9119062577073147e-07,
+      "slip_over_edge": 0.0011635328131719956,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 872,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.11505198273162905
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -14.706722933111692,
+       -14.705787145698261,
+       1546.874999999999
+      ],
+      "force_b": [
+       14.70672293311169,
+       14.70578714569826,
+       -1546.874999999999
+      ],
+      "max_pressure": 1815959898.2743585,
+      "max_point_pressure": 1824057391.5804944,
+      "max_overlap": 2.827258171796523e-07,
+      "min_gap": -2.827258171796523e-07,
+      "closed_area": 1.2054230225223498e-06,
+      "max_slip": 5.073263398233832e-07,
+      "slip_over_edge": 0.0016219360935564454,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 1013,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.1096438373827401
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -20.27044353887236,
+       -20.2784086595804,
+       1968.7500000000032
+      ],
+      "force_b": [
+       20.270443538872364,
+       20.27840865958039,
+       -1968.7500000000036
+      ],
+      "max_pressure": 1973080822.1020932,
+      "max_point_pressure": 1980435764.0372243,
+      "max_overlap": 3.069642009860655e-07,
+      "min_gap": -3.069642009860655e-07,
+      "closed_area": 1.4476173879733245e-06,
+      "max_slip": 6.456753857822513e-07,
+      "slip_over_edge": 0.002062735107416115,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 1302,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.08559066972122982
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -27.42211078170195,
+       -27.4191731821938,
+       2468.7499999999936
+      ],
+      "force_b": [
+       27.422110781701946,
+       27.419173182193806,
+       -2468.7499999999927
+      ],
+      "max_pressure": 2132191630.7280772,
+      "max_point_pressure": 2139023833.6957054,
+      "max_overlap": 3.315450841293792e-07,
+      "min_gap": -3.315450841293792e-07,
+      "closed_area": 1.6607177166959489e-06,
+      "max_slip": 8.135274997925647e-07,
+      "slip_over_edge": 0.00264759892251735,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 1503,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.07370645391063962
+     }
+    ],
+    [
+     {
+      "contact": 0,
+      "force": [
+       -27.884236723539207,
+       -27.883658085715172,
+       2500.0000000000014
+      ],
+      "force_b": [
+       27.88423672353923,
+       27.883658085715183,
+       -2500.0000000000023
+      ],
+      "max_pressure": 2141400551.5314667,
+      "max_point_pressure": 2148202989.7927804,
+      "max_overlap": 3.32967837832494e-07,
+      "min_gap": -3.32967837832494e-07,
+      "closed_area": 1.6755858836935356e-06,
+      "max_slip": 8.183868857440486e-07,
+      "slip_over_edge": 0.002666490526559289,
+      "slip_limit": 0.03,
+      "status": "partly closed",
+      "stiffness": 6451683152873990.0,
+      "following": "b",
+      "n_points": 14460,
+      "n_closed": 1515,
+      "edge": 0.0003254964557682171,
+      "reach": 0.002048379729068683,
+      "roughness": 0.07614941487503421
+     }
+    ]
+   ],
+   "options": {
+    "model": "linear_elastic",
+    "pressure": "dead",
+    "load_stiffness": "auto",
+    "load_stiffness_used": [],
+    "contact": {
+     "method": "stiffness"
+    }
+   },
+   "mesh": "5971c7c87c9f8c554ec10afea7bda69536865423443d3124b9a5394a10f69467"
+  }
+ }
+}

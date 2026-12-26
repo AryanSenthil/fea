@@ -15,9 +15,11 @@ state to go on from is in that result.
   (``INPUT_GROUPS``). Where the run tied bonded contacts between separate meshes (``nl_tie_method``), the mark of the
   contacts also holds the tie plan (``tie_marks``: which nodes follow, and a hash of their weights), so a continuation
   with another tie method or another dependent side, or with a position tolerance that ties other nodes, is refused as
-  one with other contacts. Where the run solved contacts without friction (``nl_contact_method``), that mark also holds how each was set
-  up (``ContactSet.marks``: the side with the points, the stiffness, the reach, the slip limit and a hash of the points). No state of a
-  contact is stored: which points are closed, and how far they slid, follows from the displacement.
+  one with other contacts. Where the run solved contacts that open or slide (``nl_contact_method``), that mark also holds how each was set
+  up (``ContactSet.marks``: the side with the points, the stiffness, the reach, the slip limit and a hash of the points, and with friction the
+  coefficient and the stick stiffness). Which points are closed, and how far they slid, follows from the displacement and is not stored. With
+  friction one thing does not follow from it: the elastic slip of the points, which says what shear they carry. ``keep_state`` adds it to the
+  last step (``CONTACT_FIELD``), and a stopped run with friction whose record does not name it is refused (``contact_state_missing``).
 * A run with load histories (``fea.nonlinear.timeline``) adds the histories it used and the length of the event to the marks of its loads and
   supports, and its record has the study type and ``step_value``, the time of the state in s: the steps of such a run are
   known by their time, and the load factor of the record is the fraction of the event. A run without a history has the marks and
@@ -52,6 +54,10 @@ from fea.nonlinear.models import PLASTIC_MODELS
 #: Element field on the last step of a stopped run with a plastic model: the plastic strain tensor at the
 #: integration points, (n_tets, n_ip, 6) in the order xx, yy, zz, xy, yz, zx (shear as e_ij).
 RESTART_FIELD = "plastic_strain_tensor_ip"
+#: Element field on the last step of a stopped run with friction: the elastic slip (m) of the contact points along the two directions in the
+#: face, (n_tets, m, 2). The points stand in their order, m to an element, and zeros fill the rest: the shape is that of an element field, but
+#: the values do not belong to the elements they stand at.
+CONTACT_FIELD = "contact_elastic_slip_ip"
 #: The groups of inputs a continued run must share with the run it goes on from, and what a refusal calls each.
 INPUT_GROUPS = {"loads": "the loads", "supports": "the supports", "contacts": "the contacts", "materials": "the materials"}
 #: Codes of the refusals of ``read_state``.
@@ -63,6 +69,8 @@ NO_STATE = "restart_no_state"
 MESH_MISMATCH = "restart_mesh_mismatch"
 STUDY_MISMATCH = "restart_study_mismatch"
 STATE_DAMAGED = "restart_state_damaged"
+#: Code of a stopped run with friction that did not keep the state of it (that of the driver: ``fea.nonlinear.contact.STATE_MISSING``).
+CONTACT_STATE_MISSING = "contact_state_missing"
 #: Code of the refusal of a study that asks to go on from a stopped run and for arc-length control (``fea.nonlinear.study``).
 WITH_ARC_LENGTH = "restart_with_arc_length"
 #: Code of the refusal of a value of the option that is no folder name (``fea.nonlinear.study``).
@@ -117,7 +125,7 @@ def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules:
     do when the part deforms, the stress-free temperature of a temperature field, the rules of the load integrals); it
     counts with the loads. ``materials`` are the materials given to the run, by body. ``ties`` is the tie plan of a run
     that ties bonded contacts between separate meshes (``tie_marks``); it counts with the contacts, and a run
-    without a tie has the mark it had before ties existed. ``sliding`` is how the contacts without friction were set up
+    without a tie has the mark it had before ties existed. ``sliding`` is how the contacts that open or slide were set up
     (``fea.nonlinear.contact.ContactSet.marks``); it counts with the contacts too, and a run without one has the mark it
     had. ``history`` is what the load histories of an event add to the marks of the "loads" and of the "supports"
     (``Timeline.marks``); a run without one has the marks it had. Increments, tolerances, output and solver settings are in
@@ -137,13 +145,31 @@ def input_marks(study: StudySpec, materials: Mapping[int, Material], load_rules:
     return {name: content_id(name, parts[name]) for name in INPUT_GROUPS}
 
 
+def _packed(elastic: np.ndarray, n_tets: int) -> np.ndarray:
+    """The elastic slip (n_points, 2) as the element field ``CONTACT_FIELD``."""
+    out = np.zeros((n_tets, max(1, -(-len(elastic) // n_tets)), 2))
+    out.reshape(-1, 2)[:len(elastic)] = elastic
+    return out
+
+
+def _unpacked(field: np.ndarray, n_points: int, n_tets: int) -> np.ndarray:
+    """The elastic slip from ``CONTACT_FIELD``. Raises ``ValueError`` for a field that ``_packed`` did not make."""
+    values = np.asarray(field, dtype=np.float64)
+    if values.shape != (n_tets, max(1, -(-n_points // n_tets)), 2):
+        raise ValueError(f"{CONTACT_FIELD} has the shape {values.shape}, which is not that of {n_points} points")
+    values = values.reshape(-1, 2)
+    if not np.isfinite(values).all() or values[n_points:].any():
+        raise ValueError(f"{CONTACT_FIELD} does not hold the elastic slip of {n_points} points")
+    return values[:n_points].copy()
+
+
 def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapping[str, str],
                event: tuple[str, float] | None = None, first_increment: tuple[float, bool] | None = None) -> tuple[dict[str, Any] | None, str]:
     """Put what a continuation needs on the result of a stopped run.
 
     Returns the record for ``summary["restart"]``, or ``None`` and the reason when this run cannot be continued.
-    The last step of ``nl`` gets ``RESTART_FIELD`` when the model is plastic. ``event`` is, for a run with load histories, the study
-    type and the time of the state in s, which the last step gets as its value afterwards. ``first_increment`` says of such a run at which
+    The last step of ``nl`` gets ``RESTART_FIELD`` when the model is plastic, and ``CONTACT_FIELD`` when a contact has friction.
+    ``event`` is, for a run with load histories, the study type and the time of the state in s, which the last step gets as its value afterwards. ``first_increment`` says of such a run at which
     fraction of the event its first increment from time zero ended and whether the part yielded in it; the run that goes on may have other
     increments and cannot find that out.
     """
@@ -166,6 +192,9 @@ def keep_state(nl: NonlinearResult, *, model: str, rule_points: int, marks: Mapp
         "inputs": dict(marks),
         "option": RESTART_OPTION,
     }
+    if state.contact_elastic is not None:
+        nl.steps[-1].elem_fields[CONTACT_FIELD] = _packed(state.contact_elastic, len(state.peeq))
+        record["contact_elastic_field"], record["contact_points"] = CONTACT_FIELD, len(state.contact_elastic)
     if event is not None:
         record["study_type"], record["step_value"] = event[0], float(event[1])
         if first_increment is not None:
@@ -184,12 +213,13 @@ def _other_mesh(there: Mapping[str, Any], mesh: Mesh) -> str:
 
 
 def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
-               marks: Mapping[str, str], study_type: str = StudyType.NONLINEAR_STATIC.value) -> tuple[NonlinearState, dict[str, Any]]:
+               marks: Mapping[str, str], study_type: str = StudyType.NONLINEAR_STATIC.value,
+               contact_points: int | None = None) -> tuple[NonlinearState, dict[str, Any]]:
     """The state a stopped run left in the stored result ``where``, for a run of ``model`` on ``mesh`` to go on from.
 
     ``where`` is the folder of the result (``<workspace>/results/<result id>``). ``marks`` are the ``input_marks`` of
-    the run that asks and ``study_type`` its type. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id``,
-    ``stored_as`` (the float type of the stored fields) and, for an event whose record has it, ``first_increment`` (see ``keep_state``). Raises ``NotFoundError``, ``InputError`` or
+    the run that asks and ``study_type`` its type. ``contact_points`` is the number of its contact points when a
+    contact has friction. Returns the state and what a note needs: ``load_factor``, ``folder``, ``result_id``, ``stored_as`` (the float type of the stored fields) and, for an event whose record has it, ``first_increment`` (see ``keep_state``). Raises ``NotFoundError``, ``InputError`` or
     ``NotSupportedError`` with one of the codes above when the result is not there or does not fit.
     """
     from fea.results import store, vtkhdf
@@ -258,6 +288,12 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
             details={"differs": [*(["study_type"] if kind != study_type else []), *(["model"] if record.get("model") != model else []),
                                  *(["integration_points"] if record.get("integration_points") != int(rule_points) else []), *groups]})
 
+    slips = record.get("contact_elastic_field") if contact_points is not None else None
+    if contact_points is not None and not slips:
+        raise InputError(
+            f"{RESTART_OPTION}: {name} is of a run with friction and does not hold the elastic slip of its contacts, so what shear they carried "
+            "when it stopped is not known", code=CONTACT_STATE_MISSING, hint=_FROM_THE_START)
+
     tensor = record.get("plastic_strain_field")
     shape = (mesh.n_tets, int(rule_points))
     try:
@@ -265,10 +301,13 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
         value = float(record.get("step_value", factor))  # the time of an event; a record without it names the step by its load factor
         following = record.get("next_increment")
         following = None if following is None else float(following)
-        step = vtkhdf.read_step(fields, -1, ["displacement", "plastic_strain_ip", *([str(tensor)] if tensor else [])])
+        step = vtkhdf.read_step(fields, -1, ["displacement", "plastic_strain_ip", *([str(tensor)] if tensor else []), *([str(slips)] if slips else [])])
         u = np.asarray(step.node_fields["displacement"], dtype=np.float64)
         peeq = np.asarray(step.elem_fields["plastic_strain_ip"], dtype=np.float64)
         plastic = np.asarray(step.elem_fields[str(tensor)], dtype=np.float64) if tensor else np.zeros((*shape, 6))
+        if slips and record.get("contact_points") != contact_points:
+            raise ValueError(f"it holds {record.get('contact_points')} contact points and this run has {contact_points}")
+        elastic = _unpacked(step.elem_fields[str(slips)], int(contact_points), mesh.n_tets) if slips else None
     except (FeaError, OSError, KeyError, TypeError, ValueError) as exc:
         raise InputError(f"{RESTART_OPTION}: the state in {name} cannot be read ({getattr(exc, 'message', None) or exc!r})",
                          code=STATE_DAMAGED, hint=f"the stored result is damaged or was changed by hand; {_FROM_THE_START}") from exc
@@ -284,7 +323,7 @@ def read_state(where: str | Path, mesh: Mesh, *, model: str, rule_points: int,
     if factor >= _FULL_LOAD:
         raise InputError(f"{RESTART_OPTION}: {name} is of a run that reached the full load: nothing is left to continue",
                          code=NOTHING_LEFT, hint=_FROM_THE_START)
-    state = NonlinearState(u.reshape(-1), plastic, peeq, load_factor=factor, next_increment=following, force_scale=force)
+    state = NonlinearState(u.reshape(-1), plastic, peeq, load_factor=factor, next_increment=following, force_scale=force, contact_elastic=elastic)
     about = {"load_factor": factor, "folder": str(folder), "result_id": doc.get("result_id"),
              "stored_as": str(storage.get("float_dtype") or "unknown")}
     first = record.get("first_increment")  # a record from before it was kept does not have it

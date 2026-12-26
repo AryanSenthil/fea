@@ -295,12 +295,17 @@ class Timeline:
                 out[path] = (start, end)
         return out
 
-    def start_left_out(self, first: float) -> dict[str, tuple[float, float]]:
+    def start_left_out(self, first: float, standing: Sequence[str] = ()) -> dict[str, tuple[float, float]]:
         """The items to name when the loads and moved supports together do not grow in proportion from time zero to ``first``, the fraction
         at which the first increment ends: their factors at both, by path. Empty when nothing acts at time zero, or when everything grows
         from there by one factor of at least 1: the run then goes through that state on its way. Judged together and not one by one, because
-        a load that stays while another one starts to act against it leaves behind a larger state than the run ever sees."""
+        a load that stays while another one starts to act against it leaves behind a larger state than the run ever sees.
+
+        ``standing`` names what has no history and acts in full from time zero on, as the overlap that a contact starts with: its factors are 1 and 1.
+        A constant load beside a ramp that adds to it in the same pattern is named too, although the run ends in the right state there: the factors
+        do not say which way the loads act."""
         pairs = {path: (float(self.factors[name](0.0)), float(self.factors[name](first))) for path, name in self.histories.items() if path in self.acting}
+        pairs.update({name: (1.0, 1.0) for name in standing})
         start, end = max(pairs.values(), key=lambda pair: abs(pair[0]), default=(0.0, 0.0))
         if start == 0.0:
             return {}

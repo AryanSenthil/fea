@@ -88,6 +88,32 @@ def test_the_joined_tangent_and_the_answers_are_those_of_the_host(card, case, mo
     assert [r.iterations for r in result.reports] == [r.iterations for r in host.reports]
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("where", ["with the contact", "of the elements", "in the middle of the run"])
+def test_a_card_without_room_for_the_tangent_hands_it_to_the_host(card, where, monkeypatch):
+    """The tangent goes through the host, the answer is that of the host, and the run says how often it happened."""
+    from fea.nonlinear.gpu_element import DeviceBlocks
+
+    mesh, spec, load = plain_case()
+    host, calls = cc.run(mesh, spec, f_ext=load), []
+    owner, name = (DeviceBlocks, "matrix") if where == "of the elements" else (ContactLink, "_join_on_card")
+    original = getattr(owner, name)
+
+    def crowded(self, *args):
+        calls.append(1)
+        if where != "in the middle of the run" or len(calls) == 2:
+            raise card.cuda.memory.OutOfMemoryError(1 << 30, 1 << 30)
+        return original(self, *args)
+
+    monkeypatch.setattr(owner, name, crowded)
+    result = on_card(mesh, spec, f_ext=load)
+    off = np.abs(result.u - host.u).max() / np.abs(host.u).max()
+    print(f"\nno room for the tangent {where}: {result.summary['tangents_through_host']} of {len(calls)} through the host, answers off by {off:.1e}")
+    assert off < ANSWER_TOL and [r.iterations for r in result.reports] == [r.iterations for r in host.reports]
+    assert len(calls) >= 2 and result.summary["tangents_through_host"] == (1 if where == "in the middle of the run" else len(calls))
+    assert "tangents_through_host" not in host.summary and result.summary["element_device"].startswith("cuda")
+
+
 def test_the_matrix_is_analysed_once_while_points_open_and_close(card):
     """A block that stands on an edge comes down: the set changes, the pattern stays."""
     mesh, held = cc.tilted(-1e-2)

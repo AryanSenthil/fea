@@ -901,3 +901,24 @@ Whole suite after this batch: 10612 passed, 5 failed, 5 skipped, 1 xfailed in 58
 
 More events carry the note about time 0 now, elastic ones too: any load that is constant from time 0 beside one that
 changes gets it, for example weight beside a ramped pressure.
+
+## As built: what the friction batch changed here
+
+Added on 2026-12-25. The second look of the friction batch took commit 8d10d97 as an export (92 bar runs and 24 runs with a
+contact for the check `load_at_time_zero`, 12 chains of stopped and continued runs). The repair of that batch fixed what it
+found.
+
+- **A starting overlap of a contact acts in full from time 0 (should fix).** It has no factor, so nothing was said when a
+  support relieved it within the first increment: the end plastic strain was 4.03e-4, 7.06e-4 and 8.68e-4 at first
+  increments of 0.25, 0.1 and 0.02. In an event, a contact whose starting overlap is above 1e-6 of an edge now counts as an
+  item with the factors 1 and 1 (`Timeline.start_left_out(first, standing)`). It is named beside the loads and supports, and
+  `load_at_time_zero` warns. In a run without a time axis nothing warns; that is open.
+- **Wording (nit).** For a continued run whose record names the first increment, the text ends at "in the stopped run this
+  one goes on from". The words "at the latest" stay for the case where only a bound is known.
+- **A known false alarm.** A constant load beside a ramp that adds to it in the same pattern is warned of too, although the
+  run ends in the right state: the factors do not say which way the loads act.
+- **Equilibrium of a part on which nothing acts.** Where loads and reactions are below 1e-4 of the force that the run
+  converged against (`ROUND_OFF_FORCE` in `study.py`), the equilibrium check judges them against that force. Before, a free
+  part that a change of temperature only expands failed the check on round-off reactions of 1e-11 N.
+- **What held.** No load case with a different end state was silent in the 92 bar runs. The extra solve of the check changes
+  no field (46 of 46 runs bit for bit). `first_increment` survives two stops in all 12 chains.

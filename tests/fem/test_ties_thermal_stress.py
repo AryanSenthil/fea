@@ -144,6 +144,34 @@ def test_temperatures_that_are_solved_for_do_not_cross_a_tie():
     assert type(ties.build_tied_constraints(mesh, plain, require_restraint=False)) is Constraints
 
 
+def test_a_tie_beside_a_sliding_contact_and_a_temperature():
+    """Three blocks, one joint tied and one that slides, in either order. Without a caller for the sliding contact that one is refused; with one the
+    tie is judged as if it stood alone, under its own number, and a sliding contact alone is nothing that a tie builder refuses."""
+    mesh = heat.stack([(2, 2, 1), (3, 3, 1), (2, 2, 1)], (0.01, 0.01, 0.01))
+    joints = [((heat.Z_HIGH,), (6 + heat.Z_LOW,)), ((6 + heat.Z_HIGH,), (12 + heat.Z_LOW,))]
+    supports = [side_rollers(3), rollers(heat.Z_LOW, 12 + heat.Z_HIGH)]
+    for tied in (0, 1):
+        contacts = [tc.bonded(*joint).model_copy(update={} if k == tied else {"kind": "frictionless"}) for k, joint in enumerate(joints)]
+        for kind in ("thermal", "thermal_stress"):
+            study = tc.tie_study(contacts, bodies=(1, 2, 3), supports=supports, study_type=kind)
+            problem = ties.unsupported(study, mesh)
+            assert problem.code == "contact_not_supported" and problem.details == {"contact": 1 - tied}
+            problem = ties.unsupported(study, mesh, sliding_elsewhere=True)
+            assert problem.code == "thermal_tie_not_supported" and problem.kind is NotSupportedError and problem.details == {"contact": tied}
+            smooth = study.model_copy(update={"contacts": [contacts[1 - tied]]})
+            assert ties.unsupported(smooth, mesh, sliding_elsewhere=True) is None and ties.unsupported(smooth, mesh).code == "contact_not_supported"
+        assert ties.unsupported(study, mesh, given_temperature=True, sliding_elsewhere=True) is None
+        # what may run runs: heated blocks of which the tied pair grows as one piece from the wall it stands on, and the third one from the other wall
+        constraints = ties.build_tied_constraints(mesh, study, require_restraint=False, sliding_elsewhere=True)
+        assert isinstance(constraints, TiedConstraints) and len(constraints.ties) == 1
+        pair = study.model_copy(update={"contacts": [contacts[tied]]})
+        s = heat.thermal_stress(mesh, pair, {body: STEEL for body in (1, 2, 3)}, np.full(mesh.n_nodes, RISE))
+        want = ALPHA * RISE * mesh.nodes
+        above = np.concatenate([heat.body_nodes(mesh, body) for body in ((3,) if tied == 0 else (2, 3))])
+        want[above, 2] -= ALPHA * RISE * 0.03
+        assert np.abs(s.stress).max() <= EXACT * E * ALPHA * RISE and np.abs(s.displacement - want).max() <= EXACT * ALPHA * RISE * 0.03
+
+
 # ------------------------------------------------------------------------------------- conduction across a tie
 HOT, COLD = 400.0, 300.0
 HEIGHTS = (0.01, 0.015)

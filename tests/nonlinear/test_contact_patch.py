@@ -42,7 +42,7 @@ def test_a_uniform_pressure_passes_a_contact(model, turn, following):
         opening = step.node_fields["contact_opening"][side]
         assert np.allclose(opening, opening[0], rtol=1e-9, atol=0.0) and opening[0] == pytest.approx(-row["max_overlap"], rel=1e-9)
         assert row["following"] == following and row["status"] == "closed" and row["max_pressure"] == pytest.approx(pressure, rel=UNIFORM_TOL)
-        assert row["roughness"] < UNIFORM_TOL and row["slip_over_edge"] < 1e-9
+        assert row["pressure_force_share"] == pytest.approx(1.0, rel=UNIFORM_TOL) and row["roughness"] < UNIFORM_TOL and row["slip_over_edge"] < 1e-9
 
 
 @pytest.mark.parametrize("following", ["a", "b"])
@@ -130,6 +130,34 @@ def _node_gaps(mesh, u, side: int, other: int) -> np.ndarray:
     return at[nodes, 2] - np.einsum("na,na->n", shape, at[tris[under], 2])
 
 
+def field_force(contacts, u, nodal) -> float:
+    """The sum over the points of the nodal pressure, by the functions of the mean, times the present area (N)."""
+    from fea.fem.ties import TRI6_MODIFY
+
+    at_points = np.einsum("na,na->n", contacts.shape @ TRI6_MODIFY.T, nodal[contacts.nodes])
+    return float((contacts.weight * contacts._area_ratio(u) * at_points).sum())
+
+
+@pytest.mark.parametrize(("inner", "outer", "following"), [((2, 5, 2), (3, 8, 3), "auto"), ((3, 16, 3), (3, 11, 2), "b"), ((3, 6, 3), (4, 8, 4), "a")])
+@pytest.mark.parametrize("model", ["linear_elastic", "svk"])
+@pytest.mark.parametrize("pressure", [1e6, 1e7, 1e8])
+def test_lightly_loaded_rings_show_a_pressure(pressure, model, inner, outer, following):
+    """Curved faces under a light load touch inside their facets, and every node can be farther open than the largest overlap: the field
+    was zero everywhere under a force of 157 N. A contact that presses shows a pressure, most of its force is in the field, and
+    ``pressure_force_share`` says how much. Measured: 0.72 to 1.004."""
+    mesh = cc.rings(inner, outer)
+    spec = cc.study([Frictionless(faces=faces(*cc.PLANES))], [cc.touching((cc.INNER_SIDE,), (cc.OUTER_SIDE,))])
+    contacts = cc.contact_set(mesh, spec, finite=model == "svk", following=following)
+    result = cc.run(mesh, spec, model=model, contacts=contacts, f_ext=pressure_vector(mesh, cc.BORE_FACE, pressure), steps=cc.steps_of(1.0))
+    u, (row,) = result.u.reshape(-1), result.steps[-1].meta["contacts"]
+    nodal = np.nan_to_num(result.steps[-1].node_fields["contact_pressure"])
+    force = float((contacts.weight * contacts.pressure(contacts.gap(u))).sum())
+    held = field_force(contacts, u, nodal) / force
+    print(f"\n{pressure:.0e} Pa, {model}: closed {row['n_closed']} of {row['n_points']}, force {force:.4g} N, shown {held:.4f}, largest {row['max_pressure']:.3g} Pa")
+    assert row["n_closed"] > 0 and 0.0 < row["max_pressure"] <= row["max_point_pressure"] and nodal.min() == 0.0
+    assert row["pressure_force_share"] == pytest.approx(held, rel=1e-12) and 0.7 < held < 1.01
+
+
 @pytest.mark.parametrize("following", ["a", "b"])
 @pytest.mark.parametrize(("rise", "lower", "upper"), [(2e-6, (4, 4, 2), (6, 6, 2)), (2e-6, (6, 6, 2), (4, 4, 2)), (3e-5, (3, 3, 2), (5, 5, 2))])
 def test_a_dome_presses_where_it_touches_and_nowhere_pulls(rise, lower, upper, following):
@@ -146,3 +174,6 @@ def test_a_dome_presses_where_it_touches_and_nowhere_pulls(rise, lower, upper, f
     far = gap > 1.001 * row["max_overlap"]
     assert far.sum() > 5 and nodal[far].max() == 0.0 and np.nanmin(nodal) == 0.0
     assert np.nanmax(nodal) == row["max_pressure"] <= row["max_point_pressure"]
+    # what was taken away at the open nodes is missing in the field, and the row says so
+    assert row["pressure_force_share"] == pytest.approx(field_force(contacts, result.u.reshape(-1), np.nan_to_num(result.steps[-1].node_fields["contact_pressure"]))
+                                                        / abs(row["force"][2]), rel=1e-6) and 0.85 < row["pressure_force_share"] < 1.0

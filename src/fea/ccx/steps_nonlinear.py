@@ -36,6 +36,8 @@ What each study type becomes (CalculiX 2.24 manual; every statement marked "meas
   contact count criterion); with a starting gap of 0.1 micrometre the run goes through and the contact
   force is right (p A, then 2 p A after the reflection), but CalculiX's impact rules shrink the
   increments about tenfold. Bonded contact as ``*TIE`` runs in dynamics without trouble.
+* A part that only a contact can hold, with no contact point closed at the start, gets a start position in touch in the two
+  static types (``fea.ccx.contact_start`` says why and what was measured).
 * Large deformation is ``NLGEOM`` on ``*STEP``; without it ``NLGEOM=NO`` is written so nothing switches
   it on behind the owner's back. With ``NLGEOM`` a pressure follows the deforming face; forces keep their
   direction.
@@ -70,6 +72,7 @@ from fea.ccx.bc import (
 )
 from fea.ccx.contact import ContactOptions, contact_cards, contact_options, plan_contacts
 from fea.ccx.contact import refused as refused_contacts
+from fea.ccx.contact_start import start_cards, start_motions
 from fea.ccx.refusal import WRONG_WRITER, Refusal, raise_first
 from fea.core.errors import InputError, NotSupportedError
 from fea.core.materials import Material
@@ -83,6 +86,7 @@ from fea.core.study import (
     StudyType,
     TemperatureChange,
 )
+from fea.fem.loads import amplitude_factor
 
 log = logging.getLogger(__name__)
 
@@ -554,6 +558,18 @@ def _contact(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material], co
     return model, step, opts
 
 
+def _start(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material], opts: ContactOptions, first_time: float | None = None) -> str:
+    """Cards that put a part only a contact can hold into touch before the first iteration; empty when every part is held.
+
+    ``first_time`` is the end of the first increment of an event: the loads of that time say which way a loose part goes.
+    """
+    def factor(load: Any) -> float:
+        name = getattr(load, "amplitude", None)
+        return amplitude_factor(study, name, first_time) if name else 1.0
+
+    return start_cards(start_motions(study, mesh, materials, factor, opts))
+
+
 def is_linear_model(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material],
                     contact: ContactOptions | None = None) -> bool:
     """True when nothing in the model is nonlinear: no large deformation, no plasticity, no contact pair.
@@ -598,7 +614,7 @@ def _nonlinear_static(study: StudySpec, mesh: Mesh, materials: Mapping[int, Mate
         controls_cards(ctl, face_to_face_contact=bool(contact_step) and contact_opts.type == "surface_to_surface"),
         bc.step, output_cards(study, materials, ctl, parameters=parameters, contact_step=contact_step), "*END STEP\n",
     ]
-    return _assemble([bc.model, contact_model], step)
+    return _assemble([bc.model, contact_model, _start(study, mesh, materials, contact_opts)], step)
 
 
 def nonlinear_static_step(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material], *,
@@ -630,7 +646,9 @@ def _quasi_static(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material
         controls_cards(ctl, face_to_face_contact=bool(contact_step) and contact_opts.type == "surface_to_surface"),
         bc.step, output_cards(study, materials, ctl, parameters=parameters, contact_step=contact_step), "*END STEP\n",
     ]
-    return _assemble([amplitude_cards(study), time_point_cards(times), bc.model, contact_model], step)
+    first = study.transient.initial_increment or study.nonlinear.initial_increment * duration
+    start = _start(study, mesh, materials, contact_opts, min(float(first), times[0]))
+    return _assemble([amplitude_cards(study), time_point_cards(times), bc.model, contact_model, start], step)
 
 
 def _linear_event(study: StudySpec, mesh: Mesh, materials: Mapping[int, Material], ctl: NonlinearControls,

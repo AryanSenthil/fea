@@ -20,13 +20,18 @@ refuses rather than approximates. ``run_nonlinear_study`` maps the contract onto
   (``fea.fem.ties.unsupported``); what it refuses keeps its own code when it is all that stands in the way. A gap that
   varies over the joint is refused where the bodies can turn far (``tie_shift_large_rotation``). The summary then holds
   ``ties`` (one entry per tie, measured by the tie builder) and ``tie`` (the unknowns and the tangent of the driver);
-* contact without friction: refused, unless the study gives ``solver.extra["nl_contact_method"] = "stiffness"``. Then every
-  frictionless contact is solved here (``fea.nonlinear.contact``): the sides press on each other through a stiff layer, part, and slide a
+* contact that opens or slides, without friction or with it: refused, unless the study gives ``solver.extra["nl_contact_method"] = "stiffness"``.
+  Then every such contact is solved here (``fea.nonlinear.contact``): the sides press on each other through a stiff layer, part, and slide a
   small part of an element. ``plan_contacts`` alone judges them, for ``supported`` and for the run, and a refusal keeps its code when the
   contacts are all that stands in the way. With a mesh the rigid motions are counted too: one that is free even with every contact
   closed is refused (``contact_free_motion``), one that contact alone holds is a note. The supports are then built without the contacts.
   The steps have the node fields ``contact_pressure`` and ``contact_opening``, ``meta["contacts"]`` and the summary (``contact``, for an
   event ``contact_history``) what the two sides do to each other, and the checks ``contact_force_balance`` and ``contact_slip`` grade it;
+* friction: a ``frictional`` contact holds by a stick stiffness up to its coefficient times the pressure and slides at that limit. The answer
+  depends on the order of the loads. The steps then have ``contact_shear`` (Pa, on the following side) and ``contact_slip`` (m) too, the rows
+  the friction force and the areas that stick and slide, and ``meta["sliding_share"]`` and the summary the share of the friction limit in
+  use where friction alone holds a body. ``contact_stick_stiffness`` warns when the stick stiffness shapes the answer and
+  ``contact_near_sliding`` when little friction is left. A run whose loads need more friction than there is stops with ``contact_slides``;
 * increments, tolerances and method: ``NonlinearOptions`` (the increments, ``large_deformation``, ``plasticity``,
   ``residual_tolerance``, ``correction_tolerance``, ``max_iterations``, ``arc_length``, ``pressure``,
   ``load_stiffness``). The last six may also come as ``solver.extra["nl_<name>"]`` (older studies), not both ways;
@@ -69,7 +74,7 @@ Nothing converged is lost: ``error.partial`` is the ``ResultSet`` of the converg
 ``details["time_reached"]`` in seconds and ``details["event_fraction"]`` instead of ``last_load_factor``, and its message names the time.
 
 A stopped run can be continued (``fea.nonlinear.restart``). The last step of ``error.partial`` is the state the run
-stopped in, with the plastic strain tensor at the integration points for a plastic model, and
+stopped in, with the plastic strain tensor at the integration points for a plastic model and the elastic slip of a contact with friction, and
 ``summary["restart"]`` says where on the load path it is and which inputs it belongs to. Once that result is stored,
 a run of the same study on the same mesh goes on from it with ``solver.extra["nl_restart_from"]``, the folder of the
 stored result: another mesh, other loads, supports, contacts, materials, model or integration rule are refused by
@@ -166,6 +171,9 @@ PROGRESS_SETUP = 0.03
 PROGRESS_SOLVE_END = 0.97
 #: Check names shared with the linear in-house path.
 CHECK_EQUILIBRIUM = "equilibrium"
+#: Loads and reactions below this share of the force that the run converged against are round-off (a part that a change of temperature leaves
+#: free: that force is then the floor below which the driver counts a force as zero). A tenth of what the gate allows.
+ROUND_OFF_FORCE = 1.0e-4
 CHECK_RESTRAINT = "rigid_body_restraint"
 #: ``NewtonControls`` fields without a default value that take a whole number (the others take a positive number).
 _WHOLE_NUMBER_FIELDS = frozenset({"arc_increments"})
@@ -182,11 +190,37 @@ CONTACT_FORCE_TOL = 1.0e-9
 #: Scatter of the point pressures about the nodal ones, over the mean pressure: above it the mesh is too coarse for the shape of the
 #: faces (measured: 0.03 on rings with a fair mesh, 0.04 to 0.08 on a ball on a flat, 6 on curved faces meshed with straight edges).
 CONTACT_ROUGHNESS_WARN = 0.25
+#: The nodal pressures that are shown leave out more than this share of the contact force, or add as much: said in a note.
+PRESSURE_FORCE_SAID = 0.05
+#: An overlap that a contact starts with counts as a load of time zero above this share of an element edge.
+START_OVERLAP_SAID = 1.0e-6
+#: Checks of a run with friction: how soft a sticking joint is beside the parts, and how much of the friction is used.
+CHECK_STICK = "contact_stick_stiffness"
+CHECK_NEAR_SLIDING = "contact_near_sliding"
+#: The shear modulus over the stick stiffness times the edge length of the contact mesh: a sticking joint gives in shear as much as this
+#: share of an edge of the softer part. The default stick stiffness gives 0.038 for steel.
+STICK_GIVE_WARN = 0.1
+#: Above this share of the friction limit the movement depends on the size of the increments by several per cent.
+NEAR_SLIDING_WARN = 0.95
+#: The moment that friction across a starting gap leaves over with small deformation is said above this share of force times size.
+GAP_MOMENT_SAID = 1.0e-6
+#: A joint counts as curved when the normals of its other side differ by more than this from the mean one.
+CURVED = 1.0e-6
+#: The stick stiffness that CalculiX takes by itself, over its contact stiffness (``ccx_contact_stick_slope_ratio``).
+CCX_STICK_RATIO = 0.01
 #: Units of the numbers in ``summary["contact"]`` and ``summary["contact_history"]``.
 CONTACT_UNITS = {"time": "s", "pair_force": "N", "force": "N", "force_b": "N", "peak_force": "N", "max_pressure": "Pa", "max_point_pressure": "Pa",
-                 "max_overlap": "m", "min_gap": "m", "closed_area": "m^2", "max_slip": "m", "slip_over_edge": "1", "stiffness": "Pa/m", "edge": "m", "reach": "m", "roughness": "1"}
+                 "max_overlap": "m", "min_gap": "m", "closed_area": "m^2", "max_slip": "m", "slip_over_edge": "1", "stiffness": "Pa/m", "edge": "m", "reach": "m", "roughness": "1",
+                 "pressure_force_share": "1"}
+#: What a run with friction adds to them, with the units of the two fields of its steps.
+FRICTION_UNITS = {"friction": "1", "stick_stiffness": "Pa/m", "friction_force": "N", "friction_force_b": "N", "max_shear": "Pa", "sticking_area": "m^2",
+                  "sliding_area": "m^2", "friction_used": "1", "max_elastic_slip": "m", "sliding_share": "1", "max_sliding_share": "1",
+                  "max_sliding_share_beside_open": "1",
+                  "contact_shear": "Pa", "contact_slip": "m"}
 #: The study types this path runs.
 STUDY_TYPES = (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC)
+#: Start of the contact keys that only a contact with friction reads.
+STICK_PREFIX = CONTACT_PREFIX + "stick_"
 #: Code of a wrong or idle contact option (``fea.nonlinear.contact.OPTION``).
 CONTACT_OPTION_CODE = "contact_option"
 #: What a refusal of the contacts, by its code, says already: an input of ``added_inputs``, or the type of the study.
@@ -215,7 +249,7 @@ class Plan:
     restart_error: FeaError | None = None  # what is wrong with that request itself; its message is in ``problems`` too
     ties: bool = False  # the study gives ``nl_tie_method``: bonded contacts between separate meshes are tied here
     tie_error: FeaError | None = None  # why they cannot be tied, or not under arc-length control (``_contact_problems``)
-    contacts: bool = False  # the study gives ``nl_contact_method``: its contacts without friction are solved here
+    contacts: bool = False  # the study gives ``nl_contact_method``: its contacts that open or slide are solved here
     contact_options: dict[str, Any] = dataclasses.field(default_factory=dict)  # fields of ``fea.nonlinear.contact.ContactOptions``
     contact_error: FeaError | None = None  # the first thing that stops them, options included
     contact_problems: int = 0  # how many of the problems are about them
@@ -282,8 +316,9 @@ def _read_contact_options(plan: Plan, given: Mapping[str, Any]) -> None:
     if not plan.contacts:  # a key at its default says nothing
         idle = sorted(key for key, value in others.items() if value != EXTRA_OPTIONS[key][0])
         if idle:
+            kind = "frictional" if all(key.startswith(STICK_PREFIX) for key in idle) else "frictionless"
             wrong(f"{', '.join(idle)} {'applies' if len(idle) == 1 else 'apply'} only with {CONTACT_OPTION}: set {CONTACT_OPTION} to '{CONTACT_METHOD}' "
-                  "to solve frictionless contacts in this solver", f"set {CONTACT_OPTION}, or take the other contact keys out of solver.extra")
+                  f"to solve {kind} contacts in this solver", f"set {CONTACT_OPTION}, or take the other contact keys out of solver.extra")
         return
     if given[CONTACT_OPTION] != CONTACT_METHOD:
         wrong(f"{CONTACT_OPTION} must be '{CONTACT_METHOD}', got {given[CONTACT_OPTION]!r}",
@@ -301,6 +336,9 @@ def _read_contact_options(plan: Plan, given: Mapping[str, Any]) -> None:
     if others.get("nl_contact_stiffness") is not None and others.get("nl_contact_stiffness_factor", 10.0) != EXTRA_OPTIONS["nl_contact_stiffness_factor"][0]:
         wrong("nl_contact_stiffness and nl_contact_stiffness_factor both set the contact stiffness, and the first would win",
               "give one of the two")
+    stick, ratio = "nl_contact_stick_stiffness", "nl_contact_stick_ratio"
+    if others.get(stick) is not None and others.get(ratio, EXTRA_OPTIONS[ratio][0]) != EXTRA_OPTIONS[ratio][0]:
+        wrong(f"{stick} and {ratio} both set the stick stiffness, and the first would win", "give one of the two")
 
 
 def plan_study(study: StudySpec, controls: NewtonControls | None = None) -> Plan:
@@ -487,7 +525,7 @@ def _sliding_problems(study: StudySpec, mesh: Mesh | None, materials: Mapping[in
         stand_in = Material(name="stand-in", youngs_modulus=1.0e11, poisson_ratio=0.3, density=1.0e3)
         table = {int(body): (materials or {}).get(int(body), stand_in) for body in mesh.body_ids()}  # a missing one is said elsewhere
     plans = plan_contacts(mesh if plan.contact_error is None else None, study, table, finite=_large(study, plan),
-                          options=plan.contact_options if plan.contact_error is None else None)
+                          options=plan.contact_options if plan.contact_error is None else None, friction=True)  # the state of the friction is stored (``keep_state``)
     errors = [item.problem.error() for item in plans if item.problem is not None]
     if plan.controls.arc_length and any(item.index >= 0 for item in plans) and not any(error.code == ARC_LENGTH for error in errors):
         errors.append(arc_length_refusal())  # the caller's controls ask for it, not the study
@@ -707,8 +745,8 @@ def supported(study: StudySpec, *, mesh: Mesh | None = None, materials: Mapping[
     without a thermal expansion coefficient); ``run_nonlinear_study`` asks again with both. A bonded contact between
     separate meshes is a "no" unless the study gives ``nl_tie_method``; with it the answer is that of the tie builder
     for this mesh (``fea.fem.ties.unsupported``), which builds the ties to give it and keeps them for the run. Under
-    arc-length control it is also a "no" when the tied nodes follow a face with a prescribed displacement. A contact without
-    friction is a "no" unless the study gives ``nl_contact_method``; with it the answer is that of ``fea.nonlinear.contact`` for this
+    arc-length control it is also a "no" when the tied nodes follow a face with a prescribed displacement. A contact that
+    opens or slides is a "no" unless the study gives ``nl_contact_method``; with it the answer is that of ``fea.nonlinear.contact`` for this
     mesh, the count of the free rigid motions included. ``refusal`` gives the same answer as the error of the run, with its code.
 
     A study that asks to go on from a stopped run (``nl_restart_from``) and cannot is not answered but refused, with the
@@ -890,12 +928,13 @@ def _event_loads(mesh: Mesh, timeline: Timeline, materials: Mapping[int, Materia
 
 # --------------------------------------------------------------------------------------- checks and summary
 def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deformed: bool, *,
-                       event: tuple[float, list[np.ndarray]] | None = None) -> Check | None:
+                       event: tuple[float, list[np.ndarray]] | None = None, scale: float = 0.0) -> Check | None:
     """Applied loads against support reactions at one step: force, and moment about the part's centre.
 
     With large deformation the moments are taken on the deformed shape, where the balance holds. ``event`` is the fraction of the event
     at this step, and the nodal forces of the event to measure by: the loads at every corner of the histories and the reactions of every kept
-    step. An unloaded part has round-off loads and round-off reactions, and their ratio says nothing.
+    step. An unloaded part has round-off loads and round-off reactions, and their ratio says nothing. ``scale`` is the force that the run
+    converged against: it is the measure where loads and reactions are round-off beside it (``ROUND_OFF_FORCE``).
     """
     try:
         from fea.studies.gates import equilibrium_gate, nodal_resultant
@@ -910,6 +949,8 @@ def _equilibrium_check(mesh: Mesh, step: ResultStep, applied: np.ndarray, deform
     reference = load_size if load_size > 0.0 else reacted_size
     if event is not None:
         reference = max(load_size, reacted_size, *(nodal_resultant(points, force, about)[1] for force in event[1]))
+    if reference < ROUND_OFF_FORCE * scale:
+        reference = scale
     check = equilibrium_gate(load, reacted, reference_magnitude=reference,
                              length_scale=float(np.linalg.norm(hi - lo)))
     details = {"applied_force": load[:3].tolist(), "applied_moment": load[3:].tolist(),
@@ -1136,7 +1177,7 @@ class _Run:
         return out + self._sliding_notes()
 
     def _sliding_notes(self) -> list[str]:
-        """How the contacts without friction are solved, and what they alone hold."""
+        """How the contacts that open or slide are solved, and what they alone hold."""
         if self.sliding is None:
             return [f"{CONTACT_OPTION} is set and the study has no contact that can open or slide: nothing was added"] if self.plan.contacts else []
         out = []
@@ -1149,6 +1190,17 @@ class _Run:
                 f"{item.following} ({why}) are measured against side {'a' if item.following == 'b' else 'b'}. The stiffness is {item.stiffness:.4g} Pa/m ({of}); "
                 f"the sides overlap by the pressure over it. Faces up to {item.reach:.3g} m apart at the start are paired")
             out += item.notes
+            if item.friction > 0.0:
+                how = "set by an option" if item.stick_given else "the default"
+                out.append(
+                    f"contact {item.index} has friction with the coefficient {item.friction:g}: a point that presses holds along the face up to that "
+                    f"share of its pressure and slides at it. A sticking joint gives by the shear over the stick stiffness {item.stick_stiffness:.4g} Pa/m, "
+                    f"{item.stick_stiffness / item.stiffness:.3g} times the contact stiffness ({how}). CalculiX takes {CCX_STICK_RATIO:g} times by default and "
+                    f"then gives more before it slides: compare the two engines with the same one ({STICK_PREFIX}stiffness here, ccx_contact_stick_slope there)")
+        if self.sliding.has_friction:
+            out.append("with friction the answer depends on the order of the loads, and between two increments every point is taken to move straight. "
+                       "The field contact_shear is the shear traction on the side with the points, and the field contact_slip its movement along the other "
+                       "side since the start, with the elastic part (both in global axes); the check contact_slip compares the largest slide with an element edge")
         out.append("the contact stiffness is a number of the method, and CalculiX takes another one by default: compare the two engines with the same one "
                    f"({CONTACT_PREFIX}stiffness here, ccx_contact_normal_stiffness there)")
         if self.plan.contact_motions is not None and self.plan.contact_motions.note:
@@ -1159,7 +1211,7 @@ class _Run:
         """The marks of the inputs that a run going on from this one must share (``fea.nonlinear.restart``).
 
         A run that ties bonded contacts has its tie plan among them, so its map is built here if it was not yet. A run with contact has
-        the way each contact was set up among them.
+        the way each contact was set up among them, the coefficient and the stick stiffness of friction included.
         """
         bodies = {int(b) for b in self.mesh.body_ids()}
         return input_marks(self.study, {b: m for b, m in self.materials.items() if int(b) in bodies},
@@ -1186,7 +1238,8 @@ class _Run:
     def continue_from(self, where: str) -> NonlinearState:
         """Read the state of the stopped run stored in the folder ``where`` and note that this run goes on from it."""
         state, about = read_state(where, self.mesh, model=self.model, rule_points=self.plan.rule_points, marks=self.marks(),
-                                  study_type=StudyType(self.study.type).value)
+                                  study_type=StudyType(self.study.type).value,
+                                  contact_points=self.sliding.n_points if self.sliding is not None and self.sliding.has_friction else None)
         self.start, self.continued = float(state.load_factor), about
         self.started_plastic = bool(np.any(state.peeq > 0.0))
         self.notes.append(
@@ -1238,12 +1291,14 @@ class _Run:
             first, yielded = min(self.start, *(t for t in timeline.corners if t > 0.0)), self.started_plastic
         else:
             return None
-        named = timeline.start_left_out(first)
+        overlaps = [] if self.sliding is None else [f"contacts[{item.index}] (its starting overlap)" for item in self.sliding.plans
+                                                     if item.start_overlap > START_OVERLAP_SAID * item.edge]
+        named = timeline.start_left_out(first, overlaps)
         if not named:
             return None
         seconds = timeline.time(first)
         at = ("in this run" if self.continued is None else "at the latest, in the stopped run this one goes on from" if known is None else
-              "in the stopped run this one goes on from; a load that is to count must act by then at the latest")
+              "in the stopped run this one goes on from")
         falls = set(named) & set(timeline.passed_over(first))
         why = ("A factor that falls from time 0 is therefore never applied at its value there" if falls else
                "What acts at time 0 is therefore never applied alone: all loads go straight from zero to their values at that time")
@@ -1289,7 +1344,66 @@ class _Run:
         check = _restraint_check(self.constraints) if self.constraints is not None else None
         if check is None or self.sliding is None or not check.value:
             return check
-        return check.model_copy(update={"message": f"{check.message} Contact holds them, as long as it is closed."})
+        text = "Contact holds them, as long as it is closed."
+        if self.plan.contact_motions is not None and self.plan.contact_motions.by_friction:
+            text = f"Contact holds them, as long as it is closed and friction can carry the loads along it ({'; '.join(self.plan.contact_motions.by_friction)})."
+        return check.model_copy(update={"message": f"{check.message} {text}"})
+
+    def _stick_check(self) -> Check:
+        """How much a sticking joint gives in shear beside the softer of its parts."""
+        worst, named = 0.0, None
+        for item in self.sliding.plans:
+            if item.friction > 0.0:
+                tris = self.mesh.face_tris([*item.faces_a, *item.faces_b])
+                bodies = np.unique(self.mesh.tet_body[self.mesh.tri_tet[tris]])
+                shear = min(self.materials[int(b)].youngs_modulus / (2.0 * (1.0 + self.materials[int(b)].poisson_ratio)) for b in bodies)
+                give = shear / (item.stick_stiffness * item.edge)
+                if give > worst:
+                    worst, named = give, item
+        text = (f"A sticking joint gives in shear as much as {worst:.2g} of an element edge of the softer part (contact {named.index}, stick stiffness "
+                f"{named.stick_stiffness:.3g} Pa/m).")
+        if worst > STICK_GIVE_WARN:
+            text += (" That is soft enough to shape the small movements before a joint slides, and how the shear spreads over it: the stick stiffness is a "
+                     f"number of the method, so raise {STICK_PREFIX}stiffness or {STICK_PREFIX}ratio unless the softness is meant.")
+        return Check(name=CHECK_STICK, status="warn" if worst > STICK_GIVE_WARN else "pass", value=worst, limit=STICK_GIVE_WARN, message=text)
+
+    def _sliding_check(self, steps: list[ResultStep], increments: int) -> Check:
+        """How much of the friction the loads use: ``sliding_share`` where friction alone holds a body, with the contacts left out that are open
+        in that step, else ``friction_used``. The largest of the kept steps, because a movement near the limit stays in the state."""
+        shares = [(float(step.meta[name]), step, name != "sliding_share") for step in steps for name in ("sliding_share", "sliding_share_beside_open") if name in step.meta]
+        if shares:
+            value, step, beside = max(shares, key=lambda item: item[0])
+            text = f"The loads use at most {value:.3g} of what friction can hold, on the motions that friction alone holds ({step.label})."
+            if beside:
+                numbers = ", ".join(str(index) for index in step.meta["open_contacts"])
+                text += f" Contact(s) {numbers} would hold it too but are open there: they catch the body only after it has slid across the gap."
+            if value > NEAR_SLIDING_WARN:
+                text += (f" The body is about to slide. The movement so close to the limit depends on the size of the increments, by several per cent and more "
+                         f"with fewer of them; this run had {increments}. Run it again with smaller increments before the displacement is used. ")
+                text += "The share rests on the pressures of this state and is no safety factor: a load that tilts the body changes them as it grows."
+        else:
+            rows = [(float(row.get("friction_used", 0.0)), row["contact"], step) for step in steps for row in step.meta["contacts"]]
+            value, index, step = max(rows, key=lambda item: item[0])
+            text = (f"Friction alone holds no body here, so this is the shear in contact {index} over the most its friction can carry (friction_used): at most "
+                    f"{value:.3g} ({step.label}).")
+            if value > NEAR_SLIDING_WARN:
+                text += " The contact slides over its whole area there. What still guides the bodies along it are the supports and the other contacts, as far as those are closed."
+        return Check(name=CHECK_NEAR_SLIDING, status="warn" if value > NEAR_SLIDING_WARN else "pass", value=value, limit=NEAR_SLIDING_WARN, message=text)
+
+    def _gap_moment(self, nl: NonlinearResult) -> str:
+        """What to say of the moment that friction leaves over with small deformation, where the sides started apart; "" when it is nothing.
+
+        The two sides then pull on each other at their undeformed places, which do not lie on one point."""
+        if self.sliding.finite or nl.state.contact_elastic is None or not nl.steps:
+            return ""
+        u = np.asarray(nl.state.u, dtype=np.float64).reshape(-1)
+        force = -self.sliding.evaluate(u, tangent=False, state=self.sliding.first_state(u, nl.state.contact_elastic)).force.reshape(-1, 3)
+        moment, size = np.cross(self.mesh.nodes, force).sum(axis=0), float(np.linalg.norm(force, axis=1).sum())
+        lo, hi = self.mesh.bbox()
+        if not np.linalg.norm(moment) > GAP_MOMENT_SAID * size * float(np.linalg.norm(hi - lo)):
+            return ""
+        return (f"with small deformation friction acts where the faces lay at the start. They did not lie on each other there, which leaves a moment of "
+                f"({', '.join(f'{value:.4g}' for value in moment)}) N m that no support takes: the equilibrium check sees it. With large deformation there is none")
 
     def _contact(self, nl: NonlinearResult, summary: dict[str, Any], checks: list[Check]) -> None:
         """Add what the contacts did to the summary, the checks and the notes. The steps carry their values already."""
@@ -1301,6 +1415,9 @@ class _Run:
         for k, now in enumerate(last):
             seen = [(float(step.value), step.meta["contacts"][k]) for step in steps]
             row = {"name": f"contacts[{now['contact']}] ({self.sliding.plans[k].kind})", "index": now["contact"], **now}
+            if "max_shear" in now and self._curved(k):
+                row["max_shear_note"] = ("the faces of this contact are curved: the shear at single points scatters with the pressure there, so judge the "
+                                         "friction force and not max_shear")
             if seen:
                 at, top = max(seen, key=lambda item: float(np.linalg.norm(item[1]["force"])))
                 size = float(np.linalg.norm(top["force"]))
@@ -1312,11 +1429,24 @@ class _Run:
                             "of closed area: the mesh is too coarse for the shape of the faces there, or its mid-side nodes do not lie on the curved faces")
                     self.notes.append(text)
                     checks.append(Check(name=CHECK_CONTACT_ROUGHNESS, status="warn", value=top["roughness"], limit=CONTACT_ROUGHNESS_WARN, message=text))
+                if abs(top["pressure_force_share"] - 1.0) > PRESSURE_FORCE_SAID:
+                    self.notes.append(f"contact {now['contact']}: the nodal pressures that are shown add up to {100.0 * top['pressure_force_share']:.3g} % of the contact force where "
+                                      "that is largest, because only a part of the facets there is closed. Take the force from the contact row (force) and not from the field")
             rows.append(row)
         everything = [row for step in steps for row in step.meta["contacts"]] or last
         largest = {name: max(float(row[name]) for row in everything) for name in ("max_pressure", "max_point_pressure", "max_overlap", "max_slip", "slip_over_edge")}
         summary["contact"] = {"pairs": rows, **largest, **said}
         summary["contact_units"] = dict(CONTACT_UNITS)
+        if self.sliding.has_friction:
+            summary["contact_units"].update(FRICTION_UNITS)
+            shares = [float(step.meta["sliding_share"]) for step in steps if "sliding_share" in step.meta]
+            if shares:
+                summary["contact"]["max_sliding_share"] = max(shares)
+                if "sliding_share" in steps[-1].meta:
+                    summary["contact"]["sliding_share"] = float(steps[-1].meta["sliding_share"])
+            beside = [float(step.meta["sliding_share_beside_open"]) for step in steps if "sliding_share_beside_open" in step.meta]
+            if beside:
+                summary["contact"]["max_sliding_share_beside_open"] = max(beside)
         if timed:
             summary["contact_history"] = {"time": [float(step.value) for step in steps],
                                           "pair_force": [[row["force"] for row in step.meta["contacts"]] for step in steps]}
@@ -1329,6 +1459,11 @@ class _Run:
             self.notes.append(f"contact {row['contact']} at the end: {row['status']}, force on side a ({force}) N, largest nodal pressure {row['max_pressure']:.4g} Pa "
                               f"({row['max_point_pressure']:.4g} Pa at a point), "
                               f"largest overlap {row['max_overlap']:.3g} m{share}, largest slide {row['slip_over_edge']:.2g} of an element edge")
+            if "friction" in row:
+                along = ", ".join(f"{value:.6g}" for value in row["friction_force"])
+                self.notes.append(f"contact {row['contact']} at the end: friction puts ({along}) N of that force on side a, {row['friction_used']:.3g} of the most it can carry "
+                                  f"with this pressure; {row['sticking_area']:.3g} m^2 stick and {row['sliding_area']:.3g} m^2 slide, and the sticking part gives by up to "
+                                  f"{row['max_elastic_slip']:.3g} m")
         checks.append(Check(
             name=CHECK_CONTACT_FORCE, status="pass" if unbalanced <= CONTACT_FORCE_TOL else "fail", value=unbalanced, limit=CONTACT_FORCE_TOL,
             message=f"The forces on the two sides of every contact cancel to {unbalanced:.1e} of the largest force of that contact."))
@@ -1338,6 +1473,17 @@ class _Run:
             text += (" Each point keeps the place it had on the other side at the start, so the stress beside the contact is wrong by a share of the "
                      "pressure that grows with the slide (measured at 0.03 of an edge: up to 3.5 %).")
         checks.append(Check(name=CHECK_CONTACT_SLIP, status="warn" if slid > SLIP_WARN else "pass", value=slid, limit=SLIP_WARN, message=text))
+        if self.sliding.has_friction:
+            checks += [self._stick_check(), self._sliding_check(steps, int(summary["increments"]))]
+            self.notes += [check.message for check in checks[-2:] if check.status == "warn"]
+            left = self._gap_moment(nl)
+            if left:
+                self.notes.append(left)
+
+    def _curved(self, k: int) -> bool:
+        """Whether the other side of contact ``k`` is curved."""
+        normal = self.sliding.plans[k].points.normal
+        return bool(np.linalg.norm(normal - normal.mean(axis=0), axis=1).max() > CURVED)
 
     def result(self, nl: NonlinearResult, *, completed: bool, stop_reason: str = "") -> ResultSet:
         """The ``ResultSet`` of a driver result, complete or stopped early."""
@@ -1357,6 +1503,9 @@ class _Run:
             self.notes.append(f"linear solver: {text}")
         if nl.summary.get("element_device_note"):
             self.notes.append(f"element kernel: it ran on the CPU ({nl.summary['element_device_note']})")
+        if nl.summary.get("tangents_through_host"):
+            self.notes.append(f"linear solver: the card had no room to put the tangent together there, so {nl.summary['tangents_through_host']} time(s) it was "
+                              "put together on the host: slower, with the same answer")
         if stats.get("gpu_unused") and study.solver.device != "cpu":
             self.notes.append(f"linear solver: the GPU was not used ({stats['gpu_unused']})")
         perturbed = _perturbed_pivots(stats)
@@ -1448,7 +1597,7 @@ class _Run:
                 "reaction_force": reaction.sum(axis=0).tolist(), "reaction_total": reaction.sum(axis=0).tolist(),
                 "support_reactions": [row.tolist() for row in self.constraints.support_reactions(reaction)],
             })
-            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS, event=event)
+            balance = _equilibrium_check(mesh, last, applied, self.model in FINITE_MODELS, event=event, scale=float(nl.state.force_scale or 0.0))
             if balance is not None:
                 checks.append(balance)
 
@@ -1457,7 +1606,11 @@ class _Run:
 
         used_stiffness = sorted(set(nl.summary.get("load_stiffness") or []))
         summary["load_stiffness"] = used_stiffness or None
-        if not nl.summary.get("symmetric_tangent", True):
+        rubbing = self.sliding is not None and self.sliding.has_friction
+        if rubbing:
+            self.notes.append("friction is in the tangent in full: the most it can carry follows the pressure, so the tangent is unsymmetric and the linear "
+                              "solver factors it as a general matrix, which takes about twice the memory")
+        if not nl.summary.get("symmetric_tangent", True) and (not rubbing or "full" in used_stiffness):
             measured = [a for a in nl.summary.get("load_stiffness_asymmetry") or [] if a is not None]
             why = (f"it is not symmetric on this model (unsymmetric part {max(measured):.2g} of its largest entry: a "
                    "free edge of the loaded surface, or a pressure that varies over it)" if measured
@@ -1552,10 +1705,11 @@ def run_nonlinear_study(
     stands in the way; ``summary["ties"]`` holds what was tied. The tie plan is one of the inputs a continued run must
     share with the run it goes on from.
 
-    With ``solver.extra["nl_contact_method"] = "stiffness"`` contacts without friction are solved (``fea.nonlinear.contact``). A contact that
-    cannot be is raised with its own code (``contact_friction``, ``contact_free_motion``, ``contact_option`` and the others) when the contacts
-    are all that stands in the way. A run that loses a body which contact alone holds, slides too far or closes a gap from the end of its
-    reach stops with ``contact_lost``, ``contact_slid_too_far`` or ``contact_reach_too_small`` and keeps what it reached in ``partial``.
+    With ``solver.extra["nl_contact_method"] = "stiffness"`` contacts without and with friction are solved (``fea.nonlinear.contact``). A contact
+    that cannot be is raised with its own code (``contact_self``, ``contact_free_motion``, ``contact_option`` and the others) when the contacts
+    are all that stands in the way. A run that loses a body which contact alone holds, needs more friction than there is, slides too far or
+    closes a gap from the end of its reach stops with ``contact_lost``, ``contact_slides``, ``contact_slid_too_far`` or
+    ``contact_reach_too_small`` and keeps what it reached in ``partial``.
     """
     if not isinstance(study, StudySpec):
         study = StudySpec.model_validate(study)

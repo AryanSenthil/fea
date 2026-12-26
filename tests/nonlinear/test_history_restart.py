@@ -81,9 +81,9 @@ def test_a_continued_run_still_warns_of_a_factor_that_fell_from_time_zero(tmp_pa
     falls = ((0.0, 1.0), (T, 0.0))
     folder, error = _stop(tmp_path, _study(points=falls, nonlinear={"max_increments": 8}))
     rest = ec.run(_mesh(), _study(folder=folder, points=falls), controls=TIGHT)
-    for result, said in ((error.partial, "in this run"), (rest, "at the latest")):
+    for result, said in ((error.partial, "in this run"), (rest, "in the stopped run this one goes on from")):
         check = next(c for c in result.checks if c.name == "load_at_time_zero")
-        assert check.status == "warn" and said in check.message and check.details["first_increment_ends"] == pytest.approx(0.1 * T)
+        assert check.status == "warn" and said in check.message and "at the latest" not in check.message and check.details["first_increment_ends"] == pytest.approx(0.1 * T)
     whole = ec.run(_mesh(), _study(), controls=TIGHT)  # a load that starts at zero: nothing is said
     assert "load_at_time_zero" not in ec.status(whole)
 

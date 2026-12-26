@@ -44,6 +44,11 @@ together in one sparsity pattern made at the start. While a body that only conta
 the linear solve, never in the residual; from there to the end of that attempt a large residual is not taken for divergence. After
 every increment the slide of the closed points is checked, before the increment is kept. Not with arc length.
 
+A contact with friction has a history: the elastic slip of its points at the start of the increment (``FrictionState``). It is kept here
+beside the plastic strain and changed in one place, when an increment is accepted, so a failed attempt leaves it as it was. The tangent is
+then not symmetric and the linear solver factors it as a general matrix. A run that stops because friction cannot hold a body ends in
+``contact_slides``.
+
 Loads beyond the dead load ``f_ext``: loads whose force depends on the displacement and whose load stiffness
 joins the tangent (``fea.nonlinear.follower``: pressure; ``fea.nonlinear.moment``: a moment that keeps its direction
 while its faces turn), and thermal strain (``thermal_strain``, the linear expansion ``alpha dT`` at load factor 1), an
@@ -99,7 +104,13 @@ from fea.nonlinear.reduction import Reduction, make_reduction
 from fea.results.yield_limit import limit_to_yield
 
 if TYPE_CHECKING:  # a run without a contact does not load the tie builder
-    from fea.nonlinear.contact import ContactEvaluation, ContactLink, ContactSet
+    from fea.nonlinear.contact import (
+        ContactEvaluation,
+        ContactLink,
+        ContactSet,
+        FrictionState,
+        StopJudgement,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -215,6 +226,7 @@ class IncrementReport:
     stiffness_parameter: float | None = None
     n_closed: int = 0  # with a contact: its closed points at the end of the attempt
     n_changed: int = 0  # and those that opened or closed in the last iteration
+    n_sliding: int = 0  # with friction: the closed points at the friction limit at the end of the attempt
 
     @property
     def cutback(self) -> bool:
@@ -243,6 +255,9 @@ class NonlinearState:
     #: options, as it does when that is the smaller of the two (``resumed_increment``).
     next_increment: float | None = None
     force_scale: float = 0.0  # N, the largest force scale of the increments up to this state
+    #: (n_points, 2) m, the elastic slip at the points of the contacts (``fea.nonlinear.contact.FrictionState.elastic``); None in a run
+    #: without friction. A run with friction needs it, with ``resume`` or without, unless the state is that of the undeformed part.
+    contact_elastic: np.ndarray | None = None
 
 
 @dataclass
@@ -382,6 +397,7 @@ class _Solver:
                 self.kernel.close()
                 raise
         self.contact, self.link = contact, None
+        self.through_host = 0  # tangents that the card had no room to put together
         if contact is not None:
             try:
                 self.link = self._link_contact(contact)
@@ -416,13 +432,18 @@ class _Solver:
         for load in self.followers:  # a load left on "auto": symmetric part or all of it, by what it is on the unknowns
             if getattr(load, "undecided", False):
                 load.settle(self._asymmetry(load))
-        self.symmetric = all(getattr(f, "symmetric", True) for f in self.followers)
+        self.rubbing = contact is not None and contact.has_friction  # a contact has friction: a state to keep, a tangent that is not symmetric
+        self.contact_state: FrictionState | None = self._first_contact_state(initial_state)
+        #: With friction: the iterate with the smallest residual of the last attempt, for the name of a stop: relative residual,
+        #: displacement, out-of-balance force and applied force on all degrees of freedom, the last three in global axes.
+        self.nearest: tuple[float, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.symmetric = not self.rubbing and all(getattr(f, "symmetric", True) for f in self.followers)
         self.owns_linear_solve = linear_solve is None
         self.linear_solve: LinearSolve = linear_solve if linear_solve is not None else SessionSolve(threads=controls.threads)
         if not self.symmetric:
             if not hasattr(self.linear_solve, "symmetric"):
-                log.warning("the tangent is not symmetric (full follower load stiffness) and the linear solve given "
-                            "does not say whether it accepts that")
+                log.warning("the tangent is not symmetric (%s) and the linear solve given does not say whether it accepts that",
+                            "contact with friction" if self.rubbing else "full follower load stiffness")
             else:
                 self.linear_solve.symmetric = False
         self.force_floor = 0.0
@@ -451,8 +472,25 @@ class _Solver:
                              code=KINEMATICS, hint=f"call plan_contacts with finite={self.model in FINITE_MODELS}")
         return contact.link(self.reduction, self.frame, self.reduction._whole if self.reduction.tied else self.k_ff)
 
+    def _first_contact_state(self, initial: NonlinearState | None) -> FrictionState | None:
+        """The state of the friction at the start: that of ``initial``, or none for a part that is undeformed."""
+        elastic = None if initial is None else initial.contact_elastic
+        if not self.rubbing:
+            if elastic is not None and np.any(elastic):
+                raise InputError("the state to start from holds the elastic slip of a contact with friction, and this run has none", code="contact_state_missing",
+                                 hint="start with the contacts the state was made with; or set contact_elastic to None to let the friction go")
+            return None
+        if elastic is None and self.u.any():
+            raise InputError("the state to start from is deformed and does not hold the elastic slip of the contacts with friction", code="contact_state_missing",
+                             hint="run again from the start, or give a state of a run with the same contacts (NonlinearState.contact_elastic)")
+        return self.contact.first_state(self._global(self.u), elastic)
+
+    def _kept(self) -> dict[str, FrictionState]:
+        """The state of the friction as the argument of a contact set; nothing without friction."""
+        return {} if self.contact_state is None else {"state": self.contact_state}
+
     def _add_contact(self, ev: Evaluation, u_global: np.ndarray, tangent: bool) -> None:
-        found = self.link.to_driver(self.contact.evaluate(u_global, tangent=tangent, closing=tangent))
+        found = self.link.to_driver(self.contact.evaluate(u_global, tangent=tangent, closing=tangent, **self._kept()))
         ev.f_int, ev.contact = ev.f_int + found.force, found
 
     # ------------------------------------------------------------ the history
@@ -683,7 +721,8 @@ class _Solver:
                 try:
                     return blocks.matrix(self.k_ff)
                 except MemoryError as exc:  # CuPy's out-of-memory error is one
-                    log.warning("no room on the card for the tangent of the solver (%s); it goes through the host", exc)
+                    log.warning("no room on the card for the tangent of the solver (%s); it goes through the host", str(exc))  # the error itself would keep arrays on the card
+                    self.through_host += 1
         return self.k_ff.matrix(blocks)
 
     def _checked(self, x: Any, rhs: np.ndarray) -> np.ndarray:
@@ -728,9 +767,10 @@ class _Solver:
 
     def solve_info(self) -> dict[str, Any]:
         """What the linear solver said about its last factorisation. With a load stiffness outside the matrix its count
-        of negative pivots is not that of the whole tangent, so it is not passed on."""
+        of negative pivots is not that of the whole tangent, and with friction it says nothing, since the matrix is not
+        symmetric: it is not passed on."""
         info = dict(getattr(self.linear_solve, "info", {}) or {})
-        if self._update is not None:
+        if self._update is not None or self.rubbing:
             info["negative_pivots"] = None
         return info
 
@@ -777,7 +817,8 @@ class _Solver:
         try:
             return self.link.join(a, ev.contact)
         except MemoryError as exc:  # CuPy's out-of-memory error is one
-            log.warning("no room on the card for the tangent with contact (%s); it goes through the host", exc)
+            log.warning("no room on the card for the tangent with contact (%s); it goes through the host", str(exc))
+            self.through_host += 1
             self.link.close()
             return self.link.join(self.host_tangent(ev.blocks), ev.contact)
 
@@ -888,6 +929,7 @@ class _Solver:
         # with a contact: the points closed at the last evaluation, how many changed in it, and whether open points helped a solve
         closed = None if ref.contact is None else ref.contact.closed
         changed, helped = 0, ref.contact is not None and ref.contact.helped
+        nearest = np.inf  # with friction: the smallest relative residual so far
 
         def report(converged: bool) -> IncrementReport:
             yielding = int(ev.yielding.sum()) if converged else 0
@@ -900,6 +942,7 @@ class _Solver:
                 line_search_steps=ls_steps, stiffness_sign=sign, negative_pivots=info.get("negative_pivots"),
                 wall_time=time.perf_counter() - t_start, timings=dict(clock), reason=reason,
                 n_closed=0 if closed is None else int(np.count_nonzero(closed)), n_changed=changed,
+                n_sliding=0 if ev is None or ev.contact is None or ev.contact.sliding is None else int(np.count_nonzero(ev.contact.sliding)),
             )
 
         if not start.ok:
@@ -943,6 +986,9 @@ class _Solver:
             scale = new_scale
             rel = self.unbalanced(r_free) / scale
             residuals.append(rel)
+            if self.rubbing and rel < nearest and closed.any():
+                nearest = rel
+                self.nearest = (rel, self._global(u), *self._forces(ev, f_ext, share))
             if iterations >= 2:
                 moved = float(np.linalg.norm(u - self.u))
                 corrections.append(float(np.linalg.norm(du)) / moved if moved > 0.0 else 0.0)
@@ -995,6 +1041,9 @@ class _Solver:
                reports: list[IncrementReport], *, last: bool) -> None:
         """Make a converged increment the new state and keep its ``ResultStep`` when it is due."""
         self.u, self.state = u, ev.state
+        if self.rubbing:
+            self.contact_state = self.contact.advance(self._global(u), self.contact_state)
+            self.nearest = None  # it belongs to an attempt from the state before
         self._spare, self.reference, self.fresh = self.reference.blocks, ev, False
         self.peak_force = max(self.peak_force, report.force_scale)
         if self.history is not None:
@@ -1044,11 +1093,14 @@ class _Solver:
                 log.info("increment to %s %.6g failed (%s); cutting to %.3g", self.quantity, lam_new, report.reason, dlam)
                 if dlam < o.min_increment:
                     lost = () if self.contact is None or self.last_closed is None else self.contact.lost(self.last_closed)
-                    if lost:
+                    judged = self._judge_stop()
+                    if lost and not (judged is not None and judged.proven):  # a body that slides away can end up in the air
                         raise self._contact_lost(lost, steps, reports)
+                    if judged is not None and judged.slides:
+                        raise self._contact_slides(judged, steps, reports)
                     raise self._give_up(
                         f"no convergence at {self.quantity} {lam_new:.6g}: the increment fell below the minimum {o.min_increment:g} "
-                        f"({report.reason})", steps, reports)
+                        f"({report.reason})", steps, reports, judged=judged)
                 continue
             if self.contact is not None:
                 try:
@@ -1078,7 +1130,32 @@ class _Solver:
     def _state(self, load_factor: float, next_increment: float | None = None) -> NonlinearState:
         """The last converged state, with where on the load path it is (``NonlinearState``)."""
         return NonlinearState(self._global(self.u), self.state.plastic_strain.copy(), self.state.peeq.copy(),
-                              load_factor=float(load_factor), next_increment=next_increment, force_scale=float(self.peak_force))
+                              load_factor=float(load_factor), next_increment=next_increment, force_scale=float(self.peak_force),
+                              contact_elastic=None if self.contact_state is None else self.contact_state.elastic.copy())
+
+    def _forces(self, ev: Evaluation, f_ext: np.ndarray, share: float) -> tuple[np.ndarray, np.ndarray]:
+        """Out-of-balance force on the free degrees of freedom and applied force, both on all of them in global axes."""
+        rest = self.residual(ev, f_ext, share)
+        rest[self.fixed] = 0.0
+        applied = f_ext if ev.f_follower is None else f_ext + share * ev.f_follower
+        return self._global(rest), self._global(applied)
+
+    def _sliding_share(self, u: np.ndarray, ev: Evaluation, f_ext: np.ndarray, share: float) -> dict[str, Any]:
+        """The entry ``sliding_share`` of a step: the share of the friction limit in use where friction alone holds a body. Where a contact is open
+        that could hold one, ``sliding_share_beside_open`` is the share without it and ``open_contacts`` are the numbers of such contacts."""
+        if not self.rubbing:
+            return {}
+        rest = self._forces(ev, f_ext, share)[0]
+        value, beside = self.contact.sliding_share(u, self.contact_state, rest), self.contact.share_beside_open(u, self.contact_state, rest)
+        return {**({} if value is None else {"sliding_share": float(value)}),
+                **({} if beside is None else {"sliding_share_beside_open": float(beside[0]), "open_contacts": list(beside[1])})}
+
+    def _judge_stop(self) -> StopJudgement | None:
+        """What the contacts say of a stop, from the best iterate of the last attempt that had one; None without friction."""
+        if not self.rubbing or self.nearest is None:
+            return None
+        _, u, rest, applied = self.nearest
+        return self.contact.judge_stop(u, self.contact_state, rest, applied)
 
     def _result_step(self, index: int, lam: float, ev: Evaluation, f_ext: np.ndarray, report: IncrementReport,
                      cut_backs: int) -> ResultStep:
@@ -1103,7 +1180,7 @@ class _Solver:
                 "strain": to_nodes(mesh, ev.strain_ip),
                 "plastic_strain": peeq,
                 "reaction_force": reaction.reshape(-1, 3),
-                **({} if contact is None else self.contact.fields(contact)),
+                **({} if contact is None else self.contact.fields(contact, **self._kept())),
             },
             elem_fields={"stress_ip": ev.stress_ip, "strain_ip": ev.strain_ip, "plastic_strain_ip": ev.state.peeq.copy()},
             meta={
@@ -1121,7 +1198,8 @@ class _Solver:
                 "negative_pivots": report.negative_pivots,
                 "model": self.model,
                 **({} if limit is None else {"yield_limit": limit.record()}),
-                **({} if contact is None else {"contacts": self.contact.report(contact)}),
+                **({} if contact is None else {"contacts": self.contact.report(contact, **self._kept())}),
+                **({} if contact is None else self._sliding_share(contact, ev, f_ext, self.share(lam))),
                 **({} if report.arc_length is None else {"arc_length": float(report.arc_length),
                                                          "stiffness_parameter": report.stiffness_parameter}),
             },
@@ -1146,6 +1224,7 @@ class _Solver:
             "threads": int(self.kernel.threads),
             "element_device": getattr(self.kernel, "device_name", "cpu"),
             "element_device_note": self.element_note,
+            **({"tangents_through_host": int(self.through_host)} if self.through_host else {}),  # the card had no room for them
             "max_peeq": float(self.state.peeq.max()) if self.state.peeq.size else 0.0,
             "plastic_points": int(np.count_nonzero(self.state.peeq > 0.0)),
             "linear_solver": str(getattr(self.linear_solve, "info", {}).get("backend", getattr(self.linear_solve, "__name__", "custom"))),
@@ -1162,7 +1241,7 @@ class _Solver:
             "arc_length": bool(self.controls.arc_length),
             **self.reduction.summary(self.moved_masters),  # with a tie: the key "tie", which says that the tangent was put together on the host
             **self.path,
-            **({} if self.link is None else {"contact": self.link.summary(self._global(self.u))}),
+            **({} if self.link is None else {"contact": self.link.summary(self._global(self.u), **self._kept())}),
             **({} if self.history is None else {"load_history": True, "tangent_refreshes": int(self.refreshes)}),
         }
 
@@ -1213,11 +1292,34 @@ class _Solver:
             hint="reduce the load that opens the contact, or add a support that holds the body named",
             details={"free_motions": list(motions), "attempt": reports[-1].reason}), steps, reports)
 
+    def _judged_details(self, judged: StopJudgement) -> dict[str, Any]:
+        return {"sliding_share": judged.sliding_share, "sliding_share_residual": float(self.nearest[0]),
+                "unbalanced_with_friction": judged.rest, "unbalanced_with_any_friction": judged.rest_any_friction}
+
+    def _contact_slides(self, judged: StopJudgement, steps: list[ResultStep], reports: list[IncrementReport]) -> ConvergenceError:
+        """The end of a run whose loads need more friction than there is."""
+        from fea.nonlinear.contact import SLIDES
+
+        share = ("" if judged.sliding_share is None else
+                 f"; with the pressures of the best iterate the loads use {judged.sliding_share:.4g} of what friction can hold")
+        return self._stopped(ConvergenceError(
+            f"a body slides away: the loads need more friction than the contacts have, and only friction holds {'; '.join(judged.motions)}{share}",
+            code=SLIDES,
+            hint="add a support along the direction named, raise the load that presses the faces together, or drive the body by a prescribed movement "
+                 "instead of a force",
+            details={"free_motions": list(judged.motions), "attempt": reports[-1].reason, **self._judged_details(judged)}), steps, reports)
+
     def _give_up(self, message: str, steps: list[ResultStep], reports: list[IncrementReport], *,
-                 next_increment: float | None = None) -> ConvergenceError:
+                 next_increment: float | None = None, judged: StopJudgement | None = None) -> ConvergenceError:
         good = [r for r in reports if r.converged]
         last = self._keep_last(steps, reports)
         details = {"last_load_factor": last, "model": self.model, "reports": [r.to_dict() for r in reports]}
+        if judged is not None:
+            details.update(self._judged_details(judged))
+            if judged.tips:
+                details["free_motions"] = list(judged.motions)
+                message += (f"; no pressures at the contact points could balance the loads, whatever the friction: they tip a body over or lift it "
+                            f"({'; '.join(judged.motions)})")
         if self.controls.arc_length:
             hint = (f"the last converged load factor was {last:.6g}. The arc-length continuation was on: a smaller first arc "
                     "(arc_length_initial), more increments, or a path that never reaches the full load (end the trace "
@@ -1245,6 +1347,9 @@ class _Solver:
                              "make that share smaller; let them rise over a short time. ")
                 hint += ("A load history cannot be followed past a limit load: lower the loads, or trace the limit load in another run with "
                          "one proportional load; see details['reports'] for the residual history")
+            if judged is not None:
+                hint += (". With friction the order of the loads matters: press the faces together first and push after that, "
+                         "in two parts of a load history or two runs")
             if good:  # without a converged increment there is no new state to go on from
                 hint += (". A run that only ran out of increments can go on from its last converged state instead of starting "
                          "again: a study names the folder of the stored result of this run in "
@@ -1312,12 +1417,17 @@ def solve_nonlinear(
     prescribed displacements without ``history.held``. Not with arc-length control (``NotSupportedError``). Continue a run only with the
     history it was started with: the state does not say which one that was.
 
-    ``contact`` (``fea.nonlinear.contact.ContactSet``) are the contacts without friction between separate meshes, planned for the kind of
+    ``contact`` (``fea.nonlinear.contact.ContactSet``) are the contacts between separate meshes, planned for the kind of
     deformation of the model. ``constraints`` must then be built without them (``ContactSet.free_motions`` says how). A model that is
     loose even with every point closed is refused before the run (``contact_free_motion``). A run that loses a body which contact alone holds
     (``contact_lost``), slides too far (``contact_slid_too_far``) or closes a gap from the end of its reach (``contact_reach_too_small``)
     ends in a ``ConvergenceError`` of that code with its ``partial`` result. The steps have the node fields ``contact_pressure`` and
     ``contact_opening`` and the rows of ``ContactSet.report`` in ``meta["contacts"]``. No arc length (``contact_arc_length``).
+    With friction the answer depends on the order of the loads. The steps then have ``contact_shear`` and ``contact_slip`` too, and
+    ``meta["sliding_share"]`` where friction alone holds a body: the share of the friction limit in use (``meta["sliding_share_beside_open"]``: with
+    the contacts left out that are open there). A run whose loads need more friction
+    than there is ends in ``contact_slides``. ``initial_state`` must carry ``contact_elastic`` unless its displacement is zero
+    (``contact_state_missing``), with ``resume`` or without.
 
     ``initial_state`` is a converged state to start from (``NonlinearResult.state``, also of the ``partial`` result
     that a ``ConvergenceError`` carries). Without ``resume`` the load factor runs from 0 to 1 again, so the loads

@@ -261,6 +261,8 @@ def test_free_thermal_expansion_is_stress_free(model):
         assert np.abs(u - step.value * expansion * mesh.nodes).max() < 1e-12
         assert np.abs(step.elem_fields["stress_ip"]).max() < FREE_EXPANSION_TOL * E * expansion
         assert np.abs(step.node_fields["reaction_force"]).max() < FREE_EXPANSION_TOL * E * expansion
+    # nothing acts and nothing holds: the round-off of the reactions was judged against itself, and the check failed
+    assert {check.name: check.status for check in result.checks}["equilibrium"] == "pass"
     # the reported strain is the total one
     total = result.steps[-1].elem_fields["strain_ip"][..., :3]
     exact = expansion if not study.nonlinear.large_deformation else expansion + 0.5 * expansion**2  # Green-Lagrange

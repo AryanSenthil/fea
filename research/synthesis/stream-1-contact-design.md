@@ -795,3 +795,50 @@ The six items of "Patch for the owners of other folders" above hold, with this c
 3. `src/fea/verify/cases/hertz_sphere_flat.py`: run once through the harness with the option set by a throwaway script, on
    the coarse and medium presets: `szz_contact` 0.54 % and 0.045 % off the reference, `block_reaction_z` 1.8e-16; all
    verdicts pass. The second in-house run of item 4 can be added as it is.
+
+## As built: the second look at the repair, and the first increments of the CalculiX path
+
+Added on 2026-12-25 with the friction batch. An agent that could not edit took commit 8d10d97 as an export and tried to
+break the repair of this batch with runs of its own (96 dome and cylinder runs, 45 ring runs, 336 runs with shifted nodes).
+The repair of the friction batch fixed what it found. A second agent looked for the cause of the false first increments of
+amendment 11 and cured it.
+
+### The nodal pressure
+
+- **The whole field could be wiped out (must fix).** The rule that sets the pressure to zero at a node that is itself open
+  removed every value where curved faces touch inside their facets under a light load. Rings with a bore pressure of 1 MPa
+  carried 154 to 157 N with `contact_pressure` 0 at every node and `max_pressure` 0. A facet that presses now keeps the mean
+  at its nodes when none of them would show a pressure (`ContactSet._shown_pressure`, shared by `fields` and `report`).
+- **The nodal pressures do not add up to the contact force (should fix).** Partly closed contacts read 0.1 to 10 % short,
+  and up to 43 %. The docstrings now say that the field is for display. Every contact row has `pressure_force_share`, and a
+  note is written when it is off by more than 5 % at the largest force. Forces are to be taken from the contact rows.
+- **What held.** In 96 runs no node that presses was set to zero and no open node kept a pressure. Dropped points and
+  slivers changed areas by at most 4.8e-12. `max_point_pressure` equals the reviewer's own evaluation in every run.
+
+### The CalculiX contact path
+
+- **Cause of the false first increments.** The ball is loose: the supports leave its vertical motion free and only one
+  point touches, so the first iteration has no contact element and moves the ball by 2e6 m. CalculiX then measures its
+  correction limit against that movement, and with linear elements the residual says nothing either. The size of the
+  increment is not the cause: a first increment of 0.005 gives a worse false state.
+- **Cure in the deck.** New `src/fea/ccx/contact_start.py`. In `nonlinear_static` and `quasi_static` studies with
+  face-to-face contact, a part that neither supports nor closed contact points hold against its load starts moved by the
+  smallest rigid translation along its load that closes the first point (4.0e-8 m on the coarse ball), written as
+  `*INITIAL CONDITIONS, TYPE=DISPLACEMENT`. No card is written where every part is held, in dynamics, for node-to-face
+  contact, with `ccx_contact_adjust`, or when the load pulls away. On the coarse ball: 76 iterations in place of 121, and
+  the largest pressure of the summary 0.9965 p0 in place of 49.2 p0. Two meshes of 61,737 and 71,181 unknowns that failed
+  after 819 and 1056 s solve in 206 and 253 s.
+- **A false increment is named.** New check `contact_tension`. It fails when a face-to-face contact that can open pulls by
+  more than 0.5 % of its push, and names the steps. Such a step gets `meta['converged'] = False`, the steps after it until
+  the end of the event get `meta['contact']['after_false']`, and the largest values of the summary leave both out.
+- **Correction of amendment 11.** After a false start the pressures are not right from load factor 0.15 on: CalculiX works
+  the false overlap off until the end of its step. In a sound run, too, its peak stress between the ends of a step reads up
+  to about 4 % below the in-house one while a contact grows; at the end of the step the two are equal. That this comes from
+  CalculiX's handling of overlap is inferred from the runs; its source was not read. Comparing the last step only is still
+  right, for this reason.
+- **Checked by the reviewer of the friction batch** on a case of its own (loose curved block, 20,520 unknowns): at 8d10d97
+  the first stored step was 115.8 um down against 4.98 um by Hertz and nothing said so; with the start card the steps are
+  0.957 to 0.968 of the Hertz approach; with the card taken out, `contact_tension` fails and names the two false steps.
+- **Left open.** A part that must turn about a hinge before it touches gets no start position, and neither does a loose
+  part that no load pushes: `contact_tension` is the only guard there, and no test runs such a case. The fine preset of
+  the Hertz case (356,475 unknowns) was not solved through CalculiX.

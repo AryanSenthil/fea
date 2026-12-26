@@ -75,6 +75,7 @@ from fea.ccx.contact import (
     pair_set_name,
     plan_contacts,
 )
+from fea.ccx.contact_start import started_with
 from fea.ccx.dat import DatData, DatModes, DatTable, ip_stress, read_ccx_json, read_dat
 from fea.ccx.extras import EXTRA_OPTIONS, TIME_LIMIT_KEY, time_limit, unknown_keys, unused_settings
 from fea.ccx.frd import CCX_FIELDS, CONTACT_FIELDS, FrdBlock, FrdData, read_frd, to_result_steps
@@ -142,6 +143,9 @@ BALANCE_NOISE = 1e-9
 #: Young's modulus is not a buckling answer one should use (the reference load probably pulls instead of
 #: pushing, or stresses nothing); the result gets a warning.
 BUCKLING_STRESS_FRACTION = 0.1
+#: Largest pull a contact that can open may show, as a share of what presses in it, before its result is called false. A closed
+#: contact point can only press; CalculiX's own limit for the residual force is this share of the average force.
+CONTACT_TENSION_LIMIT = 5e-3
 #: A printed total without an increment number belongs to a result when their times agree to this (7 digits printed).
 TIME_MATCH_RTOL = 1e-5
 #: What ``fea.ccx.dat`` says of an eigenvalue table that is there and lists no mode.
@@ -214,6 +218,7 @@ class _Plan:
     contacts: list[ContactPlan] = field(default_factory=list)  # every contact, as it is written
     pairs: list[ContactPlan] = field(default_factory=list)  # the contacts written as contact pairs
     contact_nodes: np.ndarray | None = None  # mask of the nodes on their dependent sides
+    starts: list[tuple[float, float, float]] = field(default_factory=list)  # m: rigid motions loose parts start with
     notes: list[str] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
 
@@ -582,6 +587,7 @@ def _plan(study: StudySpec, mesh: Mesh, table: Mapping[int, Material],
     plan.steps = [step for _, _, step in blocks]
 
     plan.initial_temperature = _initial_temperature(lines)
+    plan.starts = started_with(lines)
 
     structural = study.type in STRUCTURAL_TYPES
     thermal = any(s.procedure in _HEAT_PROCEDURES for s in plan.steps)
@@ -958,6 +964,48 @@ def _open_pairs(forces: list[dict[str, Any] | None], study: StudySpec, mesh: Mes
             if force is None and (pressure[dependent_nodes(study, mesh, [pair])] == 0.0).all()]
 
 
+def _contact_tension(study: StudySpec, mesh: Mesh, pairs: list[ContactPlan], pressure: np.ndarray | None) -> list[float | None]:
+    """For each contact pair the pull in it over the push in it (0 when nothing pulls); None for a bonded one, without a pressure, and for
+    node-to-face contact, whose springs pull a little by design (0.4 % of the push measured on a right result).
+
+    Both are sums over the nodes of the dependent side of the size of the pressure times the area of the node.
+    """
+    out: list[float | None] = []
+    can_pull = contact_options(study).type != "surface_to_surface"
+    for pair in pairs:
+        if pressure is None or can_pull or pair.method != "contact_pair":
+            out.append(None)
+            continue
+        contact = study.contacts[pair.index]
+        tris = mesh.face_tris(list((contact.faces_a if pair.dependent == "a" else contact.faces_b).ids))
+        share = np.zeros(mesh.n_nodes)  # a twelfth of a facet to each corner, a quarter to each middle node: all positive
+        np.add.at(share, mesh.tris[tris], mesh.tri_areas_normals(tris)[0][:, None] * np.array([1.0, 1.0, 1.0, 3.0, 3.0, 3.0]) / 12.0)
+        force = np.where(np.isfinite(pressure), pressure, 0.0) * share
+        pull, push = float(-force[force < 0.0].sum()), float(force[force > 0.0].sum())
+        out.append(0.0 if pull == 0.0 else pull / push if push > 0.0 else NO_BOUND)
+    return out
+
+
+def _false_contact(step: ResultStep) -> bool:
+    """Whether a contact that can open pulls in this result (``CONTACT_TENSION_LIMIT``): then it is no solution."""
+    return any(t is not None and t > CONTACT_TENSION_LIMIT for t in step.meta.get("contact", {}).get("tension", ()))
+
+
+def _mark_after_false(steps: list[ResultStep], end: float) -> None:
+    """Mark the results between the first false one and the ``end`` of the event: CalculiX still has a share of the overlap of the false
+    state in them. Measured on the ball of ``hertz_sphere_flat``: up to 45 % off in the peak pressure, and nothing left at the end."""
+    first = next((at for at, step in enumerate(steps) if _false_contact(step)), len(steps))
+    for step in steps[first + 1:]:
+        if "contact" in step.meta and float(step.value) < end * (1.0 - TIME_MATCH_RTOL):
+            step.meta["contact"]["after_false"] = True
+
+
+def _sound(steps: list[ResultStep]) -> list[ResultStep]:
+    """The results whose largest values count: no false one and none marked by ``_mark_after_false``; all of them when none is left."""
+    true = [step for step in steps if not _false_contact(step)]
+    return [step for step in true if not step.meta.get("contact", {}).get("after_false")] or true or steps
+
+
 def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], plan: _Plan, frd: FrdData,
                  dat: DatData | None, js: DatData | None, run: CcxRun) -> tuple[list[ResultStep], _Totals, dict[str, str]]:
     """Contract steps from the three result files."""
@@ -1131,7 +1179,10 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
             opened = _open_pairs(forces, study, mesh, plan.pairs, fields.get("contact_pressure"))
             for k in opened:  # no totals because nothing touches: the force is zero, not unknown
                 forces[k] = {"force": [0.0] * 3, "moment": [0.0] * 3, "area": 0.0, "normal_force": 0.0, "shear_force": 0.0}
-            step.meta["contact"] = {"pair_force": [None if f is None else f["force"] for f in forces], "pairs": forces, "open": opened}
+            step.meta["contact"] = {"pair_force": [None if f is None else f["force"] for f in forces], "pairs": forces, "open": opened,
+                                    "tension": _contact_tension(study, mesh, plan.pairs, fields.get("contact_pressure"))}
+            if _false_contact(step):  # CalculiX took it for converged
+                step.meta["converged"] = False
 
         # stress at the integration points
         stresses = _find(dat, "stresses", names.ALL_ELEMENTS, *key)
@@ -1159,6 +1210,7 @@ def _build_steps(mesh: Mesh, study: StudySpec, table: Mapping[int, Material], pl
             if previous is None or SOURCE_DIGITS[source] < SOURCE_DIGITS[previous]:
                 sources_used[name] = source
 
+    _mark_after_false(steps, float(plan.total_time))
     if run.increments and study.type in EVENT_TYPES:
         steps[-1].meta.update({"increments_total": int(run.increments), "iterations_total": int(run.iterations or 0)})
     if plan.transient is not None and steps:
@@ -1497,7 +1549,7 @@ def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[Cont
     """Headline numbers of the contact pairs, in the shape the explicit engine uses: ``contact``, ``contact_history``, ``contact_units``.
 
     One row per pair: the force of side b on side a at the last result (zero when the contact is open there) and where it
-    was largest, the largest pressure, slip and friction stress over all results. The largest force carries its time, or
+    was largest, the largest pressure, slip and friction stress over all results that count (``_sound``). The largest force carries its time, or
     the load factor in a nonlinear static study, which has no history because its results are no moments in time. A force
     that is not known at the last result is left out and ``why_no_force`` says so; ``_contact_notes`` says why a history is missing.
     """
@@ -1505,9 +1557,11 @@ def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[Cont
     if not held:
         return {}
 
+    sound = _sound(held)
+
     def largest(*fields: str) -> float | None:
-        """Largest size of a contact value over all results and all pairs; None when no node had one."""
-        sizes = [np.sqrt(sum(s.node_fields[name] ** 2 for name in fields)) for s in held if all(name in s.node_fields for name in fields)]
+        """Largest size of a contact value over the sound results and all pairs; None when no node had one."""
+        sizes = [np.sqrt(sum(s.node_fields[name] ** 2 for name in fields)) for s in sound if all(name in s.node_fields for name in fields)]
         sizes = [v[np.isfinite(v)] for v in sizes]
         return max((float(v.max()) for v in sizes if v.size), default=None)
 
@@ -1515,7 +1569,7 @@ def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[Cont
     rows: list[dict[str, Any]] = []
     for k, pair in enumerate(pairs):
         row: dict[str, Any] = {"name": f"contacts[{pair.index}] ({pair.kind})", "index": pair.index, "dependent": pair.dependent}
-        seen = [(float(s.value), s.meta["contact"]["pairs"][k]) for s in held if s.meta["contact"]["pairs"][k] is not None]
+        seen = [(float(s.value), s.meta["contact"]["pairs"][k]) for s in sound if s.meta["contact"]["pairs"][k] is not None]
         if seen:
             at, top = max(seen, key=lambda item: float(np.linalg.norm(item[1]["force"])))
             last = held[-1].meta["contact"]["pairs"][k]
@@ -1525,7 +1579,7 @@ def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[Cont
         else:
             row["why_no_force"] = "CalculiX printed no force totals for this contact: it does so for surface_to_surface contact only (ccx_contact_type)"
         rows.append(row)
-    pressure = [s.node_fields["contact_pressure"] for s in held if "contact_pressure" in s.node_fields]
+    pressure = [s.node_fields["contact_pressure"] for s in sound if "contact_pressure" in s.node_fields]
     top_pressure = max((float(p[np.isfinite(p)].max()) for p in pressure if np.isfinite(p).any()), default=None)
     out: dict[str, Any] = {"contact": {"pairs": rows, "max_pressure": top_pressure, "max_slip": largest("contact_slip_1", "contact_slip_2"),
                                        "max_shear": largest("contact_shear_1", "contact_shear_2")},
@@ -1534,6 +1588,72 @@ def _contact_summary(study: StudySpec, steps: list[ResultStep], pairs: list[Cont
     if timed and all(f is not None for s in held for f in s.meta["contact"]["pair_force"]):
         out["contact_history"] = {"time": [float(s.value) for s in held], "pair_force": [s.meta["contact"]["pair_force"] for s in held]}
     return out
+
+
+#: The lines of the log that say how far the solution of an increment went, and which increment that was.
+_INCREMENT_LINE = re.compile(r"^ increment (\d+) attempt (\d+)")
+_LARGEST_CHANGE = "largest increment of disp="
+
+
+def _loose_increments(run: CcxRun, mesh: Mesh) -> list[dict[str, Any]]:
+    """Accepted increments in which an iteration moved a part farther than the model is large: nothing held it there.
+
+    CalculiX accepts an increment when the last correction is below 1 % of the largest change of displacement any iteration of it
+    made. After such an iteration that limit is above 1 % of the size of the model, so it was not a test.
+    """
+    try:
+        with open(run.log_path, encoding="utf-8", errors="replace") as log_file:
+            lines = [line for line in log_file if line.startswith(" increment ") or _LARGEST_CHANGE in line]
+    except (OSError, TypeError):
+        return []
+    size = float(np.linalg.norm(np.ptp(mesh.nodes, axis=0)))
+    found: dict[int, float] = {}
+    increment = 0
+    for line in lines:
+        if head := _INCREMENT_LINE.match(line):
+            increment = int(head.group(1))
+            found[increment] = 0.0  # a new attempt: the one before it was given up
+        elif _LARGEST_CHANGE in line and increment:
+            try:
+                found[increment] = max(found[increment], float(line.split("=")[1].split()[0]))
+            except (IndexError, ValueError):
+                continue
+    return [{"increment": number, "largest_change": change} for number, change in found.items() if change > size]
+
+
+def _contact_check(study: StudySpec, steps: list[ResultStep], run: CcxRun, mesh: Mesh, pairs: list[ContactPlan]) -> Check | None:
+    """Fails when a contact that can open pulls in a result, and warns when a part was loose in an increment CalculiX accepted.
+
+    Both say that CalculiX took a state for converged that need not be one. None when neither is the case.
+    """
+    if not any(pair.method == "contact_pair" for pair in pairs):
+        return None
+    false = [step for step in steps if _false_contact(step)]
+    loose = _loose_increments(run, mesh) if study.type != StudyType.DYNAMIC else []
+    if not false and not loose:
+        return None
+    static = study.type == StudyType.NONLINEAR_STATIC
+    quantity, unit = ("load factor", "") if static else ("time", " s")
+    advice = "Drive the part with a prescribed displacement in place of a force, or add a support that holds it"
+    if all(contact.kind != "frictional" for contact in study.contacts):
+        advice += ", or solve the contact in-house (solver.extra['nl_contact_method'] = 'stiffness')"
+    later = ("CalculiX works the overlap it found there off until the end of its step, so the results after it are off too, by less and less; only "
+             "the one at the end of the step is free of it, and with plasticity not even that")
+    rows = [{"increment": int(step.meta["increment"]), "value": float(step.value), "tension": max(t for t in step.meta["contact"]["tension"] if t is not None)}
+            for step in false]
+    details = {"false_results": rows, "loose_increments": loose, "quantity": quantity}
+    if false:
+        shown = ", ".join(f"{row['value']:.4g}" for row in rows[:10]) + (f" and {len(rows) - 10} more" if len(rows) > 10 else "")
+        worst = max(row["tension"] for row in rows)
+        return Check(name="contact_tension", status="fail", value=worst, limit=CONTACT_TENSION_LIMIT, details=details,
+                     message=f"{len(false)} of {len(steps)} results are no solution, although CalculiX took them for converged: at {quantity} {shown}{unit} "
+                             f"the contact pulls, and a contact that can open only presses. {later}. The largest values of the summary leave out all of these. {advice}")
+    numbers = ", ".join(str(row["increment"]) for row in loose[:10])
+    return Check(name="contact_tension", status="warn", value=max(row["largest_change"] for row in loose), unit="m",
+                 limit=float(np.linalg.norm(np.ptp(mesh.nodes, axis=0))), details=details,
+                 message=f"nothing held a part in an iteration of increment(s) {numbers}: it moved farther than the model is large, and CalculiX's test "
+                         f"of the correction is measured against that motion. No stored result pulls in a contact, but the state of such an increment "
+                         f"may be wrong. {later}. {advice}")
 
 
 def _contact_notes(study: StudySpec, steps: list[ResultStep], pairs: list[ContactPlan]) -> list[str]:
@@ -1566,17 +1686,18 @@ def _summary(study: StudySpec, steps: list[ResultStep], totals: _Totals, dat: Da
         out.update({"stop_reason": stop["reason"], "reached": stop["reached"], "reached_quantity": stop["quantity"],
                     "target": stop["target"]})
     loaded = [s for s in steps if s.kind not in ("mode", "buckling_mode")]
-    disp = [float(np.linalg.norm(s.node_fields["displacement"], axis=1).max()) for s in loaded
+    sound = _sound(loaded)  # the largest values come from results that are solutions
+    disp = [float(np.linalg.norm(s.node_fields["displacement"], axis=1).max()) for s in sound
             if "displacement" in s.node_fields]
     if disp:
         out["max_displacement"] = max(disp)
-    nodal = [float(von_mises(s.node_fields["stress"]).max()) for s in loaded if "stress" in s.node_fields]
+    nodal = [float(von_mises(s.node_fields["stress"]).max()) for s in sound if "stress" in s.node_fields]
     if nodal:
         out["max_von_mises"] = max(nodal)
-    at_ip = [float(von_mises(s.elem_fields["stress_ip"]).max()) for s in loaded if "stress_ip" in s.elem_fields]
+    at_ip = [float(von_mises(s.elem_fields["stress_ip"]).max()) for s in sound if "stress_ip" in s.elem_fields]
     if at_ip:
         out["max_von_mises_ip"] = max(at_ip)
-    peeq = [float(s.node_fields["plastic_strain"].max()) for s in loaded if "plastic_strain" in s.node_fields]
+    peeq = [float(s.node_fields["plastic_strain"].max()) for s in sound if "plastic_strain" in s.node_fields]
     if peeq:
         out["max_plastic_strain"] = max(peeq)
     # yielded material: the nodal stresses were limited to what the material can carry (``_build_steps``)
@@ -1669,6 +1790,18 @@ def _radiation_advice(study: StudySpec, mesh: Mesh, errors: list[str]) -> str:
     return text + (f"; radiation alone would carry the heat off at about {level - CELSIUS_ZERO:.0f} degC)." if level else ").")
 
 
+def _contact_advice(study: StudySpec, errors: list[str]) -> str:
+    """What helps when the increments of a run with a contact that can open or slide do not converge; empty for any other failure."""
+    if (study.type not in (StudyType.NONLINEAR_STATIC, StudyType.QUASI_STATIC) or all(contact.kind == "bonded" for contact in study.contacts)
+            or not any(re.search(r"cutback|divergence|smaller than", e, re.I) for e in errors)):
+        return ""
+    # a smaller first increment is not named: CalculiX has cut it five times by then
+    ways = ["a part driven by a prescribed displacement in place of a force", "a support that holds a part only the contact holds"]
+    if all(contact.kind != "frictional" for contact in study.contacts):
+        ways.append("the in-house contact (solver.extra['nl_contact_method'] = 'stiffness')")
+    return f"The contact did not settle in any increment. What can help: {'; '.join(ways)}."
+
+
 #: The code of the runner when a run was stopped at its time limit (``fea.ccx.runner``).
 TIMED_OUT = "ccx_timeout"
 #: How the limit is named when the caller of ``run_ccx_study`` gave it and the study did not.
@@ -1695,6 +1828,8 @@ def _run_failure(exc: SolverError, run_dir: Path, study: StudySpec, mesh: Mesh, 
     errors = [str(e) for e in (details.get("run") or {}).get("errors") or []]
     advice = _radiation_advice(study, mesh, errors)
     message = "CalculiX found no steady temperatures for this study: radiation makes it nonlinear" if advice else exc.message
+    if not advice:
+        advice = _contact_advice(study, errors)
     seconds, source = limit
     if exc.code == TIMED_OUT and seconds is not None:  # say whose limit it was and how long the run had
         wall = (details.get("run") or {}).get("wall_time")
@@ -1958,7 +2093,7 @@ def run_ccx_study(
     summary = _summary(study, steps, totals, dat, stop, plan)
     if _yield_laws(study, table) and not study.nonlinear.large_deformation and "max_plastic_strain" in summary:
         extra.append(small_strain_check(float(summary["max_plastic_strain"])))
-    joints = (_tied_nodes_check(plan.contacts, mesh, run), _bonded_gap_check(plan.contacts, study, mesh, summary.get("max_displacement")))
+    joints = (_contact_check(study, steps, run, mesh, plan.pairs), _tied_nodes_check(plan.contacts, mesh, run), _bonded_gap_check(plan.contacts, study, mesh, summary.get("max_displacement")))
     extra += [check for check in joints if check is not None]
     checks = [_run_check(run, stop), *extra, *balance, *_buckling_checks(steps, table), *checks]
     notes = ["nodal stress, strain and heat flux are CalculiX's own extrapolation from the integration points "
@@ -1971,6 +2106,10 @@ def run_ccx_study(
         notes.append("contact pressure, friction stress, opening and slip are CalculiX's values on the dependent side of each contact "
                      "(contact_methods names it); every other node has no value (NaN), the other side of the contact too")
         notes += _contact_notes(study, steps, plan.pairs)
+    for vector in plan.starts:
+        notes.append("a part that only a contact can hold was put into touch before the first iteration, by a rigid motion of "
+                     f"({', '.join(f'{v:.3g}' for v in vector)}) m along its load. The displacements count from the geometry of the study; before "
+                     "the end of the load CalculiX still has the unfinished share of the overlap this makes at the first points")
     if plan.supports is not None and plan.supports.oblique_nodes.size:
         notes.append(f"{plan.supports.oblique_nodes.size} node(s) are held along oblique normals by equations")
     if study.type in EVENT_TYPES and any("reaction_force" in s.node_fields for s in steps):
