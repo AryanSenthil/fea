@@ -217,6 +217,8 @@ def _inhouse_cell(study_type: StudyType, study: StudySpec | None, mesh: Mesh | N
                            "remove it from the study, or choose an engine that supports it")
         if study is not None and (bad := _bad_size_options(study)) is not None:
             return bad
+        if study is not None and not given_temperature and (bad := _bad_heat_time_scheme(study)) is not None:
+            return bad
         return Support("yes", "the in-house solver of the platform runs it")
     if study_type is StudyType.NONLINEAR_STATIC:
         if _join("nonlinear") is None:
@@ -264,6 +266,32 @@ def _bad_size_options(study: StudySpec) -> Support | None:
         return None
     return Support("no", "; ".join(problems), "bad_option",
                    "give a whole number, zero or more, or leave the option out to get its default", setup_error=True)
+
+
+def _bad_heat_time_scheme(study: StudySpec) -> Support | None:
+    """The refusal for a ``solver.extra["heat_time_scheme"]`` that the run would refuse, or None.
+
+    A thermal or thermal stress study in time reads the option (``fea.studies.inhouse_thermal``), no other run does. It
+    refuses a value that is no name by the rule of ``fea.studies.inhouse.Run.option``, and a name that is not built
+    in the words of ``fea.fem.thermal.check_time_scheme``; judged here by the same two, ``supported`` says no where
+    the run would, and the run stops before it starts.
+    """
+    extra = study.solver.extra
+    if "heat_time_scheme" not in extra or not study.thermal_options.transient:
+        return None
+    if StudyType(study.type) not in (StudyType.THERMAL, StudyType.THERMAL_STRESS):
+        return None
+    from fea.fem.thermal import check_time_scheme
+    from fea.studies.inhouse import option_problem
+
+    if problem := option_problem("heat_time_scheme", extra["heat_time_scheme"]):
+        return Support("no", problem, "bad_option", "give the name of a time scheme, or leave the option out to get its default",
+                       setup_error=True)
+    try:
+        check_time_scheme(extra["heat_time_scheme"])
+    except NotSupportedError as exc:
+        return Support("no", exc.message, exc.code, exc.hint)
+    return None
 
 
 def _scheme(study: StudySpec) -> str:
