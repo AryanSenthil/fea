@@ -14,6 +14,7 @@ import pytest
 from stacked_blocks import X1, Z0, Z1, contact, face, faces, join, material, nodes_of, reshaped, stack, study
 
 from fea.core.errors import InputError
+from fea.core.mesh import TET_EDGES, TET_FACES, Mesh
 from fea.core.testing import box_mesh
 from fea.fem import thermal as th
 from fea.fem import thermal_contact as tc
@@ -347,9 +348,69 @@ def test_a_clearance_between_round_faces_is_told_from_what_two_meshes_differ_by(
         assert check.status == "warn" and "The faces are apart where they count as touching: contacts[0]" in check.message
 
 
+#: The six nodes (m) of a curved triangle on the bore of a tube of 8 mm radius, as gmsh meshed it at 2 mm. The tube
+#: that fits in the bore was meshed apart and got the same triangle on its own nodes: 639 of the 644 triangles of the
+#: two faces were such twins.
+TWIN = np.array([[0.0037177853763501693, -0.007083648205225669, 0.018766160534719648],
+                 [0.0053049812659263776, -0.005988085985368794, 0.01833081359518589],
+                 [0.004544517973849262, -0.0065838709271492405, 0.02],
+                 [0.004544517973849262, -0.0065838709271492405, 0.018548487064952768],
+                 [0.004933750981028358, -0.006297467844872391, 0.019165406797592942],
+                 [0.004138702513421272, -0.006846250178411569, 0.019383080267359822]])
+TWIN_DEPTH = 0.0015  # m, the height of the two tetrahedra on the triangle
+
+
+def twins(moved: float = 0.0, seed: int = 0) -> Mesh:
+    """Two tetrahedra with straight sides but for one face each: the curved triangle ``TWIN``, which is face 1 of
+    body 1 and, on nodes of its own, face 2 of body 2 on the other side of it. ``moved``: the six nodes of the second
+    are moved by up to that share of the triangle's size, each its own way, as a file with few digits leaves them."""
+    normal = np.cross(TWIN[1] - TWIN[0], TWIN[2] - TWIN[0])
+    size = math.sqrt(np.linalg.norm(normal))
+    normal /= np.linalg.norm(normal)
+    nodes = np.zeros((2, 10, 3))
+    for body, side in enumerate((-1.0, 1.0)):
+        # the triangle is the first face of its tetrahedron, seen from outside: the second body sees it turned over
+        nodes[body, TET_FACES[0]] = TWIN if body == 0 else TWIN[[0, 2, 1, 5, 4, 3]]
+        nodes[body, 3] = TWIN[:3].mean(axis=0) + side * TWIN_DEPTH * normal
+        for edge in (3, 4, 5):
+            nodes[body, 4 + edge] = nodes[body, TET_EDGES[edge]].mean(axis=0)
+    nodes[1, TET_FACES[0]] += moved * size * np.random.default_rng(seed).uniform(-1.0, 1.0, (6, 3))
+    tets = np.arange(20, dtype=np.int32).reshape(2, 10)
+    mesh = Mesh(nodes=nodes.reshape(20, 3), tets=tets, tet_body=np.array([1, 2], dtype=np.int32), tris=tets[:, TET_FACES[0]],
+                tri_face=np.array([1, 2], dtype=np.int32), tri_tet=np.array([0, 1], dtype=np.int32), tri_local=np.zeros(2, dtype=np.int8))
+    mesh.validate()
+    return mesh
+
+
+def test_two_curved_triangles_on_the_same_six_points_touch_over_all_their_area():
+    """Coincident round faces of two parts that are meshed apart can get the same triangles. The outline of the one
+    then lies on the sides of the other to round-off (4.4e-16 of a reference coordinate, on either side), and cutting
+    it there by the sign alone made a corner at every change of sign: 31 corners where there was room for 30, and the
+    pair was refused as folded, with it every study on that mesh. A corner that near a side now lies on it, and the
+    room for corners is counted. The two triangles touch over all their area (to 1.3e-10: two rules for one area),
+    named in either order, and the search for parts that touch finds them."""
+    mesh = twins()
+    for a, b in ((1, 2), (2, 1)):
+        found = between(mesh, a, b)
+        assert found.left_out == 0.0 and found.largest_gap < 3e-17  # m; measured 2.6e-18
+        assert abs(found.matched_a / found.area_a - 1.0) < 1.3e-9 and abs(found.matched_b / found.area_b - 1.0) < 1.3e-9
+    covered, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
+    assert sorted(pairs) == [(1, 2)] and np.abs(covered - 1.0).max() < 1.3e-9
+
+
+@pytest.mark.parametrize(("moved", "limit"), [(1e-13, 1.3e-9), (1e-10, 1.0e-8), (1e-7, 3.5e-6)])  # measured 1.3e-10, 1.0e-9, 3.5e-7
+def test_twin_triangles_whose_nodes_differ_a_little_are_cut_and_not_refused(moved, limit):
+    """The nodes of the second triangle moved by a share of its size, forty ways: below what counts as on a side,
+    above it, and far above it. The outline then crosses the sides of the other triangle here and there (up to 26
+    corners where 24 were handed in); none is refused, and the area that touches is the area of each triangle to
+    about the share by which the nodes were moved."""
+    for seed in range(40):
+        found = between(twins(moved, seed), 1, 2)
+        assert abs(found.matched_a / found.area_a - 1.0) < limit and abs(found.matched_b / found.area_b - 1.0) < limit
+        assert found.left_out < limit * found.area_a
+
+
 WASHER_INNER, WASHER_OUTER = 0.02, 0.04  # m
-#: The two corners of the edge that each mid-side node 4 .. 9 of a tetrahedron lies on.
-TET_EDGES = ((0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3))
 
 
 def quarter_washer(lower, upper):

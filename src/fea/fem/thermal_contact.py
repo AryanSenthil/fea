@@ -111,6 +111,10 @@ CURVED_EDGE_PIECES = 4
 #: ``NEWTON_STEPS`` steps. A point that is not met then is left out and counted (``Interface.left_out``).
 NEWTON_TOLERANCE = 1e-12
 NEWTON_STEPS = 12
+#: A corner of a curved outline this near a side of the reference triangle it is cut along lies on that side. Two
+#: curved triangles on the same six node positions (coincident round faces of two parts, meshed apart, can get the
+#: same triangles) have their outlines on each other: measured, the corners were 4.4e-16 off, on either side.
+ON_THE_SIDE = 10.0 * NEWTON_TOLERANCE
 #: The cut of a curved triangle starts in a window that is wider than the triangle by this share of its size.
 WINDOW_MARGIN = 0.01
 #: A point may be paired with a point this far outside the reference triangle of the other side (in its area
@@ -130,10 +134,6 @@ PERFECT_CONTACT_FACTOR = 250.0
 MIN_PIECE_SHARE = 1e-12
 #: Degree of the rule on a cut piece: exact for the product of two TRI6 shape functions on a flat piece.
 PIECE_RULE_DEGREE = 4
-#: Corners kept for a cut piece of two straight triangles. They cut each other into at most six; the rest is room
-#: for rounding. A curved outline starts with six corners and gets ``CURVED_ROOM`` more when it is cut to the window.
-MAX_CORNERS = 8
-CURVED_ROOM = 12
 #: Pairs of triangles cut at a time, to bound memory (a triangle's pairs are kept together, so a little more).
 PAIR_CHUNK = 100_000
 #: Triangles whose partners are looked up at a time, which bounds the lists of candidates.
@@ -175,12 +175,17 @@ def _outline(pieces: int) -> np.ndarray:
 
 # ------------------------------------------------------------------ cutting triangles along triangles
 def _half_planes(corners: np.ndarray, count: np.ndarray, planes: Sequence[tuple[Any, Any, Any]],
-                 outline: bool = False) -> tuple[np.ndarray, np.ndarray]:
+                 outline: bool = False, on_the_line: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """What m polygons have in common with half planes: ``corners`` (m, room, 2 or more) with ``count`` (m,) corners each.
 
     A half plane is ``(a, b, c)``, numbers or arrays (m,): the side where ``a x + b y + c >= 0`` is kept. Each cuts in
     turn (Sutherland and Hodgman), which is right for any polygon as long as what it is cut along is convex. Returns
-    the corners and their number; fewer than three means nothing is left.
+    the corners and their number; fewer than three means nothing is left. The room of what is handed back is that of
+    the polygon with the most corners, which can be more than was handed in: a cut adds a corner each time the
+    polygon leaves the half plane and comes back.
+
+    A corner for which ``a x + b y + c`` is within ``on_the_line`` of zero lies on the line and is kept. Without it a
+    polygon whose side runs along the line, to round-off on either side of it, gets a corner at every change of sign.
 
     With ``outline`` every corner has four more columns that say where it lies on the outline that was handed in
     (``_curved_polygon``): where on that outline the corner is, where the side that starts at it ends, whether the
@@ -188,16 +193,23 @@ def _half_planes(corners: np.ndarray, count: np.ndarray, planes: Sequence[tuple[
     side of the outline is cut lies on the outline, as far along it as along the side that was cut; the side from
     where the polygon leaves a half plane to where it comes back runs along the cut and does not follow the outline.
     """
-    m, room = corners.shape[:2]
+    m = corners.shape[0]
     rows = np.arange(m)
     for a, b, c in planes:
         a, b, c = (np.broadcast_to(np.asarray(v, dtype=np.float64), (m,))[:, None] for v in (a, b, c))
         inside = a * corners[..., 0] + b * corners[..., 1] + c  # (m, room), positive inside
-        kept = np.zeros_like(corners)
+        if on_the_line > 0.0:
+            inside = np.where(np.abs(inside) <= on_the_line, 0.0, inside)
+        k = np.arange(corners.shape[1])[None, :]
+        is_in = (k < count[:, None]) & (inside >= 0.0)
+        after = np.take_along_axis(inside, np.where(k + 1 < count[:, None], k + 1, 0), axis=1) >= 0.0
+        # every corner that stays and every side that crosses the line gives a corner: the room is counted, not guessed
+        room = max(corners.shape[1], int((is_in.sum(axis=1) + ((k < count[:, None]) & ((inside >= 0.0) != after)).sum(axis=1)).max(initial=0)))
+        kept = np.zeros((m, room, corners.shape[2]))
         n_kept = np.zeros(m, dtype=np.int64)
 
         def put(which: np.ndarray, points: np.ndarray, kept=kept, n_kept=n_kept) -> None:
-            kept[rows[which], np.minimum(n_kept[which], room - 1)] = points
+            kept[rows[which], n_kept[which]] = points
             n_kept[which] += 1
 
         for k in range(int(count.max(initial=0))):
@@ -220,9 +232,6 @@ def _half_planes(corners: np.ndarray, count: np.ndarray, planes: Sequence[tuple[
                 this[leaves, _SIDE_ENDS] = new[~comes_back, _AT]  # the side of the corner that stays now ends at the cut
             put(stays, this[stays])
             put(crosses, new)
-        if (n_kept > room).any():  # a triangle with gently curved sides cannot get here
-            raise InputError("a surface triangle is too distorted to be cut along the triangles of the face it lies against",
-                             code="contact_triangle_distorted", hint="mesh the faces of the contact again: an element there is folded")
         corners, count = kept, n_kept
     return corners, count
 
@@ -442,7 +451,7 @@ def _curved_polygon(plane_s: np.ndarray, plane_o: np.ndarray, size_s: np.ndarray
     or a point on a side that runs along the window, is not moved.
     """
     m = len(plane_s)
-    polygon = np.zeros((m, 6 + CURVED_ROOM, 6))
+    polygon = np.zeros((m, 6, 6))
     polygon[:, :6, :2] = np.einsum("kn,mni->mki", _outline(2), plane_o)
     polygon[:, :6, _AT] = 0.5 * np.arange(6)
     polygon[:, :6, _SIDE_ENDS] = 0.5 * np.arange(1, 7)
@@ -477,8 +486,7 @@ def _curved_polygon(plane_s: np.ndarray, plane_o: np.ndarray, size_s: np.ndarray
     corner = np.array([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
     on_side = corner[side] + (at - side)[..., None] * (corner[(side + 1) % 3] - corner[side])
     curved = np.einsum("mkn,mni->mki", tri6_shape(on_side.reshape(-1, 2)).reshape(m, points, 6), plane_o)
-    polygon = np.zeros((m, points + 6, 2))
-    polygon[:, :points] = np.where(on_outline[..., None], curved, straight)
+    polygon = np.where(on_outline[..., None], curved, straight)
     polygon, met = _invert(polygon, plane_s, _reference(polygon, plane_s[:, :3]), size_s)
     return polygon, count, (met | (np.arange(polygon.shape[1])[None, :] >= count[:, None])).all(axis=1)
 
@@ -512,11 +520,11 @@ def _cut(s: _Triangles, o: _Triangles, i: np.ndarray, j: np.ndarray, curved: boo
     if curved:
         polygon, count, found = _curved_polygon(plane_s, plane_o, s.size[i])
     else:
-        polygon = np.zeros((m, MAX_CORNERS, 2))
-        polygon[:, :3] = _reference(plane_o[:, :3], plane_s[:, :3])
+        polygon = _reference(plane_o[:, :3], plane_s[:, :3])
         count = np.full(m, 3, dtype=np.int64)
         found = np.ones(m, dtype=bool)
-    polygon, count = _half_planes(polygon, count, _UNIT_TRIANGLE)
+    # a curved outline comes from Newton's method: where it runs along a side of s it lies on it to round-off only
+    polygon, count = _half_planes(polygon, count, _UNIT_TRIANGLE, on_the_line=ON_THE_SIDE if curved else 0.0)
 
     # a fan of triangles from the first corner of every polygon; a polygon that is not convex gets pieces of both signs
     pair, first, second, third = [], [], [], []
