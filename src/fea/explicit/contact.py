@@ -589,7 +589,7 @@ class ExplicitContact:
 
         #: Arrays a chunk changes: the solver saves and restores them together with its own state.
         self.state = [self.force, self.work, self.stat, self.s_ft, self.s_es, self.s_off, self.s_en, self.s_stat, self.s_f,
-                      self.s_imp, self.w_imp, self.w_ft, self.w_es, self.w_off, self.w_fprev, self.w_en]
+                      self.s_imp, self.w_imp, self.w_ft, self.w_es, self.w_off, self.w_fprev, self.w_en, self.w_stat]
 
         self.report = ContactReport(
             n_pairs=self.n_pairs, n_walls=self.n_walls, n_facets=self.nf, n_pair_nodes=self.ns, n_wall_nodes=self.nwe,

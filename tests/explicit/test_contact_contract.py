@@ -5,6 +5,7 @@ state arrays and of the record keys are read from the contract and not written h
 the code or in the contract and not in both fails.
 """
 
+import functools
 import inspect
 import math
 
@@ -141,23 +142,69 @@ def test_the_record_has_the_keys_of_the_contract(kind):
 
 
 # ------------------------------------------------------------------------------------------------ the rollback
-def taken_back(scheme: str, chunk: int, detour: bool, more: tuple = ()):
-    """Two chunks of ``falling``. With ``detour`` the second is taken twice, as the solver repeats a chunk: copy the state, run
-    the chunk, copy the state back, ``begin_chunk`` and the same steps again. ``more`` names arrays of the contact object that
-    are copied beside its ``state``. Returns displacement, velocity, nodal force and record at the end."""
-    p = falling(scheme, chunk)
+#: Steps after the chunk that was taken twice at which a run is looked at again: what was restored wrongly may show only when a
+#: contact that was passed over closes again.
+LATER = (10, 30)
+
+
+def tilting(scheme: str, chunk: int = 4) -> Particles:
+    """The loose masses of the lower box alone, started 30 micrometres behind a wall that moves sideways, the overlap taken as an
+    offset, and turning about the middle of the box: on one half they back out, and the depth they carry without force shrinks
+    in every step; on the other they go deeper, and the wall and its friction take hold of them."""
+    mesh = box_mesh((1.6 * SIDE, 1.6 * SIDE, SIDE), (3, 3, 2))
+    wall = RigidWall((0.0, 0.0, 3.0e-5), (0.0, 0.0, 1.0), velocity=(0.5, 0.0, 0.0), friction=0.3, faces=[A_BOTTOM])
+    v0 = np.zeros((mesh.n_nodes, 3))
+    v0[:, 2] = 200.0 * (mesh.nodes[:, 0] - 0.8 * SIDE)
+    return Particles(mesh, walls=[wall], velocity=v0, chunk=chunk, options=ContactOptions(scheme=scheme, initial_penetration="offset"))
+
+
+SCENES = {"falling": falling, "tilting": tilting}
+#: Scene, scheme and steps of a chunk. ``falling`` with four steps: the pair opens in the chunk that is taken twice. With ten
+#: steps and "points": contact points on the wall are closed where the chunk is cut and open one step later. ``tilting``: the
+#: offset of a start overlap on the wall shrinks in the chunk that is taken twice.
+ROLLBACKS = [("falling", "nodes", 4), ("falling", "points", 4), ("falling", "points", 10), ("tilting", "nodes", 4), ("tilting", "points", 4)]
+
+
+def taken_back(scene: str, scheme: str, chunk: int, detour: bool, left_out: str = ""):
+    """Two chunks of a scene and ``LATER`` more steps. With ``detour`` the second chunk is taken twice, as the solver repeats a
+    chunk: copy the state, run the chunk, copy the state back, ``begin_chunk`` and the same steps again. ``left_out`` names one
+    array of the contact object's ``state`` that is not copied. Returns displacement, velocity, nodal force and record after the
+    second chunk and after each count of ``LATER``."""
+    p = SCENES[scene](scheme, chunk)
     made, wp = p.contact, p.wp
     dt = 0.9 * made.limit_dt(p.stable_dt)
     p.run(dt, chunk)
     if detour:
-        state = [p.u, p.v, p.acc, p.scal, *made.state, *(getattr(made, name) for name in more)]  # the integrator's own arrays stand for the solver's
+        kept = [array for array in made.state if not (left_out and array is getattr(made, left_out))]
+        assert len(kept) == len(made.state) - bool(left_out)
+        state = [p.u, p.v, p.acc, p.scal, *kept]  # the integrator's own arrays stand for the solver's
         backup = [wp.clone(array) for array in state]
         p.run(dt, chunk)
         assert not np.array_equal(p.u.numpy(), backup[0].numpy())  # the chunk that is taken back did move things
-        for array, kept in zip(state, backup, strict=True):
-            wp.copy(array, kept)
-    p.run(dt, chunk)
-    return p.u.numpy(), p.velocities(), p.forces(), made.record()
+        for array, saved in zip(state, backup, strict=True):
+            wp.copy(array, saved)
+    seen = []
+    for steps in (chunk, *LATER):
+        p.run(dt, steps)
+        seen.append((p.u.numpy().copy(), p.velocities(), p.forces(), made.record()))
+    return seen
+
+
+@functools.cache
+def never_taken_back(scene: str, scheme: str, chunk: int):
+    return taken_back(scene, scheme, chunk, False)
+
+
+def traces(straight, repeated) -> list[str]:
+    """What a run with a chunk taken back has that the run without the detour has not: the fields and record keys whose bits
+    differ, with the steps after the cut at which they do."""
+    out = []
+    for steps, a, b in zip(np.cumsum(LATER), straight[1:], repeated[1:], strict=True):
+        out += [f"{name} {steps} steps on" for name, x, y in zip(("displacement", "velocity", "force"), a, b, strict=False) if not np.array_equal(x, y)]
+        out += [f"{key} {steps} steps on" for key, value in a[3].items() if not np.array_equal(value, b[3][key])]
+    a, b = straight[0], repeated[0]
+    out += [name for name, x, y in zip(("displacement", "velocity", "force"), a, b, strict=False) if not np.array_equal(x, y)]
+    return out + [key for key, value in a[3].items() if not np.array_equal(value, b[3][key])]
 
 
 @pytest.mark.parametrize("scheme, chunk, opens", [("nodes", 4, False), ("points", 4, False), ("points", 10, True)])
@@ -173,36 +220,48 @@ def test_the_scenes_of_the_rollback_are_not_idle(scheme, chunk, opens):
     p.run(dt, 1)
     assert bool(((wall_before == CK.ACTIVE) & (made.w_stat.numpy() == CK.OPEN)).any()) == opens
     assert (pair_before == CK.ACTIVE).any() and (wall_before == CK.ACTIVE).any() and at_the_cut["active"] > 80
-    seen = taken_back(scheme, chunk, False)[3]
+    seen = never_taken_back("falling", scheme, chunk)[0][3]
     assert seen["active"] > 20 and seen["missed"] == 0 and seen["friction"] > at_the_cut["friction"] > 0.0
     assert seen["wall_work"] > 0.0 and np.abs(seen["pair_impulse"]).max() > 0.0 and np.abs(seen["wall_impulse"]).max() > 0.0
 
 
-#: A miss of the contact module, found by the test below when the contract was written. With the scheme "points" the kernel of
-#: the walls (``wall_points``) passes over a point that is open and was open in the step before, and reads that from ``w_stat``,
-#: which is not in ``state``. After a repeated chunk a point on a wall that opens in the first step of the repeat is passed over,
-#: and keeps the stored energy, the force and the stick spring it was restored with. To mend it: ``w_stat`` into ``state`` of
-#: ``ExplicitContact`` and into ``EXPLICIT_CONTACT_STATE``, and this mark goes. The numbers are beside the case below.
-W_STAT_IS_NOT_ROLLED_BACK = pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="scheme 'points': wall_points reads w_stat of the step before, which is not in state")
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_in_the_scene_with_a_start_overlap_the_offset_on_the_wall_shrinks_in_the_chunk_that_is_taken_twice(scheme):
+    p = tilting(scheme)
+    made = p.contact
+    dt = 0.9 * made.limit_dt(p.stable_dt)
+    assert made.report.initial_penetration_count == made.nwe and made.w_off.numpy().min() == pytest.approx(3.0e-5, rel=1e-12)
+    p.run(dt, p.chunk)
+    at_the_cut, offset = made.record(), made.w_off.numpy().copy()
+    assert at_the_cut["wall_force"][0, 2] > 1.0e4 and at_the_cut["friction"] > 0.0 and at_the_cut["wall_work"] > 0.0  # N, J
+    for _ in range(p.chunk):  # in every step of the chunk that is taken twice: smaller where the masses back out, never zero
+        p.run(dt, 1)
+        shrunk = made.w_off.numpy() < offset
+        assert 0.4 * made.nwe < shrunk.sum() < made.nwe and made.w_off.numpy().min() > 2.0e-5
+        offset = made.w_off.numpy().copy()
 
 
-@pytest.mark.parametrize("scheme, chunk, more", [
-    ("nodes", 4, ()), ("points", 4, ()),  # the pair opens in the chunk that is taken twice
-    # 52 points on the wall open in the first step of the repeat. Measured (20 steps, the second 10 taken twice), each against
-    # its value without the detour: the stored energy of the record 3.4e-3 too high, the work of the wall 8.4e-3 too high, the
-    # energy error off by 1.4e-3, the friction loss by 8e-6, the wall impulse by 1.2e-3 of its largest part; displacement,
-    # velocity and nodal forces the same bits.
-    pytest.param("points", 10, (), marks=W_STAT_IS_NOT_ROLLED_BACK),
-    ("points", 10, ("w_stat",)),  # the same with that one array copied too: nothing else is missing in this scene
-])
-def test_a_chunk_that_is_taken_back_with_the_state_leaves_no_trace(scheme, chunk, more):
-    """If ``state`` holds everything a later step or a record reads again, the bits after a chunk that was taken back and
-    repeated are those of a run that never took the detour."""
-    straight, repeated = taken_back(scheme, chunk, False), taken_back(scheme, chunk, True, more)
-    changed = [name for name, a, b in zip(("displacement", "velocity", "force"), straight, repeated, strict=False) if not np.array_equal(a, b)]
-    changed += [key for key, value in straight[3].items() if not np.array_equal(value, repeated[3][key])]
-    assert changed == []
+#: Why ``falling`` is run with ten steps and "points": ``w_stat`` was once not in ``state``. With "points" the kernel of the walls
+#: (``wall_points``) passes over a point that is open and was open in the step before, so a point that opened in the first step
+#: of the repeat kept the stick spring and the force it was restored with. Measured then, each against the run without the
+#: detour: at the end of the repeated chunk the stored energy of the record 3.4e-3 too high and the work of the wall 8.4e-3,
+#: displacement, velocity and nodal forces still the same bits; 10 steps on, with 40 of those points closed again, the nodal
+#: force off by 5.4 N of 2140 N and the displacement by 8.5e-9 m of 1.1e-3 m; 30 steps on by 11 N of 2030 N and 7.9e-8 m. That
+#: is why the cases below look again ``LATER``.
+@pytest.mark.parametrize("scene, scheme, chunk", ROLLBACKS)
+def test_a_chunk_that_is_taken_back_with_the_state_leaves_no_trace(scene, scheme, chunk):
+    """``state`` holds everything a later step or a record reads again: the bits after a chunk that was taken back and repeated,
+    and those of the steps that follow, are the bits of a run that never took the detour."""
+    assert traces(never_taken_back(scene, scheme, chunk), taken_back(scene, scheme, chunk, True)) == []
+
+
+@pytest.mark.parametrize("name", list(contract.EXPLICIT_CONTACT_STATE))
+def test_every_array_of_the_state_is_missed_when_it_is_not_taken_back(name):
+    """The scenes above use every array the contract lists: with any one of them left out of what is copied back, the run of
+    at least one scene differs from the run without the detour. An array that no scene misses would be one whose place in
+    ``state`` nothing here holds (as it was with the offset on a wall before ``tilting``)."""
+    missed_by = [case for case in ROLLBACKS if traces(never_taken_back(*case), taken_back(*case, True, name))]
+    assert missed_by, name
 
 
 # ------------------------------------------------------------------------------------------------ the time step

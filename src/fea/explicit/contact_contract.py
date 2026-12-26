@@ -67,19 +67,14 @@ one step it copies every array in its own state and in ``state`` of the contact 
 them back, halves the number of steps and takes the lower bound (not with ``dt_fixed``, and not with
 ``max_chunk_steps`` 1: there is nothing to repeat). ``state`` must therefore hold every device array that a step
 changes and that a later step or a record reads again: forces of the step before, sums since the start, the history
-of friction, counts. What every step works out afresh from ``u`` and ``v`` need not be in it, and neither need what
-``begin_chunk`` builds, because the solver calls ``begin_chunk`` again after it has copied the state back. What a
-contact object keeps on the host is not rolled back. ``record`` is only called after a chunk that was kept, so what
-it reads never belongs to a chunk that was taken back. ``EXPLICIT_CONTACT_STATE`` names what the contact module
-keeps in ``state``.
-
-One array is missing there, and the contract says so rather than hide it. With the scheme "points" the kernel of the
-walls passes over a point that is open and was open in the step before, and it reads that from ``w_stat``, which is
-not in ``state``. A point on a wall that opens in the first step of a repeated chunk is passed over and keeps the
-stored energy and the force it was restored with: the energies of the record and the wall impulse are then off (by
-a few parts in a thousand in the scene of the test, which has the numbers beside the case it marks as an expected
-failure). The scheme "nodes" writes ``w_stat`` in every step and never reads it in one, and the pairs keep theirs
-(``s_stat``) in ``state``.
+of friction, counts, and whether an entry was open or closed, where a step passes over the entries that stay open
+(it then leaves their other arrays as they are, so a wrong word there keeps a stick spring and a force alive that
+change the forces once the entry closes again). What every step works out afresh from ``u`` and ``v`` need not be
+in it, and neither need what ``begin_chunk`` builds, because the solver calls ``begin_chunk`` again after it has
+copied the state back. What a contact object keeps on the host is not rolled back. ``record`` is only called after
+a chunk that was kept, so what it reads never belongs to a chunk that was taken back. ``EXPLICIT_CONTACT_STATE``
+names what the contact module keeps in ``state``, and the test takes a chunk back with each of them left out in
+turn: every one is missed by the bits of the motion or of the record.
 
 The time step. The solver has one number for the largest stable step of the state of a step, ``scal[2]`` (``scal``
 is the float64 control array the kernels of a run share; its slots are ``SCAL_TIME`` to ``SCAL_DT_CHUNK`` below, the
@@ -261,4 +256,5 @@ EXPLICIT_CONTACT_STATE: dict[str, str] = {
     "w_off": "depth it carries without force, m",
     "w_fprev": "its force in the last step, N: for its impulse, for the work of a moving wall and for the force of its wall",
     "w_en": "energy stored in its springs now, taken out by its friction since the start, and put in by its moving wall since the start, J",
+    "w_stat": "whether it was open or closed in the last step: with the scheme \"points\" a step passes over a point that is open and was open",
 }
