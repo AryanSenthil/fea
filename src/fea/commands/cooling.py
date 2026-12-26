@@ -51,7 +51,8 @@ FAN_AROUND_FINS = ("The pressure drop of the heat sink is that of its fins alone
 #: The duct, in both commands.
 DUCT_WIDTH_DOC = ("inside width of a duct wider than the base, so that air also passes around the fins: a number in m, or text such as '140 mm'. "
                   "Default: the base width.")
-DUCT_HEIGHT_DOC = "its inside height above the foot of the fins, a number in m, or text such as '40 mm'. Default: the fin height."
+DUCT_HEIGHT_DOC = ("its inside height above the foot of the fins, a number in m, or text such as '40 mm'; room beside the base is not counted. "
+                   "Default: the fin height.")
 
 
 class HeatSink(Args):
@@ -86,8 +87,8 @@ class FanPoint(BaseModel):
     pressure: float = Field(description="Pa: the pressure of the fan and the pressure drop of the system at that flow.")
     air_power: float = Field(description="W: flow times pressure, the power the fan puts into the air.")
     flags: list[str] = Field(description=(
-        "Cautions: curves that cross more than once, a point in the stall region of the fan, air outside the range of its properties. "
-        "Empty: one stable crossing."))
+        "Cautions: curves that cross more than once, a system that loses less pressure as the flow rises, a point in the stall region of the "
+        "fan, air outside the range of its properties. Empty: one stable crossing."))
 
 
 def _row(text: str, source: str = "engine", topic: str = "physics") -> AssumptionRow:
@@ -198,7 +199,7 @@ class HeatSinkArgs(Args):
     approach_velocity: Velocity | None = Field(None, gt=0, description=(
         "A fan, by the speed of the air in the duct in front of the fins: a number in m/s, or text such as '2 m/s'."))
     channel_velocity: Velocity | None = Field(None, gt=0, description=(
-        "A fan, by the speed of the air between the fins, which is higher than the speed in front of them: a number in m/s, or text such as '2.5 m/s'."))
+        "A fan, by the speed of the air between the fins: a number in m/s, or text such as '2.5 m/s'."))
     fan_curve: FanCurve | None = Field(None, min_length=2, description=(
         "A fan, by its curve: the flow is the one at which the fan meets the pressure drop of the fins, as cooling.fan_point finds it. " + FAN_CURVE_DOC))
     orientation: Literal["vertical", "horizontal"] = Field("vertical", description=(
@@ -322,8 +323,9 @@ def heat_sink(ctx: Context, args: HeatSinkArgs) -> HeatSinkOutput:
     neither. The film coefficient comes from one formula, named in 'correlation' with its typical error, and 'limits' holds
     simpler formulas that bound the resistance. A duct larger than the fins (duct_width, duct_height) lets part of the air pass
     around them, and a heat source smaller than the base (source_width, source_length) adds the spreading of the heat in the
-    base plate; both count only when given. Not modelled: fins that do not stand upright in still air, a duct in still air,
-    and friction of the air that passes around the fins. Pass 'flags' and 'assumptions' on with the numbers."""
+    base plate; both count only when given. The base is taken to lie in the floor of the duct, so room beside the base is
+    not counted. Not modelled: fins that do not stand upright in still air, a duct in still air, and friction of the air that
+    passes around the fins. Pass 'flags' and 'assumptions' on with the numbers."""
     from fea.cooling import heat_sink_estimate
     from fea.studies.describe import format_quantity
 

@@ -331,6 +331,49 @@ def test_a_small_heat_source_is_said_in_the_answer(workspace):
     assert out.film_coefficient == whole.film_coefficient and out.pressure_drop == whole.pressure_drop  # the fins and the air are as they were
 
 
+def test_in_a_duct_the_air_between_the_fins_can_be_the_slower(workspace):
+    """Without a duct the fins narrow the way of the air, which is then faster between them than in front of them: 2.58 m/s
+    from 2 m/s. In a duct 140 mm wide and 40 mm high two thirds of the air pass around the fins, and what passes between them
+    is slower than the air in the duct. The description of channel_velocity said that it is the higher of the two."""
+    duct = {"duct_width": "140 mm", "duct_height": "40 mm"}
+    alone = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", approach_velocity="2 m/s")
+    ducted = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", approach_velocity="2 m/s", **duct)
+    assert alone.channel_velocity == pytest.approx(2.5806, rel=1e-4) and ducted.channel_velocity == pytest.approx(1.6327, rel=1e-4)
+    assert ducted.bypass_fraction == pytest.approx(0.66107, rel=1e-4) and ducted.duct_flow_rate == pytest.approx(2.0 * 0.14 * 0.04, rel=SAME)
+    between = ask(workspace, "cooling.heat_sink", heat_sink=SINK, power="50 W", channel_velocity="2.5 m/s", **duct)
+    assert between.channel_velocity == pytest.approx(2.5, rel=SAME) and between.duct_flow_rate / (0.14 * 0.04) == pytest.approx(2.9232, rel=1e-4)  # m/s in the duct
+    said = get_command("cooling.heat_sink").input_model.model_fields["channel_velocity"].description
+    assert said.startswith("A fan, by the speed of the air between the fins: ") and "higher" not in said and "in front" not in said
+
+
+#: The heat sink in one unit, then a duct the size of its fins and a heat source the size of its base in another: (the sizes of
+#: the heat sink, its side again, its fin height again). '4 in' is 0.1016 m and '10.16 cm' is 0.10160000000000001 m.
+OTHER_UNITS = {
+    "inches, then cm": ({"base_width": "4 in", "length": "4 in", "fin_height": "1.2 in"}, "10.16 cm", "3.048 cm"),
+    "cm, then inches": ({"base_width": "10.16 cm", "length": "10.16 cm", "fin_height": "3.048 cm"}, "4 in", "1.2 in"),
+    "mm, then inches": ({"base_width": "76.2 mm", "length": "76.2 mm", "fin_height": "25.4 mm"}, "3 in", "1 in"),
+    "inches, then mm": ({"base_width": "3 in", "length": "3 in", "fin_height": "1 in"}, "76.2 mm", "25.4 mm"),
+}
+
+
+@pytest.mark.parametrize("case", list(OTHER_UNITS))
+def test_the_size_of_the_heat_sink_in_another_unit_is_no_duct_and_no_heat_source(workspace, case):
+    """The same size written in another unit can be one float away. It is still the size of the heat sink: no duct and no
+    heat source, every field as without them. Before, the larger float was a duct with 'a room of 6.94e-15 mm' and a caution,
+    or a heat source 'larger than the base', and the smaller one a duct 'narrower than the base'."""
+    sizes, side, height = OTHER_UNITS[case]
+    sink = {**SINK, **sizes}
+    duct, source = {"duct_width": side, "duct_height": height}, {"source_width": side, "source_length": side}
+    read = get_command("cooling.heat_sink").input_model.model_validate({"heat_sink": sink, **duct, **source})
+    assert (read.duct_width, read.duct_height) != (read.heat_sink.base_width, read.heat_sink.fin_height)  # not the same floats: that is the case
+    plain = ask(workspace, "cooling.heat_sink", heat_sink=sink, power="50 W", flow_rate="36 m^3/h")
+    assert plain.bypass_fraction is None and plain.duct_flow_rate is None and plain.spreading_resistance == 0.0 and plain.flags == []
+    for same in (duct, source, {**duct, **source}):
+        assert ask(workspace, "cooling.heat_sink", heat_sink=sink, power="50 W", flow_rate="36 m^3/h", **same) == plain, same
+    point = ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=sink)
+    assert ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=sink, **duct) == point and point.bypass_fraction is None
+
+
 def test_a_caution_of_the_fan_point_is_a_caution_of_the_estimate(workspace):
     """A fan whose curve dips to 1 Pa at 0.004 m^3/s, where the fins need 3.4 Pa: the curves cross three times."""
     dip = [(0.0, 60.0), (0.004, 1.0), (0.008, 30.0), (0.012, 25.0), (0.02, 0.0)]
@@ -345,6 +388,32 @@ def test_a_caution_of_the_fan_point_is_a_caution_of_the_estimate(workspace):
     # air too hot for its property table is a caution of the estimate and of the fan point: said once
     hot = ask(workspace, "cooling.heat_sink", heat_sink=SINK, fan_curve=FAN, air_temperature="1100 K")
     assert hot.flags == hot.fan.flags == ["air properties at 1100 K are outside 250-1000 K"] and "1 caution." in hot.text
+
+
+def test_short_fins_between_laminar_and_turbulent_are_a_caution_and_no_stall_of_the_fan(workspace):
+    """Six fins 20 mm long, 1.5 hydraulic diameters: between Re 2300 and 4000 their pressure drop falls as the flow rises (the
+    library says why). A fan curve that only falls, with a flat stretch, meets it three times. Before, the one caution was
+    'the fan can settle at a lower flow (stall)', and the estimate at a flow in that range had none."""
+    short = {"base_width": "50 mm", "length": "20 mm", "fin_height": "25 mm", "fin_thickness": "0.5 mm", "fin_count": 6, "conductivity": 200.0}
+    sink = PlateFinHeatSink(base_width=0.05, length=0.02, fin_height=0.025, fin_thickness=5e-4, fin_count=6, conductivity=200.0)
+    flat = [[0, 4.0], [0.0029, 1.56], [0.0053, 1.47], [0.0064, 0.0]]
+    out = ask(workspace, "cooling.heat_sink", heat_sink=short, power="5 W", fan_curve=flat)
+    passed_on(out, heat_sink_estimate(sink, power=5.0, flow_rate=out.fan.flow_rate))
+    assert out.fan.flow_rate == pytest.approx(0.005246, rel=1e-3) and out.reynolds == pytest.approx(3830, rel=2e-3) and len(out.flags) == 3
+    assert out.flags[0].startswith("the flow is between laminar and turbulent (Re 3830) and the fins are only 1.5 hydraulic diameters long")
+    assert out.flags[0].endswith("the pressure drop is not reliable here") and "more than once" in out.flags[1]
+    assert out.flags[2] == ("between the crossings the system loses less pressure as the flow rises (0.002982 to 0.005181 m^3/s): "
+                            "the curves can cross more than once because of that, without a stall of the fan")
+    assert out.fan.flags == out.flags[1:] and "Read 'flags' before quoting it: 3 cautions." in out.text
+    # with little heat the air between the fins stays cold and is past the range at that flow (Re 4044): the estimate has no
+    # caution of its own, and the fan point still says that the fins are the cause
+    cool = ask(workspace, "cooling.heat_sink", heat_sink=short, power="0.1 W", fan_curve=flat)
+    assert cool.reynolds == pytest.approx(4044, rel=2e-3) and cool.flags == out.flags[1:] and "2 cautions." in cool.text
+    point = ask(workspace, "cooling.fan_point", fan_curve=flat, heat_sink=short)
+    assert point.flags == out.flags[1:] and point.flow_rate == pytest.approx(out.fan.flow_rate, rel=SAME) and "2 cautions." in point.text
+    assert "a system that loses less pressure as the flow rises" in get_command("cooling.fan_point").output_model.model_fields["flags"].description
+    by_flow = ask(workspace, "cooling.heat_sink", heat_sink=short, flow_rate=0.004)  # no fan curve: the estimate's own caution
+    assert by_flow.reynolds == pytest.approx(3087, rel=2e-3) and len(by_flow.flags) == 1 and "not reliable" in by_flow.flags[0]
 
 
 # --------------------------------------------------------------------------- the fan point: closed forms
@@ -567,11 +636,11 @@ def test_both_commands_are_short_read_only_and_described():
         spec = get_command(name)
         assert found[name] is spec and spec.handler.__module__ == "fea.commands.cooling"
         assert spec.summary.endswith(".") and len(spec.summary) < 120 and spec.summary.count(". ") == 0, (name, spec.summary)
-        assert spec.description and len(spec.description) < 1000, name  # measured: 834 and 689 characters
+        assert spec.description and len(spec.description) < 1000, name  # measured: 925 and 689 characters
         assert spec.read_only and not spec.long_running and not spec.gpu and not spec.exclusive and not spec.is_destructive, name
         assert spec.tags == ("cooling",), name
         given, _ = command_schemas(spec, titles=False)  # what a model reads in a tool list
-        assert len(json.dumps(given, separators=(",", ":"))) < 8_000, name  # the bound of the other short commands; measured: 7980 and 5674 characters
+        assert len(json.dumps(given, separators=(",", ":"))) < 8_000, name  # the bound of the other short commands; measured: 7968 and 5711 characters
         for model, mode in ((spec.input_model, "validation"), (spec.output_model, "serialization")):
             schema = model.model_json_schema(mode=mode)
             jsonschema.Draft202012Validator.check_schema(schema)
@@ -600,6 +669,9 @@ def test_every_number_says_its_unit():
     assert point["fan_curve"].description in fields["fan_curve"].description  # one wording for the curve in both commands
     for name in ("duct_width", "duct_height"):  # and one for the duct
         assert point[name].description.removeprefix("With heat_sink: ") == fields[name].description.removeprefix("With a fan: ")
+    # the duct of the commands has the base of the heat sink in its floor, and both places say what that leaves out
+    assert "above the foot of the fins" in fields["duct_height"].description and "room beside the base is not counted" in fields["duct_height"].description
+    assert "The base is taken to lie in the floor of the duct, so room beside the base is not counted." in " ".join(get_command("cooling.heat_sink").description.split())
     assert "{'pressure': '25 Pa', 'flow': '50 m^3/h'}" in point["system"].description
 
     given = get_command("cooling.heat_sink").output_model.model_fields
