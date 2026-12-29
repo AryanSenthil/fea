@@ -1,10 +1,12 @@
 """The autofrettage case: its closed form checked numerically, its load history, and runs through the harness.
 
-The case is built here by its module, not looked up in the catalogue, so these tests do not need it listed there.
+The case is built here by its module, not looked up in the catalogue, so these tests do not need it listed there;
+the one test of its listing does.
 """
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -182,6 +184,17 @@ def test_plastic_radius_and_growth_follow_the_pressure_as_the_case_says():
     assert more["outer_displacement"] / REF["outer_displacement"] - 1.0 == pytest.approx(0.129, abs=0.001)
     assert ring_at(1.06)["plastic_radius"] - (C + ring.ELASTIC_PROBE) == pytest.approx(1.79e-3, abs=0.01e-3)
     assert C - ring_at(0.95)["plastic_radius"] == pytest.approx(7.81e-3, abs=0.01e-3)
+    assert ring_at(0.95)["outer_displacement"] / REF["outer_displacement"] - 1.0 == pytest.approx(-0.102, abs=0.001)
+    # The pressures at which the test of the nodes first fails and last passes (measured in steps of 1 %, see its text),
+    # coarse, medium and fine mesh: how far the closed form then puts the plastic radius, in elements of each mesh
+    def moved(shares: tuple[float, float, float]) -> list[float]:
+        return [(ring_at(share)["plastic_radius"] - C) / size for share, size in zip(shares, CASE.mesh.sizes, strict=True)]
+
+    assert moved((1.03, 1.03, 1.02)) == pytest.approx([0.27, 0.41, 0.53], abs=0.005)  # too much pressure: it fails
+    assert moved((0.90, 0.94, 0.97)) == pytest.approx([-0.72, -0.69, -0.73], abs=0.005)  # too little: it fails
+    assert moved((0.91, 0.95, 0.98)) == pytest.approx([-0.66, -0.59, -0.49], abs=0.005)  # too little: it still passes
+    assert [1e3 * (C - ring_at(share)["plastic_radius"]) for share in (0.91, 0.95, 0.98)] == pytest.approx([13.2, 7.8, 3.3], abs=0.05)
+    assert [1e3 * (ring_at(share)["plastic_radius"] - C) for share in (1.03, 1.02)] == pytest.approx([5.5, 3.6], abs=0.05)
 
 
 def test_no_trap_or_note_is_cut_where_a_reader_lists_the_case():
@@ -198,9 +211,40 @@ def test_no_trap_or_note_is_cut_where_a_reader_lists_the_case():
                               "5 % warn band, inside the 10 % fail band.")
     (stays,) = [t for t in CASE.targets if t.name == "residual_hoop_plastic_radius"]
     assert {tol.kind: tol.relative for tol in stays.tolerances} == {"warn": 0.05, "fail": 0.10}
-    # the trap on the reading beyond the plastic radius names the test that holds that radius, and the test is here
+    # one trap names the test that holds the plastic radius, and the test is here
     assert any(test_plastic_zone_ends_at_the_plastic_radius.__name__ in t and "tests/verify/test_autofrettage_case.py" in t
                for t in CASE.traps)
+
+
+def test_listing_of_the_case_keeps_its_text_copy(tmp_path):
+    """``verify.list`` for this case stays under the size above which a client that reads text gets no copy of the answer.
+
+    The MCP interface counts an answer as compact JSON and leaves its text copy out above 20,000 characters. The answer
+    for one case is that case's own part (its targets and its traps; no notes) and the list of all cases, which grows by
+    about 244 characters with every case added to the catalogue. This case has the largest own part of the catalogue
+    (the next is 7,282 characters), and that part is what the test holds. Measured: 9,779 characters of its own, of
+    which 1,566 in 8 traps, and 18,801 in all with the 37 cases of this catalogue: 1,199 characters of room, four more
+    cases and nearly a fifth. Before its traps were shortened it was 10,725 (2,500 in 12 traps) and 19,747, with room
+    for one case.
+    """
+    from fea.core.workspace import Workspace
+    from fea.engine.registry import LocalContext, call, load_commands
+    from fea.interfaces.mcp import TEXT_JSON_MAX_CHARS
+
+    def size(value) -> int:  # as fea.interfaces.mcp counts it
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+    load_commands()
+    answer = call("verify.list", {"case": CASE.id}, LocalContext(Workspace(tmp_path / "ws").ensure())).model_dump(mode="json")
+    assert answer["case_caveats"] == list(CASE.traps) and answer["notes"] == []  # every trap whole, and no note of the case
+    assert len(answer["case_targets"]) == len(CASE.targets) and CASE.id in {c["id"] for c in answer["cases"]}
+    own = size(answer) - size(answer["cases"])
+    # measured 9,779: the limit is that and 21 more, which leaves 10,200 of the interface's 20,000 to the list of all cases
+    assert own <= 9_800, "the case's own part of its listing has grown: shorten a trap, or move what it says to a note"
+    assert sum(len(trap) for trap in CASE.traps) <= 1_580  # measured 1,566 in 8 traps (2,500 in 12 before)
+    assert TEXT_JSON_MAX_CHARS == 20_000
+    # measured 18,801. This line fails once the catalogue has five more cases: the list of all cases is then what to cut
+    assert size(answer) <= TEXT_JSON_MAX_CHARS, "the list of all cases has grown until this case's listing has no text copy"
 
 
 def test_points_of_another_ring_follow_its_radii():
@@ -220,12 +264,24 @@ def test_points_of_another_ring_follow_its_radii():
         CASE.expected_geometry(inner_radius=120.0)
 
 
+def test_ring_that_cannot_carry_the_pressure_is_refused_before_its_part_is_written(tmp_path):
+    """The part and its facts are refused alike: a part written without a word would have no facts to be checked against."""
+    with pytest.raises(InputError, match="limit pressure"):
+        CASE.build_geometry(tmp_path, inner_radius=120.0)
+    assert not list(tmp_path.iterdir())
+    assert CASE.build_geometry(tmp_path, inner_radius=90.0).name == "autofrettage_ring.step"  # a ring the case takes is written
+
+
 @pytest.mark.parametrize(("radii", "plastic_radius"), [({"outer_radius": 183.0}, 175.02), ({"inner_radius": 109.45}, 198.93),
                                                        ({"outer_radius": 182.75}, 180.44), ({"inner_radius": 109.25}, 190.30)])
-def test_ring_yielded_almost_through_is_refused(radii, plastic_radius):
-    """Within half a percent of its limit pressure a ring has no elastic wall left for the reading beyond the plastic radius.
+def test_ring_yielded_almost_through_is_refused(radii, plastic_radius, tmp_path):
+    """A ring with no elastic wall left for the reading beyond the plastic radius: its facts and its part are refused.
 
-    Without the refusal that point would be returned outside the part: 2.0 mm and 8.9 mm outside for the first two rings.
+    Every ring refused here is within half a percent of its limit pressure. The converse does not hold: the refusal
+    starts 0.41 % below the limit pressure when the outer radius is made smaller (at 183.16 mm) and 0.34 % below it
+    when the bore is made larger (at 109.24 mm), and the ring of 183.2 mm that the next test takes is at 0.9956 of its
+    limit. Without the refusal the point would be returned outside the part: 2.0 mm and 8.9 mm outside for the first
+    two rings.
     """
     full = {"inner_radius": 100.0, "outer_radius": 200.0} | radii
     ref = analytic.elastic_plastic_cylinder(full["inner_radius"] * 1e-3, full["outer_radius"] * 1e-3, Y, pressure=P, criterion="mises",
@@ -236,6 +292,38 @@ def test_ring_yielded_almost_through_is_refused(radii, plastic_radius):
     with pytest.raises(InputError, match="would lie outside the ring") as refusal:
         CASE.expected_geometry(**radii)
     assert f"({ref['plastic_radius'] * 1e3:.2f} mm)" in str(refusal.value) and refusal.value.code == "bad_value"
+    # the part of such a ring is refused in the same words, before anything is written
+    with pytest.raises(InputError, match="would lie outside the ring") as unbuilt:
+        CASE.build_geometry(tmp_path, **radii)
+    assert str(unbuilt.value) == str(refusal.value) and not list(tmp_path.iterdir())
+
+
+def test_where_the_refusal_for_want_of_elastic_wall_starts():
+    """The figures in the text of the test above: the largest outer radius and the smallest bore refused, found by halving."""
+    def taken(**radii) -> bool:
+        try:
+            CASE.expected_geometry(**radii)
+        except InputError as refusal:
+            assert "would lie outside the ring" in str(refusal)
+            return False
+        return True
+
+    def share_of_limit(inner: float, outer: float) -> float:
+        return P / analytic.elastic_plastic_cylinder(inner * 1e-3, outer * 1e-3, Y, pressure=P, criterion="mises", youngs_modulus=E,
+                                                     poisson_ratio=NU, ends="plane_stress")["limit_pressure"]
+
+    def edge(name: str, refused: float, accepted: float) -> float:
+        assert not taken(**{name: refused}) and taken(**{name: accepted})
+        for _ in range(40):
+            middle = 0.5 * (refused + accepted)
+            refused, accepted = (refused, middle) if taken(**{name: middle}) else (middle, accepted)
+        return accepted
+
+    outer, inner = edge("outer_radius", 183.0, 183.5), edge("inner_radius", 109.4, 109.0)
+    assert (outer, inner) == pytest.approx((183.1595, 109.2370), abs=0.0002)
+    assert 1.0 - share_of_limit(100.0, outer) == pytest.approx(0.0041, abs=0.0001)  # 0.405 %
+    assert 1.0 - share_of_limit(inner, 200.0) == pytest.approx(0.0034, abs=0.0001)  # 0.339 %
+    assert share_of_limit(100.0, 183.2) == pytest.approx(0.9956, abs=0.0001) and taken(outer_radius=183.2)
 
 
 def test_ring_with_room_for_the_reading_is_not_refused():
@@ -388,14 +476,18 @@ def _radial(mesh, step, radius: float) -> float:
     return float(_around(mesh, step, radius).mean())
 
 
-#: Limits per mesh level on the explicit engine, each one near what was measured on that mesh.
+#: Limits per mesh level on the explicit engine, each one near what was measured on that mesh. Everything measured
+#: here is for the engine's default arithmetic, solver.precision "mixed" (single precision), which is what the case runs.
 #: Share of the ring's mass that is added to hold the time step: measured 0.141, 0.545 and 8.389 %. The limit is 1.56
 #: times that on the coarse and the medium mesh; the fine mesh keeps the 9 % it had, 1.07 times its share.
 MASS_ADDED_LIMIT = {"coarse": 0.0022, "medium": 0.0085, "fine": 0.09}
 #: Kinetic energy as a share of the internal energy: measured 6.23e-5, 6.25e-5 and 6.76e-5; one and a half times each.
 #: Ramps a fifth shorter (12.8 ms) trip each of the three: 9.85e-5, 9.88e-5 and 1.064e-4 measured.
 KINETIC_SHARE_LIMIT = {"coarse": 9.4e-5, "medium": 9.4e-5, "fine": 1.0e-4}
-#: Growth of the outside around the ring in % above the closed form, measured on the explicit engine: the mean over
+#: Growth of the outside around the ring in % above the closed form, measured on the explicit engine in its default
+#: arithmetic ("mixed"). In double precision the outside grows about 0.03 % of the closed form less: the means are then
+#: 0.132, 0.138 and 0.128 under load and 0.093, 0.112 and 0.056 after unloading (measured), so the test that holds
+#: these figures to 0.02 % would fail on all three meshes; the nine targets pass in both. The figures are the mean over
 #: its nodes, the least and the largest, at the end of the hold at the peak and after unloading.
 AROUND = {"coarse": {"loaded": (0.164, 0.126, 0.195), "last": (0.122, -0.073, 0.318)},
           "medium": {"loaded": (0.170, 0.148, 0.191), "last": (0.142, 0.042, 0.224)},
@@ -435,7 +527,17 @@ def test_case_meets_its_targets_on_the_explicit_engine(level, tmp_path_factory):
 @pytest.mark.gpu
 @pytest.mark.parametrize("level", LEVELS)
 def test_plastic_zone_ends_at_the_plastic_radius(level, tmp_path_factory):
-    """The largest radius with plastic strain at the peak pressure, to half an element (nodal values spread that far)."""
+    """The largest radius with plastic strain at the peak pressure lies within half an element of the plastic radius.
+
+    Nodal values carry plastic strain a little beyond that radius (3.7, 2.1 and 1.0 mm on the three meshes: 0.19, 0.16
+    and 0.14 of an element), so this holds the plastic radius better outward than inward. Measured with the pressure of
+    the study changed in steps of 1 %, on the coarse, medium and fine mesh: the test first fails with 3, 3 and 2 % too
+    much pressure, where the closed form puts the radius 0.27, 0.41 and 0.53 of an element further out, and with 10, 6
+    and 3 % too little, the radius 0.72, 0.69 and 0.73 of an element further in. It still passes with 9, 5 and 2 % too
+    little (0.66, 0.59 and 0.49 of an element further in): what shows too small a zone there is the growth of the
+    outside, 17, 10 and 4 % less. The slow test of the reading beyond the plastic radius runs four of these cases on
+    the medium mesh.
+    """
     _, mesh, result = _run(level, tmp_path_factory)
     plastic = np.asarray(_step(result, LOADED).node_fields["plastic_strain"])
     r = np.hypot(mesh.nodes[:, 0], mesh.nodes[:, 1])
@@ -501,11 +603,15 @@ def test_reading_beyond_the_plastic_radius_is_a_coarse_guard(tmp_path_factory):
     its band off and the test of the nodes (the conditions of test_plastic_zone_ends_at_the_plastic_radius) fails. With
     6 % too much the target misses. With 5 % too little it reads 0 like the case itself: it cannot see too small a
     zone. Nor does the test of the nodes on this mesh, whose half element is 6.65 mm: the growth of the outside does.
+
+    The test of the nodes does not hold the plastic radius equally well both ways. Outward it fails with 3 % too much
+    pressure already, the closed-form radius 0.41 of an element further out. Inward it passes with 5 % too little
+    (0.59 of an element further in) and first fails with 6 % too little (0.69 of an element).
     """
     size = CASE.mesh.sizes[LEVELS.index("medium")]
     band = ring.TOL_NO_PLASTIC_STRAIN * Y / E
     seen = {}
-    for overload in (1.05, 1.06, 0.95):
+    for overload in (1.05, 1.06, 0.95, 0.94, 1.03):
         report, mesh, result = _run("medium", tmp_path_factory, overload=overload)
         plastic = np.asarray(_step(result, LOADED).node_fields["plastic_strain"])
         r = np.hypot(mesh.nodes[:, 0], mesh.nodes[:, 1])
@@ -531,10 +637,24 @@ def test_reading_beyond_the_plastic_radius_is_a_coarse_guard(tmp_path_factory):
     assert guard.verdict == "pass" and guard.value == 0.0 and nodes_beyond == 0
     assert got["ur_outer_loaded"].verdict == "miss"
     assert got["ur_outer_loaded"].relative_error == pytest.approx(-0.100, abs=0.002)  # measured -10.03 %
-    # The closed form puts the plastic radius 7.8 mm further in; the nodes yield to 5.5 mm short of the case's plastic
-    # radius. That is inside half an element of this mesh (6.65 mm), so the test of the nodes would pass here: it holds
-    # the radius to half an element and no better (3.3 mm on the fine mesh)
+    # The closed form puts the plastic radius 7.8 mm further in (0.59 of an element); the nodes yield to 5.5 mm short of
+    # the case's plastic radius. That is inside half an element of this mesh (6.65 mm), so the test of the nodes would
+    # still pass here
     assert yielded_beyond == pytest.approx(-5.5e-3, abs=0.3e-3) and abs(yielded_beyond) < 0.5 * size
+    # with 6 % too little it would fail: the closed-form radius 9.2 mm (0.69 of an element) further in, the nodes 7.1 mm
+    # short. The growth of the outside is then 12 bands off
+    got, yielded_beyond, nodes_beyond = seen[0.94]
+    assert yielded_beyond == pytest.approx(-7.1e-3, abs=0.3e-3) and abs(yielded_beyond) > 0.5 * size  # measured -7.06 mm
+    assert got["plastic_strain_elastic_zone"].value == 0.0 and nodes_beyond == 0
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(-0.118, abs=0.002)  # measured -11.82 %
+    # outward it is sharper: with 3 % too much pressure the closed-form radius is 5.5 mm (0.41 of an element) further
+    # out, the nodes yield to 7.6 mm beyond the case's plastic radius, and the test of the nodes would fail. The target
+    # reads 4.5e-7, 4 % of its band, and no node beyond its point carries plastic strain yet
+    got, yielded_beyond, nodes_beyond = seen[1.03]
+    assert yielded_beyond == pytest.approx(7.6e-3, abs=0.3e-3) and yielded_beyond > 0.5 * size  # measured +7.58 mm
+    assert got["plastic_strain_elastic_zone"].verdict == "pass" and nodes_beyond == 0
+    assert got["plastic_strain_elastic_zone"].value == pytest.approx(4.5e-7, rel=0.1)  # measured 4.51e-7
+    assert got["ur_outer_loaded"].relative_error == pytest.approx(0.075, abs=0.002)  # measured +7.51 %
 
 
 @pytest.mark.gpu
@@ -557,8 +677,8 @@ def test_ring_is_at_rest_at_the_end_of_each_hold(tmp_path_factory):
 def test_event_twice_as_slow_leaves_the_same_growth(tmp_path_factory):
     """Slow enough for its most sensitive target: every time of the event doubled, at the same time step.
 
-    The growth of the outside that stays is the target that feels the speed of the event most (see the traps of the
-    case). It may change by a twentieth of its band, at the point the target reads and in the mean over the outside;
+    The growth of the outside that stays is the target that feels the speed of the event most (see the traps and the
+    notes of the case). It may change by a twentieth of its band, at the point the target reads and in the mean over the outside;
     the growth under load by a hundredth of the same share (1 %).
     """
     report, mesh, result = _run("medium", tmp_path_factory)

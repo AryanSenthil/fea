@@ -47,20 +47,30 @@ stress across its thickness. The run differs in three ways: the engine's plastic
 deformation; the ring is 20 mm thick against a wall of 100 mm; and the run is an event in time, with mass and
 damping, not a static solve. The traps of the case say what follows from each, and its notes give what was measured.
 The event is what the growth that stays after unloading feels most; how slow it has to be, and in how many pieces
-its ramps, was measured.
+its ramps, was measured. Every measured figure in the notes and in the tests is for the engine's default arithmetic,
+single precision (``solver.precision`` "mixed"): in double precision the outside grows about 0.03 % of the closed
+form less, under load and after unloading, on all three meshes, and the nine targets pass in both.
 
 Two things about the targets. The harness reads a displacement at a point (it has no mean over a face), and on
 these meshes the outside does not grow by the same amount all around the ring. The two displacement targets are
 therefore readings at one point; a difference between two meshes or two events that is smaller than the spread
 around the ring says nothing of the ring as a whole, and the notes give the mean over the outside beside each
 reading. And the reading of plastic strain beyond the plastic radius is a coarse guard against yield far beyond
-that radius, not a check of it: the growth of the outside feels the plastic radius much sooner, and what holds the
-radius itself, to half an element, is a test of the nodes (``test_plastic_zone_ends_at_the_plastic_radius``).
+that radius, not a check of it. What holds the radius itself is a test of the nodes
+(``test_plastic_zone_ends_at_the_plastic_radius``), and it does not hold it equally well both ways: outward to half
+an element, inward to about 0.7 of an element (it first fails once the closed form puts the radius 0.27 to 0.53 of
+an element further out, or 0.69 to 0.73 further in; measured on the three meshes in steps of 1 % of pressure). Too
+small a zone is caught by the growth of the outside, which feels the plastic radius much sooner: 10 % less at 5 %
+less pressure, ten times its band.
 
 The tolerances are suggestions for the owner to review: the plan's bands for a displacement (1 %) and for a stress
 (warn at 5 %, fail at 10 %), and one of this case's own for a plastic strain that should not be there.
 
-No trap and no note of the case is longer than 240 characters: that is where a listing of the case cuts them.
+A listing of the case (``verify.list``) cuts each trap at 240 characters and shows no notes; the report of a run
+shows traps and notes, each cut at 300. No trap and no note of the case is longer than 240 characters. The traps are
+few and short for a second reason: the listing has to stay under the 20,000 characters of JSON above which the MCP
+interface gives a client no text copy of an answer, and a test holds its size. What a trap has no room for is in a
+note.
 """
 
 from __future__ import annotations
@@ -190,7 +200,11 @@ def load_history(pieces: int = RAMP_PIECES) -> Amplitude:
 
 
 def build_geometry(out_dir: Path, *, inner_radius: float, outer_radius: float, height: float) -> Path:
-    """The x >= 0, y >= 0 quarter of the ring, z from 0 (its middle plane) to ``height`` (a free end face)."""
+    """The x >= 0, y >= 0 quarter of the ring, z from 0 (its middle plane) to ``height`` (a free end face).
+
+    A ring that the case refuses (see ``radii``) is refused here as well, before anything is written.
+    """
+    radii(inner_radius, outer_radius)
     return _parts.write_quarter_ring(out_dir, CASE_ID, inner_radius, outer_radius, height, NAMES, "ring")
 
 
@@ -287,54 +301,49 @@ def case() -> BenchmarkCase:
         symmetry=[SymmetryPlane(normal=(1, 0, 0), faces=["sym_x"]), SymmetryPlane(normal=(0, 1, 0), faces=["sym_y"]),
                   SymmetryPlane(normal=(0, 0, 1), faces=["end_z0"])],
         traps=[
-            "Points sit on the y = 0 symmetry face, so radial = x and hoop = y there.",
             "Do not hold the end face z = 10 mm: that is the plane-strain slice, for which this closed form is not.",
-            "State the pressure dead (on the bore as drawn), as in the closed form. With large deformation the engine's "
-            "default follows the bore, whose area grows 0.20 %: 0.45 % more growth under load, 1.6 % more after unloading, "
-            "out of the 1 % band.",
-            "CalculiX 2.24 cannot run the case as written: it has large deformation only with a pressure that follows, and "
-            "refuses a dead one by name. Its static run with small strains is within 0.01 % of the closed form under load, "
-            "0.05 % after.",
+            "State the pressure dead (on the bore as drawn), as in the closed form. The engine's default with large "
+            "deformation follows the bore, and the growth that stays then reads 1.7 % high: out of its 1 % band.",
+            "CalculiX 2.24 cannot run the case as written: with large deformation its pressure always follows. In its static "
+            "run with small strains the two readings of the growth of the outside are within 0.05 % of the closed form.",
             "On the medium mesh residual_hoop_plastic_radius passes with a warning: 5.6 % low, outside the 5 % warn band, "
-            "inside the 10 % fail band. Nodal values round off the kink of the hoop stress at the plastic radius; CalculiX "
-            "reads 5.4 % low.",
-            "The two displacement targets read one point of the outside, and the growth varies around the ring with the "
-            "mesh: after unloading over 0.39, 0.18 and 0.07 % of the closed form (three meshes). A smaller difference says "
-            "nothing of the ring.",
-            "The growth that stays is the small difference of the growth under load (124 um) and the elastic spring-back "
-            "(102 um): an error of 1 % in the first is 5.5 % of it. It is the target that feels the event and the pressure "
-            "most.",
-            "Compare hoop stresses averaged through the thickness, as the targets do: the ring is 20 mm thick with a wall of "
-            "100 mm, and in the plastic zone the hoop stress at the middle plane is up to about 3 MPa (2 %) above that at "
-            "the free face.",
-            "Do not shorten the ramps or give them fewer pieces: more growth stays. Mean over the outside above the closed "
-            "form, medium mesh: 0.14 % as written, 0.22 % with 8 ms ramps, 0.52 % with 4 ms, 0.23 % in 16 pieces, 0.12 % "
-            "with 32 ms.",
-            "Do not leave the number of time steps to the engine's default: 50,000 steps add 3.7 times the ring's mass on "
-            f"the medium mesh. The case asks for {STEPS:,} ({TIME_STEP * 1e6:g} microseconds), which adds 0.1, 0.5 and 8.4 % "
-            "of it on the three meshes.",
-            "plastic_strain_elastic_zone is a coarse guard, not a check of the plastic radius: with 5 % too much pressure it "
-            "still passes, while the growth of the outside is 13 % off. It misses with 6 % too much, and never for too small "
-            "a zone.",
-            "What holds the plastic radius both ways, to half an element, is a test of the nodes: "
-            "test_plastic_zone_ends_at_the_plastic_radius in tests/verify/test_autofrettage_case.py. The growth of the "
-            "outside feels it sooner: 2.3 % per 1 % of load.",
+            "inside the 10 % fail band. Nodal values round off the kink of the hoop stress there (CalculiX: 5.4 % low).",
+            "The displacement targets read one point of the outside. After unloading the growth varies around the ring by "
+            "0.39, 0.18 and 0.07 % of the closed form (coarse to fine): a smaller difference says nothing of the ring.",
+            "Compare hoop stresses averaged through the thickness, as the targets do: the middle plane carries up to 3 MPa "
+            "(2 %) more than the free face.",
+            "Do not shorten the ramps, give them fewer pieces or leave the time steps to the engine (its 50,000 add 3.7 times "
+            "the ring's mass): more growth stays, 0.52 % above the closed form with ramps of 4 ms against 0.14 % (mean over "
+            "the outside).",
+            "test_plastic_zone_ends_at_the_plastic_radius in tests/verify/test_autofrettage_case.py holds the plastic radius "
+            "outward to half an element, inward to 0.7 of one. Too small a zone shows in the growth of the outside: -10 % at "
+            "5 % less load.",
         ],
         notes=[f"first yield at {ref['yield_onset_pressure'] / 1e6:.2f} MPa, limit pressure {ref['limit_pressure'] / 1e6:.2f} MPa, "
                f"plastic radius {c * 1e3:.3f} mm at the peak of {PRESSURE / 1e6:.0f} MPa",
                f"results are needed at every {DURATION / OUTPUTS * 1e3:g} ms; the targets read {loaded * 1e3:g} ms (the end "
                "of the hold at the peak) and the last one",
+               "the points of the targets sit on the y = 0 symmetry face, so radial = x and hoop = y there",
                f"the event is given {STEPS:,} time steps of {TIME_STEP * 1e6:g} microseconds (solver.extra "
-               "'explicit_quasi_static_steps'); the kinetic energy stays below 0.007 % of the internal energy on all three "
-               "meshes (measured)",
+               "'explicit_quasi_static_steps'): that adds 0.1, 0.5 and 8.4 % of the ring's mass on the three meshes, and the "
+               "kinetic energy stays below 0.007 % of the internal energy",
+               "the engine's default of 50,000 time steps adds 3.7 times the ring's mass on the medium mesh; the growth that "
+               "stays is then 0.21 % above the closed form at the target's point and 0.27 % in the mean over the outside "
+               "(case: 0.05, 0.14 %)",
                "CalculiX runs a static copy of the study (scheme 'implicit', the same loads at fewer times) with either small "
                "strains or a pressure that follows the bore; it refuses a dead pressure with large deformation",
+               "the measured figures here are for the default arithmetic (solver.precision 'mixed', single precision). In "
+               "double the outside grows 0.02 to 0.03 % of the closed form less on every mesh, under load and after; the nine "
+               "targets pass in both",
                "growth of the outside above the closed form, at the target's point / in the mean over the outside, coarse, "
                "medium, fine mesh: under load 0.19 / 0.16, 0.15 / 0.17, 0.15 / 0.16 %; after unloading 0.31 / 0.12, "
                "0.05 / 0.14, 0.07 / 0.09 %",
                "range of that growth around the outside after unloading: -0.07 to +0.32 %, +0.04 to +0.22 % and +0.05 to "
                "+0.12 % on the three meshes. CalculiX with small strains has the same pattern on the medium mesh (-0.05 to "
                "+0.12 %): it is the mesh's",
+               "the growth that stays is the small difference of the growth under load (124 um) and the elastic spring-back "
+               "(102 um): an error of 1 % in the first is 5.5 % of it. It is the target that feels the event and the pressure "
+               "most",
                "ramps, medium mesh, growth at the point above the closed form under load / after unloading: 4 ms in "
                "16 pieces 0.23 / 0.63 %; 4 ms in 64 pieces 0.18 / 0.35 %; 16 ms in 16 pieces 0.17 / 0.14 %; the case 0.15 / "
                "0.05 %; 32 ms 0.15 / 0.03 %",
@@ -345,24 +354,35 @@ def case() -> BenchmarkCase:
                "by 0.003 % at most. The point's reading after unloading moves from 0.07 to 0.05 %: a 2 nm part going with "
                "cos 2 theta changes sign",
                "pressure that follows the bore, medium mesh, growth at the point above the closed form under load / after "
-               "unloading: explicit engine 0.60 / 1.66 %; CalculiX, static, 0.57 / 1.57 % with 8 pieces per ramp and 0.56 / "
-               "1.54 % with the case's 64",
+               "unloading: explicit engine 0.60 (pass) / 1.66 % (miss); CalculiX, static, 0.57 / 1.57 % with 8 pieces per "
+               "ramp, 0.56 / 1.54 % with 64",
+               "a pressure that follows acts on the grown bore, 0.20 % larger in area at the peak: by the closed form at that "
+               "load the outside grows 0.45 % more under load and 1.6 % more after unloading, and so the engine's two runs "
+               "differ (in the mean)",
                "CalculiX with a pressure that follows, over its own run with small strains: 0.58 / 1.62 % with 8 pieces per "
-               "ramp (the copy the tests run), 0.57 / 1.59 % with 64. The explicit engine over its own run with a dead "
-               "pressure: 0.45 / 1.6 %",
+               "ramp (the copy the tests run), 0.57 / 1.59 % with 64",
                "kink at the plastic radius, medium mesh: the reading is 1.8 MPa low under load (0.9 % of 198.4) and 2.0 MPa "
                "low after unloading (5.6 % of 35.8): the same 1.8 MPa, and 0.2 MPa more as unloading takes 0.15 % more than "
                "Lame's 162.6 MPa off",
                "that reading after unloading on the coarse and fine mesh: 1.0 % and 3.6 % low, no warning. CalculiX with "
                "small strains on the medium mesh: 1.9 MPa low at both times (0.9 % and 5.4 %, the same warning); it takes "
                "0.05 % more than Lame's off",
-               "thickness, medium mesh: after unloading the hoop stress at the middle plane is still up to about 3 MPa above "
-               "that at the free face. The growth of the outside does not feel it: CalculiX with small strains is within "
-               "0.01 % under load",
+               "thickness (20 mm, wall 100 mm), medium mesh: in the plastic zone the hoop stress at the middle plane is up to "
+               "2.9 MPa (2 %) above that at the free face under load, 2.7 MPa after unloading. The growth of the outside does "
+               "not feel it",
+               "CalculiX, static, small strains, medium mesh, against the closed form: growth of the outside at the target's "
+               "point -0.01 % under load, -0.04 % after unloading (in the mean +0.01, +0.04 %); hoop stresses at bore and "
+               "outside within 0.9 %",
                "plastic strain 10 mm beyond the plastic radius, three meshes: 0 as written; 2.9e-6, 4.1e-6 and 3.8e-6 "
                "with 5 % too much pressure (band 1.14e-5: pass, growth of the outside +13 %); 1.4e-5, 1.6e-5 and 1.9e-5 with "
                "6 % (miss, growth +16 %)",
                "nodes with plastic strain above that band end 3.7, 2.1 and 1.0 mm beyond the plastic radius, the last node "
                "with any 4.6, 3.5 and 1.8 mm beyond. With 5 % less pressure the medium mesh still reads 0 (growth -10 %). "
-               "CalculiX reads 6e-8 there"],
+               "CalculiX reads 6e-8 there",
+               "test of the nodes, pressure changed in steps of 1 %, coarse / medium / fine mesh: it first fails with 3 / 3 / "
+               "2 % too much, where the closed form puts the plastic radius 5.5 / 5.5 / 3.6 mm (0.27 / 0.41 / 0.53 of an "
+               "element) further out",
+               "with too little pressure it first fails at 10 / 6 / 3 % less (radius 0.72 / 0.69 / 0.73 of an element further "
+               "in) and passes at 9 / 5 / 2 % less (0.66 / 0.59 / 0.49), where the outside grows 17 / 10 / 4 % less: 2.3 % per "
+               "1 % of pressure"],
     )
