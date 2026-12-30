@@ -29,6 +29,7 @@ from fea.core.study import (
 )
 from fea.core.testing import BOX_FACES, box_mesh
 from fea.fem import thermal
+from fea.results.query import result_summary
 from fea.studies import extras, inhouse, inhouse_thermal
 from fea.studies.run import run_study, supported
 
@@ -310,12 +311,25 @@ def test_the_heat_balance_of_a_run_that_ends_on_a_jump_of_a_power_is_made_with_t
     print(f"[measured] {kind}, {scheme}: heat in {summary['heat_in']:.6f} W, out {summary['heat_out']:.6f} W, stored "
           f"{summary['heat_stored_rate']:.6f} W, balance closes to {summary['heat_imbalance_relative']:.1e}")
     assert check(result, "thermal_balance").status == "pass" and summary["heat_imbalance_relative"] < 1.5e-10  # measured 7.7e-12, 1.2e-11
+    on_jump = {5: TAU / 2, 10: TAU} if scheme == "bdf2" else {}  # the steps that took the powers from before a jump say so
+    assert [step.meta.get(thermal.POWERS_BEFORE_JUMP) for step in result.steps] == [on_jump.get(k) for k in range(11)]
     if scheme == "bdf2":
         assert summary["heat_in"] == pytest.approx(2.0, rel=1e-9) and summary["heat_stored_rate"] > 0.5  # still warming
         assert timed["restarts"] == 1  # after the jump at half the run; no step follows the one at the end
     else:
         assert summary["heat_in"] == pytest.approx(0.0, abs=1e-9) and summary["heat_stored_rate"] < -0.3  # the power is gone: it cools
         assert "restarts" not in timed
+    # the summary of the stored result works the powers out again from the study and the step: it has to take the
+    # same side of the jump as the step did, or the heat it calls stored is off by the jump (1 W at half the run, 2 W
+    # at the end). For the last step the engine's own balance says what is stored.
+    rows = result_summary(result, block, {1: COPPER})["steps"]
+    source = [next(c["heat_in"] for c in row["heat_balance"]["conditions"] if c["kind"] == "internal_heat") for row in rows[1:]]
+    assert source == pytest.approx([1.0] * 5 + [2.0] * 5 if scheme == "bdf2" else [1.0] * 4 + [2.0] * 5 + [0.0], abs=1e-12)
+    assert rows[-1]["heat_balance"]["stored"] == pytest.approx(summary["heat_stored_rate"], rel=1e-9)
+    C = thermal.assemble_capacity(block, {1: COPPER})
+    T = [step.node_fields["temperature"] for step in result.steps]
+    half = (3 * T[5] - 4 * T[4] + T[3]) / (2 * TAU / 10) if scheme == "bdf2" else (T[5] - T[4]) / (TAU / 10)
+    assert rows[5]["heat_balance"]["stored"] == pytest.approx(float((C @ half).sum()), rel=1e-9)  # measured 0.613390 W and 1.530027 W
 
 
 # ----------------------------------------------------------------- thermal stress
