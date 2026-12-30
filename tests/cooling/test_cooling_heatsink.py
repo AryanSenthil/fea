@@ -618,6 +618,56 @@ def test_a_heat_source_off_the_middle_of_a_base_that_is_not_square_against_finit
     assert "over 20 x 10 mm, its middle 15 mm across the fins and -10 mm along them from the middle of the base" in small.assumptions[1].text
 
 
+def oblong_sink():
+    """Nine fins of 1 mm on a base 60 mm across them and 40 mm along them, 8 mm thick: the base of the test above."""
+    return PlateFinHeatSink(base_width=0.06, length=0.04, fin_height=0.025, fin_thickness=0.001, fin_count=9, base_thickness=0.008, conductivity=200.0)
+
+
+@pytest.mark.parametrize("given, patch, spreading, coarse, fine, extrapolated", [
+    ({"source_width": 0.02}, (0.02, 0.04), 0.0438354, -0.00473, -0.00117, 1.7e-5),  # the length left out: along the whole 40 mm
+    ({"source_length": 0.01}, (0.06, 0.01), 0.0320491, -0.01751, -0.00432, 7.4e-5),  # the width left out: across the whole 60 mm
+], ids=["the width alone", "the length alone"])
+def test_a_side_of_the_heat_source_that_is_left_out_is_its_own_side_of_a_base_that_is_not_square(given, patch, spreading, coarse, fine, extrapolated):
+    """Which side a size left out stands for. Every estimate with one side of the source left out was on a square base, where
+    the two sides of the base are one number. On the base 60 x 40 mm a source of which only the width is given runs along
+    the whole 40 mm, and one of which only the length is given lies across the whole 60 mm. The block with that strip, laid
+    out by its coordinates (x across, y along), is solved by finite elements as in the test above.
+
+    With the other side of the base taken for the side left out, the first source would be 20 x 60 mm, which is not on the
+    base, and the second 40 x 10 mm, for which the series gives 0.054162 K/W in place of 0.032049 (measured)."""
+    sink = oblong_sink()
+    whole = heat_sink_estimate(sink, power=5.0, flow_rate=0.004)
+    small = heat_sink_estimate(sink, power=5.0, flow_rate=0.004, **given)
+    film = 1.0 / ((whole.resistance - 0.008 / (200.0 * 0.06 * 0.04)) * 0.06 * 0.04)  # 307.30 W/(m^2 K), as above
+    found = small.spreading_resistance
+    assert found == pytest.approx(spreading, rel=1e-5)
+    block = (0.06, 0.04, 0.008)
+    first, second = (block_with_a_heated_patch(block, cubes, 200.0, film, patch) for cubes in ((12, 8, 2), (24, 16, 4)))
+    assert first / found - 1.0 == pytest.approx(coarse, abs=2e-4) and second / found - 1.0 == pytest.approx(fine, abs=1e-4)
+    assert first < second < found
+    assert (second + (second - first) / 3.0) / found - 1.0 == pytest.approx(extrapolated, abs=2e-5)  # the two meshes extrapolated
+    # the series called by hand with the whole side written out gives the estimate's number. Measured: no difference.
+    assert found == pytest.approx(spreading_resistance(0.06, 0.04, 0.008, 200.0, film, *patch), rel=1e-12)
+    assert small.resistance == pytest.approx(whole.resistance + found, rel=1e-12)
+    assert f"over {1e3 * patch[0]:.0f} x {1e3 * patch[1]:.0f} mm, in the middle of the base" in small.assumptions[1].text
+
+
+def test_larger_than_the_base_is_asked_of_each_side_of_the_heat_source_on_its_own_side_of_the_base():
+    """On the base 60 mm across the fins and 40 mm along them, 50 mm fits across and does not fit along. Measured on a copy
+    that asks each side of the source against the other side of the base: the two sources below that fit are refused as
+    larger than the base, and the one of 30 x 50 mm is turned away only later and in other words, by the series
+    ('reaches beyond the base')."""
+    sink = oblong_sink()
+    across = heat_sink_estimate(sink, power=5.0, flow_rate=0.004, source_width=0.05)
+    assert across.spreading_resistance == pytest.approx(0.00301281, rel=1e-5) and "over 50 x 40 mm, in the middle of the base" in across.assumptions[1].text
+    both = heat_sink_estimate(sink, power=5.0, flow_rate=0.004, source_width=0.05, source_length=0.03)
+    assert both.spreading_resistance == pytest.approx(0.00698774, rel=1e-5) and "over 50 x 30 mm, in the middle of the base" in both.assumptions[1].text
+    for too_large in ({"source_length": 0.05}, {"source_width": 0.03, "source_length": 0.05}, {"source_width": 0.07}, {"source_width": 0.07, "source_length": 0.03}):
+        with pytest.raises(InputError, match="the heat source is larger than the base") as wrong:
+            heat_sink_estimate(sink, power=5.0, flow_rate=0.004, **too_large)
+        assert type(wrong.value) is InputError and "source_width lies across the fins, along base_width" in wrong.value.hint
+
+
 def test_a_place_of_the_heat_source_that_is_no_number_is_refused():
     """A NaN passes every comparison of a range check as false, so it has to be asked for by name: before, the estimate
     answered a resistance of NaN for it."""
