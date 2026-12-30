@@ -289,13 +289,18 @@ def _found_by_where_they_lie(exposure: Exposure, wanted: Sequence[int]) -> str:
     return f"parts that are meshed apart cover each other where their faces lie against each other. {rule}; {seen}"
 
 
-def _check_contacts(mesh: Mesh, study: StudySpec) -> None:
+def _check_contacts(mesh: Mesh, study: StudySpec, missing: tuple[str, str, str] | None = None) -> None:
     """Refuse a contact that the nodes of the mesh show to be wrong, before anything is worked out: a conductance, or a
-    contact that can part, between faces that share nodes. Whether the faces of a contact touch at all is found when
-    its interface is worked out (``fea.fem.thermal_contact.assemble_contacts``), and refused there."""
+    contact that can part, between faces that share nodes, and two faces of one body. Whether the faces of a contact
+    touch at all is found when its interface is worked out (``fea.fem.thermal_contact.assemble_contacts``), and
+    refused there.
+
+    ``missing`` is the refusal of a contact that can part and gives no conductance, which the study alone shows. It
+    is raised here, unless the faces share their nodes: that is said first, because the conductance would not help."""
     from fea.fem.thermal_contact import refusal
 
-    _refuse(refusal(study, mesh))
+    shown = refusal(study, mesh)
+    _refuse(missing if missing is not None and (shown is None or shown[0] != "contact_on_shared_nodes") else shown)
 
 
 def _parts_check(mesh: Mesh, exposure: Exposure, contacts: list[Any]) -> Check | None:
@@ -573,7 +578,9 @@ def run_cooling_study(
     """
     from fea.studies.inhouse import Run, StudySolver, assemble, peak, solver_check
 
-    _refuse(_refusal(study))
+    early = _refusal(study)
+    if early is not None and early[0] != "contact_conductance_missing":
+        _refuse(early)  # a contact that gives no conductance is refused below, once the nodes of its faces are known
     if geometry is None:
         raise InputError("an electronics cooling study needs the geometry model", code="geometry_missing",
                          hint="pass the geometry model the mesh was made from")
@@ -588,7 +595,7 @@ def run_cooling_study(
 
         study = resolve_study(study, *resolver_for(geometry))
         _refuse(_radiating_twice(study))  # only now are the faces of every condition known
-    _check_contacts(mesh, study)
+    _check_contacts(mesh, study, early)
 
     run = Run(mesh, study, materials, progress=progress, cancel=cancel)
     run.options_used.update(options)

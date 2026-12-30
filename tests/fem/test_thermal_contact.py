@@ -671,6 +671,16 @@ def test_a_contact_that_cannot_be_honoured_is_refused_by_name():
     assert tc.refusal(study(held, [cases[0][0]]))[0] == "contact_conductance_missing"
     assert tc.refusal(study(held, [cases[2][0]])) is None and tc.refusal(study(held, [cases[4][0]])) is None
     assert tc.refusal(study(held, [cases[5][0]]))[0] == "contact_conductance_missing"  # all that the study alone shows
+    # the way out of shared nodes is said for what the contact says: no step that is refused next, none already taken
+    own_nodes, one_piece = "mesh the bodies with mesh.conformal_interfaces false, so that each side has its own nodes", "conduct as one piece"
+    on_an_edge = contact(face(1, Z1), face(1, X1))
+    hints = [tc.refusal(study(held, [joint]), mesh)[2] for joint in (
+        {**on_an_edge, "conductance": CONDUCTANCE}, {**on_an_edge, "conductance": CONDUCTANCE, "kind": "frictionless"},
+        {**on_an_edge, "kind": "frictionless"})]
+    assert hints[0] == f"contacts[0]: {own_nodes}, or leave the conductance out: bodies that share their nodes {one_piece}"
+    assert hints[1] == f"contacts[0]: {own_nodes}, or leave the conductance out and make the contact bonded: bodies that share their nodes {one_piece}"
+    assert hints[2] == (f"contacts[0]: make the contact bonded: bodies that share their nodes {one_piece}. Or {own_nodes}, and give the "
+                        "contact a conductance, which a contact that can part needs")
     # and with the mesh the faces are looked at only when asked
     apart = study(held, [cases[2][0]]).contacts[0]
     assert tc.contact_refusal(apart, mesh) is None and tc.contact_refusal(apart, mesh, touching=True)[0] == "contact_faces_apart"

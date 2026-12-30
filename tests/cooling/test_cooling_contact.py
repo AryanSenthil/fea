@@ -383,6 +383,15 @@ def test_a_contact_that_cannot_be_honoured_is_refused_by_name(parts):
     with pytest.raises(InputError, match="share 49 of 49 nodes") as e:
         run_cooling_study(one, on_shared, MATERIALS, one_model)
     assert e.value.code == "contact_on_shared_nodes" and "conformal_interfaces false" in e.value.hint
+    assert e.value.hint.endswith("or leave the conductance out: bodies that share their nodes conduct as one piece")
+    # a contact that can part and gives no conductance, on shared nodes: the first way named is one that runs
+    can_part = on_shared.model_copy(update={"contacts": [Contact(kind="frictionless", faces_a=faces(up), faces_b=faces(down))]})
+    with pytest.raises(InputError, match="is frictionless, and its two sides share 49 of 49 nodes") as e:
+        run_cooling_study(one, can_part, MATERIALS, one_model)
+    assert e.value.code == "contact_on_shared_nodes" and e.value.hint.startswith("contacts[0]: make the contact bonded: ")
+    assert "leave the conductance out" not in e.value.hint  # it gives none
+    bonded = on_shared.model_copy(update={"contacts": [Contact(faces_a=faces(up), faces_b=faces(down))]})
+    assert run_cooling_study(one, bonded, MATERIALS, one_model).summary["heat_in"] == pytest.approx(POWER, rel=EXACT, abs=0.0)
 
     # two faces of one body: a mistake in the study, as in a thermal study, and not a limit of the cooling engine
     with pytest.raises(InputError, match="which are both faces of body 1") as e:

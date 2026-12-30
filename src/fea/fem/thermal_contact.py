@@ -1212,11 +1212,19 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
     common, smaller = _shared(mesh, faces_a, faces_b)
     if common and (contact.conductance is not None or contact.kind != "bonded"):
         what = f"gives a conductance of {contact.conductance:g} W/(m^2 K)" if contact.conductance is not None else f"is {contact.kind}"
+        # the way out depends on what the contact says: no hint names a step that is refused next, or one already taken
+        own_nodes = "mesh the bodies with mesh.conformal_interfaces false, so that each side has its own nodes"
+        one_piece = "bodies that share their nodes conduct as one piece"
+        if contact.conductance is None:
+            hint = (f"make the contact bonded: {one_piece}. Or {own_nodes}, and give the contact a conductance, which a contact that "
+                    "can part needs")
+        elif contact.kind == "bonded":
+            hint = f"{own_nodes}, or leave the conductance out: {one_piece}"
+        else:
+            hint = f"{own_nodes}, or leave the conductance out and make the contact bonded: {one_piece}"
         return ("contact_on_shared_nodes",
                 f"{what}, and its two sides share {common} of {smaller} nodes: they are one mesh there, so the temperature cannot differ "
-                "across it",
-                "mesh the bodies with mesh.conformal_interfaces false, so that each side has its own nodes, or leave the conductance out "
-                "and make the contact bonded: bodies that share their nodes conduct as one piece")
+                "across it", hint)
     both = sorted(set(_bodies(mesh, faces_a)) & set(_bodies(mesh, faces_b)))
     if both and common < smaller:
         mine_a, mine_b = ([int(f) for f in side if both[0] in _bodies(mesh, [f])] for side in (faces_a, faces_b))
