@@ -416,6 +416,38 @@ def test_short_fins_between_laminar_and_turbulent_are_a_caution_and_no_stall_of_
     assert by_flow.reynolds == pytest.approx(3087, rel=2e-3) and len(by_flow.flags) == 1 and "not reliable" in by_flow.flags[0]
 
 
+def test_a_fan_that_meets_short_fins_once_where_their_pressure_drop_falls_is_a_caution_in_both_commands(workspace):
+    """The fan line from 10 Pa to 0.00375 m^3/s meets the six short fins once, at 0.0031598 m^3/s and 1.5739 Pa: Re 2439 for
+    the air as it enters, where the pressure drop of these fins falls as the flow rises. Before, cooling.fan_point answered
+    it with no flags. So did cooling.heat_sink once the fins warm the air: with 12 W and 25 W the estimate is at Re 2162 and
+    1916 (measured), laminar, where it has no caution of its own for the pressure drop, although the flow was found where
+    that pressure drop is not reliable."""
+    short = {"base_width": "50 mm", "length": "20 mm", "fin_height": "25 mm", "fin_thickness": "0.5 mm", "fin_count": 6, "conductivity": 200.0}
+    sink, entering = PlateFinHeatSink(base_width=0.05, length=0.02, fin_height=0.025, fin_thickness=5e-4, fin_count=6, conductivity=200.0), air(T_AIR, P_AIR)
+    line = [[0, 10.0], [0.00375, 0]]
+    falls = ("the system loses less pressure as the flow rises at this point: a real resistance loses more at a higher flow, "
+             "so the system curve is not reliable here, and neither is the point found on it")
+    library = fan_operating_point(line, lambda flow: heat_sink_pressure_drop(sink, flow, entering))
+    assert library.flags == (falls,)
+    point = ask(workspace, "cooling.fan_point", fan_curve=line, heat_sink=short)
+    assert (point.flow_rate, point.pressure) == pytest.approx((library.flow_rate, library.pressure), rel=SAME)
+    assert point.flow_rate == pytest.approx(0.0031598, rel=1e-4) and point.pressure == pytest.approx(1.5739, rel=1e-4)
+    assert point.flags == [falls] and "Read 'flags' before quoting it: 1 caution." in point.text
+    for power, reynolds, regime, own in (("0.2 W", 2431, "forced, transition", "the pressure drop is not reliable here"),
+                                         ("12 W", 2162, "forced, laminar", "outside the correlation's range"), ("25 W", 1916, "forced, laminar", "outside the correlation's range")):
+        out = ask(workspace, "cooling.heat_sink", heat_sink=short, power=power, fan_curve=line)
+        passed_on(out, heat_sink_estimate(sink, power=float(power.split()[0]), flow_rate=library.flow_rate))
+        assert out.reynolds == pytest.approx(reynolds, rel=2e-3) and out.regime == regime
+        assert out.fan.flags == [falls] and len(out.flags) == 2 and own in out.flags[0] and out.flags[1] == falls
+        assert "Read 'flags' before quoting it: 2 cautions." in out.text
+    # in a duct larger than the fins the fan is set against the fins at the part of its air that passes between them: the same caution
+    ducted = ask(workspace, "cooling.fan_point", fan_curve=[[0, 10.0], [0.0075, 0]], heat_sink=short, duct_width="70 mm", duct_height="30 mm")
+    assert ducted.flow_rate == pytest.approx(0.0063466, rel=1e-4) and ducted.bypass_fraction == pytest.approx(0.45110, rel=1e-4)  # 0.003484 m^3/s between the fins, Re 2689
+    assert ducted.flags == [falls]
+    # and fins that lose more pressure at every higher flow are told nothing, between laminar and turbulent too (Re 3279)
+    assert ask(workspace, "cooling.fan_point", fan_curve=FAN, heat_sink=SINK).flags == []
+
+
 # --------------------------------------------------------------------------- the fan point: closed forms
 def test_a_straight_fan_curve_meets_a_square_law_system_at_the_golden_section(workspace):
     """The fan gives p0 (1 - Q/Qm). A system that would need all of p0 at the fan's free flow Qm is p0 (Q/Qm)^2. They are equal
