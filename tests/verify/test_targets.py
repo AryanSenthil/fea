@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import pytest
+from scipy.optimize import brentq
 
 pytest.importorskip("build123d")
 
@@ -16,7 +17,7 @@ from fea.verify.cases import targets_io  # noqa: E402
 
 CASES = api.all_cases()
 TARGETS = {f"{c.id}.{t.name}": t for c in CASES.values() for t in c.targets}
-UNITS = {"displacement": "m", "velocity": "m/s", "stress": "Pa", "von_mises": "Pa", "temperature": "K"}
+UNITS = {"displacement": "m", "velocity": "m/s", "stress": "Pa", "von_mises": "Pa", "temperature": "K", "plastic_strain": "1"}
 
 #: Published numbers, typed here again from the cited pages: a slip in either place fails the test.
 PUBLISHED = {
@@ -77,6 +78,31 @@ def _closed_forms() -> dict[str, float]:
     out |= {"pin_fin.t_tip": 293.15 + 80 / math.cosh(0.1 * m),
             "pin_fin.t_mid": 293.15 + 80 * math.cosh(0.05 * m) / math.cosh(0.1 * m),
             "pin_fin.heat_in_base": 200 * pi * 0.005**2 * m * 80 * math.tanh(0.1 * m)}
+    # aluminium cube of 20 mm cooling from 100 to 20 degC air, film 20 W/(m^2 K): tau = rho c V / (h A) = 405 s
+    tau = 2700 * 900 * 0.02**3 / (20 * 6 * 0.02**2)
+    cooled = {"t_centre_half_tau": 0.5 * tau, "t_centre_tau": tau, "t_corner_tau": tau, "t_centre_end": 2 * tau}
+    out |= {f"lumped_block_cooling.{k}": 293.15 + 80 * math.exp(-t / tau) for k, t in cooled.items()}
+    # cooled plates: air at one atmosphere between the 300 K and 350 K rows of Incropera's Table A.4, typed again here
+    def air(T):  # nu, alpha, k, Pr
+        share = (T - 300) / 50
+        return [a + share * (b - a) for a, b in ((15.89e-6, 20.92e-6), (22.5e-6, 29.9e-6), (26.3e-3, 30.0e-3), (0.707, 0.700))]
+
+    def still(T):  # W leaving both faces of a 100 x 120 mm plate at T: Churchill and Chu, and radiation at 0.85
+        nu, diffusivity, k, pr = air((T + 293.15) / 2)
+        ra = 9.80665 * (T - 293.15) * 0.12**3 / ((T + 293.15) / 2 * nu * diffusivity)
+        film = k / 0.12 * (0.825 + 0.387 * ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+        return 2 * 0.1 * 0.12 * (film * (T - 293.15) + 0.85 * 5.670374419e-8 * (T**4 - 293.15**4))
+
+    def blown(T):  # W/m^2 leaving a face 100 mm long at T into air at 303.15 K and 3 m/s, laminar
+        nu, _, k, pr = air((T + 303.15) / 2)
+        return 0.664 * math.sqrt(3 * 0.1 / nu) * pr ** (1 / 3) * k / 0.1 * (T - 303.15)
+
+    t_face = brentq(lambda T: blown(T) - 8 / 0.1**2, 310, 390, xtol=1e-12)
+    inside = 12 / (0.1 * 0.004 * 0.12) * 0.004**2 / (8 * 200)  # the mid-plane above the faces, with 200 W/(m K)
+    out |= {"plate_in_still_air.t_plate": brentq(lambda T: still(T) - 12, 300, 400, xtol=1e-12) + inside,
+            "plate_in_still_air.q_front": -6, "plate_in_still_air.q_back": -6,
+            "wall_in_air_stream.t_cooled_face": t_face, "wall_in_air_stream.t_heated_face": t_face + 800 * 0.02 / 2,
+            "wall_in_air_stream.q_cooled": -8}
     # thermal strain
     e_free = alpha * 100
     out |= {"free_expansion.von_mises_max": 0.0, "free_expansion.ux_corner": e_free * 0.1,
@@ -90,6 +116,30 @@ def _closed_forms() -> dict[str, float]:
     e_star = E / (2 * (1 - nu**2))
     out |= {"hertz_sphere_flat.szz_contact": -((6 * 10e3 * e_star**2 / (pi**3 * 0.05**2)) ** (1 / 3)),
             "hertz_sphere_flat.block_reaction_z": 2500.0}
+    # quasi-static: a ring of 100 mm bore and 200 mm outer radius with free ends, yielding at 240 MPa (von Mises, no
+    # hardening), takes 160 MPa at its bore and is unloaded. In the plastic zone write sigma_r = q cos(phi + pi/6) and
+    # sigma_t = q cos(phi - pi/6) with q = 2 Y / sqrt 3: that is at yield for every phi, and equilibrium keeps
+    # r^2 sin(phi) exp(sqrt 3 phi) the same at every radius. Beyond the plastic radius c the ring is Lame's and just
+    # yields at c, where tan(phi) = sqrt 3 b^2 / c^2. Unloading takes Lame's stresses of the whole pressure off again
+    def ring():
+        a, b, Y, p = 0.1, 0.2, 240e6, 160e6
+        root3 = math.sqrt(3)
+        q = 2 * Y / root3
+
+        def kept(r, phi):
+            return r**2 * math.sin(phi) * math.exp(root3 * phi)
+
+        phi_bore = math.acos(-p / q) - pi / 6  # the bore carries the pressure: sigma_r = -p
+        c = brentq(lambda r: kept(r, math.atan2(root3 * b**2, r**2)) - kept(a, phi_bore), a, b, xtol=1e-15)
+        A, K = Y * c**2 / math.sqrt(c**4 + 3 * b**4), p * a**2 / (b**2 - a**2)
+        hoop_bore = q * math.cos(phi_bore - pi / 6)
+        return {"ur_outer_loaded": 2 * A * b / E, "hoop_outer_loaded": 2 * A, "hoop_plastic_radius_loaded": A * (1 + b**2 / c**2),
+                "hoop_bore_loaded": hoop_bore, "plastic_strain_elastic_zone": 0.0,
+                "residual_hoop_bore": hoop_bore - K * (1 + b**2 / a**2),
+                "residual_hoop_plastic_radius": (A - K) * (1 + b**2 / c**2), "residual_hoop_outer": 2 * (A - K),
+                "residual_ur_outer": 2 * (A - K) * b / E}
+
+    out |= {f"autofrettage_ring.{k}": v for k, v in ring().items()}
     return out
 
 

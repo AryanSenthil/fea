@@ -139,7 +139,8 @@ def case() -> BenchmarkCase:
             "mesh: 3, 7 and 17 % below Hertz at the first point of contact. The mean over the nodes within half the contact radius "
             "is 5 % below on the fine mesh, single nodes there lie between 0.68 and 1.07 of the peak pressure. Force, impulse, contact "
             "time and approach are not touched by it. With solver.extra['explicit_contact_scheme'] = 'points' the same three meshes "
-            "give 0.9 % below, 1.3 % above and 0.7 % below, and the nodes lie between 0.97 and 1.00 on the fine mesh.",
+            "give 0.9 % below, 1.3 % above and 0.7 % below, and the nodes lie between 0.97 and 1.00 on the fine mesh: the case "
+            "impact_hertz_sphere_points runs that and holds the stress to 3 %.",
             "The material is elastic by definition; real steel would yield at "
             f"{analytic.hertz_impact(SPEED, 0.010, 210e9, 0.3, 7850.0, modulus_2=math.inf, yield_strength=1.5e9)['yield_speed']:.3f}"
             " m/s even with a yield strength of 1500 MPa.",

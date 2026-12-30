@@ -1075,7 +1075,7 @@ Each row: the working value, what it does, how to change it, when it would be wr
 - What it does: nodes: good force, bounce and sliding. points: good stress at the contact.
 - Change it: Say "I need the stress at the contact". Field: solver={"extra": {"explicit_contact_scheme": "points"}} (tried).
 - Wrong if: You read the stress right at a contact with nodes: too low, and lower with a finer mesh. With friction keep nodes.
-- Shows by trying: no. Behind it: Against Hertz, three meshes: nodes -3, -7, -17 %; points -0.9, +1.3, -0.7 %. Points slide 3.4 times too fast near the friction angle.
+- Shows by trying: no. Behind it: Against Hertz, three meshes: nodes -3, -7, -17 %; points -0.9, +1.3, -0.7 %. Near the friction angle points slip sooner: at 0.95 times the angle, where nodes hold; at 1.05 times they slide 1.7 times as fast as a rigid block (nodes 1.5).
 - Set in: src/fea/explicit/extras.py: explicit_contact_scheme (row `contact-method`)
 
 **Parts that overlap at the start of an event**: refused above 1e-5 of the facet size
