@@ -76,9 +76,24 @@ BODY_BLOCK = 256
 
 #: A plastic state is taken when the volume of its elastic shape is one as closely as the element kernel keeps it
 #: (``_shape_faults``). This is the share of itself by which each of the six numbers of the shape may be rounded: ten
-#: times what the states that the kernel hands back in single precision need (measured: 1.6e-7 at the strains of steel,
-#: 2.2e-7 at most up to elastic stretches of 2.5; 7.3e-16 in double precision).
+#: times what the states that the kernel hands back in single precision need where the material is strained (measured:
+#: 1.6e-7 at the strains of steel, 2.2e-7 at most up to elastic stretches of 2.5; 7.8e-16 in double precision).
 SHAPE_ROUNDING = 2.0e-6
+#: And this is what the volume may be off by whatever the six numbers are. A share of them is no measure where the
+#: material has no strain, or next to none, and the step turned it. The tensor the kernel then has before it stores
+#: the shape is what rounding leaves of sums of numbers of the size of the turn: a few ``eps`` (the step between the
+#: numbers at one in the working precision), in the mean of its diagonal as in the rest. The kernel takes that mean
+#: off the diagonal, and the mean it takes off is rounded, by two sums and a division: three times the mean is off
+#: the trace by up to ``4 eps`` of the mean. That stays in the trace of the shape it stores, and so in the volume,
+#: also where everything else in the shape is far smaller or nothing. Measured over 370,000 turns in each precision
+#: (bars with no strain and with stretches up to 1e-3, of cubes, of flat elements and of elements up to 256 times as
+#: long as wide, where they are and moved up to 100 m, some turned a second time): at most ``6 eps^2`` above what
+#: ``SHAPE_ROUNDING`` takes, 8.5e-14 in single precision and 3.0e-31 in double. This is ten times the value of single
+#: precision, for a state of either: the check does not know which made a state (one made in single precision goes
+#: into a call in double), and a state made by hand in double precision as ``bbar_e - I`` is at unit volume to the
+#: rounding of numbers at one, not of its own (measured: off by up to 1.1e-15 over 200,000 turns of material with no
+#: strain, a thousandth of this).
+SHAPE_DUST = 8.5e-13
 
 #: Seconds between two calls of the progress callback.
 PROGRESS_PERIOD = 0.25
@@ -926,13 +941,16 @@ def _shape_faults(shape: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     determinant of one. The element kernel keeps the determinant by a series: it stores the deviator ``d`` with the
     trace ``3 t``, ``t = |d|^2 / 6 - det(d) / 3``, which gives ``det(bbar_e) = 1 + t^3 - t det(d)``, and it stores the six
     numbers in the working precision. A state is taken when its determinant is as close to one as that: within
-    ``|t|^3 + |t det(d)|``, and within what rounding each of the six numbers by the share ``SHAPE_ROUNDING`` of itself
-    can move the determinant (that share of the sum of every number times its cofactor in ``bbar_e``). So a state made
-    by hand at a determinant of exactly one is taken, and so is every state the kernel hands back in either precision
-    while its series holds: above an elastic stretch of two it leaves a ``bbar_e`` that is not positive definite
-    (measured in a stretch at unit volume: the smallest eigenvalue is 0.03 at a stretch of 2.05 and -0.09 at 2.1), which
-    is refused like any other. Material that yields is far from there: the stress of a stretch of two at unit volume is
-    3.5 times the shear modulus."""
+    ``|t|^3 + |t det(d)|``, within what rounding each of the six numbers by the share ``SHAPE_ROUNDING`` of itself
+    can move the determinant (that share of the sum of every number times its cofactor in ``bbar_e``), and within
+    ``SHAPE_DUST``, which is what the kernel leaves in the determinant whatever the six numbers are and is all there
+    is to see where they are next to nothing: in material with no strain that a step turned. The three are added.
+    So a state made by hand at a determinant of exactly one is taken, one made in double precision as ``bbar_e - I``
+    is taken too (measured from no strain to stretches of 2.5), and so is every state the kernel hands back in either
+    precision while its series holds: above an elastic stretch of two it leaves a ``bbar_e`` that is not positive
+    definite (measured in a stretch at unit volume: the smallest eigenvalue is 0.03 at a stretch of 2.05 and -0.09 at
+    2.1), which is refused like any other. Material that yields is far from there: the stress of a stretch of two at
+    unit volume is 3.5 times the shear modulus."""
     a, b, c, d, e, f = (shape[..., k] for k in range(6))
 
     def determinant(a, b, c):
@@ -948,7 +966,7 @@ def _shape_faults(shape: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     lower = p * q - d * d
     rounding = (np.abs(a * (q * r - e * e)) + np.abs(b * (p * r - f * f)) + np.abs(c * lower)
                 + 2.0 * (np.abs(d * (e * f - d * r)) + np.abs(e * (d * f - p * e)) + np.abs(f * (d * e - q * f))))
-    allowed = np.abs(series) ** 3 + np.abs(series * twist) + SHAPE_ROUNDING * rounding
+    allowed = np.abs(series) ** 3 + np.abs(series * twist) + SHAPE_ROUNDING * rounding + SHAPE_DUST
     positive = (p > 0.0) & (lower > 0.0) & (1.0 + volume > 0.0)
     return ~positive | (np.abs(volume) > allowed), volume, allowed
 

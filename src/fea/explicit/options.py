@@ -136,8 +136,10 @@ class PlasticState:
     ``internal_forces`` refuses a state that is none: arrays of another size, values that are not finite, a negative
     plastic strain, values in elements of a body with another model, and an elastic shape that no material holds
     (``I + elastic_shape`` not positive definite, or its determinant not one as closely as the element kernel keeps
-    it: to fifth order in the size of the shape, and to 2e-6 of its numbers for rounding). It does not check that the
-    state is one the material could have reached: a plastic strain that does not go with the stress, say.
+    it: to fifth order in the size of the shape, to 2e-6 of its numbers for rounding, and to 8.5e-13 whatever its
+    numbers are: a step in single precision that turns material with no strain leaves up to a tenth of that). It
+    does not check that the state is one the material could have reached: a plastic strain that does not go with the
+    stress, say.
     """
 
     #: (n_nodes, 3) in metres: the displacement at which the material is in this state.

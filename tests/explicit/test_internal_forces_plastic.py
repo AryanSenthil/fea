@@ -715,11 +715,12 @@ SAME_STATE_TOL = {"float64": 8e-14, "float32": 2.5e-5}
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_the_states_of_the_kernel_are_taken_and_so_is_one_at_exactly_unit_volume(dtype):
-    """The check of a state takes what the kernel itself hands back, in either precision and at elastic strains far
-    above those of any metal, where the series the kernel keeps the volume with leaves the determinant visibly off one
+    """At elastic strains far above those of any metal the check of a state takes what the kernel itself hands back,
+    in either precision: there the series the kernel keeps the volume with leaves the determinant visibly off one
     (measured: by 1.0e-4 at stretches of 1.25, 0.9 and 1.1, and by 1.5 at 0.4, 1.5 and 1.6). And it takes the tensor
     of the definition, whose determinant is one. The series ends at an elastic stretch of two: the state the kernel
-    makes beyond it is not positive definite, and the next call says so."""
+    makes beyond it is not positive definite, and the next call says so. (The other end, material with no strain
+    that a step turned, is the test below.)"""
     mesh = bar()
     turn = rotation((0.3, -1.0, 0.7), np.deg2rad(75.0))
     for stretches, off_one in (((1.25, 0.9, 1.1), 5e-5), ((0.4, 1.5, 1.6), 1.0)):
@@ -747,3 +748,76 @@ def test_the_states_of_the_kernel_are_taken_and_so_is_one_at_exactly_unit_volume
         else:
             with pytest.raises(InputError, match="no material holds"):
                 internal_forces(mesh, {1: STRONG}, u, dtype=dtype, options=J2, state=state)
+
+
+# --------------------------------------------------------------- material with no strain that a step has turned
+#: A stretch next to nothing beside the first turn of the test below, at which the check of a state still refused
+#: states of the kernel before it had ``SHAPE_DUST`` (in single precision a stress of 20 kPa in steel).
+NEXT_TO_NOTHING = {"float64": 1e-15, "float32": 1e-7}
+#: Bars turned four times with no strain in them and then stretched past yield: their plastic strain against that of a
+#: bar stretched the same way from nothing, with no turn before (measured: 5.4e-15 in double precision; 2.4e-6 in
+#: single, where every turn leaves its rounding in the state).
+TURNED_FIRST_TOL = {"float64": 5.4e-14, "float32": 2.4e-5}
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("stretched", [False, True])
+def test_the_state_of_material_that_a_step_turned_with_no_strain_in_it_goes_into_the_next_call(stretched, dtype):
+    """A history may start with a turn of material that carries no strain, or next to none. The elastic shape the
+    kernel hands back for it is what rounding leaves, and that is not at unit volume to a share of its own numbers:
+    the kernel takes the mean off the diagonal of the tensor it has, and the mean it takes off is rounded. The check
+    of a state allowed a share of the numbers alone and refused such states of the kernel (measured on the first call
+    of this test: at 12 of its 180 turns in double precision and at 16 in single with no strain, at 7 and at 7 with
+    the stretch).
+
+    One mesh of bars that share no node. One is stretched past yield in the first call and further in the second, and
+    stays where it is. The other 180 are turned by 1 to 180 degrees in the first call, with no strain or with a
+    stretch next to nothing; left there in the second call; turned on three times, each by a turn of its own; and
+    then stretched past yield as they lie. Every state goes into the next call, the last one into a step of no
+    length, and the state of the first call also into a call of the other precision. At the end the bars that were
+    turned hold the plastic strain of the one that was stretched with no turn.
+
+    A state of that material made by hand as the definition has it, ``bbar_e - I`` in double precision, is taken as
+    well. And what the check allows for all this is not wide: with 1e-12 added to the diagonal of the turned bars, a
+    volume off by 3e-12, the state is refused (the kernel leaves 8.5e-14 at most, see ``SHAPE_DUST`` in the solver).
+    """
+    one = bar()
+    first_turns = [rotation((1.0, 2.0, -0.5), np.deg2rad(float(degrees))) for degrees in range(1, 181)]
+    mesh, ne = join([one] * (1 + len(first_turns))), one.n_tets
+    mats = {body: STEEL for body in range(1, len(first_turns) + 2)}
+    yielded, further = np.eye(3) + np.diag([0.01, -0.004, -0.004]), np.eye(3) + np.diag([0.012, -0.004, -0.005])
+    next_to_none = np.eye(3) + (NEXT_TO_NOTHING[dtype] if stretched else 0.0) * np.diag([1.0, -0.3, -0.3])
+
+    def field(first, gradients):
+        return np.vstack([homogeneous(one, gradient) for gradient in (first, *gradients)])
+
+    rng = np.random.default_rng(1)
+    turns = first_turns
+    walk = [field(yielded, [turn @ next_to_none for turn in turns]), field(further, [turn @ next_to_none for turn in turns])]
+    for _ in range(3):
+        turns = [rotation(rng.normal(size=3), np.deg2rad(rng.uniform(0.0, 180.0))) @ turn for turn in turns]
+        walk.append(field(further, [turn @ next_to_none for turn in turns]))
+    walk.append(field(further, [turn @ yielded for turn in turns]))
+
+    state, states = None, []
+    for u in walk:
+        _, _, state = internal_forces(mesh, mats, u, dtype=dtype, options=J2, state=state)
+        states.append(state)
+    internal_forces(mesh, mats, walk[-1], dtype=dtype, options=J2, state=state)
+    internal_forces(mesh, mats, walk[1], dtype=DTYPES[1 - DTYPES.index(dtype)], options=J2, state=states[0])
+    assert states[0].plastic_strain[:ne].min() > 0.005  # the first bar has yielded (measured: 0.0080)
+    assert not any(reached.plastic_strain[ne:].any() for reached in states[:-1])
+    check(np.abs(state.plastic_strain[ne:].reshape(-1, ne, 4) - states[0].plastic_strain[:ne]).max(), TURNED_FIRST_TOL[dtype],
+          "plastic strain of the bars that were turned first")
+
+    # by hand: the tensor of the definition for the gradient of the first call, computed in double precision (measured:
+    # its volume is off by up to 1.0e-15, the rounding of numbers at one; with no strain its own numbers are 4.4e-16 at
+    # most, and the check refused it at 175 of the 180 turns)
+    exact = [six(np.linalg.det(gradient) ** (-2.0 / 3.0) * gradient @ gradient.T - np.eye(3)) for gradient in (turn @ next_to_none for turn in first_turns)]
+    by_hand = np.concatenate([states[0].elastic_shape[:ne]] + [np.tile(shape, (ne, 4, 1)) for shape in exact])
+    internal_forces(mesh, mats, walk[1], dtype=dtype, options=J2, state=dataclasses.replace(states[0], elastic_shape=by_hand))
+
+    off = states[0].elastic_shape.copy()
+    off[ne:, :, :3] += 1e-12
+    with pytest.raises(InputError, match="no material holds"):
+        internal_forces(mesh, mats, walk[1], dtype=dtype, options=J2, state=dataclasses.replace(states[0], elastic_shape=off))
