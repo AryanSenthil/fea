@@ -383,6 +383,14 @@ def test_a_face_named_in_a_contact_that_lies_against_nothing_is_said(lift):
     alone = th.assemble_thermal(mesh, study(conditions, [contact(JOINT[0], on_the_block, conductance=CONDUCTANCE)]),
                                 {body: material(K_LOWER) for body in (1, 2, 3)})
     assert alone.contacts[0].idle == () and tc.contact_check(alone.contacts, th.solve_steady(alone)).status == "pass"
+    # without its own film the part has no level, and the refusal names the contact that brings it nothing
+    no_film = th.assemble_thermal(mesh, study(conditions[:2], [joint]), {body: material(K_LOWER) for body in (1, 2, 3)})
+    with pytest.raises(InputError) as refused:
+        th.solve_steady(no_film)
+    assert refused.value.code == "unanchored_thermal" and refused.value.details == {"bodies": [3], "idle_faces": {"contacts[0]": (above,)}}
+    assert (f"on bodies [3]: no fixed temperature, convection or radiation, and no heat crosses to another part (contacts[0] names "
+            f"face {above} there, of which nothing lies against the other side of that contact)") in str(refused.value)
+    assert refused.value.hint.endswith("or run a transient; or name in the contact the faces that lie against each other")
 
 
 def test_one_contact_over_two_joints_of_a_stack_is_refused_with_the_way_out():

@@ -1366,6 +1366,17 @@ def idle_faces(mesh: Mesh, faces_a: Sequence[int], faces_b: Sequence[int], inter
     return tuple(sorted(set(out)))
 
 
+def idle_on_bodies(mesh: Mesh, contacts: Sequence[ThermalContact], bodies: Sequence[int]) -> list[tuple[str, tuple[int, ...]]]:
+    """(The name of a contact of the study, its faces of ``bodies`` that lie against nothing of its other side), for
+    every contact that has such faces: what a refusal says of bodies that no heat reaches (``idle_faces``)."""
+    wanted, out = {int(b) for b in bodies}, {}
+    for c in contacts:
+        faces = tuple(f for f in c.idle if wanted & {int(b) for b in mesh.tet_body[mesh.tri_tet[mesh.face_tris([f])]]})
+        if faces:
+            out[f"contacts[{c.index}]"] = faces
+    return list(out.items())
+
+
 def _by_body(mesh: Mesh, materials: dict[int, Material], face: Interface, tri_a: np.ndarray,
              tri_b: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]] | None:
     """The two sides of an interface sorted into pairs of bodies, when the bodies of a side do not conduct alike.
@@ -1768,6 +1779,7 @@ __all__ = [
     "faces_remarks",
     "find_interface",
     "idle_faces",
+    "idle_on_bodies",
     "inner_triangles",
     "parts_before_a_run",
     "parts_check",

@@ -434,6 +434,9 @@ class ThermalSystem:
     stats: dict[str, Any] = field(default_factory=dict)  # filled by the solvers: iterations, residual, ...
     #: Bodies in a connected part of the mesh with no fixed, film or radiating face (steady solve impossible).
     floating_bodies: list[int] = field(default_factory=list)
+    #: Of ``floating_bodies``: (the name of a contact, its faces of those bodies that lie against nothing of its other
+    #: side). Such a contact names the body and brings it no heat, which the refusal says.
+    floating_idle: list[tuple[str, tuple[int, ...]]] = field(default_factory=list)
     time: float | None = None  # when the load histories were evaluated, s; None = full loads
     #: The contacts that pass heat between meshes that share no nodes (``fea.fem.thermal_contact.ThermalContact``).
     #: Their matrices are in ``K`` and ``K_linear``; they move heat inside the model and take no part in ``terms``.
@@ -647,6 +650,7 @@ def assemble_thermal(
     ]
     links = np.vstack([c.interface.links for c in contacts]) if contacts else None
     floating = floating_bodies(mesh, np.concatenate(anchors).astype(np.int64), links)
+    floating_idle = thermal_contact.idle_on_bodies(mesh, contacts, floating) if contacts and floating else []
     orphans = np.flatnonzero((np.bincount(mesh.tets.ravel(), minlength=n) == 0) & (owner < 0))
     if orphans.size:  # nodes no element uses would leave empty rows in K: pin them so the system stays regular
         owner[orphans] = len(terms)
@@ -657,7 +661,7 @@ def assemble_thermal(
     K = _canonical(K)
     system = ThermalSystem(
         n=n, K=K, f=f, fixed=fixed, fixed_values=value[fixed], nonlinear=False, K_linear=K, f_linear=f,
-        terms=terms, notes=notes, floating_bodies=floating, contacts=contacts,
+        terms=terms, notes=notes, floating_bodies=floating, floating_idle=floating_idle, contacts=contacts,
     )
     if system.radiation_surfaces():
         T0 = (np.full(n, _start_temperature(study, system)) if temperature is None
@@ -734,10 +738,16 @@ def _note_residual(system: ThermalSystem, residual: float) -> None:
 def _require_anchor(system: ThermalSystem) -> None:
     if not system.anchored:
         where = f" on bodies {system.floating_bodies}" if system.floating_bodies else ""
+        # a contact that names a face of such a body, of which nothing lies against the other side, brings it no heat
+        idle = "; ".join(f"{name} names face{'s' if len(faces) > 1 else ''} {', '.join(map(str, faces))} there, of which nothing "
+                         "lies against the other side of that contact" for name, faces in system.floating_idle)
         raise InputError(
-            f"the steady temperature is not determined{where}: no fixed temperature, convection or radiation",
-            code="unanchored_thermal", hint="add a fixed temperature or a film/radiation condition, or run a transient",
-            details={"bodies": system.floating_bodies},
+            f"the steady temperature is not determined{where}: no fixed temperature, convection or radiation"
+            + (f", and no heat crosses to another part ({idle})" if idle else ""),
+            code="unanchored_thermal",
+            hint="add a fixed temperature or a film/radiation condition, or run a transient"
+            + ("; or name in the contact the faces that lie against each other" if idle else ""),
+            details={"bodies": system.floating_bodies, **({"idle_faces": dict(system.floating_idle)} if idle else {})},
         )
 
 
