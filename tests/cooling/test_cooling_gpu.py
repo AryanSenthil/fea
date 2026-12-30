@@ -105,12 +105,12 @@ def test_the_answer_on_the_gpu_is_the_closed_form(mesh, on_gpu):
     cooled = brentq(lambda T: film(T) * (T - T_AIR) - flux, T_AIR + 1.0, T_AIR + 200.0, xtol=1e-12)
     (row,) = on_gpu.steps[0].meta["films"]
     assert row["face"] == 6
-    assert row["film_coefficient"] == pytest.approx(film(cooled), rel=1e-4)
+    assert row["film_coefficient"] == pytest.approx(film(cooled), rel=1e-4, abs=0.0)
     assert row["surface_temperature"] == pytest.approx(cooled, abs=FILM_TOLERANCE)
     temperature, z = on_gpu.steps[0].node_fields["temperature"], mesh.nodes[:, 2]
     assert temperature[z == thickness] == pytest.approx(cooled, abs=FILM_TOLERANCE)
     assert temperature[z == 0.0] == pytest.approx(cooled + flux * thickness / ALUMINIUM.conductivity, abs=FILM_TOLERANCE)
-    assert on_gpu.summary["heat_by_convection"] == pytest.approx(POWER, rel=1e-8)
+    assert on_gpu.summary["heat_by_convection"] == pytest.approx(POWER, rel=1e-8, abs=0.0)
 
 
 def test_a_run_in_time_on_the_gpu_gives_the_history_of_the_cpu(mesh):
@@ -134,7 +134,7 @@ def test_a_run_in_time_on_the_gpu_gives_the_history_of_the_cpu(mesh):
     assert {c.name: c.status for c in gpu.checks} == {
         "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
         "film_uncertainty": "pass"}
-    assert gpu.summary["energy_in"] == pytest.approx(POWER * 300.0, rel=1e-9) and gpu.summary["energy_imbalance_relative"] < 1e-8
+    assert gpu.summary["energy_in"] == pytest.approx(POWER * 300.0, rel=1e-9, abs=0.0) and gpu.summary["energy_imbalance_relative"] < 1e-8
     assert gpu.summary["max_temperature_low"] < gpu.summary["max_temperature"] < gpu.summary["max_temperature_high"]
 
 
@@ -202,9 +202,9 @@ def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu(
         "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "pass",
         "cavity_between_parts": "warn"}  # the last: a cavity between parts is not looked for
     (joint,) = gpu.steps[0].meta["contacts"]
-    assert joint["basis"] == "perfect contact" and joint["area"] == pytest.approx(width**2, rel=CONTACT_AREA_RTOL)
-    assert joint["conductance"] == pytest.approx(250.0 * ALUMINIUM.conductivity / (layer / 3), rel=CONTACT_AREA_RTOL)  # 1.25e7 W/(m^2 K)
-    assert joint["heat"] == pytest.approx(POWER, rel=CONTACT_HEAT_RTOL)  # all the power crosses, from the heated layer to the cooled one
+    assert joint["basis"] == "perfect contact" and joint["area"] == pytest.approx(width**2, rel=CONTACT_AREA_RTOL, abs=0.0)
+    assert joint["conductance"] == pytest.approx(250.0 * ALUMINIUM.conductivity / (layer / 3), rel=CONTACT_AREA_RTOL, abs=0.0)  # 1.25e7 W/(m^2 K)
+    assert joint["heat"] == pytest.approx(POWER, rel=CONTACT_HEAT_RTOL, abs=0.0)  # all the power crosses, from the heated layer to the cooled one
     # the closed form of the one wall above, with the small jump that perfect contact by a large conductance leaves
     flux = POWER / width**2
 
@@ -214,7 +214,7 @@ def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu(
 
     cooled = brentq(lambda T: film(T) * (T - T_AIR) - flux, T_AIR + 1.0, T_AIR + 200.0, xtol=1e-12)
     jump = flux / joint["conductance"]
-    assert joint["temperature_a"] - joint["temperature_b"] == pytest.approx(jump, rel=CONTACT_HEAT_RTOL) and jump < 1e-4
+    assert joint["temperature_a"] - joint["temperature_b"] == pytest.approx(jump, rel=CONTACT_HEAT_RTOL, abs=0.0) and jump < 1e-4
     z = mesh.nodes[:, 2]
     assert temperature[np.isclose(z, 2 * layer)] == pytest.approx(cooled, abs=FILM_TOLERANCE)
     assert temperature[z == 0.0] == pytest.approx(cooled + flux * 2 * layer / ALUMINIUM.conductivity + jump, abs=FILM_TOLERANCE)
@@ -248,7 +248,7 @@ def test_two_layers_with_a_contact_are_solved_in_time_on_the_gpu_as_on_the_cpu()
     for a, b in zip(gpu.steps, cpu.steps, strict=True):
         np.testing.assert_allclose(a.node_fields["temperature"], b.node_fields["temperature"], rtol=0.0, atol=CONTACT_SAME_ANSWER_IN_TIME)
     assert [s.meta["contacts"][0]["heat"] for s in gpu.steps[1:]] == pytest.approx([s.meta["contacts"][0]["heat"] for s in cpu.steps[1:]],
-                                                                                 rel=CONTACT_HEAT_BOTH_RTOL)
+                                                                                 rel=CONTACT_HEAT_BOTH_RTOL, abs=0.0)
     assert {c.name: c.status for c in gpu.checks} == {
         "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
         "thermal_contact": "pass", "separate_parts": "pass", "cavity_between_parts": "warn"}  # the last: a cavity between parts is not looked for

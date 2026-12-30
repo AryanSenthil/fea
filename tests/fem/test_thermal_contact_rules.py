@@ -29,7 +29,7 @@ MATERIALS = {1: material(K_LOWER), 2: material(K_UPPER)}
 JOINT = (face(1, Z1), face(2, Z0))  # the top of the lower block and the bottom of the upper one
 
 # Limits, each with what was measured.
-ROUND_OFF = 1e-13  # relative; areas, shares and distances that are exact in theory: measured up to 1.6e-14
+ROUND_OFF = 1e-13  # relative, and no absolute limit beside it; areas, shares and distances that are exact in theory: measured up to 3.2e-14
 EXACT_HEAT = 1e-11  # relative; jumps and rises of a uniform flux, through a linear solve: measured up to 8.1e-13
 
 
@@ -57,12 +57,12 @@ def test_faces_touch_up_to_a_tenth_of_the_larger_triangle_and_no_further():
     a pair: 0.09 of the coarse size is 0.134 of the fine one, and fine on coarse touches there while fine on fine does
     not; fine on fine touches up to 0.09 of its own size."""
     near, far = between(lifted(0.09 * COARSE_SIZE)), between(lifted(0.11 * COARSE_SIZE))
-    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF) and near.left_out == 0.0
-    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF)  # cut, and left out by the rule
-    assert far.nearest_left_out == pytest.approx(0.11 * COARSE_SIZE, rel=ROUND_OFF)
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0) and near.left_out == 0.0
+    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)  # cut, and left out by the rule
+    assert far.nearest_left_out == pytest.approx(0.11 * COARSE_SIZE, rel=ROUND_OFF, abs=0.0)
     assert between(lifted(0.09 * COARSE_SIZE, FINE, FINE)).area == 0.0
     own = between(lifted(0.09 * FINE_SIZE, FINE, FINE))
-    assert (own.share_a, own.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+    assert (own.share_a, own.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0)
     assert between(lifted(0.11 * FINE_SIZE, FINE, FINE)).area == 0.0
 
 
@@ -74,11 +74,11 @@ def test_a_face_that_lies_behind_touches_only_as_far_as_two_meshes_overlap():
     shallower of the two sides, whichever it is: a sheet of 1 mm against one of 3 mm touches at 0.4 mm of overlap and
     not at 1 mm, which is less than half the depth of the deeper one."""
     near, far = between(lifted(-0.09 * COARSE_SIZE)), between(lifted(-0.11 * COARSE_SIZE))
-    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF) and far.area == 0.0
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0) and far.area == 0.0
     thin = dict(lower=(3, 3, 1), upper=(4, 5, 1), heights=(0.001, 0.001))
     near, far = between(lifted(-0.4e-3, **thin)), between(lifted(-0.6e-3, **thin))
-    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
-    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+    assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0)
+    assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
     for heights in ((0.001, 0.003), (0.003, 0.001)):
         unlike = dict(lower=(3, 3, 1), upper=(4, 5, 1), heights=heights)
         near, far = between(lifted(-0.4e-3, **unlike)), between(lifted(-1.0e-3, **unlike))
@@ -95,7 +95,7 @@ def test_a_gap_that_counts_as_touching_is_stated_and_warned_of():
     mesh = lifted(0.09 * COARSE_SIZE)
     system, T = through(mesh, [contact(*JOINT, conductance=CONDUCTANCE)])
     row = system.contacts[0].record(T)
-    assert row["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF) and row["largest_gap_share"] == pytest.approx(0.09, rel=ROUND_OFF)
+    assert row["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF, abs=0.0) and row["largest_gap_share"] == pytest.approx(0.09, rel=ROUND_OFF, abs=0.0)
     assert row["gap_limit_share"] == 0.1 and row["left_out"] == 0.0 and row["screened"] == 0.0
     words = "the largest distance found between them is 1.5 mm, 9 % of an element size"
     assert words in tc.statement(system.contacts[0])
@@ -106,7 +106,7 @@ def test_a_gap_that_counts_as_touching_is_stated_and_warned_of():
     loose = tc.parts_check(mesh, [])
     assert "face 6 and face 11 (25 cm^2, up to 1.5 mm apart)" in loose.message and "depends on the element size" in loose.message
     pair, = loose.details["touching_without_contact"]
-    assert pair["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF) and loose.details["gap_limit_share"] == 0.1
+    assert pair["largest_gap"] == pytest.approx(1.5e-3, rel=ROUND_OFF, abs=0.0) and loose.details["gap_limit_share"] == 0.1
 
     system, T = through(lifted(0.0), [contact(*JOINT, conductance=CONDUCTANCE)])
     check = tc.contact_check(system.contacts, T)
@@ -170,19 +170,19 @@ def test_the_nearer_part_is_the_partner_and_a_contact_through_it_is_refused():
 
     _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
     assert sorted(pairs) == [(block_top, pad_bottom), (pad_top, block_bottom)]
-    assert list(pairs.values()) == pytest.approx([WIDTH**2, WIDTH**2], rel=ROUND_OFF)
+    assert list(pairs.values()) == pytest.approx([WIDTH**2, WIDTH**2], rel=ROUND_OFF, abs=0.0)
     past = between(mesh, block_top, block_bottom)
     assert past.area == 0.0 and past.left_out == 0.0
-    assert (past.screened_a, past.screened_b) == pytest.approx((WIDTH**2, WIDTH**2), rel=ROUND_OFF)
+    assert (past.screened_a, past.screened_b) == pytest.approx((WIDTH**2, WIDTH**2), rel=ROUND_OFF, abs=0.0)
 
     right = [contact(block_top, pad_bottom), contact(pad_top, block_bottom)]
     system, T = through(mesh, right, materials, top=face(3, Z1))
     across_pad = T[mesh.face_nodes([pad_top])].mean() - T[mesh.face_nodes([pad_bottom])].mean()
     jumps = [row["temperature_b"] - row["temperature_a"] for row in tc.contact_records(system.contacts, T)]
-    assert across_pad == pytest.approx(FLUX * thickness / k_pad, rel=EXACT_HEAT)  # 20 K
-    assert jumps == pytest.approx([across_pad / tc.PERFECT_CONTACT_FACTOR] * 2, rel=EXACT_HEAT)  # 0.08 K each
+    assert across_pad == pytest.approx(FLUX * thickness / k_pad, rel=EXACT_HEAT, abs=0.0)  # 20 K
+    assert jumps == pytest.approx([across_pad / tc.PERFECT_CONTACT_FACTOR] * 2, rel=EXACT_HEAT, abs=0.0)  # 0.08 K each
     rise = FLUX * (LOWER / k_block + thickness / k_pad + UPPER / k_block)  # 40 K
-    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise + sum(jumps), rel=EXACT_HEAT)
+    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise + sum(jumps), rel=EXACT_HEAT, abs=0.0)
     parts = tc.parts_check(mesh, system.contacts)
     assert parts.status == "pass" and parts.details["touching_without_contact"] == []
     assert tc.contact_check(system.contacts, T).status == "pass"
@@ -332,11 +332,11 @@ def test_faces_that_are_back_to_back_do_not_touch():
     mesh = stack(WIDTH, (0.001, 0.001), [(2, 2, 1), (3, 3, 1)])
     below, inner_lower, inner_upper, above = face(1, Z0), face(1, Z1), face(2, Z0), face(2, Z1)
     share, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
-    assert list(pairs) == [(inner_lower, inner_upper)] and pairs[inner_lower, inner_upper] == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+    assert list(pairs) == [(inner_lower, inner_upper)] and pairs[inner_lower, inner_upper] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
     assert share[np.isin(mesh.tri_face, [below, above])].max() == 0.0
-    assert share[np.isin(mesh.tri_face, [inner_lower, inner_upper])] == pytest.approx(1.0, rel=ROUND_OFF)
+    assert share[np.isin(mesh.tri_face, [inner_lower, inner_upper])] == pytest.approx(1.0, rel=ROUND_OFF, abs=0.0)
     outer = between(mesh, below, above)
-    assert outer.area == 0.0 and outer.nearest_left_out == pytest.approx(0.002, rel=ROUND_OFF)
+    assert outer.area == 0.0 and outer.nearest_left_out == pytest.approx(0.002, rel=ROUND_OFF, abs=0.0)
     with pytest.raises(InputError, match="do not lie against each other anywhere .where one lies over the other they are at least 2 mm apart") as e:
         th.assemble_thermal(mesh, study([], [contact(below, above, conductance=CONDUCTANCE)]), MATERIALS)
     assert e.value.code == "contact_faces_apart"
@@ -413,10 +413,10 @@ def test_coarse_rings_touch_over_all_of_both_faces(degrees):
     mesh, radius, angle, (inner, outer) = ring(degrees)
     matched, area, heat = RING_LIMITS[degrees]
     face_ = between(mesh)
-    assert face_.matched_a == pytest.approx(face_.area_a, rel=matched) and face_.matched_b == pytest.approx(face_.area_b, rel=matched)
+    assert face_.matched_a == pytest.approx(face_.area_a, rel=matched, abs=0.0) and face_.matched_b == pytest.approx(face_.area_b, rel=matched, abs=0.0)
     assert face_.left_out == 0.0 and face_.screened == 0.0 and face_.open_share == 0.0
     assert 1e-3 < face_.gap_share < 1e-2
-    assert face_.area == pytest.approx(radius * angle * WIDTH, rel=area)
+    assert face_.area == pytest.approx(radius * angle * WIDTH, rel=area, abs=0.0)
     hot, cold = 350.0, 300.0
     spec = study([{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": hot},
                   {"kind": "fixed_temperature", "faces": faces(face(2, Z1)), "temperature": cold}], [contact(*JOINT, conductance=CONDUCTANCE)])
@@ -425,7 +425,7 @@ def test_coarse_rings_touch_over_all_of_both_faces(degrees):
     span = angle * WIDTH
     resistance = (math.log(radius / (radius - inner)) / (K_LOWER * span) + 1.0 / (CONDUCTANCE * radius * span)
                   + math.log((radius + outer) / radius) / (K_UPPER * span))
-    assert system.contacts[0].heat(T) == pytest.approx((hot - cold) / resistance, rel=heat)
+    assert system.contacts[0].heat(T) == pytest.approx((hot - cold) / resistance, rel=heat, abs=0.0)
     assert tc.contact_check(system.contacts, T).status == "pass"
 
 
@@ -643,7 +643,7 @@ def test_one_large_triangle_far_away_does_not_widen_the_search():
     assert alone < 70 * (lower.n_tris + upper.n_tris)  # measured 61 for each triangle: its neighbours on four thin faces
     mesh = join([lower, upper, block])
     _, pairs, _ = tc.touching_shares(mesh, tc.separate_groups(mesh)[1][mesh.tri_tet])
-    assert list(pairs) == [(face(1, Z1), face(2, Z0))] and pairs[face(1, Z1), face(2, Z0)] == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+    assert list(pairs) == [(face(1, Z1), face(2, Z0))] and pairs[face(1, Z1), face(2, Z0)] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
 
 
 def test_a_coarse_part_under_two_fine_ones_costs_what_its_pieces_overlap(monkeypatch):

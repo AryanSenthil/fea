@@ -39,9 +39,10 @@ COARSE, FINE = (3, 3, 2), (4, 5, 3)
 K_LOWER, K_UPPER = 50.0, 20.0  # W/(m K)
 T_FIXED, FLUX, CONDUCTANCE = 300.0, 2.0e4, 5000.0  # K, W/m^2, W/(m^2 K)
 
-# Limits, each with what was measured.
+# Limits, each with what was measured. A relative limit is given to pytest.approx with abs=0.0: without it pytest also
+# accepts 1e-12 absolute, which is far more than the limit on an area in m^2.
 ROUND_OFF = 2e-13  # relative; areas, patch test fields and matrix sums that are exact in theory: measured 1e-16 to 1.7e-14
-EXACT_HEAT = 1e-11  # relative; jumps, resistances and heat flows of a uniform flux, through a linear solve: measured 2e-15 to 1.2e-12
+EXACT_HEAT = 1e-11  # relative; jumps, resistances and heat flows of a uniform flux, through a linear solve: measured 2e-15 to 1.7e-12
 SWAP_RTOL = 1e-13  # the matrix with the sides swapped, relative to its largest entry: measured 0, flat and curved
 PERFECT_ERROR_FACTOR = 1.25  # error with a bonded contact over that of one mesh, on the two meshes and at twice their divisions: measured 1.000 to 1.100
 COST_RTOL = 5e-4  # a measured ratio of two errors against its figure: the figures are rounded to four decimals (5e-5), and the two solves agree in all four
@@ -83,21 +84,21 @@ def test_the_area_where_two_meshes_touch_is_exact_on_flat_faces():
     """Triangles are cut along triangles, so the area that conducts is the overlap itself: all of both faces, all of a
     small face inside a large one, and the rectangle a shifted block shares. Relative errors measured: 2.0e-15, 2.4e-15, 2.0e-15."""
     whole = tc.find_interface(blocks(), [face(1, Z1)], [face(2, Z0)])
-    assert whole.matched_a == pytest.approx(WIDTH**2, rel=ROUND_OFF) and whole.matched_b == pytest.approx(WIDTH**2, rel=ROUND_OFF)
-    assert whole.share_a == pytest.approx(1.0, rel=ROUND_OFF) and whole.share_b == pytest.approx(1.0, rel=ROUND_OFF)
+    assert whole.matched_a == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0) and whole.matched_b == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
+    assert whole.share_a == pytest.approx(1.0, rel=ROUND_OFF, abs=0.0) and whole.share_b == pytest.approx(1.0, rel=ROUND_OFF, abs=0.0)
 
     small, at = 0.023, (0.011, 0.017)  # a small block that lies inside the top of the lower one, off its grid lines
     inside = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), box_mesh((small, small, UPPER), (2, 3, 1), origin=(*at, LOWER))])
     part = tc.find_interface(inside, [face(1, Z1)], [face(2, Z0)])
-    assert part.area == pytest.approx(small**2, rel=ROUND_OFF)
-    assert part.share_a == pytest.approx(small**2 / WIDTH**2, rel=ROUND_OFF) and part.share_b == pytest.approx(1.0, rel=ROUND_OFF)
+    assert part.area == pytest.approx(small**2, rel=ROUND_OFF, abs=0.0)
+    assert part.share_a == pytest.approx(small**2 / WIDTH**2, rel=ROUND_OFF, abs=0.0) and part.share_b == pytest.approx(1.0, rel=ROUND_OFF, abs=0.0)
 
     shift = (0.031, -0.004)  # the same block hanging over two edges of the lower one
     over = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), box_mesh((small, small, UPPER), (2, 3, 1), origin=(*shift, LOWER))])
     shared = (WIDTH - shift[0]) * (small + shift[1])
     hanging = tc.find_interface(over, [face(1, Z1)], [face(2, Z0)])
-    assert hanging.matched_a == pytest.approx(shared, rel=ROUND_OFF) and hanging.matched_b == pytest.approx(shared, rel=ROUND_OFF)
-    assert hanging.share_b == pytest.approx(shared / small**2, rel=ROUND_OFF)
+    assert hanging.matched_a == pytest.approx(shared, rel=ROUND_OFF, abs=0.0) and hanging.matched_b == pytest.approx(shared, rel=ROUND_OFF, abs=0.0)
+    assert hanging.share_b == pytest.approx(shared / small**2, rel=ROUND_OFF, abs=0.0)
 
     # no heat is added where nothing is in front: the nodes of the lower face outside the overlap have empty rows
     x = inside.nodes[inside.face_nodes([face(1, Z1)])]
@@ -114,7 +115,7 @@ def test_the_matrix_is_the_integral_of_the_squared_jump():
     interface = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
     T = np.where(np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 1)), mesh.nodes[:, 0] ** 2, mesh.nodes[:, 1])
     exact = WIDTH**6 / 5.0 - WIDTH**5 / 3.0 + WIDTH**4 / 3.0
-    assert T @ (interface.G @ T) == pytest.approx(exact, rel=ROUND_OFF)
+    assert T @ (interface.G @ T) == pytest.approx(exact, rel=ROUND_OFF, abs=0.0)
     G = interface.G.toarray()
     assert abs(G - G.T).max() == 0.0
     assert abs(G.sum(axis=1)).max() <= ROUND_OFF * abs(G).max()
@@ -122,7 +123,7 @@ def test_the_matrix_is_the_integral_of_the_squared_jump():
     assert values.min() >= -ROUND_OFF * values.max()
     # two bodies each at one temperature, one kelvin apart: the heat that crosses is the conductance times the area
     apart = np.isin(np.arange(mesh.n_nodes), nodes_of(mesh, 1)).astype(float)
-    assert CONDUCTANCE * (apart @ (interface.G @ apart)) == pytest.approx(CONDUCTANCE * WIDTH**2, rel=ROUND_OFF)
+    assert CONDUCTANCE * (apart @ (interface.G @ apart)) == pytest.approx(CONDUCTANCE * WIDTH**2, rel=ROUND_OFF, abs=0.0)
 
 
 def curved(mesh, inner: float = 0.04, angle: float = 1.2):
@@ -143,11 +144,11 @@ def test_which_side_is_called_a_makes_no_difference():
         ab = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
         ba = tc.find_interface(mesh, [face(2, Z0)], [face(1, Z1)])
         assert abs(ab.G - ba.G).max() <= SWAP_RTOL * abs(ab.G).max()
-        assert ab.area == pytest.approx(ba.area, rel=ROUND_OFF)
-        assert (ab.matched_a, ab.matched_b) == pytest.approx((ba.matched_b, ba.matched_a), rel=ROUND_OFF)
+        assert ab.area == pytest.approx(ba.area, rel=ROUND_OFF, abs=0.0)
+        assert (ab.matched_a, ab.matched_b) == pytest.approx((ba.matched_b, ba.matched_a), rel=ROUND_OFF, abs=0.0)
         T = 300.0 + 40.0 * np.random.default_rng(1).random(mesh.n_nodes)
         heat = [tc.ThermalContact(0, "bonded", i, CONDUCTANCE, False).heat(T) for i in (ab, ba)]
-        assert heat[0] == pytest.approx(-heat[1], rel=EXACT_HEAT) and abs(heat[0]) > 1.0
+        assert heat[0] == pytest.approx(-heat[1], rel=EXACT_HEAT, abs=0.0) and abs(heat[0]) > 1.0
     bent = tc.find_interface(curved(blocks()), [face(1, Z1)], [face(2, Z0)])
     assert 1e-7 < abs(bent.matched_a - bent.matched_b) / bent.area < 1e-4  # the two sides do differ, so the average is needed
 
@@ -162,7 +163,7 @@ def test_heat_that_leaves_one_side_enters_the_other():
     T[nodes_of(mesh, 2)] -= 30.0
     rows = joint.K @ T
     out_of_a, into_b = rows[nodes_of(mesh, 1)].sum(), -rows[nodes_of(mesh, 2)].sum()
-    assert out_of_a == pytest.approx(into_b, rel=ROUND_OFF) and joint.heat(T) == pytest.approx(out_of_a, rel=ROUND_OFF)
+    assert out_of_a == pytest.approx(into_b, rel=ROUND_OFF, abs=0.0) and joint.heat(T) == pytest.approx(out_of_a, rel=ROUND_OFF, abs=0.0)
     assert out_of_a > 100.0
 
 
@@ -180,15 +181,15 @@ def test_a_uniform_flux_crosses_two_meshes_that_do_not_match_exactly():
     joint, = system.contacts
     row = joint.record(T)
     assert not joint.perfect and row["basis"] == "given" and row["conductance"] == CONDUCTANCE
-    assert row["temperature_b"] - row["temperature_a"] == pytest.approx(jump, rel=EXACT_HEAT)
+    assert row["temperature_b"] - row["temperature_a"] == pytest.approx(jump, rel=EXACT_HEAT, abs=0.0)
     top = mesh.face_nodes([face(2, Z1)])
     resistance = LOWER / K_LOWER + 1.0 / CONDUCTANCE + UPPER / K_UPPER
-    assert (T[top] - T_FIXED) / FLUX == pytest.approx(resistance, rel=EXACT_HEAT)
+    assert (T[top] - T_FIXED) / FLUX == pytest.approx(resistance, rel=EXACT_HEAT, abs=0.0)
     balance = th.heat_balance(system, T)
     crossing, = balance.by_contact
-    assert crossing["power"] == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT)  # from the lower block to the upper: the heat goes down
-    assert balance.power_in == pytest.approx(FLUX * WIDTH**2, rel=EXACT_HEAT) and balance.relative < EXACT_HEAT  # the contact is in none of the sums
-    assert (row["matched_share_a"], row["matched_share_b"]) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+    assert crossing["power"] == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT, abs=0.0)  # from the lower block to the upper: the heat goes down
+    assert balance.power_in == pytest.approx(FLUX * WIDTH**2, rel=EXACT_HEAT, abs=0.0) and balance.relative < EXACT_HEAT  # the contact is in none of the sums
+    assert (row["matched_share_a"], row["matched_share_b"]) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0)
 
 
 def test_a_contact_that_can_part_conducts_where_the_faces_touch():
@@ -197,7 +198,7 @@ def test_a_contact_that_can_part_conducts_where_the_faces_touch():
     _, bonded = through(mesh, [contact(face(1, Z1), face(2, Z0), conductance=CONDUCTANCE)])
     system, T = through(mesh, [{**contact(face(2, Z0), face(1, Z1), conductance=CONDUCTANCE), "kind": "frictionless"}])
     assert np.abs(T - bonded).max() <= ROUND_OFF * T.max() and system.contacts[0].kind == "frictionless"
-    assert th.heat_balance(system, T).by_contact[0]["power"] == pytest.approx(FLUX * WIDTH**2, rel=EXACT_HEAT)  # from the upper block now
+    assert th.heat_balance(system, T).by_contact[0]["power"] == pytest.approx(FLUX * WIDTH**2, rel=EXACT_HEAT, abs=0.0)  # from the upper block now
 
 
 def test_a_bonded_contact_is_perfect_contact_to_a_stated_jump():
@@ -215,11 +216,11 @@ def test_a_bonded_contact_is_perfect_contact_to_a_stated_jump():
     at_joint, one_up = upper & (np.abs(z - LOWER) < 1e-12), upper & (np.abs(z - (LOWER + UPPER / FINE[2])) < 1e-12)
     across_one_element = T[one_up].mean() - T[at_joint].mean()
     jump = T[at_joint].mean() - T[mesh.face_nodes([face(1, Z1)])].mean()
-    assert across_one_element == pytest.approx(10.0, rel=EXACT_HEAT)  # K: the flux times 10 mm over 20 W/(m K)
-    assert jump == pytest.approx(across_one_element / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT)
-    assert jump == pytest.approx(0.04, rel=EXACT_HEAT)  # K
+    assert across_one_element == pytest.approx(10.0, rel=EXACT_HEAT, abs=0.0)  # K: the flux times 10 mm over 20 W/(m K)
+    assert jump == pytest.approx(across_one_element / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT, abs=0.0)
+    assert jump == pytest.approx(0.04, rel=EXACT_HEAT, abs=0.0)  # K
     assert np.abs(T - series(mesh, jump)).max() <= ROUND_OFF * T.max()
-    assert tc.element_depth(mesh, mesh.face_tris([face(2, Z0)])) == pytest.approx(UPPER / FINE[2], rel=ROUND_OFF)
+    assert tc.element_depth(mesh, mesh.face_tris([face(2, Z0)])) == pytest.approx(UPPER / FINE[2], rel=ROUND_OFF, abs=0.0)
 
 
 def test_perfect_contact_is_set_by_the_side_whose_elements_conduct_less():
@@ -233,9 +234,9 @@ def test_perfect_contact_is_set_by_the_side_whose_elements_conduct_less():
     system, T = through(mesh, [contact(face(1, Z1), face(2, Z0))], {1: material(k_lower), 2: material(k_upper)})
     top, bottom = T[mesh.face_nodes([face(2, Z1)])].mean(), T[mesh.face_nodes([face(2, Z0)])].mean()
     jump = bottom - T[mesh.face_nodes([face(1, Z1)])].mean()
-    assert top - bottom == pytest.approx(FLUX * UPPER / k_upper, rel=EXACT_HEAT)  # 12 K across the one element
-    assert jump == pytest.approx((top - bottom) / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT)
-    assert system.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * k_upper / UPPER, rel=ROUND_OFF)
+    assert top - bottom == pytest.approx(FLUX * UPPER / k_upper, rel=EXACT_HEAT, abs=0.0)  # 12 K across the one element
+    assert jump == pytest.approx((top - bottom) / tc.PERFECT_CONTACT_FACTOR, rel=EXACT_HEAT, abs=0.0)
+    assert system.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * k_upper / UPPER, rel=ROUND_OFF, abs=0.0)
 
 
 def test_a_bonded_contact_over_bodies_of_different_conductivity_is_held_pair_by_pair():
@@ -259,14 +260,14 @@ def test_a_bonded_contact_over_bodies_of_different_conductivity_is_held_pair_by_
     system, T = solved([both_tops])
     one_by_one, T_one_by_one = solved([contact(face(1, Z1), face(3, Z0)), contact(face(2, Z1), face(3, Z0))])
     assert [(c.index, c.pieces, c.interface.bodies_a, c.interface.bodies_b) for c in system.contacts] == [(0, 2, (1,), (3,)), (0, 2, (2,), (3,))]
-    assert [c.conductance for c in system.contacts] == pytest.approx([c.conductance for c in one_by_one.contacts], rel=ROUND_OFF)
+    assert [c.conductance for c in system.contacts] == pytest.approx([c.conductance for c in one_by_one.contacts], rel=ROUND_OFF, abs=0.0)
     depth = LOWER / 2.0  # of the elements of the blocks; those of the plate are as deep
     assert [c.conductance for c in system.contacts] == pytest.approx(
-        [tc.PERFECT_CONTACT_FACTOR * 167.0 / depth, tc.PERFECT_CONTACT_FACTOR * 0.17 / depth], rel=ROUND_OFF)
+        [tc.PERFECT_CONTACT_FACTOR * 167.0 / depth, tc.PERFECT_CONTACT_FACTOR * 0.17 / depth], rel=ROUND_OFF, abs=0.0)
     assert np.abs(T - T_one_by_one).max() <= ROUND_OFF * T.max()
     assert T.max() - T_FIXED == pytest.approx(9.12, abs=0.01)
     heats = [c.heat(T) for c in system.contacts]
-    assert sum(heats) == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT) and heats[0] == pytest.approx(-49.94, abs=0.01)
+    assert sum(heats) == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT, abs=0.0) and heats[0] == pytest.approx(-49.94, abs=0.01)
     assert [(row["index"], row["faces_a"]) for row in th.heat_balance(system, T).by_contact] == [(0, [face(1, Z1)]), (0, [face(2, Z1)])]
     assert any("held as 2 interfaces, one per pair of bodies" in note for note in system.notes)
     first, second = tc.statements(system.contacts)
@@ -630,7 +631,7 @@ def two_lumps(n_steps: int, duration: float = 200.0) -> tuple[float, float, floa
     mean = [float((capacity[nodes_of(mesh, b)] @ T).sum()) / heat[k] for k, b in enumerate((1, 2))]
     tau = heat[0] * heat[1] / ((heat[0] + heat[1]) * conductance * WIDTH**2)
     dt = duration / n_steps
-    assert heat[0] * mean[0] + heat[1] * mean[1] == pytest.approx(heat[0] * 350.0 + heat[1] * 300.0, rel=ENERGY_RTOL)  # no heat is lost
+    assert heat[0] * mean[0] + heat[1] * mean[1] == pytest.approx(heat[0] * 350.0 + heat[1] * 300.0, rel=ENERGY_RTOL, abs=0.0)  # no heat is lost
     return mean[0] - mean[1], 50.0 * (1.0 + dt / tau) ** -n_steps, 50.0 * math.exp(-duration / tau)
 
 
@@ -642,7 +643,7 @@ def test_two_bodies_exchange_heat_in_time_as_two_lumps_do():
     errors = []
     for n_steps in (20, 40, 80):
         found, stepped, exact = two_lumps(n_steps)
-        assert found == pytest.approx(stepped, rel=LUMPED_RTOL)
+        assert found == pytest.approx(stepped, rel=LUMPED_RTOL, abs=0.0)
         errors.append(abs(found - exact) / 50.0)
     orders = [math.log2(a / b) for a, b in zip(errors, errors[1:], strict=False)]
     assert all(STEP_ORDER[0] < order < STEP_ORDER[1] for order in orders), orders
@@ -719,7 +720,7 @@ def test_the_statement_says_what_was_assumed():
     assert given.source == "owner" and "5000 W/(m^2 K)" in given.text and "taken as closed" in given.text and "25 cm^2" in given.text
     check = tc.contact_check(system.contacts, T)
     assert check.status == "pass" and check.name == tc.CHECK_CONTACT and "-50 W" in check.message
-    assert check.details["contacts"][0]["heat"] == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT)
+    assert check.details["contacts"][0]["heat"] == pytest.approx(-FLUX * WIDTH**2, rel=EXACT_HEAT, abs=0.0)
 
 
 def test_parts_that_share_no_nodes_are_found_and_what_joins_them_is_said():
@@ -744,7 +745,7 @@ def test_parts_that_share_no_nodes_are_found_and_what_joins_them_is_said():
     assert alone.status == "warn" and alone.details["groups_without_heat_exchange"] == 3
     assert [row["faces"] for row in alone.details["touching_without_contact"]] == [[face(1, Z1), face(2, Z0)], [face(2, Z1), face(3, Z0)]]
     for row in alone.details["touching_without_contact"]:
-        assert row["area"] == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+        assert row["area"] == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
     assert "They are 3 parts that exchange no heat with each other" in alone.message and "not cooled" not in alone.message
     one = found(lower)
     assert one.status == "warn" and one.details["groups_without_heat_exchange"] == 2
@@ -798,8 +799,8 @@ def test_three_slabs_meshed_apart_are_three_slabs_in_series():
     system = th.assemble_thermal(mesh, spec, {**MATERIALS, 3: MATERIALS[1]})
     T = th.solve_steady(system)
     rise = FLUX * (LOWER / K_LOWER + 1.0 / conductances[0] + UPPER / K_UPPER + 1.0 / conductances[1] + heights[2] / K_LOWER)
-    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT) and rise == pytest.approx(71.0, rel=ROUND_OFF)
-    assert [joint.heat(T) for joint in system.contacts] == pytest.approx([-FLUX * WIDTH**2, FLUX * WIDTH**2], rel=EXACT_HEAT)
+    assert T[mesh.face_nodes([face(3, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT, abs=0.0) and rise == pytest.approx(71.0, rel=ROUND_OFF, abs=0.0)
+    assert [joint.heat(T) for joint in system.contacts] == pytest.approx([-FLUX * WIDTH**2, FLUX * WIDTH**2], rel=EXACT_HEAT, abs=0.0)
     assert system.floating_bodies == [] and tc.parts_check(mesh, system.contacts).status == "pass"
 
 
@@ -818,8 +819,8 @@ def test_the_patch_test_holds_along_no_axis_and_on_triangles_that_match():
     cases = [(turned, flat)] + [(same, same) for same in (stack(WIDTH, (LOWER, UPPER), [d, d]) for d in ((3, 3, 2), (4, 4, 2)))]
     for mesh, as_stacked in cases:
         interface = tc.find_interface(mesh, [face(1, Z1)], [face(2, Z0)])
-        assert interface.area == pytest.approx(WIDTH**2, rel=ROUND_OFF)
-        assert (interface.share_a, interface.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
+        assert interface.area == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)
+        assert (interface.share_a, interface.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0)
         _, T = through(mesh, joint)
         assert np.abs(T - series(as_stacked, FLUX / CONDUCTANCE)).max() <= ROUND_OFF * T.max()
 
@@ -848,12 +849,12 @@ def test_two_bodies_that_share_their_nodes_and_a_third_on_a_contact():
     system = th.assemble_thermal(mesh, study(conditions, [contact(face(1, Z1), face(2, Z0), conductance=CONDUCTANCE)]), materials)
     T = th.solve_steady(system)
     rise = FLUX * (heights[0] / conductivities[0] + heights[1] / conductivities[1] + 1.0 / CONDUCTANCE + heights[2] / conductivities[2])
-    assert T[mesh.face_nodes([face(2, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT)
+    assert T[mesh.face_nodes([face(2, Z1)])] - T_FIXED == pytest.approx(rise, rel=EXACT_HEAT, abs=0.0)
     assert system.floating_bodies == [] and (system.contacts[0].interface.bodies_a, system.contacts[0].interface.bodies_b) == ((2,), (3,))
     held = tc.parts_check(mesh, system.contacts)
     assert held.status == "pass" and held.details["bodies"] == [[1, 2], [3]] and held.details["groups_without_heat_exchange"] == 1
     bonded = th.assemble_thermal(mesh, study(conditions, [contact(face(1, Z1), face(2, Z0))]), materials)
-    assert bonded.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * conductivities[1] / heights[1], rel=ROUND_OFF)
+    assert bonded.contacts[0].conductance == pytest.approx(tc.PERFECT_CONTACT_FACTOR * conductivities[1] / heights[1], rel=ROUND_OFF, abs=0.0)
 
 
 def test_a_part_that_overlaps_another_in_part_passes_heat_over_the_overlap_alone():
@@ -869,7 +870,7 @@ def test_a_part_that_overlaps_another_in_part_passes_heat_over_the_overlap_alone
     for conductance in (500.0, 1000.0):
         _, T = through(mesh, [contact(face(1, Z1), face(2, Z0), conductance=conductance)], conducting)
         rise = FLUX * small**2 / (conductance * shared)
-        assert T[mesh.face_nodes([face(2, Z1)])].mean() - T_FIXED == pytest.approx(rise, rel=OVERLAP_RTOL)
+        assert T[mesh.face_nodes([face(2, Z1)])].mean() - T_FIXED == pytest.approx(rise, rel=OVERLAP_RTOL, abs=0.0)
 
 
 def test_a_contact_of_which_little_touches_is_said_and_is_no_warning():
@@ -883,7 +884,7 @@ def test_a_contact_of_which_little_touches_is_said_and_is_no_warning():
     system = th.assemble_thermal(mesh, study(held, [contact(face(1, Z1), face(2, Z0))]), MATERIALS)
     T = th.solve_steady(system)
     interface = system.contacts[0].interface
-    assert (interface.share_a, interface.share_b) == pytest.approx((0.05 * 0.01 / WIDTH**2, 0.25), rel=ROUND_OFF)  # measured 4.4e-16
+    assert (interface.share_a, interface.share_b) == pytest.approx((0.05 * 0.01 / WIDTH**2, 0.25), rel=ROUND_OFF, abs=0.0)  # measured 4.4e-16
     check = tc.contact_check(system.contacts, T)
     assert check.status == "pass" and "(20 % of the first, 25 % of the second)" in check.message
     assert ("Less than 50 % of both sides of contacts[0] lie against the other side. That is so for faces that overlap in part; if "

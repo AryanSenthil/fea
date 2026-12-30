@@ -40,7 +40,7 @@ TOP, BOTTOM, JOINT = face(2, Z1), face(1, Z0), (face(1, Z1), face(2, Z0))
 
 # Limits of round-off, each about ten times what was measured.
 EXACT = 3e-10  # relative, for what is exact in theory through a film iteration that ends in a solve to round-off: measured 1e-12 to 2.1e-11
-AREA_RTOL = 1e-13  # areas cut on flat faces: measured 5e-16 to 8.1e-15
+AREA_RTOL = 1e-13  # areas cut on flat faces, with abs=0.0 so that this is the limit in force: measured 5e-16 to 8.1e-15
 STORED_RTOL = 1.5e-10  # heat that crosses in a time step against the heat the far part stored in it: measured 1.3e-11 of the largest
 JUMP_ATOL = 7e-9  # K, the jump a bonded contact leaves against the stack that shares its nodes: measured 6.6e-10
 AIR_ATOL = 2.5e-9  # K, a part that gets no heat against the air temperature: measured 2.3e-10
@@ -86,15 +86,15 @@ def test_two_slabs_meshed_apart_are_slabs_in_series(parts):
     T = r.steps[0].node_fields["temperature"]
     cooled = TA + FLUX / films(r)[TOP]["film_coefficient"]
     heated = cooled + FLUX * (UPPER / STEEL.conductivity + 1.0 / CONDUCTANCE + LOWER / ALUMINIUM.conductivity)
-    assert T[mesh.face_nodes([TOP])] == pytest.approx(cooled, rel=EXACT)
-    assert T[mesh.face_nodes([BOTTOM])] == pytest.approx(heated, rel=EXACT)
+    assert T[mesh.face_nodes([TOP])] == pytest.approx(cooled, rel=EXACT, abs=0.0)
+    assert T[mesh.face_nodes([BOTTOM])] == pytest.approx(heated, rel=EXACT, abs=0.0)
     row, = r.steps[0].meta["contacts"]
-    assert row["temperature_a"] - row["temperature_b"] == pytest.approx(FLUX / CONDUCTANCE, rel=EXACT)
-    assert row["heat"] == pytest.approx(POWER, rel=EXACT) and row["conductance"] == CONDUCTANCE and row["basis"] == "given"
-    assert row["area"] == pytest.approx(WIDTH**2, rel=AREA_RTOL) and row["matched_share_a"] == pytest.approx(1.0, rel=AREA_RTOL)
+    assert row["temperature_a"] - row["temperature_b"] == pytest.approx(FLUX / CONDUCTANCE, rel=EXACT, abs=0.0)
+    assert row["heat"] == pytest.approx(POWER, rel=EXACT, abs=0.0) and row["conductance"] == CONDUCTANCE and row["basis"] == "given"
+    assert row["area"] == pytest.approx(WIDTH**2, rel=AREA_RTOL, abs=0.0) and row["matched_share_a"] == pytest.approx(1.0, rel=AREA_RTOL, abs=0.0)
     # the heat that crosses stays inside the model: it is listed, and it is in none of the sums
     assert r.summary["heat_by_contact"] == [{"contact": 0, "faces_a": [JOINT[0]], "faces_b": [JOINT[1]], "heat": row["heat"]}]
-    assert r.summary["heat_in"] == pytest.approx(POWER, rel=EXACT) and r.summary["heat_out"] == pytest.approx(POWER, rel=EXACT)
+    assert r.summary["heat_in"] == pytest.approx(POWER, rel=EXACT, abs=0.0) and r.summary["heat_out"] == pytest.approx(POWER, rel=EXACT, abs=0.0)
     # parts that are meshed apart and touch could close a cavity between them, which is not found yet: a check of its own
     # says so, and the one on the parts passes, because the contact joins all that touches
     assert checks(r) == {"solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
@@ -119,7 +119,7 @@ def test_a_bonded_contact_between_two_meshes_is_the_stack_that_shares_its_nodes(
     only_top = CoolingEnvironment(faces=faces(TOP))
     r = run_cooling_study(mesh, study_of([joint()], only_top), MATERIALS, model)
     row, = r.steps[0].meta["contacts"]
-    assert row["basis"] == "perfect contact" and row["heat"] == pytest.approx(POWER, rel=EXACT)
+    assert row["basis"] == "perfect contact" and row["heat"] == pytest.approx(POWER, rel=EXACT, abs=0.0)
     one, one_model = block_part(*(np.linspace(0.0, WIDTH, 4),) * 2, [0.0, LOWER / 2, LOWER, LOWER + UPPER / 2, LOWER + UPPER],
                                 np.broadcast_to(np.array([1, 1, 2, 2]), (3, 3, 4)))
     top = max(f.id for f in one_model.faces if f.normal[2] > 0.99)
@@ -127,10 +127,10 @@ def test_a_bonded_contact_between_two_meshes_is_the_stack_that_shares_its_nodes(
     shared = run_cooling_study(one, study_of(environment=CoolingEnvironment(faces=faces(top))).model_copy(
         update={"thermal": [HeatFlow(faces=faces(bottom), power=POWER)]}), MATERIALS, one_model)
     jump = FLUX / row["conductance"]
-    assert jump == pytest.approx(FLUX * (UPPER / FINE[2]) / STEEL.conductivity / PERFECT_CONTACT_FACTOR, rel=EXACT)  # 1.6e-3 K
+    assert jump == pytest.approx(FLUX * (UPPER / FINE[2]) / STEEL.conductivity / PERFECT_CONTACT_FACTOR, rel=EXACT, abs=0.0)  # 1.6e-3 K
     assert PERFECT_CONTACT_FACTOR == 250.0 and "contacts" not in shared.steps[0].meta
     T, T_shared = (x.steps[0].node_fields["temperature"] for x in (r, shared))
-    assert T[mesh.face_nodes([TOP])].mean() == pytest.approx(T_shared[one.face_nodes([top])].mean(), rel=EXACT)
+    assert T[mesh.face_nodes([TOP])].mean() == pytest.approx(T_shared[one.face_nodes([top])].mean(), rel=EXACT, abs=0.0)
     assert T[mesh.face_nodes([BOTTOM])].mean() - T_shared[one.face_nodes([bottom])].mean() == pytest.approx(jump, abs=JUMP_ATOL)
     said = [a.text for a in r.assumptions if a.topic == "contact"]
     assert any("perfect thermal contact between two meshes that share no nodes" in text and "250 times" in text for text in said)
@@ -147,18 +147,18 @@ def test_faces_that_touch_are_not_cooled(parts):
     without = run_cooling_study(mesh, study_of(), MATERIALS, model)
     walls = {**{face(1, k): WIDTH * LOWER for k in (1, 2, 3, 4)}, **{face(2, k): WIDTH * UPPER for k in (1, 2, 3, 4)}, TOP: WIDTH**2}
     for r in (with_joint, without):
-        assert {i: row["area"] for i, row in films(r).items()} == pytest.approx(walls, rel=AREA_RTOL)
+        assert {i: row["area"] for i, row in films(r).items()} == pytest.approx(walls, rel=AREA_RTOL, abs=0.0)
         assert any("Not cooled, because another body covers them: faces 6, 11." in a.text for a in r.assumptions)
-        assert r.summary["heat_by_convection"] == pytest.approx(POWER, rel=EXACT)
+        assert r.summary["heat_by_convection"] == pytest.approx(POWER, rel=EXACT, abs=0.0)
     assert with_joint.steps[0].meta["contacts"][0]["heat"] == pytest.approx(
-        sum(sum(films(with_joint)[i][kind] for kind in ("convection", "radiation")) for i in films(with_joint) if i > 6), rel=EXACT)
+        sum(sum(films(with_joint)[i][kind] for kind in ("convection", "radiation")) for i in films(with_joint) if i > 6), rel=EXACT, abs=0.0)
 
     # without a contact no heat crosses: the upper block stays at the air temperature, and the check names the place
     check = next(c for c in without.checks if c.name == "separate_parts")
     assert check.status == "warn" and "face 6 and face 11 (25 cm^2)" in check.message and "not cooled there" in check.message
     assert check.details["bodies"] == [[1], [2]] and check.details["groups_without_heat_exchange"] == 2
     (pair,) = check.details["touching_without_contact"]
-    assert pair["faces"] == [6, 11] and pair["area"] == pytest.approx(WIDTH**2, rel=AREA_RTOL)
+    assert pair["faces"] == [6, 11] and pair["area"] == pytest.approx(WIDTH**2, rel=AREA_RTOL, abs=0.0)
     assert without.summary["min_temperature"] == pytest.approx(TA, abs=AIR_ATOL) and "contacts" not in without.steps[0].meta
     assert without.summary["max_temperature"] > with_joint.summary["max_temperature"] + 10.0  # all 5 W leave by the lower block alone
     said = [a.text for a in without.assumptions if a.topic == "contact"]
@@ -178,13 +178,13 @@ def test_a_small_part_on_a_large_one_leaves_the_rest_of_the_face_to_the_air():
     mesh, model = apart([box_part((WIDTH, WIDTH, LOWER), COARSE), box_part((small, small, UPPER), (2, 3, 2), (*at, LOWER))])
     r = run_cooling_study(mesh, study_of([joint(conductance=CONDUCTANCE)]), MATERIALS, model)
     rows = films(r)
-    assert rows[JOINT[0]]["area"] == pytest.approx(WIDTH**2 - small**2, rel=AREA_RTOL) and JOINT[1] not in rows
+    assert rows[JOINT[0]]["area"] == pytest.approx(WIDTH**2 - small**2, rel=AREA_RTOL, abs=0.0) and JOINT[1] not in rows
     assert any(f"Face {JOINT[0]} is 16 % covered by another body: only the open part is cooled" in a.text for a in r.assumptions)
     row, = r.steps[0].meta["contacts"]
-    assert (row["area"], row["matched_share_a"], row["matched_share_b"]) == pytest.approx((small**2, small**2 / WIDTH**2, 1.0), rel=AREA_RTOL)
+    assert (row["area"], row["matched_share_a"], row["matched_share_b"]) == pytest.approx((small**2, small**2 / WIDTH**2, 1.0), rel=AREA_RTOL, abs=0.0)
     given_off = sum(rows[i]["convection"] + rows[i]["radiation"] for i in rows if i > 6)
-    assert row["heat"] == pytest.approx(given_off, rel=EXACT) and 0.0 < given_off < POWER
-    assert r.summary["heat_by_convection"] == pytest.approx(POWER, rel=EXACT)
+    assert row["heat"] == pytest.approx(given_off, rel=EXACT, abs=0.0) and 0.0 < given_off < POWER
+    assert r.summary["heat_by_convection"] == pytest.approx(POWER, rel=EXACT, abs=0.0)
     parts_found = next(c for c in r.checks if c.name == "separate_parts")
     assert checks(r)["thermal_contact"] == "pass" and parts_found.details["touching_without_contact"] == []
     assert parts_found.status == "pass" and checks(r)["cavity_between_parts"] == "warn"
@@ -199,7 +199,7 @@ def test_radiation_and_a_contact_are_solved_together(parts):
     rows = films(r)
     given_off = sum(rows[i]["convection"] + rows[i]["radiation"] for i in rows if i > 6)
     assert r.summary["heat_by_radiation"] > 0.5 and r.summary["heat_imbalance_relative"] < EXACT
-    assert r.steps[0].meta["contacts"][0]["heat"] == pytest.approx(given_off, rel=EXACT)
+    assert r.steps[0].meta["contacts"][0]["heat"] == pytest.approx(given_off, rel=EXACT, abs=0.0)
     assert checks(r)["thermal_balance"] == "pass" and checks(r)["thermal_contact"] == "pass"
 
 
@@ -246,8 +246,8 @@ def test_the_outer_faces_of_two_thin_sheets_stay_cooled():
         r = run_cooling_study(mesh, spec, {1: ALUMINIUM, 2: ALUMINIUM}, model)
         rows = films(r)
         assert JOINT[0] not in rows and JOINT[1] not in rows
-        assert (rows[BOTTOM]["area"], rows[TOP]["area"]) == pytest.approx((width**2, width**2), rel=AREA_RTOL)
-        assert r.steps[0].meta["contacts"][0]["area"] == pytest.approx(width**2, rel=AREA_RTOL)
+        assert (rows[BOTTOM]["area"], rows[TOP]["area"]) == pytest.approx((width**2, width**2), rel=AREA_RTOL, abs=0.0)
+        assert r.steps[0].meta["contacts"][0]["area"] == pytest.approx(width**2, rel=AREA_RTOL, abs=0.0)
         hottest.append(r.summary["max_temperature"] - 273.15)
     assert hottest == pytest.approx([36.88, 36.90], abs=0.01)
 
@@ -310,7 +310,7 @@ def test_a_gap_that_counts_as_covering_is_named_with_its_width():
     assert not cooled and "face 6 and face 11 (25 cm^2, up to 0.5 mm apart)" in found.message
     assert "whether they count as lying against each other depends on the element size" in found.message
     (pair,) = found.details["touching_without_contact"]
-    assert pair["largest_gap"] == pytest.approx(0.0005, rel=AREA_RTOL) and pair["largest_gap_share"] == pytest.approx(0.03, rel=AREA_RTOL)
+    assert pair["largest_gap"] == pytest.approx(0.0005, rel=AREA_RTOL, abs=0.0) and pair["largest_gap_share"] == pytest.approx(0.03, rel=AREA_RTOL, abs=0.0)
     assert found.details["gap_limit_share"] == 0.1
     rule = "closer than 0.1 of an element size, measured along the normal"
     assert any(text.startswith("Parts that are meshed apart cover each other where their faces lie against each other.") and rule in text
