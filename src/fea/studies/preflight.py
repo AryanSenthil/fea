@@ -395,6 +395,35 @@ class _Run:
         return body_groups(self)
 
     @cached_property
+    def heat_contacts(self) -> list[tuple[tuple[str, str, str] | None, Any]]:
+        """For every contact, what the solver that passes heat across contacts says of it, worked out once: its refusal
+        (``fea.fem.thermal_contact.contact_refusal``, with the mesh when there is one) and the interface it found, or
+        None. Empty without that solver."""
+        heat, out = _optional("fea.fem.thermal_contact"), []
+        if heat is None:
+            return out
+        for c in self.study.contacts:
+            a, b = self.ids(c.faces_a), self.ids(c.faces_b)
+            found: list[Any] = []
+            problem = heat.contact_refusal(c, self.facts.mesh if a and b else None, a, b, touching=True, found=found)
+            out.append((problem, found[0] if found else None))
+        return out
+
+    @cached_property
+    def thermal_parts(self) -> tuple[list[list[int]], dict[tuple[int, int], float], dict[tuple[int, int], Any]] | None:
+        """Of a thermal study with its mesh: the parts that share no nodes, the area over which faces of different parts
+        lie against each other, and the largest distance found there (``fea.fem.thermal_contact.touching_shares``).
+        None without the mesh, for another study, and for a mesh in one part."""
+        mesh, heat = self.facts.mesh, _optional("fea.fem.thermal_contact")
+        if self.type is not _S.THERMAL or mesh is None or heat is None:
+            return None
+        groups, part = heat.separate_groups(mesh)
+        if len(groups) <= 1:
+            return None
+        _, touching, gaps = heat.touching_shares(mesh, part[mesh.tri_tet])
+        return groups, touching, gaps
+
+    @cached_property
     def edges(self) -> dict[int, np.ndarray]:
         """Mesh nodes of every edge support, by its place in ``supports``. An edge the mesh does not have is reported here, once."""
         mesh, out = self.facts.mesh, {}
@@ -852,24 +881,43 @@ def _cooling_contacts(run: _Run) -> None:
     if heat is not None:
         _contacts_on_the_same_faces(run)
     groups = run.facts.exposure.separate_groups if mesh is not None else []
-    if len(groups) > 1 and not study.contacts:
+    if len(groups) <= 1:
+        return
+    touching, gaps = run.facts.exposure.touching, run.facts.exposure.gaps
+    if not study.contacts:
         text = "; ".join(f"bod{'y' if len(g) == 1 else 'ies'} {', '.join(map(str, g))}" for g in groups[:6])
-        touching = run.facts.exposure.touching
         where = (f" They lie against each other in {len(touching)} place{'s' if len(touching) > 1 else ''} "
-                 f"({format_quantity(sum(touching.values()), 'area', 3)} in all): no heat crosses there, and the faces are not cooled there."
+                 f"({format_quantity(sum(touching.values()), 'area', 3)} in all{_apart_text(heat, touching, gaps)}): no heat crosses "
+                 "there, and the faces are not cooled there."
                  if touching else " They do not lie against each other anywhere.")
         run.add("cooling_separate_parts", "warn",
                 f"The mesh is in {len(groups)} parts that share no nodes ({text}), and the study has no contact between them. No heat "
-                f"passes from one part to another.{where}",
+                f"passes from one part to another.{where}{_touching_rule(heat, touching, gaps)}",
                 "If heat passes where the parts touch, give the study a contact between those faces: bonded for perfect thermal "
                 "contact, or with a conductance. Or mesh with mesh.conformal_interfaces on. If the parts do not touch, ignore this.")
-    elif len(groups) > 1 and (loose := _touching_with_no_contact(run, run.facts.exposure.touching)):
+    elif loose := _touching_with_no_contact(run, touching):
         # one contact of the study said nothing about the other places where parts lie against each other
         run.add("cooling_separate_parts", "warn",
                 f"The mesh is in {len(groups)} parts that share no nodes, and no contact of the study joins these faces, which lie "
-                f"against each other: {_pairs_text(loose)}. No heat crosses there, and the faces are not cooled there.",
+                f"against each other: {_pairs_text(loose, gaps)}. No heat crosses there, and the faces are not cooled there."
+                f"{_touching_rule(heat, loose, gaps)}",
                 "If heat passes there, give the study a contact between those faces: bonded for perfect thermal contact, or with a "
                 "conductance. If it does not, ignore this.", faces=sorted({f for pair in loose for f in pair}))
+    elif heat is not None:
+        # every place where parts touch has a contact, and parts are still left that exchange no heat with the others: the
+        # run warns of it (its check ``separate_parts``), so this says it before, in the run's words
+        joints = [(run.ids(c.faces_a), run.ids(c.faces_b)) for c in study.contacts]
+        found = heat.parts_before_a_run(mesh, joints, groups=groups, touching=touching, gaps=gaps, cooled=True)
+        if found is not None and found.status == "warn":
+            run.add("cooling_separate_parts", "warn", found.message,
+                    "If heat passes between those parts, they must lie against each other and have a contact there. If each is cooled "
+                    "on its own, ignore this.")
+    cavity = heat.cavity_check(touching) if heat is not None else None
+    if cavity is not None:  # the run warns of it under ``cavity_between_parts``: said before the run as well
+        run.add("cooling_cavity_between_parts", "warn", cavity.message,
+                "If the parts close a cavity between them, mesh them with mesh.conformal_interfaces on: on shared nodes a closed "
+                "cavity is found and its walls are not cooled. If they close none, ignore this.",
+                faces=sorted({f for pair in touching for f in pair}))
 
 
 #: Most pairs of faces a message names.
@@ -882,9 +930,39 @@ def _touching_with_no_contact(run: _Run, touching: Mapping[tuple[int, int], floa
     return {pair: area for pair, area in sorted(touching.items()) if frozenset(pair) not in joined}
 
 
-def _pairs_text(pairs: Mapping[tuple[int, int], float]) -> str:
-    shown = "; ".join(f"face {a} and face {b} ({format_quantity(area, 'area', 3)})" for (a, b), area in list(pairs.items())[:_PAIRS_IN_TEXT])
+def _is_apart(gap: Any, beyond_the_curved_shape: bool = False) -> bool:
+    """Whether a distance was found between two faces that count as lying against each other: more than round-off, as
+    the run's check on the parts counts it, or also more than the curved shape of their triangles explains."""
+    heat = _optional("fea.fem.thermal_contact")
+    return heat is not None and gap is not None and (gap.open_share if beyond_the_curved_shape else gap.share) > heat.GAP_ROUND_OFF
+
+
+def _pairs_text(pairs: Mapping[tuple[int, int], float], gaps: Mapping[tuple[int, int], Any] | None = None) -> str:
+    """Pairs of faces with their area and, where one was found (``gaps``), the largest distance between them."""
+    def one(pair: tuple[int, int], area: float) -> str:
+        gap = (gaps or {}).get(pair)
+        apart = f", up to {format_quantity(gap.largest, 'length', 3)} apart" if _is_apart(gap) else ""
+        return f"face {pair[0]} and face {pair[1]} ({format_quantity(area, 'area', 3)}{apart})"
+
+    shown = "; ".join(one(pair, area) for pair, area in list(pairs.items())[:_PAIRS_IN_TEXT])
     return shown + (f" and {len(pairs) - _PAIRS_IN_TEXT} more pairs" if len(pairs) > _PAIRS_IN_TEXT else "")
+
+
+def _apart_text(heat: ModuleType | None, pairs: Mapping[tuple[int, int], float], gaps: Mapping[tuple[int, int], Any]) -> str:
+    """The largest distance found between faces that count as lying against each other, for a place in brackets."""
+    found = [gaps[pair].largest for pair in pairs if _is_apart(gaps.get(pair))]
+    return f", up to {format_quantity(max(found), 'length', 3)} apart" if heat is not None and found else ""
+
+
+def _touching_rule(heat: ModuleType | None, pairs: Mapping[tuple[int, int], float], gaps: Mapping[tuple[int, int], Any]) -> str:
+    """The rule for what counts as lying against each other, as the run states it, to end a message with; and, where
+    the faces named are apart in the mesh, that the answer then depends on the element size."""
+    if heat is None:
+        return ""
+    depends = (" Where a distance is given the faces are apart in the mesh by more than round-off: if that is a gap in the model, "
+               "whether they count as lying against each other depends on the element size."
+               ) if any(_is_apart(gaps.get(pair), True) for pair in pairs) else ""
+    return f"{depends} {heat.touching_rule()}."
 
 
 def _contacts_on_the_same_faces(run: _Run) -> None:
@@ -933,23 +1011,32 @@ def _contacts_on_the_same_faces(run: _Run) -> None:
 def _thermal_separate_parts(run: _Run) -> None:
     """A thermal study on a mesh in several parts that share no nodes: where two of them lie against each other and no
     contact of the study joins those faces, no heat crosses. The run says so afterwards (its check ``separate_parts``);
-    this says it before, from the same search (``fea.fem.thermal_contact.touching_shares``)."""
-    mesh, heat = run.facts.mesh, _optional("fea.fem.thermal_contact")
-    if run.type is not _S.THERMAL or mesh is None or heat is None:
+    this says it before, from the same search (``fea.fem.thermal_contact.touching_shares``), with the rule for what
+    lies against each other and the distance found. Parts that touch nothing are no warning, here and in the run."""
+    heat = _optional("fea.fem.thermal_contact")
+    if run.thermal_parts is None:
         return
-    groups, part = heat.separate_groups(mesh)
-    if len(groups) <= 1:
-        return
-    _, touching, _ = heat.touching_shares(mesh, part[mesh.tri_tet])
+    groups, touching, gaps = run.thermal_parts
     loose = _touching_with_no_contact(run, touching)
     if loose:
         run.add("thermal_separate_parts", "warn",
                 f"The mesh is in {len(groups)} parts that share no nodes, and no contact of the study joins these faces, which lie "
-                f"against each other: {_pairs_text(loose)}. No heat crosses there: each part has its temperatures from its own "
-                "conditions alone.",
+                f"against each other: {_pairs_text(loose, gaps)}. No heat crosses there: each part has its temperatures from its own "
+                f"conditions alone.{_touching_rule(heat, loose, gaps)}",
                 "If heat passes there, give the study a contact between those faces: bonded for perfect thermal contact, or with a "
                 "conductance (the in-house solver passes heat across it). Or mesh with mesh.conformal_interfaces on. If the parts "
                 "exchange no heat, ignore this.", faces=sorted({f for pair in loose for f in pair}))
+
+
+#: The words of the finding that is made from the recipe of the mesh alone, before a mesh is there (``_heat_contact``).
+RECIPE_SHARES_NODES = "mesh.conformal_interfaces is true"
+
+
+def from_the_recipe_alone(check: PreflightCheck) -> bool:
+    """Whether a finding says what the recipe of the mesh will do to a contact (shared nodes where faces touch). It is
+    made when no mesh is handed in. A caller that knows the mesh is made leaves it out: the nodes of that mesh say
+    whether the faces share them, and the run reads them and refuses by name if they do."""
+    return check.status == "fail" and check.name in ("backend_support", "cooling_contacts") and RECIPE_SHARES_NODES in check.message
 
 
 def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: list[int], name: str) -> None:
@@ -958,9 +1045,9 @@ def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: 
 
     Without a mesh the recipe is read: with ``mesh.conformal_interfaces`` true, faces that touch will share their nodes,
     and there the solver refuses a conductance and a contact that can part. That is said before the mesh is made."""
-    mesh = run.facts.mesh if a and b else None
-    problem = heat.contact_refusal(c, mesh, a, b, touching=True)
-    if problem is not None:
+    problem, found = run.heat_contacts[i]
+    same_body = any(x.name == "contact_same_body" and x.subject == f"contacts[{i}]" for x in run.out)
+    if problem is not None and not (problem[0] == "contact_same_body" and same_body):  # that cause has its finding: one cause once
         _, what, hint = problem
         why = f"contacts[{i}] {what}."
         # With the runner's own sentence about this contact in the message, the study command says the cause once.
@@ -969,12 +1056,21 @@ def _heat_contact(run: _Run, heat: ModuleType, i: int, c: Any, a: list[int], b: 
         if cell is not None and cell.status != "yes" and f"contact {i} " in cell.reason:
             why += f" The solver says: {cell.reason}."
         run.add(name, "fail", why, _sentence(hint), subject=f"contacts[{i}]", faces=sorted({*a, *b}))
+    if problem is None and found is not None:
+        # what the run's check on the contacts will warn of, said before the run in its words
+        idle = heat.idle_faces(run.facts.mesh, a, b, [found])
+        remarks = heat.faces_remarks([(f"contacts[{i}]", found)], [(f"contacts[{i}]", idle)])
+        if remarks:
+            run.add("contact_faces", "warn", f"{' '.join(remarks)} {heat.touching_rule()}.",
+                    "Check the faces named and the mesh where they lie against each other. The run goes on and says the same.",
+                    subject=f"contacts[{i}]", faces=sorted({*a, *b}))
     if run.facts.mesh is None and run.study.mesh.conformal_interfaces and (c.conductance is not None or c.kind != "bonded"):
         what = (f"gives a conductance of {c.conductance:g} W/(m^2 K)" if c.conductance is not None else f"is {c.kind}, a contact that can part")
         run.add(name, "fail",
-                f"contacts[{i}] {what}, and mesh.conformal_interfaces is true: the mesh this recipe makes shares the nodes of faces "
+                f"contacts[{i}] {what}, and {RECIPE_SHARES_NODES}: the mesh this recipe makes shares the nodes of faces "
                 "that touch. They are one mesh there, the temperature cannot differ across it, and the solver refuses the contact. "
-                "(Faces that do not touch get no shared nodes, and no heat crosses them either.)",
+                "(Faces that do not touch get no shared nodes: the solver takes the contact there, and heat crosses where they are "
+                "closer than a tenth of an element size.)",
                 "Set mesh.conformal_interfaces to false, so that each side has its own nodes. Or leave the conductance out and make the "
                 "contact bonded: bodies that share their nodes conduct as one piece.",
                 subject=f"contacts[{i}]", faces=sorted({*a, *b}))
@@ -2916,15 +3012,18 @@ def _thermal_contact_on_ccx(run: _Run, i: int, c: Any, a: list[int], b: list[int
 
     The in-house solver passes heat across a contact, so the other backend is the way out. That solver is asked about
     this contact first (``contact_refusal``, with the mesh when there is one), so that the hint does not send the study
-    to an engine that refuses it too. A contact that gives a conductance has its finding already: CalculiX names the
-    conductance (``_check_backend``, subject ``contacts[i].conductance``), and one contact gets one finding.
+    to an engine that refuses it too. A contact that gives a conductance has its finding already when CalculiX names the
+    conductance (``_check_backend``, subject ``contacts[i].conductance``), and one contact gets one finding. It gets
+    this one as well when CalculiX is not there to name it, or when the in-house solver refuses the contact too: the
+    other finding cannot say that.
     """
-    if c.conductance is not None and run.backends is not None:
+    cells, _ = run.backends or ({}, [])
+    problem = run.heat_contacts[i][0] if run.heat_contacts else None
+    named = c.conductance is not None and "ccx" in cells and cells["ccx"].code == "ccx_input_not_supported"
+    if named and problem is None:  # CalculiX names the conductance, and the way out it gives (the in-house solver) is open
         return
     why = (f"contacts[{i}] is a {c.kind} contact and solver.backend is 'ccx'. CalculiX takes a contact only in its nonlinear steps, so "
            "it refuses this thermal study.")
-    heat = _optional("fea.fem.thermal_contact")
-    problem = heat.contact_refusal(c, run.facts.mesh if a and b else None, a, b, touching=True) if heat is not None else None
     if problem is None:
         hint = ("Set solver.backend to 'auto' or 'inhouse': the in-house solver passes heat across this contact, "
                 + ("with the conductance it gives." if c.conductance is not None else
@@ -3226,9 +3325,17 @@ def _joined_by_heat(run: _Run, groups: list[list[int]]) -> list[list[int]]:
     """``groups`` with those merged that a contact joins, whatever its kind: the bodies on its two sides share their
     heat although they may not move together.
 
+    With the mesh of a thermal study in several parts (``_Run.thermal_parts``), the parts of the mesh are what is joined,
+    and only where area of the faces named lies against each other: ``groups`` counts a bonded contact as joining every
+    body it names, and a body named in a contact that touches nothing would pass as joined, for the run to refuse it.
+
     A contact that can part passes heat with its conductance. Without one it is refused by its own check, and a second
     finding that the body 'touches no other body' would contradict that one."""
-    facts, place = run.facts, {body: k for k, group in enumerate(groups) for body in group}
+    facts = run.facts
+    if run.thermal_parts is not None:
+        known = {body for group in groups for body in group}
+        groups = [group for group in ([body for body in part if body in known] for part in run.thermal_parts[0]) if group]
+    place = {body: k for k, group in enumerate(groups) for body in group}
     merged = list(range(len(groups)))
 
     def find(k: int) -> int:
@@ -3236,8 +3343,15 @@ def _joined_by_heat(run: _Run, groups: list[list[int]]) -> list[list[int]]:
             k = merged[k]
         return k
 
+    touching = {frozenset(pair) for pair in run.thermal_parts[1]} if run.thermal_parts is not None else None
     for c in run.study.contacts:
-        sides = [place[f.body] for ids in (run.ids(c.faces_a), run.ids(c.faces_b)) for f in map(facts.face, ids) if f.body in place]
+        a, b = run.ids(c.faces_a), run.ids(c.faces_b)
+        if touching is not None:
+            # with the mesh, a contact joins the bodies of which area was found to lie against each other: a face that
+            # it names and that touches nothing joins nothing, and the run then refuses a body left without a level
+            met = [(fa, fb) for fa in a for fb in b if frozenset((fa, fb)) in touching]
+            a, b = sorted({fa for fa, _ in met}), sorted({fb for _, fb in met})
+        sides = [place[f.body] for ids in (a, b) for f in map(facts.face, ids) if f.body in place]
         for k in sides[1:]:
             merged[find(k)] = find(sides[0])
     out: dict[int, list[int]] = {}
@@ -3271,8 +3385,13 @@ def _check_heat_balance(run: _Run) -> None:
                 alone = "it shares no nodes with another body" if how == "shared mesh nodes" else "it touches no other body here"
                 contact = ("give the study a contact between the faces that touch (the in-house solver passes heat across it), or "
                            if run.type is _S.THERMAL else "")
+                # a contact that names a face of it and joins it to nothing: with the mesh, nothing of that face lies against the other side
+                named = [f"contacts[{i}]" for i, c in enumerate(study.contacts)
+                         if any(facts.face(f).body in group for f in (*run.ids(c.faces_a), *run.ids(c.faces_b)))]
+                no_contact = (f"{' and '.join(named)} names faces of it, but nothing of them lies against the other side of the contact, so no "
+                              "contact joins it to one" if named and run.thermal_parts is not None else "no contact joins it to one")
                 run.add("thermal_body_level", "fail",
-                        f"Nothing sets the temperature of {who}: {alone}, no contact joins it to one, and no fixed temperature, convection "
+                        f"Nothing sets the temperature of {who}: {alone}, {no_contact}, and no fixed temperature, convection "
                         "or radiation acts on it" + (", though heat goes into it" if heat.power else "") + ". Its steady temperature does not exist. "
                         "Every solver refuses it."
                         + (f" Bodies were grouped by {how}." if how else ""),
@@ -4098,7 +4217,10 @@ def _check_backend(run: _Run) -> None:
     unread, why = reasons(chosen)
     if not unread and not why:
         return
-    others = [name for name in cells if name != chosen and cells[name].status == "yes" and reasons(name) == ({}, [])]
+    # the table was asked without the mesh: where the heat solver is known to refuse a contact, it is no way out
+    closed = t is _S.THERMAL and any(problem is not None for problem, _ in run.heat_contacts)
+    others = [name for name in cells if name != chosen and cells[name].status == "yes" and reasons(name) == ({}, [])
+              and not (closed and name == "inhouse")]
     said = "; ".join([f"it does not take {', '.join(unread.values())}"] * bool(unread) + why)
     scheme = ""
     if not others and study.transient is not None and study.transient.scheme != "explicit" and t in runner.AUTO_BACKEND_EXPLICIT:
@@ -4114,6 +4236,8 @@ def _check_backend(run: _Run) -> None:
             + "".join(f" {label.get(n, n).capitalize() if n == 'inhouse' else label.get(n, n)} was passed over: {cells[n].reason}."
                       for n in order[: order.index(chosen)] if not scheme),
             (f"Set solver.backend to '{others[0]}', which takes this study, or change the input." if others else
+             "The in-house solver takes this input, but it refuses a contact of this study as it is: see the finding on that "
+             "contact, change it, and then set solver.backend to 'inhouse'." if closed else
              f"Set transient.scheme to 'explicit': {label.get(scheme, scheme)} takes this study then. Or remove the input." if scheme else
              _sentence(cells[chosen].hint) if cells[chosen].status != "yes" and cells[chosen].hint and asked != "auto" else
              "Remove or change that input: no engine here can do it in this study as it stands."),
