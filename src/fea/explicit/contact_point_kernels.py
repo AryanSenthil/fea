@@ -469,106 +469,127 @@ def point_kernels(dtype: str) -> SimpleNamespace:
                 wp.atomic_add(cunits, cn, int(sum_r[i] * face.inv_area[e, i]) + 1)
 
     # ------------------------------------------------------------------ the search
-    @wp.kernel(enable_backward=False, module=mod)
-    def build_point_lists(
-        bvh: wp.uint64,
-        e_nodes: wp.array2d(dtype=wp.int32),
-        e_target: wp.array(dtype=wp.int32),
-        e_self: wp.array(dtype=wp.int32),
-        q_xy: wp.array(dtype=V2),
-        f_nodes: wp.array(dtype=wp.vec3i),
-        f_group: wp.array(dtype=wp.int32),
-        f_list: wp.array(dtype=S),
-        m_nodes: wp.array2d(dtype=wp.int32),
-        xref: wp.array(dtype=wp.vec3d),
-        gid: wp.array(dtype=wp.int32),
-        u: wp.array(dtype=wp.vec3d),
-        par: wp.array(dtype=S),
-        cone: S,
-        always: int,
-        cand: wp.array2d(dtype=wp.int32),
-        cand_d: wp.array2d(dtype=S),
-        stat: wp.array(dtype=wp.int32),
-    ):
-        """``build_candidates`` for contact points: the facets that can become the nearest to each point, nearest first. In one
-        surface against itself (``e_self``: the point's own triangle in ``m_nodes``, else -1) the triangles that share a node
-        with the point's own carry no force; the nearest of them that the point is behind is listed last as ``-f - 2``."""
-        if always == 0 and stat[6] == 0:
-            return
-        s = wp.tid()
-        e = s // nq
-        ns = tri6(q_xy[s - e * nq][0], q_xy[s - e * nq][1])
-        origin = xref[e_nodes[e, 0]] + u[gid[e_nodes[e, 0]]]
-        at = V()
-        for i in range(1, 6):
-            at += ns[i] * to_s(xref[e_nodes[e, i]] + u[gid[e_nodes[e, i]]] - origin)
-        for slot in range(cand.shape[1]):
-            cand[s, slot] = -1
-        room = cand.shape[1] - 1
-        own = wp.int32(-1)
-        own_d2 = S(1.0e30)
-        count = wp.int32(0)
-        dropped = wp.int32(0)
-        point = wp.vec3(origin + to_d(at))
-        query = wp.bvh_query_aabb(bvh, point, point)
-        f = wp.int32(0)
-        while wp.bvh_query_next(query, f):
-            if f_group[f] != e_target[e]:
-                continue
-            m = f // 4
-            near_self = wp.int32(0)
-            if e_self[e] >= 0:
-                if m == e_self[e]:
-                    continue  # a facet of the triangle the point is on
-                for i in range(6):
-                    for j in range(6):
-                        if m_nodes[m, i] == e_nodes[e, j]:
-                            near_self = 1
-            nd = f_nodes[f]
-            xa = xref[nd[0]] + u[gid[nd[0]]]
-            ap = to_s(origin - xa) + at
-            ab = to_s(xref[nd[1]] + u[gid[nd[1]]] - xa)
-            ac = to_s(xref[nd[2]] + u[gid[nd[2]]] - xa)
-            vv, ww, region = closest_bary(ap, ab, ac)
-            d = ap - vv * ab - ww * ac
-            d2 = wp.dot(d, d)
-            limit = par[1] + f_list[f]
-            if d2 > limit * limit:
-                continue
-            if near_self == 1:
-                normal = wp.cross(ab, ac)
-                if -wp.dot(d, normal) < S(0.5) * cone * wp.sqrt(d2) * wp.length(normal):
-                    continue  # beside the point or in front of it: not in the way
-                if d2 < own_d2 or (d2 == own_d2 and f < own):
-                    own = f
-                    own_d2 = d2
-                continue
-            pos = count
-            if count < room:
-                count += 1
-            else:
-                dropped += 1
-                pos = room - 1
-                if d2 > cand_d[s, pos] or (d2 == cand_d[s, pos] and f > cand[s, pos]):
-                    continue
-            while pos > 0 and (cand_d[s, pos - 1] > d2 or (cand_d[s, pos - 1] == d2 and cand[s, pos - 1] > f)):
-                cand[s, pos] = cand[s, pos - 1]
-                cand_d[s, pos] = cand_d[s, pos - 1]
-                pos -= 1
-            cand[s, pos] = f
-            cand_d[s, pos] = d2
-        if count > 0:
-            keep = wp.sqrt(wp.min(cand_d[s, 0], own_d2)) + S(2.0) * par[1]
-            keep2 = keep * keep
-            real = wp.int32(0)
-            for slot in range(count):
-                if cand_d[s, slot] > keep2:
-                    cand[s, slot] = -1
-                else:
-                    real += 1
-            if dropped > 0 and cand_d[s, room - 1] <= keep2:
-                wp.atomic_add(stat, 3, 1)
-            if real > 0 and own >= 0 and own_d2 <= keep2:
-                cand[s, real] = -own - 2
+    def point_list_kernel(beside: bool):
+        """``build_point_lists``, without or with the lines for one surface against itself beside contact pairs: kernels from
+        one text, the one with those lines in a module of its own (as ``candidates_kernel`` of the contact kernels)."""
 
-    return SimpleNamespace(Faces=Faces, pair_points=pair_points, wall_points=wall_points, build_point_lists=build_point_lists, V2=V2)
+        @wp.kernel(enable_backward=False, module=f"{mod}_beside" if beside else mod)
+        def build_point_lists(
+            bvh: wp.uint64,
+            e_nodes: wp.array2d(dtype=wp.int32),
+            e_target: wp.array(dtype=wp.int32),
+            e_self: wp.array(dtype=wp.int32),
+            skip_off: wp.array(dtype=wp.int32),
+            skip_part: wp.array(dtype=wp.int32),
+            f_part: wp.array(dtype=wp.int32),
+            q_xy: wp.array(dtype=V2),
+            f_nodes: wp.array(dtype=wp.vec3i),
+            f_group: wp.array(dtype=wp.int32),
+            f_list: wp.array(dtype=S),
+            m_nodes: wp.array2d(dtype=wp.int32),
+            xref: wp.array(dtype=wp.vec3d),
+            gid: wp.array(dtype=wp.int32),
+            u: wp.array(dtype=wp.vec3d),
+            par: wp.array(dtype=S),
+            cone: S,
+            always: int,
+            cand: wp.array2d(dtype=wp.int32),
+            cand_d: wp.array2d(dtype=S),
+            stat: wp.array(dtype=wp.int32),
+        ):
+            """``build_candidates`` for contact points: the facets that can become the nearest to each point, nearest first. In one
+            surface against itself (``e_self``: the point's own triangle in ``m_nodes``, else -1) the triangles that share a node
+            with the point's own carry no force; the nearest of them that the point is behind is listed last as ``-f - 2``.
+            The kernel made with ``beside`` leaves out, for the points of each triangle, the facets of the parts on that
+            triangle's list (``skip_part`` from ``skip_off`` on, ``f_part``), as ``build_candidates`` does for a node."""
+            if always == 0 and stat[6] == 0:
+                return
+            s = wp.tid()
+            e = s // nq
+            ns = tri6(q_xy[s - e * nq][0], q_xy[s - e * nq][1])
+            origin = xref[e_nodes[e, 0]] + u[gid[e_nodes[e, 0]]]
+            at = V()
+            for i in range(1, 6):
+                at += ns[i] * to_s(xref[e_nodes[e, i]] + u[gid[e_nodes[e, i]]] - origin)
+            for slot in range(cand.shape[1]):
+                cand[s, slot] = -1
+            room = cand.shape[1] - 1
+            own = wp.int32(-1)
+            own_d2 = S(1.0e30)
+            count = wp.int32(0)
+            dropped = wp.int32(0)
+            point = wp.vec3(origin + to_d(at))
+            query = wp.bvh_query_aabb(bvh, point, point)
+            f = wp.int32(0)
+            while wp.bvh_query_next(query, f):
+                if f_group[f] != e_target[e]:
+                    continue
+                if wp.static(beside):
+                    left = wp.int32(0)
+                    for i in range(skip_off[e], skip_off[e + 1]):
+                        if skip_part[i] == f_part[f]:
+                            left = 1
+                    if left == 1:
+                        continue  # a facet of the part on the other side of a pair this triangle is in: that pair holds it there
+                m = f // 4
+                near_self = wp.int32(0)
+                if e_self[e] >= 0:
+                    if m == e_self[e]:
+                        continue  # a facet of the triangle the point is on
+                    for i in range(6):
+                        for j in range(6):
+                            if m_nodes[m, i] == e_nodes[e, j]:
+                                near_self = 1
+                nd = f_nodes[f]
+                xa = xref[nd[0]] + u[gid[nd[0]]]
+                ap = to_s(origin - xa) + at
+                ab = to_s(xref[nd[1]] + u[gid[nd[1]]] - xa)
+                ac = to_s(xref[nd[2]] + u[gid[nd[2]]] - xa)
+                vv, ww, region = closest_bary(ap, ab, ac)
+                d = ap - vv * ab - ww * ac
+                d2 = wp.dot(d, d)
+                limit = par[1] + f_list[f]
+                if d2 > limit * limit:
+                    continue
+                if near_self == 1:
+                    normal = wp.cross(ab, ac)
+                    if -wp.dot(d, normal) < S(0.5) * cone * wp.sqrt(d2) * wp.length(normal):
+                        continue  # beside the point or in front of it: not in the way
+                    if d2 < own_d2 or (d2 == own_d2 and f < own):
+                        own = f
+                        own_d2 = d2
+                    continue
+                pos = count
+                if count < room:
+                    count += 1
+                else:
+                    dropped += 1
+                    pos = room - 1
+                    if d2 > cand_d[s, pos] or (d2 == cand_d[s, pos] and f > cand[s, pos]):
+                        continue
+                while pos > 0 and (cand_d[s, pos - 1] > d2 or (cand_d[s, pos - 1] == d2 and cand[s, pos - 1] > f)):
+                    cand[s, pos] = cand[s, pos - 1]
+                    cand_d[s, pos] = cand_d[s, pos - 1]
+                    pos -= 1
+                cand[s, pos] = f
+                cand_d[s, pos] = d2
+            if count > 0:
+                keep = wp.sqrt(wp.min(cand_d[s, 0], own_d2)) + S(2.0) * par[1]
+                keep2 = keep * keep
+                real = wp.int32(0)
+                for slot in range(count):
+                    if cand_d[s, slot] > keep2:
+                        cand[s, slot] = -1
+                    else:
+                        real += 1
+                if dropped > 0 and cand_d[s, room - 1] <= keep2:
+                    wp.atomic_add(stat, 3, 1)
+                if real > 0 and own >= 0 and own_d2 <= keep2:
+                    cand[s, real] = -own - 2
+
+        return build_point_lists
+
+    point_list_kernels = {beside: point_list_kernel(beside) for beside in (False, True)}
+    build_point_lists = point_list_kernels[False]
+
+    return SimpleNamespace(Faces=Faces, pair_points=pair_points, wall_points=wall_points, build_point_lists=build_point_lists, point_list_kernels=point_list_kernels, V2=V2)

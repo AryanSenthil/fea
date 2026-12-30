@@ -146,19 +146,19 @@ def test_a_bad_contact_option_is_refused_with_its_form(name):
 
 
 def test_contacts_the_mesh_or_the_study_rule_out():
-    # a contact pair beside general contact: the faces of the pair are left to the pair, general contact has the other ten
+    # a contact pair beside general contact: general contact keeps all twelve faces and is told which pair it stands beside
     apart = join([cube(0.0), cube(0.03)])
     both = event(2, contacts=[pair("frictionless", TOP, 6 + BOTTOM)], general_contact={"friction": 0.1})
     assert supported(both) == (True, "")
     assert contact_setup(apart, both, plan_study(both).options).pairs == (
         contact.SurfacePair(faces_a=(TOP,), faces_b=(6 + BOTTOM,)),
-        contact.SurfacePair(faces_a=(1, 2, 3, 4, 5, 7, 8, 9, 10, 12), friction=0.1, left_out=(TOP, 6 + BOTTOM)))
+        contact.SurfacePair(faces_a=tuple(range(1, 13)), friction=0.1, beside=(((TOP,), (6 + BOTTOM,)),)))
     assert pair_names(both, plan_study(both).options) == ["contacts[0] (frictionless)", "general contact"]
-    # with every outer face in a pair, general contact has none left
-    every = event(2, contacts=[Contact(kind="frictionless", faces_a=FacesById(ids=list(range(1, 7))), faces_b=FacesById(ids=list(range(7, 13))))],
-                  general_contact=True)
-    error = refusal(apart, every)
-    assert error.code == "general_contact_no_faces" and "no face left to act on" in error.message and "leave general contact out" in error.hint
+    alone = event(2, general_contact={"friction": 0.1})  # without a pair it is told of none
+    assert contact_setup(apart, alone, plan_study(alone).options).pairs == (contact.SurfacePair(faces_a=tuple(range(1, 13)), friction=0.1),)
+    # general contact limited to a body the mesh does not have
+    error = refusal(apart, event(2, general_contact={"bodies": [3]}))
+    assert error.code == "general_contact_no_such_body" and "body id(s) [3]" in error.message and "its bodies are [1, 2]" in error.message
     # a sliding pair on a mesh whose sides share their nodes: they are one mesh there
     joined = cube(0.0)
     joined.tri_face[joined.tri_face == BOX_FACES["x1"]] = 7

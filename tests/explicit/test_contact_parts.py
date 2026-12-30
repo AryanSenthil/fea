@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from explicit_cases import material
 from impact_cases import join
-from test_contact_support import Particles, body_nodes, face_nodes, merge
+from test_contact_support import Particles, body_nodes, face_nodes, merge, rotation
 
 from fea.core.errors import InputError
 from fea.core.geometry import BodiesById, FacesById
@@ -147,25 +147,67 @@ def test_why_stacked_parts_of_the_same_outline_need_a_named_pair():
     np.testing.assert_allclose(alone["part_force"][0], of_inner_nodes, rtol=0.0, atol=5.0e-12 * np.abs(of_inner_nodes).max())
     assert 0.6 < alone["part_force"][0, 2] / named["pair_force"][0, 2] < 0.7
 
-    # the pair named and general contact on the other faces: the pair carries as it does alone, general contact nothing,
-    # and no node of the pair's faces is tested in general contact
-    rest = [face for face in faces if face not in (TOP, 6 + BOTTOM)]
-    contact, both, node = look([pair, SurfacePair(rest, left_out=(TOP, 6 + BOTTOM))])
+    # the pair named and general contact on every face beside it: the pair carries as it does alone and general contact
+    # nothing, because the nodes of the pair's faces are not tested against the other box in general contact
+    beside = (((TOP,), (6 + BOTTOM,)),)
+    contact, both, node = look([pair, SurfacePair(faces, beside=beside)])
     assert np.array_equal(both["pair_force"][0], named["pair_force"][0]) and both["active"] == 74
     assert not both["part_force"].any() and not both["part_active"].any() and not both["pair_force"][1].any()
-    assert not np.isin(node[contact.s_pair.numpy() == 1], touching).any()
-    assert np.isin(look([pair, SurfacePair(rest)])[2], touching).sum() == 74 + 40  # without left_out the rim nodes are in both
-    with pytest.raises(InputError, match="left_out is for one surface against itself"):
-        law(mesh, [SurfacePair([TOP], [6 + BOTTOM], left_out=(1,))])
+    assert contact.report.self_surfaces[0]["left_to_pairs"] == [{"beside": 0, "faces": [TOP], "bodies": [[2]]},
+                                                                {"beside": 0, "faces": [6 + BOTTOM], "bodies": [[1]]}]
+    offsets, parts = contact._skip  # per entry of both pairs: the parts it is not tested against
+    of_general = contact.s_pair.numpy() == 1
+    assert np.array_equal(np.diff(offsets), (of_general & np.isin(node, touching)).astype(int)) and len(parts) == 74
+    lower = node[np.repeat(np.arange(len(node)), np.diff(offsets))] < box_mesh((SIDE,) * 3, (2, 2, 2)).n_nodes  # nodes of the box below
+    assert np.array_equal(parts, np.where(lower, 1, 0))  # each against the part of the other box (parts count from 0)
+    # told nothing of the pair, general contact holds the 34 inner nodes a second time, with the force it has alone on top of the pair's
+    _, twice, _ = look([pair, SurfacePair(faces)])
+    assert twice["active"] == 74 + 34 and np.array_equal(twice["part_force"][0], alone["part_force"][0])
+    with pytest.raises(InputError, match="beside is for one surface against itself"):
+        law(mesh, [SurfacePair([TOP], [6 + BOTTOM], beside=beside)])
 
     # contact at points: the same points carry in general contact as in the named pair
     assert look([pair], "points")[1]["active"] == 312 == look([SurfacePair(faces)], "points")[1]["part_active"][0]
 
 
+def test_a_third_part_on_the_edge_of_a_named_face_is_held_as_it_is_without_the_pair():
+    """A block (body 1), a small block in the middle of its top face with the two faces named as a pair (body 2), and a
+    plate (body 3) whose flat underside lies at 45 degrees on a top edge of the block, the edge 2e-5 m inside the plate.
+    That edge is the border of the pair's face. Its nodes are left to the pair against body 2 alone: the plate they meet
+    in general contact, exactly as they do when no pair is named."""
+    depth = 2.0e-5
+    flat = box_mesh((0.04, 0.03, 0.01), (1, 1, 1))
+    turn = rotation("y", np.pi / 4)  # the outward normal of the underside, -z, becomes (-1, 0, -1) / sqrt(2)
+    inward = np.array([1.0, 0.0, 1.0]) / np.sqrt(2.0)
+    at = np.array([SIDE, -0.005, SIDE]) - depth * inward - 0.01 * turn @ np.array([1.0, 0.0, 0.0])  # the edge half way between two rows of nodes
+    plate = Mesh(nodes=flat.nodes @ turn.T + at, tets=flat.tets, tet_body=flat.tet_body, tris=flat.tris, tri_face=flat.tri_face,
+                 tri_tet=flat.tri_tet, tri_local=flat.tri_local)
+    mesh = merge([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE / 2,) * 3, (2, 2, 2), origin=(0.0031, 0.0047, SIDE - depth)), plate])
+    faces = exterior_faces(mesh)
+    on_edge = np.flatnonzero((np.abs(mesh.nodes[:, 0] - SIDE) < 1e-12) & (np.abs(mesh.nodes[:, 2] - SIDE) < 1e-12))
+    assert len(on_edge) == 5 and np.isin(on_edge, face_nodes(mesh, TOP)).all()  # the edge's nodes are nodes of the pair's face
+
+    def on_block_from_plate(pairs):
+        contact = law(mesh, pairs).contact
+        seen = contact.record()
+        row = [key[1:] for key in part_rows(contact.report)[0]].index(([1], [3]))
+        node = contact.gid.numpy()[contact.s_cn.numpy()]
+        held = np.isin(node, on_edge) & (contact.s_stat.numpy() == 1) & (contact.s_pair.numpy() == len(pairs) - 1)
+        return seen["part_force"][row], int(seen["part_active"][row]), int(held.sum())
+
+    alone, n_alone, edge_alone = on_block_from_plate([SurfacePair(faces)])
+    beside, n_beside, edge_beside = on_block_from_plate([SurfacePair([TOP], [6 + BOTTOM]), SurfacePair(faces, beside=(((TOP,), (6 + BOTTOM,)),))])
+    assert n_alone == n_beside == 5 and edge_alone == edge_beside == 5  # the five nodes of the edge, held in general contact
+    # the plate pushes along its normal: as much sideways as down, and nothing along the edge (measured: 93,105 N each way)
+    assert alone[0] == alone[2] < -9.0e4 and alone[1] == 0.0
+    assert np.array_equal(beside, alone)  # sums in whole numbers of the same size: equal to the last bit
+
+
 def test_a_surface_that_has_no_two_parts_or_too_many_says_why_it_gives_no_force_between_parts(monkeypatch):
     single = box_mesh((SIDE,) * 3, (2, 2, 2))
     contact = law(single, [SurfacePair(exterior_faces(single))]).contact
-    assert contact.report.self_surfaces == [{"pair": 0, "n_parts": 1, "parts": [], "why_not": contact.report.self_surfaces[0]["why_not"]}]
+    assert contact.report.self_surfaces == [{"pair": 0, "n_parts": 1, "parts": [], "why_not": contact.report.self_surfaces[0]["why_not"],
+                                             "left_to_pairs": []}]
     assert "lies on one part" in contact.report.self_surfaces[0]["why_not"] and "part_force" not in contact.record() and contact.n_rows == 0
     two = boxes(2.0e-5)
     monkeypatch.setattr(contact_module, "MAX_SPLIT_PARTS", 1)
@@ -229,11 +271,11 @@ def stack() -> Mesh:
                  box_mesh((SIDE / 2,) * 3, (2, 2, 2), origin=(0.0031, 0.0047, 2.0 * SIDE + 1.0e-7))])
 
 
-def stack_study(scheme: str, named: bool, **extra) -> StudySpec:
+def stack_study(scheme: str, named: bool, bodies: int = 3, **extra) -> StudySpec:
     """The stack under gravity, damped by mass until it rests; general contact everywhere, with or without the two flush
-    faces named as a contact pair."""
+    faces named as a contact pair. ``bodies``: how many bodies the mesh has."""
     return StudySpec(
-        name="stack", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[body]), material=STEEL) for body in (1, 2, 3)],
+        name="stack", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[body]), material=STEEL) for body in range(1, bodies + 1)],
         contacts=[Contact(kind="frictionless", faces_a=FacesById(ids=[TOP]), faces_b=FacesById(ids=[6 + BOTTOM]))] if named else [],
         supports=[Fixed(faces=FacesById(ids=[BOTTOM]))], loads=[Gravity(acceleration=(0.0, 0.0, -G))],
         nonlinear=NonlinearOptions(large_deformation=False, plasticity=False),
@@ -259,6 +301,19 @@ def check(result, name: str):
     return next(c for c in result.checks if c.name == name)
 
 
+def left_to(first: int, second: int) -> list[dict]:
+    """What general contact leaves to contacts[0] of CAD faces ``first`` (on body 1) and ``second`` (on body 2), as the summary has it."""
+    return [{"contact": "contacts[0] (frictionless)", "faces": [first], "not_against": [[2]]},
+            {"contact": "contacts[0] (frictionless)", "faces": [second], "not_against": [[1]]}]
+
+
+#: The stack at rest after 8e-4 s, as shares of the weight carried: (the named pair off, its sideways force, the row of general
+#: contact off, its sideways force), each ten times what was measured with that scheme. Measured with contact at nodes: 5.3e-8,
+#: 5.9e-6, 4.3e-7, 7.6e-7; at points: 5.2e-11, 5.7e-7, 1.4e-10, 9.3e-7. Sideways nothing holds the blocks but the damping, so
+#: that dies out slowly.
+STACK_LIMITS = {"nodes": (5.3e-7, 5.9e-5, 4.3e-6, 7.6e-6), "points": (5.2e-10, 5.7e-6, 1.4e-9, 9.3e-6)}
+
+
 @pytest.mark.parametrize("scheme", SCHEMES)
 def test_general_contact_beside_a_named_pair_of_flush_faces_carries_the_weight_above(stacked, scheme):
     mesh, results = stacked
@@ -271,21 +326,22 @@ def test_general_contact_beside_a_named_pair_of_flush_faces_carries_the_weight_a
     assert pair["name"] == "contacts[0] (frictionless)" and caught["name"] == "general contact: body 2 and body 3"
     assert (caught["bodies_a"], caught["bodies_b"]) == ([2], [3]) and "bodies_a" not in pair
     at_rest = np.array(result.summary["contact_history"]["pair_force"][-1])  # after 8e-4 s the stack has settled
-    # the named pair: on the lower block from the middle one, which carries the small one too. Measured: 5.3e-8 of the
-    # weight off with contact at nodes, 5.2e-11 at points; sideways 5.9e-6 and 5.7e-7 of it (nothing holds the block sideways
-    # but the damping, so that dies out slowly).
-    assert at_rest[0, 2] == pytest.approx(-(middle + small), rel=5.0e-7) and np.abs(at_rest[0, :2]).max() < 6.0e-5 * (middle + small)
-    # general contact: on the middle block from the small one. Measured: 4.3e-7 and 1.4e-10 of its weight off; sideways 7.6e-7 and 9.3e-7.
-    assert at_rest[1, 2] == pytest.approx(-small, rel=5.0e-6) and np.abs(at_rest[1, :2]).max() < 1.0e-5 * small
+    pair_off, pair_aside, general_off, general_aside = STACK_LIMITS[scheme]
+    # the named pair: on the lower block from the middle one, which carries the small one too
+    assert at_rest[0, 2] == pytest.approx(-(middle + small), rel=pair_off) and np.abs(at_rest[0, :2]).max() < pair_aside * (middle + small)
+    # general contact: on the middle block from the small one
+    assert at_rest[1, 2] == pytest.approx(-small, rel=general_off) and np.abs(at_rest[1, :2]).max() < general_aside * small
     assert result.steps[-1].meta["contact"]["pair_force"] == result.summary["contact_history"]["pair_force"][-1]
     assert np.array(result.summary["contact_history"]["pair_impulse"]).shape[1:] == (2, 3)
-    # between the two flush blocks general contact carries nothing: their faces are the pair's, and it says so
+    # between the two flush blocks general contact carries nothing: there it leaves their faces to the pair, and it says so
     whole = summary["general"]
-    assert whole["faces_in_pairs"] == [TOP, 6 + BOTTOM] and whole["parts"] == [[1], [2], [3]] and whole["within"] == []
+    assert whole["left_to_pairs"] == left_to(TOP, 6 + BOTTOM) and whole["parts"] == [[1], [2], [3]] and whole["within"] == []
     assert ("node" if scheme == "nodes" else "contact point") in whole["how_summed"] and whole["why_no_force"] is None
     said = " ".join(a.text for a in result.assumptions)
-    assert "every outer face that no contact pair names" in said and f"(CAD faces [{TOP}, {6 + BOTTOM}]) are not part of general contact" in said
-    assert "force on the first-named part from the second" in said and "passes through it" in said
+    place = "nodes" if scheme == "nodes" else "contact points"
+    assert "General contact keeps every outer face, those of the contact pairs too" in said
+    assert f"the {place} of CAD face(s) [{TOP}] are not tested against body 2 (contacts[0] (frictionless) holds them there)" in said
+    assert "force on the first-named part from the second" in said and "goes behind another face of that part is not held" in said
     made = check(result, "contact_made")
     assert made.status == "pass" and set(made.details["first_contact"]) == {"contacts[0] (frictionless)", "general contact"}
     if scheme == "nodes":  # the flush edges are those of the pair's faces: the pair holds their nodes
@@ -305,37 +361,92 @@ def test_general_contact_alone_carries_the_stack_on_fewer_nodes_and_warns_of_the
     assert at_rest[0, 2] == pytest.approx(-(middle + small), rel=1.3e-6) and at_rest[1, 2] == pytest.approx(-small, rel=1.0e-5)
     flush = check(alone, "contact_flush_edges")
     assert flush.status == "warn" and flush.details["pairs"][0]["bodies"] == [1, 2]
-    assert "Name the touching faces as contact pairs" in flush.message and "general contact goes on acting on every face that no pair names" in flush.message
+    assert "Name the touching faces as contact pairs" in flush.message and "general contact stays on for everything else" in flush.message
     # the rim nodes carry nothing, so the blocks sink deeper into each other (measured: 8.37e-8 m against 4.34e-8 m, 1.93 times)
     depth = alone.summary["contact"]["max_penetration"] / beside.summary["contact"]["max_penetration"]
     assert 1.5 < depth < 2.5
-    assert alone.summary["contact"]["general"]["faces_in_pairs"] == []
+    assert alone.summary["contact"]["general"]["left_to_pairs"] == []
 
 
-def test_a_node_on_the_border_of_a_named_face_must_be_left_to_its_pair():
-    """A steel block on a softer one of the same outline, the pair of their faces named and general contact on the rest.
+def test_a_node_of_a_named_face_must_be_left_to_its_pair_against_the_whole_of_the_other_part():
+    """A steel block on a softer one of the same outline, the pair of their faces named and general contact beside it.
     The soft block bulges under the weight, and a rim node of the steel block, tested against the side faces of the soft
-    one as well, is found behind them: part of the weight then goes through the side faces. ``left_out`` takes those nodes
-    out of general contact."""
+    one as well, is found behind them: part of the weight then goes through the side faces. So general contact does not
+    test the nodes of a pair's face against any face of the pair's other part (``beside``); to keep it off the pair's two
+    faces alone is not enough."""
     mesh = join([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE,) * 3, (3, 3, 3), origin=(0.0, 0.0, SIDE))])
     materials = {1: SOFT, 2: STEEL}
     weight = float(lumped_mass(mesh, materials)[body_nodes(mesh, 2)].sum() * G)
     held = np.unique(mesh.tris[mesh.tri_face == BOTTOM])
-    rest = tuple(face for face in exterior_faces(mesh) if face not in (TOP, 6 + BOTTOM))
+    every = tuple(exterior_faces(mesh))
+    rest = tuple(face for face in every if face not in (TOP, 6 + BOTTOM))
 
-    def at_rest(left_out):
-        setup = ContactSetup(pairs=(SurfacePair((TOP,), (6 + BOTTOM,)), SurfacePair(rest, left_out=left_out)))
+    def at_rest(general):
+        setup = ContactSetup(pairs=(SurfacePair((TOP,), (6 + BOTTOM,)), general))
         result = run_explicit(mesh, materials, duration=5.0e-4, fixed_dofs=(3 * held[:, None] + np.arange(3)).ravel(), output_interval=5.0e-4,
                               dtype="float64", contact=setup, options=ExplicitOptions(mass_damping=5.0e4, body_acceleration=(0.0, 0.0, -G),
                                                                                        energy_interval=5.0e-4 / 40))
         return result.contact["pair_force"][-1, 0], result.contact["parts"]["force"], result.contact["parts"]["active"]
 
-    named, between, active = at_rest((TOP, 6 + BOTTOM))
+    named, between, active = at_rest(SurfacePair(every, beside=(((TOP,), (6 + BOTTOM,)),)))
     # measured after 5e-4 s: 2.6e-4 of the weight off (the steel block still creeps sideways on the bulged face)
     assert named[2] == pytest.approx(-weight, rel=2.6e-3) and not between.any() and not active.any()
-    named, between, active = at_rest(())
+    named, between, active = at_rest(SurfacePair(rest))  # general contact on the other faces, and no word of the pair
     # measured: 24 rim nodes behind the side faces, which carry 27.8 N of the 624 N; the pair then shows 4.4 % too much
     assert active.max() == 24 and between[-1, 0, 2] > 0.02 * weight and -named[2] > 1.02 * weight
+
+
+#: A block on a face of a named pair, at rest after 8e-4 s, as shares of a block's weight: (the named pair off, its sideways
+#: force, the row of general contact off, its sideways force), each ten times what was measured with that scheme. Measured
+#: with contact at nodes: 3.6e-12, 1.3e-6, 3.6e-12, 1.9e-6; at points: 1.2e-11, 7.0e-7, 8.9e-12, 1.1e-6. Over the last
+#: quarter of the event the forces still swing by 3.7e-11 (nodes) and 4.8e-11 (points) of the weight.
+ON_FACE_LIMITS = {"nodes": (3.6e-11, 1.3e-5, 3.6e-11, 1.9e-5), "points": (1.2e-10, 7.0e-6, 8.9e-11, 1.1e-5)}
+
+
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_a_part_that_stands_on_a_face_of_a_named_pair_is_held_by_general_contact(scheme):
+    """A plate held below (body 1), a block on it with their two faces named as a pair (body 2), and a second block on the
+    same top face, 1e-7 m above it (body 3), which no pair names. General contact keeps the pair's face, so it carries the
+    second block: its weight is the force between bodies 1 and 3. The second block stands 2.8 mm and 4.7 mm from side
+    faces of the plate, nearer than the depth to which a node behind a face is looked for (5 mm here): with the pair's
+    face taken out of general contact its nodes were found behind those side faces, or behind nothing, and it fell through."""
+    mesh = join([box_mesh((3 * SIDE, 1.5 * SIDE, SIDE), (6, 3, 2)), box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0031, 0.0047, SIDE)),
+                 box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0372, 0.0047, SIDE + 1.0e-7))])
+    result = run_explicit_study(mesh, stack_study(scheme, True), {1: STEEL, 2: STEEL, 3: STEEL})
+    _, named, other = weights(mesh)
+    assert named == pytest.approx(624.0, rel=1e-12) and other == pytest.approx(624.0, rel=1e-12)
+    summary = result.summary["contact"]
+    assert [row["name"] for row in summary["pairs"]] == ["contacts[0] (frictionless)", "general contact: body 1 and body 3"]
+    at_rest = np.array(result.summary["contact_history"]["pair_force"][-1])
+    pair_off, pair_aside, general_off, general_aside = ON_FACE_LIMITS[scheme]
+    assert at_rest[0, 2] == pytest.approx(-named, rel=pair_off) and np.abs(at_rest[0, :2]).max() < pair_aside * named
+    assert at_rest[1, 2] == pytest.approx(-other, rel=general_off) and np.abs(at_rest[1, :2]).max() < general_aside * other
+    # it rests on the plate. Measured: its nodes are 3.8e-7 m (nodes) and 4.0e-7 m (points) lower on average, by what the
+    # plate gives and the contact goes in; a block that nothing held would be 2.7e-5 m lower (g / alpha times 8e-4 s)
+    sunk = -float(result.steps[-1].node_fields["displacement"][body_nodes(mesh, 3), 2].mean())
+    assert 1.0e-7 < sunk < 4.0e-6 and summary["released"] == 0
+    assert summary["general"]["left_to_pairs"] == left_to(TOP, 6 + BOTTOM) and summary["general"]["parts"] == [[1], [2], [3]]
+    assert all(c.status == "pass" for c in result.checks) and "separate_parts" not in [c.name for c in result.checks]
+    assert set(check(result, "contact_made").details["first_contact"]) == {"contacts[0] (frictionless)", "general contact"}
+
+
+def test_general_contact_beside_a_pair_with_nothing_to_catch_says_what_it_did_not_touch():
+    """Two flush blocks with their touching faces named, and general contact on: it has nothing to catch. The faces of the
+    pair lie on each other, but that is not the distance general contact still has to close: the nearest nodes it tests
+    against the other block are the first row of the upper block above its bottom face, a sixth of its side up (three
+    elements along a side, a node every sixth)."""
+    mesh = join([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE,) * 3, (3, 3, 3), origin=(0.0, 0.0, SIDE))])
+    result = run_explicit_study(mesh, stack_study("nodes", True, bodies=2), {1: STEEL, 2: STEEL})
+    made = check(result, "contact_made")
+    assert made.status == "pass" and set(made.details["first_contact"]) == {"contacts[0] (frictionless)"}
+    # measured: 1.6e-5 of it less than a sixth of the side (the weight presses the blocks together)
+    assert made.details["never_touched"] == {"general contact": pytest.approx(SIDE / 6, rel=1.6e-4)}
+    assert "General contact: the nearest nodes are still 0.00333 m apart (what it leaves to the contact pairs is not counted)" in made.message
+    pair, none = result.summary["contact"]["pairs"]
+    assert none["name"] == "general contact: no two parts touched" and "note" not in none and "why_no_force" not in none
+    assert none["peak_force"] == 0.0 and none["impulse"] == [0.0, 0.0, 0.0] and none["first_contact"] is None
+    assert pair["peak_force"] > 600.0 and result.summary["contact"]["general"]["first_contact"] is None
+    assert all(c.status == "pass" for c in result.checks)
 
 
 # ------------------------------------------------------------------------------------------ a part that touches itself
@@ -398,25 +509,76 @@ def test_a_part_that_touches_itself_is_named_and_the_force_from_the_other_part_i
     json.dumps(result.summary, allow_nan=False)
 
 
-# ------------------------------------------------------------------------------------------ what cannot be done
-def test_general_contact_with_every_face_in_a_pair_and_a_surface_on_one_part_say_so(monkeypatch):
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_a_part_that_touches_itself_while_no_two_parts_meet_has_a_row_that_says_so(scheme):
+    """A clamp held at its underside whose upper arm is thrown onto the lower one by gravity, and a block far away that
+    nothing reaches. General contact was at work, within one part; between two parts there was no force, and the one row
+    of general contact says both."""
+    held = clamp()
+    held.tri_face[(held.nodes[held.tris][:, :, 2] < 1e-12).all(axis=1)] = 2  # its underside is CAD face 2
+    mesh = join([held, box_mesh((CELL,) * 3, (2, 2, 2), origin=(0.1, 0.0, 0.0))])  # the block has CAD faces 7 to 12
+    study = StudySpec(
+        name="shut", type="dynamic", materials=[MaterialAssignment(bodies=BodiesById(ids=[body]), material=STEEL) for body in (1, 2)],
+        supports=[Fixed(faces=FacesById(ids=[2, 6 + BOTTOM]))], loads=[Gravity(acceleration=(0.0, 0.0, -3.0e5))],
+        nonlinear=NonlinearOptions(large_deformation=False, plasticity=False), transient=TransientOptions(duration=6.0e-5, scheme="explicit"),
+        solver=SolverOptions(precision="double", extra={"explicit_general_contact": True, "explicit_contact_scheme": scheme}))
+    result = run_explicit_study(mesh, study, {1: STEEL, 2: STEEL})
+    summary = result.summary["contact"]
+    (row,) = summary["pairs"]
+    assert row["name"] == "general contact: no two parts touched" and row["peak_force"] == 0.0 and row["first_contact"] is None
+    assert row["note"].startswith("Body 1 touched itself in general contact") and "no force between two parts" in row["note"]
+    (own,) = summary["general"]["within"]
+    # measured: 21 nodes at most and 22,478 N when the sizes of their forces are added up; at points 78 and 20,930 N
+    assert own["bodies"] == [1] and own["max_active"] >= 10 and own["peak_force_sum"] > 1.0e4
+    made = check(result, "contact_made")
+    assert made.status == "pass" and made.details["first_contact"] == {"general contact": own["first_contact"]} == {"general contact": summary["general"]["first_contact"]}
+    assert set(result.summary["contact_history"]["pair_force"][-1][0]) == {0.0}
+
+
+# ------------------------------------------------------------------------------------------ what is left to the pairs
+def brief(study: StudySpec, duration: float = 2.0e-6) -> StudySpec:
+    """The study cut down to a few steps, for what its set-up says."""
+    return study.model_copy(update={"transient": study.transient.model_copy(update={"duration": duration})})
+
+
+def test_what_general_contact_leaves_to_the_pairs_is_what_the_contact_set_up():
+    every = Contact(kind="frictionless", faces_a=FacesById(ids=list(range(1, 7))), faces_b=FacesById(ids=list(range(7, 13))))
+    # every outer face of two blocks in one pair: general contact still runs. Between the two it leaves all to the pair
     two = join([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, SIDE + 1.0e-5))])
-    base = stack_study("nodes", False).model_dump(mode="json") | {"materials": [
-        {"bodies": {"by": "id", "ids": [body]}, "material": STEEL.model_dump(mode="json")} for body in (1, 2)]}
-    every = [{"kind": "frictionless", "faces_a": {"by": "id", "ids": list(range(1, 7))}, "faces_b": {"by": "id", "ids": list(range(7, 13))}}]
-    study = StudySpec.model_validate(base | {"contacts": every})
+    study = brief(stack_study("nodes", False, bodies=2)).model_copy(update={"contacts": [every]})
+    assert supported(study) == (True, "")
+    whole = run_explicit_study(two, study, {1: STEEL, 2: STEEL}).summary["contact"]["general"]
+    assert whole["left_to_pairs"] == [{"contact": "contacts[0] (frictionless)", "faces": list(range(1, 7)), "not_against": [[2]]},
+                                      {"contact": "contacts[0] (frictionless)", "faces": list(range(7, 13)), "not_against": [[1]]}]
+    # a third block that no pair names is held against both by general contact: no two parts are without contact
+    three = join([box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, k * (SIDE + 1.0e-5))) for k in range(3)])
+    result = run_explicit_study(three, brief(stack_study("nodes", False)).model_copy(update={"contacts": [every]}), {1: STEEL, 2: STEEL, 3: STEEL})
+    assert "separate_parts" not in [c.name for c in result.checks] and result.summary["contact"]["general"]["parts"] == [[1], [2], [3]]
+    # general contact limited to a body that no pair touches leaves nothing to the pairs, and the summary says that, not the pairs' faces
+    limited = brief(stack_study("nodes", True, explicit_general_contact={"bodies": [3]}))
+    result = run_explicit_study(stack(), limited, {1: STEEL, 2: STEEL, 3: STEEL})
+    assert result.summary["contact"]["general"]["left_to_pairs"] == []
+    assert any(a.text.startswith("No face of the contact pairs of the study lies in general contact") for a in result.assumptions)
+    assert check(result, "separate_parts").details["without_contact"] == [[[1], [3]], [[2], [3]]]
+
+
+# ------------------------------------------------------------------------------------------ what cannot be done
+@pytest.mark.parametrize("named", [False, True])
+def test_general_contact_for_a_body_the_mesh_does_not_have_is_refused_by_name(named):
+    two = join([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, SIDE + 1.0e-5))])
+    study = brief(stack_study("nodes", named, bodies=2, explicit_general_contact={"bodies": [2, 9]}))
     assert supported(study)[0]  # the study alone does not show it: the mesh does
     with pytest.raises(InputError) as refused:
         run_explicit_study(two, study, {1: STEEL, 2: STEEL})
-    assert refused.value.code == "general_contact_no_faces" and "has no face left to act on" in refused.value.message
-    assert "leave general contact out" in refused.value.hint
-    # a part with every face in a pair is in no general contact: what it can pass through is named
-    three = join([box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, k * (SIDE + 1.0e-5))) for k in range(3)])
-    lone = StudySpec.model_validate(base | {"transient": base["transient"] | {"duration": 2.0e-6}, "contacts": every, "materials": [
-        {"bodies": {"by": "id", "ids": [body]}, "material": STEEL.model_dump(mode="json")} for body in (1, 2, 3)]})
-    apart = next(c for c in run_explicit_study(three, lone, {1: STEEL, 2: STEEL, 3: STEEL}).checks if c.name == "separate_parts")
-    assert apart.status == "warn" and apart.details["without_contact"] == [[[1], [3]], [[2], [3]]]
+    assert refused.value.code == "general_contact_no_such_body"
+    assert "names body id(s) [9], which the mesh does not have: its bodies are [1, 2]" in refused.value.message
+    assert "leave 'bodies' out" in refused.value.hint
 
+
+def test_a_surface_on_more_parts_than_a_force_is_recorded_for_says_so(monkeypatch):
+    two = join([box_mesh((SIDE,) * 3, (2, 2, 2)), box_mesh((SIDE,) * 3, (2, 2, 2), origin=(0.0, 0.0, SIDE + 1.0e-5))])
+    base = stack_study("nodes", False).model_dump(mode="json") | {"materials": [
+        {"bodies": {"by": "id", "ids": [body]}, "material": STEEL.model_dump(mode="json")} for body in (1, 2)]}
     # more parts than a force is recorded for: general contact runs, and its row says why it has no numbers
     monkeypatch.setattr(contact_module, "MAX_SPLIT_PARTS", 1)
     quick = StudySpec.model_validate(base | {"transient": base["transient"] | {"duration": 2.0e-6}})

@@ -12,8 +12,8 @@ their nodes), rigid walls from ``study.rigid_walls`` and contact of everything w
     ``"penalty"``. The normal points to the side the bodies are on; it need not have unit length.
 ``explicit_general_contact``
     ``true``, or ``{"friction": mu, "bodies": [ids]}``: every outer face (of those bodies) against every other
-    and against itself. With contact pairs in ``study.contacts`` beside it, the faces of those pairs are left to their
-    pairs and general contact takes the other outer faces (``general_faces``).
+    and against itself. With contact pairs in ``study.contacts`` beside it, general contact keeps every outer face, those
+    of the pairs too, and leaves to each pair only what that pair holds (``pairs_beside``).
 ``explicit_contact_penalty``, ``explicit_contact_friction_stiffness``, ``explicit_contact_max_penetration``,
 ``explicit_contact_initial_penetration`` (``"refuse"``, ``"offset"`` or ``"allow"``),
 ``explicit_contact_initial_penetration_tolerance``, ``explicit_contact_search_margin``,
@@ -186,22 +186,23 @@ def pair_names(study: StudySpec, options: Mapping[str, Any]) -> list[str]:
     return names + ([GENERAL_NAME] if options.get(GENERAL_KEY) is not None else [])
 
 
-def named_faces(study: StudySpec) -> set[int]:
-    """CAD faces of the contact pairs of the study that can slide and separate."""
-    return {int(face) for _, contact in sliding_pairs(study) for side in (contact.faces_a, contact.faces_b) for face in side.ids}
+def pairs_beside(study: StudySpec) -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+    """The two face sets of each contact pair of the study that can slide and separate, in the order of ``sliding_pairs``:
+    the pairs general contact stands beside (``SurfacePair.beside``).
+
+    General contact keeps every outer face, those of the pairs too: a part outside a pair that meets a face of the pair is
+    held like on any other face. What it leaves to a pair is what that pair holds: the nodes of the pair's faces on one
+    side are not tested against the part the other side lies on. The pair holds them there with its own friction, and held
+    twice they would be pushed twice."""
+    return tuple((tuple(int(face) for face in contact.faces_a.ids), tuple(int(face) for face in contact.faces_b.ids))
+                 for _, contact in sliding_pairs(study))
 
 
-def general_faces(mesh: Mesh, study: StudySpec, general: Mapping[str, Any]) -> tuple[list[int], list[int]]:
-    """The CAD faces general contact acts on, and those it leaves out.
-
-    It acts on every outer face (of its bodies) that no contact pair of the study names. A face in a pair is held by that
-    pair alone, with the pair's own friction: in two contacts it would be pushed apart twice. So another part that meets
-    such a face outside its pair passes through it."""
+def general_surface(mesh: Mesh, general: Mapping[str, Any]) -> list[int]:
+    """The CAD faces general contact acts on: every outer face of its bodies."""
     from fea.explicit.contact_surface import exterior_faces
 
-    named = named_faces(study)
-    outer = exterior_faces(mesh, general["bodies"])
-    return [face for face in outer if face not in named], [face for face in outer if face in named]
+    return exterior_faces(mesh, general["bodies"])
 
 
 def study_notes(study: StudySpec) -> list[str]:
@@ -250,15 +251,20 @@ def _walls_facing_away(study: StudySpec, mesh: Mesh, options: Mapping[str, Any],
 
 def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node_part: np.ndarray) -> list[ProblemTuple]:
     """Bonded pairs must share their nodes (there is no tie between separate meshes); sliding pairs must not; no wall may
-    face away from the parts (``node_part``: the part of every node, from ``part_labels``); and general contact beside
-    contact pairs must have a face left that no pair names (``general_faces``)."""
+    face away from the parts (``node_part``: the part of every node, from ``part_labels``); and the bodies general contact
+    is limited to must be bodies of the mesh with an outer face."""
     out = _walls_facing_away(study, mesh, options, node_part)
     general = options.get(GENERAL_KEY)
-    if general is not None and sliding_pairs(study) and not general_faces(mesh, study, general)[0]:
-        of = "" if general["bodies"] is None else f" of bodies {general['bodies']}"
-        out.append(("general_contact_no_faces", f"every outer face{of} is in a contact pair of study.contacts, and a face in a pair is left to "
-                    f"that pair: {given_as(study, 'general_contact', GENERAL_KEY)} has no face left to act on",
-                    "leave general contact out, or take out of study.contacts the pairs that general contact is to cover", True))
+    if general is not None and general["bodies"] is not None:
+        where, has = given_as(study, "general_contact", GENERAL_KEY), sorted(int(body) for body in mesh.body_ids())
+        missing = sorted(set(general["bodies"]) - set(has))
+        if missing:
+            out.append(("general_contact_no_such_body", f"{where} names body id(s) {missing}, which the mesh does not have: its bodies are {has}",
+                        "name bodies of the mesh, or leave 'bodies' out for general contact between all of them", True))
+        elif not general_surface(mesh, general):
+            out.append(("general_contact_no_faces", f"bodies {general['bodies']} of {where} have no outer face: they lie inside other bodies and "
+                        "share every face with them, so general contact has no face to act on",
+                        "name bodies with an outer face, or leave general contact out", True))
     for index, contact in enumerate(study.contacts):
         a = mesh.face_nodes(list(contact.faces_a.ids))
         b = mesh.face_nodes(list(contact.faces_b.ids))
@@ -277,15 +283,13 @@ def mesh_problems(study: StudySpec, mesh: Mesh, options: Mapping[str, Any], node
 
 def parts_in_contact(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], parts: Sequence[Sequence[int]],
                      node_part: np.ndarray) -> set[tuple[int, int]]:
-    """Pairs of parts (index into ``parts``, the smaller one first) that a contact pair or general contact keeps apart."""
+    """Pairs of parts (index into ``parts``, the smaller one first) that a contact pair or general contact keeps apart.
+    General contact keeps every outer face of its bodies, also beside contact pairs, so it holds every two of its parts."""
     covered: set[tuple[int, int]] = set()
     general = options.get(GENERAL_KEY)
     inside = [True] * len(parts)
     if general is not None and general["bodies"] is not None:
         inside = [bool(set(part) & set(general["bodies"])) for part in parts]
-    if general is not None and sliding_pairs(study):  # a part whose every outer face is in a contact pair has no face in general contact
-        left = set(np.unique(node_part[mesh.face_nodes(general_faces(mesh, study, general)[0])]).tolist())
-        inside = [inside[i] and i in left for i in range(len(parts))]
     for _, contact in sliding_pairs(study):
         side_a = np.unique(node_part[mesh.face_nodes(list(contact.faces_a.ids))])
         side_b = np.unique(node_part[mesh.face_nodes(list(contact.faces_b.ids))])
@@ -314,8 +318,7 @@ def contact_setup(mesh: Mesh, study: StudySpec, options: Mapping[str, Any]) -> C
              for _, contact in sliding_pairs(study)]
     general = options.get(GENERAL_KEY)
     if general is not None:
-        faces, left_out = general_faces(mesh, study, general)
-        pairs.append(SurfacePair(faces_a=tuple(faces), friction=general["friction"], left_out=tuple(left_out)))
+        pairs.append(SurfacePair(faces_a=tuple(general_surface(mesh, general)), friction=general["friction"], beside=pairs_beside(study)))
     walls = [RigidWall(point=w["point"], normal=w["normal"], velocity=w["velocity"], friction=w["friction"], penalty=w["penalty"],
                        faces=None if w["faces"] is None else tuple(w["faces"]), name=w["name"])
              for w in options.get(WALLS_KEY) or []]
@@ -406,22 +409,70 @@ def element_size(mesh: Mesh) -> float:
     return float((6.0 * math.sqrt(2.0) * np.abs(mesh.corner_volumes()).min()) ** (1.0 / 3.0))
 
 
-def _distance(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], index: int, points: np.ndarray) -> float | None:
-    """About how far apart the two sides of pair ``index`` are [m]: the smallest distance between their nodes."""
+def left_to_pairs(seen: Mapping[str, Any], study: StudySpec, options: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What general contact left to the contact pairs beside it, as the contact object set it up (``left_to_pairs`` in its
+    report): per side of a pair ``{"contact": the name of the pair, "faces": the CAD faces of general contact on that side,
+    "not_against": the body ids of each part against which their nodes (or contact points) are not tested in general
+    contact}``. Empty without general contact, without pairs, and where no face of a pair lies in general contact."""
+    names = pair_names(study, options)
+    if options.get(GENERAL_KEY) is None:
+        return []
+    surface = next((s for s in _report_of(seen).get("self_surfaces", []) if s["pair"] == len(names) - 1), {})
+    return [{"contact": names[item["beside"]], "faces": [int(face) for face in item["faces"]],
+             "not_against": [[int(body) for body in part] for part in item["bodies"]]} for item in surface.get("left_to_pairs", [])]
+
+
+def _untested(mesh: Mesh, node_part: np.ndarray, left: Sequence[Mapping[str, Any]]) -> dict[tuple[int, int], dict[str, set[int]]]:
+    """Of what general contact leaves to the pairs (``left_to_pairs``): per (part, other part) the CAD faces on the first
+    part (``"faces"``) and their nodes (``"nodes"``) that general contact does not test against the other part."""
+    out: dict[tuple[int, int], dict[str, set[int]]] = {}
+    for item in left:
+        for bodies in item["not_against"]:
+            other = int(node_part[mesh.tets[mesh.tet_body == bodies[0]][0, 0]])
+            for face in item["faces"]:
+                on_face = mesh.face_nodes([face])
+                for part in np.unique(node_part[on_face]):
+                    entry = out.setdefault((int(part), other), {"faces": set(), "nodes": set()})
+                    entry["faces"].add(int(face))
+                    entry["nodes"].update(int(node) for node in on_face[node_part[on_face] == part])
+    return out
+
+
+def _distance(mesh: Mesh, study: StudySpec, options: Mapping[str, Any], index: int, points: np.ndarray,
+              left: Sequence[Mapping[str, Any]] = ()) -> float | None:
+    """About how far apart the two sides of pair ``index`` are [m]: the smallest distance between their nodes.
+
+    General contact: over its own surface, the smallest distance between the nodes of one part and the nodes of another
+    part that it tests them against. ``left`` (``left_to_pairs``) is what it leaves to the contact pairs: the faces of a
+    pair lie on each other all the time, and that is not a distance general contact has to close."""
     from scipy.spatial import cKDTree
 
     sliding = sliding_pairs(study)
     if index < len(sliding):
         contact = sliding[index][1]
         sides = [mesh.face_nodes(list(contact.faces_a.ids)), mesh.face_nodes(list(contact.faces_b.ids))]
-    else:  # general contact: the parts of the mesh against each other
-        count, label = part_labels(mesh)
-        skin = np.unique(mesh.tris)
-        if count < 2:
-            return None
-        sides = [skin[label[skin] == p] for p in range(count)]
-    trees = [cKDTree(points[nodes]) for nodes in sides if nodes.size]
-    found = [float(trees[i].query(trees[j].data)[0].min()) for i in range(len(trees)) for j in range(i + 1, len(trees))]
+        trees = [cKDTree(points[nodes]) for nodes in sides if nodes.size]
+        found = [float(trees[i].query(trees[j].data)[0].min()) for i in range(len(trees)) for j in range(i + 1, len(trees))]
+        return min(found) if found else None
+    label = part_labels(mesh)[1]
+    faces = general_surface(mesh, options[GENERAL_KEY])
+    skin = mesh.face_nodes(faces) if faces else np.zeros(0, dtype=np.int64)
+    here = [int(part) for part in np.unique(label[skin])]
+    if len(here) < 2:  # one part: it can only touch itself
+        return None
+    sides = {part: skin[label[skin] == part] for part in here}
+    trees = {part: cKDTree(points[nodes]) for part, nodes in sides.items()}
+    untested = _untested(mesh, label, left)
+    found = []
+    for part in here:
+        for other in here:
+            if part == other:
+                continue
+            tested = sides[part]
+            if (part, other) in untested:
+                tested = np.setdiff1d(tested, np.fromiter(untested[part, other]["nodes"], dtype=np.int64))
+            if tested.size:
+                found.append(float(trees[other].query(points[tested])[0].min()))
     return min(found) if found else None
 
 
@@ -457,6 +508,7 @@ def _made_check(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: 
     sides += [("pair", i, name) for i, name in enumerate(pair_names(study, options))]
     touched, apart = {}, []
     end = outcome.steps[-1] if outcome.steps else None
+    left = left_to_pairs(seen, study, options)
     for kind, index, name in sides:
         met = _general_met(seen, index) if name == GENERAL_NAME else _in_contact(seen[f"{kind}_force"][:, index], seen[f"{kind}_impulse"][:, index])
         if met.any():
@@ -468,8 +520,9 @@ def _made_check(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: 
                 gap, text = _still_away(mesh, walls[index], end, name)
                 apart.append((name, gap, text))
                 continue
-            gap = _distance(mesh, study, options, index, mesh.nodes + end.node_fields["displacement"])
-        apart.append((name, gap, name + (f": the nearest nodes are still {gap:.3g} m apart" if gap is not None else "")))
+            gap = _distance(mesh, study, options, index, mesh.nodes + end.node_fields["displacement"], left)
+        beside = " (what it leaves to the contact pairs is not counted)" if name == GENERAL_NAME and left else ""
+        apart.append((name, gap, name + (f": the nearest nodes are still {gap:.3g} m apart{beside}" if gap is not None else "")))
     apart = [(name, gap, text[0].upper() + text[1:]) for name, gap, text in apart]
     details = {"first_contact": touched, "never_touched": {name: gap for name, gap, _ in apart}}
     if not touched:
@@ -654,17 +707,25 @@ def gap_checks(outcome: ExplicitResult, mesh: Mesh, study: StudySpec, options: M
     checks = []
     nodes = _at_nodes(outcome)
     if options.get(GENERAL_KEY) is not None and nodes:  # contact points lie inside the triangles: none is on an edge
-        named = sorted(named_faces(study))  # held by their pairs: an edge of such a face is not left to general contact
-        flush = flush_edges(mesh, node_part, pairs, left_out=named)
+        # Between two parts the faces whose nodes general contact leaves to a pair of those two parts are not counted: that
+        # pair holds their rims. Against any other part the rim of such a face is an edge like any other.
+        held = _untested(mesh, node_part, left_to_pairs(outcome.contact, study, options))
+        named = bool(held)
+        groups: dict[frozenset[int], list[tuple[int, int]]] = {}
+        for a, b in pairs:
+            faces = held.get((a, b), {}).get("faces", set()) | held.get((b, a), {}).get("faces", set())
+            groups.setdefault(frozenset(faces), []).append((a, b))
+        flush = sorted((edge for faces, some in groups.items() for edge in flush_edges(mesh, node_part, some, left_out=sorted(faces))),
+                       key=lambda edge: edge.bodies)
         shown = "; ".join(f"bodies {f.bodies[0]} and {f.bodies[1]} ({f.nodes} nodes, one at {_triple(f.place)} m)" for f in flush[:6])
         checks.append(Check(
             name=CHECK_FLUSH, status="warn" if flush else "pass", value=float(len(flush)), limit=0.0,
             message=(f"{len(flush)} pair(s) of bodies have edges that lie flush with each other: {shown}{'; ...' if len(flush) > 6 else ''}. "
                      "General contact gives the nodes on such an edge no force: the parts sink into each other there, and the joint comes "
                      "out too soft. Name the touching faces as contact pairs in study.contacts: a named pair holds these nodes, and "
-                     "general contact goes on acting on every face that no pair names."
+                     "general contact stays on for everything else, the faces of the pair against any other part included."
                      if flush else "No two bodies start with edges that lie flush with each other, which general contact would not hold"
-                     + (" (the faces of the contact pairs are held by their pairs)." if named else ".")),
+                     + (" (the faces of the contact pairs are held by their pairs where the two parts of a pair meet)." if named else ".")),
             details={"pairs": [{"bodies": list(f.bodies), "nodes": f.nodes, "place": list(f.place)} for f in flush]}))
     depth = float(np.max(outcome.contact["max_penetration"])) if len(outcome.contact.get("time", ())) else 0.0
     zero = np.zeros((mesh.n_nodes, 3))
@@ -706,6 +767,8 @@ GENERAL_FORCE_SUMMED = (
     "bodies that share nodes). At every time step the forces of all contacts between a {place} of one part and a face of the other "
     "are added up, as the force on the first-named part from the second; the impulse is that force summed over all time steps. A "
     "contact of a part with itself is in none of these forces: its two sides are one part, so its forces cancel.")
+#: The name of the one row of general contact in the summary when no two of its parts touched: a row of zeros.
+GENERAL_NONE_MET = f"{GENERAL_NAME}: no two parts touched"
 
 
 def _general_parts(seen: Mapping[str, Any], pair: int) -> tuple[list[int], list[int]] | None:
@@ -756,8 +819,10 @@ def pair_rows(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, A
     their order, then those of general contact.
 
     General contact has a row for each pair of parts that touched (``ExplicitResult.contact["parts"]``), named after their
-    bodies, or one row of zeros when no two parts met. Where its force was not recorded part by part (it lies on one part
-    only, or on too many) it has one row without numbers and with the reason in ``why_no_force``."""
+    bodies, or one row of zeros named ``GENERAL_NONE_MET`` when no two parts met; if a part touched itself meanwhile, the
+    ``note`` of that row says so (that is contact, but no force between two parts). Where its force was not recorded part
+    by part (it lies on one part only, or on too many) it has one row named ``GENERAL_NAME`` without numbers and with the
+    reason in ``why_no_force``."""
     seen = outcome.contact
     names = pair_names(study, options)
     force, impulse = np.asarray(seen["pair_force"]), np.asarray(seen["pair_impulse"])
@@ -778,16 +843,20 @@ def pair_rows(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, A
         met = _in_contact(between, summed) | (np.asarray(parts["active"])[:, i] > 0)
         rows.append(PairRow(f"{GENERAL_NAME}: {bodies_text(row['bodies_a'])} and {bodies_text(row['bodies_b'])}", between, summed, met,
                             {"bodies_a": list(row["bodies_a"]), "bodies_b": list(row["bodies_b"])}))
-    if not found[0]:  # no two parts met: as a contact pair that never touched
+    if not found[0]:  # no two parts met: zeros, as a contact pair that never touched, under a name that says what the row is
         nothing = np.zeros((len(seen["time"]), 3))
-        rows.append(PairRow(GENERAL_NAME, nothing, nothing, np.zeros(len(seen["time"]), dtype=bool), {}))
+        own = [bodies_text(parts["within"][i]["bodies"]) for i in found[1]]
+        note = {"note": f"{' and '.join(own).capitalize()} touched {'itself' if len(own) == 1 else 'themselves'} in general contact: that is "
+                        "contact, but no force between two parts (summary['contact']['general']['within'] has it)"} if own else {}
+        rows.append(PairRow(GENERAL_NONE_MET, nothing, nothing, np.zeros(len(seen["time"]), dtype=bool), note))
     return rows
 
 
 def general_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[str, Any]) -> dict[str, Any] | None:
     """What the summary says of general contact as a whole (``summary["contact"]["general"]``); None without it.
 
-    ``faces_in_pairs``: the outer faces it leaves to the contact pairs of the study. ``parts``: the bodies of each part
+    ``left_to_pairs``: what it leaves to the contact pairs of the study, as the contact object set it up (the function of
+    that name; empty when it leaves nothing). ``parts``: the bodies of each part
     it lies on, and ``how_summed`` how its force between them was added up (both None when it was not, with the reason
     in ``why_no_force``). ``within``: the parts that touched themselves, each with the largest sum of the sizes of the
     forces of those contacts (``peak_force_sum``, N, at ``peak_time``), the time integral of that sum (``impulse_sum``, N
@@ -800,7 +869,7 @@ def general_summary(outcome: ExplicitResult, study: StudySpec, options: Mapping[
     met = np.flatnonzero(_general_met(seen, pair))
     surface = next((s for s in _report_of(seen).get("self_surfaces", []) if s["pair"] == pair), {})
     out: dict[str, Any] = {
-        "name": GENERAL_NAME, "faces_in_pairs": sorted(named_faces(study)) if sliding_pairs(study) else [],
+        "name": GENERAL_NAME, "left_to_pairs": left_to_pairs(seen, study, options),
         "first_contact": float(time[met[0]]) if met.size else None, "last_contact": float(time[met[-1]]) if met.size else None,
         "parts": None, "how_summed": None, "why_no_force": None, "within": []}
     found = _general_parts(seen, pair)
@@ -995,8 +1064,7 @@ def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mappi
     if pairs:
         where.append(f"the {len(pairs)} contact pair(s) of the study")
     if general is not None:
-        where.append(("every outer face that no contact pair names against every other such face and against itself" if pairs else
-                      "every outer face against every other and against itself")
+        where.append("every outer face against every other and against itself"
                      + (f" (bodies {general['bodies']})" if general["bodies"] is not None else "")
                      + f", friction coefficient {general['friction']:g} ({given_as(study, 'general_contact', GENERAL_KEY)})")
     if walls:
@@ -1004,9 +1072,18 @@ def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mappi
     out = [(f"Contact acts between {' and '.join(where)}. Surfaces that are not named pass through each other and through themselves.",
             "engine" if general is None else "owner")]
     if general is not None and pairs:
-        out.append((f"The faces of the contact pairs (CAD faces {sorted(named_faces(study))}) are not part of general contact: each is held by "
-                    "its own pair, with that pair's friction, and by nothing else. A part outside the pair that meets such a face passes "
-                    "through it; put that part's face into a contact pair with it as well.", "engine"))
+        left = left_to_pairs(outcome.contact, study, options)
+        place = "nodes" if _at_nodes(outcome) else "contact points"
+        if left:
+            listed = "; ".join(f"the {place} of CAD face(s) {item['faces']} are not tested against "
+                               f"{' and '.join(bodies_text(part) for part in item['not_against'])} ({item['contact']} holds them there)" for item in left)
+            out.append((f"General contact keeps every outer face, those of the contact pairs too: a part outside a pair that meets a face "
+                        f"of the pair is held by general contact. It leaves to each pair only what that pair holds, so that nothing is "
+                        f"pushed twice: {listed}. Between the two parts of a pair these {place} are held by the pair alone, with its "
+                        f"friction, and against the pair's faces alone: one that slides off them and goes behind another face of that "
+                        "part is not held.", "engine"))
+        else:
+            out.append(("No face of the contact pairs of the study lies in general contact, so general contact leaves nothing to them.", "engine"))
     whole = general_summary(outcome, study, options) if general is not None else None
     if whole is not None and whole["how_summed"]:
         out.append((whole["how_summed"], "engine"))
@@ -1038,8 +1115,8 @@ def contact_statements(outcome: ExplicitResult, study: StudySpec, options: Mappi
     if general is not None and _at_nodes(outcome) and len(np.unique(mesh_bodies)) > 1:
         out.append(("In general contact the nodes on an edge that lies flush with an edge of another part (two boxes of the same outline, "
                     "stacked) carry nothing; the nodes inside the touching faces carry the load, and the joint is softer than it is. Contact "
-                    "pairs of the touching faces in study.contacts do not have this limit; general contact can stay on beside them, for "
-                    "every other face.", "engine"))
+                    "pairs of the touching faces in study.contacts do not have this limit; general contact can stay on beside them and "
+                    "still holds those faces against every other part.", "engine"))
     if report.get("faceting_count"):
         out.append((f"{report['faceting_count']} {_places(report.get('scheme'))} of closely fitting curved faces started inside the flat facets of the other face, by up "
                     f"to {report.get('faceting_max', 0.0):.3g} m: that is the difference between the mesh and the round shape, taken as touching "

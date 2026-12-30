@@ -504,100 +504,124 @@ def kernels(dtype: str) -> SimpleNamespace:
         lowers[f] = wp.vec3(wp.float32(lo[0] - grow), wp.float32(lo[1] - grow), wp.float32(lo[2] - grow))
         uppers[f] = wp.vec3(wp.float32(hi[0] + grow), wp.float32(hi[1] + grow), wp.float32(hi[2] + grow))
 
-    @wp.kernel(enable_backward=False, module=mod)
-    def build_candidates(
-        bvh: wp.uint64,
-        s_cn: wp.array(dtype=wp.int32),
-        s_target: wp.array(dtype=wp.int32),
-        excl_off: wp.array(dtype=wp.int32),
-        excl_node: wp.array(dtype=wp.int32),
-        f_nodes: wp.array(dtype=wp.vec3i),
-        f_group: wp.array(dtype=wp.int32),
-        f_list: wp.array(dtype=S),
-        xref: wp.array(dtype=wp.vec3d),
-        gid: wp.array(dtype=wp.int32),
-        u: wp.array(dtype=wp.vec3d),
-        par: wp.array(dtype=S),
-        always: int,
-        cand: wp.array2d(dtype=wp.int32),
-        cand_d: wp.array2d(dtype=S),
-        stat: wp.array(dtype=wp.int32),
-    ):
-        """The facets of the other side that can become the nearest to each node while the lists hold, nearest first
-        (ties in a fixed order). A facet next to the node on its own surface is listed as ``-f - 2``: it can be the
-        nearest, which means "nothing is in contact", but it never carries force. Only the nearest of these is listed,
-        after the others: they are around every node, and between two searches a node moves little against its own
-        neighbourhood. Inside a step (``always`` 0) the kernel does nothing unless the step before asked for new lists."""
-        if always == 0 and stat[6] == 0:
-            return
-        s = wp.tid()
-        cn = s_cn[s]
-        xs = xref[cn] + u[gid[cn]]
-        for slot in range(cand.shape[1]):
-            cand[s, slot] = -1
-        room = cand.shape[1] - 1  # the last place is for the node's own neighbourhood
-        own = wp.int32(-1)
-        own_d2 = S(1.0e30)
-        count = wp.int32(0)
-        dropped = wp.int32(0)
-        point = wp.vec3(wp.float32(xs[0]), wp.float32(xs[1]), wp.float32(xs[2]))
-        query = wp.bvh_query_aabb(bvh, point, point)
-        f = wp.int32(0)
-        while wp.bvh_query_next(query, f):
-            if f_group[f] != s_target[s]:
-                continue
-            nd = f_nodes[f]
-            if nd[0] == cn or nd[1] == cn or nd[2] == cn:
-                continue  # a facet the node belongs to
-            near_self = wp.int32(0)
-            for i in range(excl_off[s], excl_off[s + 1]):
-                x = excl_node[i]
-                if nd[0] == x or nd[1] == x or nd[2] == x:
-                    near_self = 1  # a facet next to the node on its own surface: a blocker
-            xa = xref[nd[0]] + u[gid[nd[0]]]
-            ap = to_s(xs - xa)
-            ab = to_s(xref[nd[1]] + u[gid[nd[1]]] - xa)
-            ac = to_s(xref[nd[2]] + u[gid[nd[2]]] - xa)
-            vv, ww, region = closest_bary(ap, ab, ac)
-            d = ap - vv * ab - ww * ac
-            d2 = wp.dot(d, d)
-            limit = par[1] + f_list[f]
-            if d2 > limit * limit:
-                continue
-            if near_self == 1:
-                if d2 < own_d2 or (d2 == own_d2 and f < own):
-                    own = f
-                    own_d2 = d2
-                continue
-            pos = count
-            if count < room:
-                count += 1
-            else:
-                dropped += 1
-                pos = room - 1
-                if d2 > cand_d[s, pos] or (d2 == cand_d[s, pos] and f > cand[s, pos]):
-                    continue  # no nearer than everything kept
-            while pos > 0 and (cand_d[s, pos - 1] > d2 or (cand_d[s, pos - 1] == d2 and cand[s, pos - 1] > f)):
-                cand[s, pos] = cand[s, pos - 1]
-                cand_d[s, pos] = cand_d[s, pos - 1]
-                pos -= 1
-            cand[s, pos] = f
-            cand_d[s, pos] = d2
-        if count > 0:
-            # While the lists hold, a node and a facet close in on each other by at most the reach, so a facet that is
-            # now further than the nearest one by more than twice the reach cannot become the nearest: leave it out.
-            keep = wp.sqrt(wp.min(cand_d[s, 0], own_d2)) + S(2.0) * par[1]
-            keep2 = keep * keep
-            real = wp.int32(0)
-            for slot in range(count):
-                if cand_d[s, slot] > keep2:
-                    cand[s, slot] = -1
+    def candidates_kernel(beside: bool):
+        """``build_candidates``, without or with the lines for one surface against itself beside contact pairs. They are
+        kernels from one text (``wp.static``): a run without that combination compiles and runs the kernel without those
+        lines, in the module of the other kernels; the kernel with them is a module of its own, built only where it is used."""
+
+        @wp.kernel(enable_backward=False, module=f"{mod}_beside" if beside else mod)
+        def build_candidates(
+            bvh: wp.uint64,
+            s_cn: wp.array(dtype=wp.int32),
+            s_target: wp.array(dtype=wp.int32),
+            excl_off: wp.array(dtype=wp.int32),
+            excl_node: wp.array(dtype=wp.int32),
+            skip_off: wp.array(dtype=wp.int32),
+            skip_part: wp.array(dtype=wp.int32),
+            f_part: wp.array(dtype=wp.int32),
+            f_nodes: wp.array(dtype=wp.vec3i),
+            f_group: wp.array(dtype=wp.int32),
+            f_list: wp.array(dtype=S),
+            xref: wp.array(dtype=wp.vec3d),
+            gid: wp.array(dtype=wp.int32),
+            u: wp.array(dtype=wp.vec3d),
+            par: wp.array(dtype=S),
+            always: int,
+            cand: wp.array2d(dtype=wp.int32),
+            cand_d: wp.array2d(dtype=S),
+            stat: wp.array(dtype=wp.int32),
+        ):
+            """The facets of the other side that can become the nearest to each node while the lists hold, nearest first
+            (ties in a fixed order). A facet next to the node on its own surface is listed as ``-f - 2``: it can be the
+            nearest, which means "nothing is in contact", but it never carries force. Only the nearest of these is listed,
+            after the others: they are around every node, and between two searches a node moves little against its own
+            neighbourhood. Inside a step (``always`` 0) the kernel does nothing unless the step before asked for new lists.
+
+            The kernel made with ``beside`` leaves out, for each node, the facets of the parts on its list (``skip_part`` from
+            ``skip_off`` on; ``f_part``: the part of the mesh every facet lies on): the node is on a face of a contact pair
+            whose other side lies on that part, and that pair holds it there. The kernel made without does not read the three."""
+            if always == 0 and stat[6] == 0:
+                return
+            s = wp.tid()
+            cn = s_cn[s]
+            xs = xref[cn] + u[gid[cn]]
+            for slot in range(cand.shape[1]):
+                cand[s, slot] = -1
+            room = cand.shape[1] - 1  # the last place is for the node's own neighbourhood
+            own = wp.int32(-1)
+            own_d2 = S(1.0e30)
+            count = wp.int32(0)
+            dropped = wp.int32(0)
+            point = wp.vec3(wp.float32(xs[0]), wp.float32(xs[1]), wp.float32(xs[2]))
+            query = wp.bvh_query_aabb(bvh, point, point)
+            f = wp.int32(0)
+            while wp.bvh_query_next(query, f):
+                if f_group[f] != s_target[s]:
+                    continue
+                if wp.static(beside):
+                    left = wp.int32(0)
+                    for i in range(skip_off[s], skip_off[s + 1]):
+                        if skip_part[i] == f_part[f]:
+                            left = 1
+                    if left == 1:
+                        continue  # a facet of the part on the other side of a pair this node is in: that pair holds it there
+                nd = f_nodes[f]
+                if nd[0] == cn or nd[1] == cn or nd[2] == cn:
+                    continue  # a facet the node belongs to
+                near_self = wp.int32(0)
+                for i in range(excl_off[s], excl_off[s + 1]):
+                    x = excl_node[i]
+                    if nd[0] == x or nd[1] == x or nd[2] == x:
+                        near_self = 1  # a facet next to the node on its own surface: a blocker
+                xa = xref[nd[0]] + u[gid[nd[0]]]
+                ap = to_s(xs - xa)
+                ab = to_s(xref[nd[1]] + u[gid[nd[1]]] - xa)
+                ac = to_s(xref[nd[2]] + u[gid[nd[2]]] - xa)
+                vv, ww, region = closest_bary(ap, ab, ac)
+                d = ap - vv * ab - ww * ac
+                d2 = wp.dot(d, d)
+                limit = par[1] + f_list[f]
+                if d2 > limit * limit:
+                    continue
+                if near_self == 1:
+                    if d2 < own_d2 or (d2 == own_d2 and f < own):
+                        own = f
+                        own_d2 = d2
+                    continue
+                pos = count
+                if count < room:
+                    count += 1
                 else:
-                    real += 1
-            if dropped > 0 and cand_d[s, room - 1] <= keep2:
-                wp.atomic_add(stat, 3, 1)  # the list was too short to hold every facet that could become the nearest
-            if real > 0 and own >= 0 and own_d2 <= keep2:
-                cand[s, real] = -own - 2
+                    dropped += 1
+                    pos = room - 1
+                    if d2 > cand_d[s, pos] or (d2 == cand_d[s, pos] and f > cand[s, pos]):
+                        continue  # no nearer than everything kept
+                while pos > 0 and (cand_d[s, pos - 1] > d2 or (cand_d[s, pos - 1] == d2 and cand[s, pos - 1] > f)):
+                    cand[s, pos] = cand[s, pos - 1]
+                    cand_d[s, pos] = cand_d[s, pos - 1]
+                    pos -= 1
+                cand[s, pos] = f
+                cand_d[s, pos] = d2
+            if count > 0:
+                # While the lists hold, a node and a facet close in on each other by at most the reach, so a facet that is
+                # now further than the nearest one by more than twice the reach cannot become the nearest: leave it out.
+                keep = wp.sqrt(wp.min(cand_d[s, 0], own_d2)) + S(2.0) * par[1]
+                keep2 = keep * keep
+                real = wp.int32(0)
+                for slot in range(count):
+                    if cand_d[s, slot] > keep2:
+                        cand[s, slot] = -1
+                    else:
+                        real += 1
+                if dropped > 0 and cand_d[s, room - 1] <= keep2:
+                    wp.atomic_add(stat, 3, 1)  # the list was too short to hold every facet that could become the nearest
+                if real > 0 and own >= 0 and own_d2 <= keep2:
+                    cand[s, real] = -own - 2
+
+        return build_candidates
+
+    candidate_kernels = {beside: candidates_kernel(beside) for beside in (False, True)}
+    build_candidates = candidate_kernels[False]
 
     @wp.kernel(enable_backward=False, module=mod)
     def snapshot(gid: wp.array(dtype=wp.int32), u: wp.array(dtype=wp.vec3d), always: int, stat: wp.array(dtype=wp.int32), ub: wp.array(dtype=wp.vec3d)):
@@ -727,6 +751,7 @@ def kernels(dtype: str) -> SimpleNamespace:
         to_s=to_s, to_d=to_d, closest_bary=closest_bary, to_fixed=to_fixed, friction=friction,
         pair_forces=pair_forces, wall_forces=wall_forces, finish=finish, fold=fold,
         speed_max=speed_max, set_reach=set_reach, facet_bounds=facet_bounds, build_candidates=build_candidates,
+        candidate_kernels=candidate_kernels,
         snapshot=snapshot, pair_report=pair_report, wall_report=wall_report, impulse_max=impulse_max, impulse_sum=impulse_sum,
         inside_tets=inside_tets, surface_distance=surface_distance,
     )

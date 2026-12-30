@@ -153,12 +153,14 @@ class SurfacePair:
     friction: float = 0.0  # Coulomb coefficient
     penalty: float | None = None  # overrides ContactOptions.penalty
     two_pass: bool = True  # False: only the nodes of a are tested, against the facets of b
-    #: One surface against itself only: CAD faces beside it that other pairs hold (general contact next to named pairs). The
-    #: nodes on them, which are the nodes of this surface along its border with them, are tested in their own pair alone. Where
-    #: such a face was taken out the surface is open, and a border node is found behind the side faces of the part it rests on
-    #: (measured: a steel block on a softer one of the same outline, 28 N of its 624 N weight went through the side faces).
-    #: Contact at points needs no such rule and does not read this: its points lie inside the triangles, none on a border.
-    left_out: Sequence[int] = ()
+    #: One surface against itself only (general contact next to named pairs): the two face sets ``(faces_a, faces_b)`` of
+    #: each pair beside it. The surface keeps every face, so it stays closed and any other part meets the faces of a pair as
+    #: it meets any face. What it leaves to a pair: a node of this surface on a face of one side (contact at points: a point
+    #: of a triangle of that face) is not tested here against the part of the mesh the other side lies on. The pair holds it
+    #: there, and held twice it would be pushed twice. That goes for the whole of that part, not only for the pair's faces: a
+    #: node on the rim of a pair's face is otherwise found behind the side faces of the part it rests on (measured: a steel
+    #: block on a softer one of the same outline, 28 N of its 624 N weight went through the side faces).
+    beside: Sequence[tuple[Sequence[int], Sequence[int]]] = ()
 
 
 @dataclass(frozen=True)
@@ -219,8 +221,10 @@ class ContactReport:
     notes: list[str] = field(default_factory=list)
     scheme: str = DEFAULT_SCHEME
     #: The pairs of one surface against itself (general contact), each ``{"pair": index, "n_parts": parts of the mesh it lies on,
-    #: "parts": the body ids of each of them, "why_not": ""}``. With ``parts`` its force is recorded part by part (``part_rows``);
-    #: without, ``why_not`` says why it is not.
+    #: "parts": the body ids of each of them, "why_not": "", "left_to_pairs": [...]}``. With ``parts`` its force is recorded
+    #: part by part (``part_rows``); without, ``why_not`` says why it is not. ``left_to_pairs``: what the surface leaves to the
+    #: pairs beside it (``SurfacePair.beside``), each ``{"beside": index into beside, "faces": CAD faces of this surface on one
+    #: side of that pair, "bodies": the body ids of each part their nodes are not tested against here}``.
     self_surfaces: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -272,6 +276,17 @@ def _vector(values, what: str) -> np.ndarray:
 
 #: The node of a six-node triangle that is nearest to each of its contact points (by the size of its shape function).
 NEAREST_NODE = np.abs(tri6_shape(contact_points())).argmax(axis=1)
+
+
+def _lists(keys: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For each of ``keys``: the second entries of the ``rows`` (n, 2) that begin with it. Returns how many each key has, and
+    all of them one key after the other."""
+    rows = np.unique(np.asarray(rows, dtype=np.int64).reshape(-1, 2), axis=0)
+    keys = np.asarray(keys, dtype=np.int64)
+    start = np.searchsorted(rows[:, 0], keys, side="left")
+    counts = np.searchsorted(rows[:, 0], keys, side="right") - start
+    within = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
+    return counts.astype(np.int32), rows[np.repeat(start, counts) + within, 1]
 
 
 def part_rows(report: Any) -> tuple[list[tuple[int, list[int], list[int]]], list[tuple[int, list[int]]]]:
@@ -336,6 +351,9 @@ class ExplicitContact:
         f_nodes, f_group, f_height, f_size, f_tri, f_flag, f_list, f_sag = [], [], [], [], [], [], [], []
         s_node, s_pair, s_target, s_sign = [], [], [], []
         excl_counts, excl_items = [], []
+        skip_counts, skip_items = [], []  # per node (points: per triangle) the parts it is not tested against: ``SurfacePair.beside``
+        left_said: dict[int, list[dict[str, Any]]] = {}
+        node_part = part_labels(mesh)[1] if any(pair.faces_b is None for pair in pairs) else None
         pair_pen, pair_mu = [], []
         points = options.scheme == "points"
         seen, tested_by, m_flag, pair_two, rate_a, rate_b = [], [], [], [], [], []  # scheme "points": the triangles of each side
@@ -365,10 +383,11 @@ class ExplicitContact:
                     )
                 sides.append((tri_b, nodes_b, 2 * p + 1))
             pair_two.append(int(pair.faces_b is None or pair.two_pass))
-            if pair.left_out and pair.faces_b is not None:
-                raise InputError(f"{what}: left_out is for one surface against itself (faces_b left out)")
-            # nodes of this surface that lie on a face another pair holds (contact at nodes only)
-            border = np.unique(mesh.tris[face_triangles(mesh, pair.left_out, f"{what}, left_out")]) if pair.left_out else np.zeros(0, np.int64)
+            if pair.beside and pair.faces_b is not None:
+                raise InputError(f"{what}: beside is for one surface against itself (faces_b left out)")
+            left = self._left_to_pairs(mesh, pair, tri_a, node_part, what) if pair.beside else None
+            if left is not None:
+                left_said[p] = left.said
             for side, (tri, nodes, group) in enumerate(sides):
                 is_self = pair.faces_b is None
                 if points:
@@ -387,6 +406,9 @@ class ExplicitContact:
                         s_pair.append(np.full(len(tri) * POINTS, p, np.int32))
                         s_target.append(np.full(len(tri) * POINTS, tested_by[-1][2], np.int32))
                         s_sign.append(np.full(len(tri) * POINTS, tested_by[-1][3], np.int32))
+                        counts, items = _lists(tri, left.tri_rows) if left is not None else (np.zeros(len(tri), np.int32), np.zeros(0, np.int64))
+                        skip_counts.append(counts)
+                        skip_items.append(items)
                 tested = is_self or side == 1 or pair.two_pass  # are the facets of this side tested by any node?
                 if tested:
                     facets = facets_of(mesh, tri)
@@ -399,8 +421,10 @@ class ExplicitContact:
                     f_sag.append(facets.sag)
                     f_list.append(neighbour_depth(facets.nodes, options.max_penetration * facets.height, nn))
                 if not points and (is_self or side == 0 or pair.two_pass):
-                    nodes = np.setdiff1d(nodes, border) if len(border) else nodes
                     s_node.append(nodes)
+                    counts, items = _lists(nodes, left.node_rows) if left is not None else (np.zeros(len(nodes), np.int32), np.zeros(0, np.int64))
+                    skip_counts.append(counts)
+                    skip_items.append(items)
                     s_pair.append(np.full(len(nodes), p, np.int32))
                     s_target.append(np.full(len(nodes), group if is_self else 2 * p + 1 - side, np.int32))
                     s_sign.append(np.full(len(nodes), 1 if side == 0 else -1, np.int32))
@@ -427,6 +451,11 @@ class ExplicitContact:
         if excl_counts:
             np.cumsum(cat(excl_counts, np.int64), out=excl_off[1:])
         excl_items = cat(excl_items, np.int64)
+        skip_items = cat(skip_items, np.int32)
+        self.beside = bool(len(skip_items))  # is anything left to pairs beside one surface against itself?
+        skip_off = np.zeros(2, np.int32)
+        if self.beside:
+            skip_off = np.concatenate([[0], np.cumsum(cat(skip_counts, np.int64))]).astype(np.int32)
         self.nf, self.ns = len(f_nodes), len(s_node)
 
         surface_nodes = np.unique(mesh.tris)
@@ -509,6 +538,13 @@ class ExplicitContact:
         self.s_sign = arr(s_sign if self.ns else np.zeros(1, np.int32), wp.int32)
         self.excl_off = arr(excl_off if self.ns else np.zeros(2, np.int32), wp.int32)
         self.excl_node = arr(compact(excl_items) if len(excl_items) else np.zeros(1, np.int32), wp.int32)
+        # one surface against itself beside other pairs: the parts each node (points: each triangle) is not tested against, and
+        # the part every facet lies on. Read by the search kernels made with ``beside`` only.
+        self.skip_off = arr(skip_off, wp.int32)
+        self.skip_part = arr(skip_items if self.beside else np.zeros(1, np.int32), wp.int32)
+        self.f_mesh_part = arr(node_part[f_nodes[:, 0]].astype(np.int32) if self.beside else np.zeros(1, np.int32), wp.int32)
+        self._skip = (skip_off, skip_items) if self.beside else None
+        self._tet_part = node_part[mesh.tets[:, 0]] if self.beside else None  # let go of after the start check
         self.p_kfac = arr((np.array(pair_pen) * omega2).astype(npf) if pairs else np.zeros(1, npf), S)
         self.p_mu = arr(np.array(pair_mu, npf) if pairs else np.zeros(1, npf), S)
         self.p_kt = arr(np.full(max(len(pairs), 1), kt, npf), S)
@@ -584,7 +620,7 @@ class ExplicitContact:
             contact_stiffness = np.concatenate(stiffness) if stiffness else None
 
         # one surface against itself: its force part by part
-        split = self._split_by_parts(mesh, self_spans, s_node, f_nodes, f_group)
+        split = self._split_by_parts(mesh, self_spans, s_node, f_nodes, f_group, node_part, left_said)
         self._spans, self.n_rows = split.spans, len(split.between) + len(split.within)
         self._between, self._within = np.array(split.between, np.int64), np.array(split.within, np.int64)
         if self.n_rows:
@@ -654,29 +690,58 @@ class ExplicitContact:
         if self.ns:
             self.s_hit.fill_(-1)
         self._start(u0)
-        del self._mesh, self._f_nodes, self._f_group, self._s_target, self._f_sag
+        del self._mesh, self._f_nodes, self._f_group, self._s_target, self._f_sag, self._tet_part
 
     # ---------------------------------------------------------------- one surface against itself, part by part
+    @staticmethod
+    def _left_to_pairs(mesh: Mesh, pair: SurfacePair, tri: np.ndarray, node_part: np.ndarray, what: str) -> SimpleNamespace:
+        """What one surface against itself (its mesh triangles: ``tri``) leaves to the pairs beside it (``SurfacePair.beside``).
+
+        For each side of each of those pairs: the nodes of this surface on the faces of that side are not tested against the
+        parts of the mesh the other side lies on. Returns ``node_rows`` (mesh node, part) and ``tri_rows`` (mesh triangle,
+        part) of all that is left out so, and ``said``: a line per side for the report (``ContactReport.self_surfaces``).
+        """
+        on_surface = np.zeros(mesh.n_tris, dtype=bool)
+        on_surface[tri] = True
+        here = np.unique(node_part[mesh.tris[tri, 0]])  # the parts this surface lies on
+        part_of_tet = node_part[mesh.tets[:, 0]]
+        node_rows, tri_rows, said = [np.zeros((0, 2), np.int64)], [np.zeros((0, 2), np.int64)], []
+        for k, sides in enumerate(pair.beside):
+            if len(sides) != 2:
+                raise InputError(f"{what}: beside[{k}] must be the two face sets of a pair, (faces_a, faces_b)")
+            found = [face_triangles(mesh, faces, f"{what}, beside[{k}], side {name}") for faces, name in zip(sides, "ab", strict=True)]
+            for mine, other in ((found[0], found[1]), (found[1], found[0])):
+                mine = mine[on_surface[mine]]
+                parts = np.intersect1d(node_part[mesh.tris[other, 0]], here)
+                if not mine.size or not parts.size:
+                    continue  # that side has no face on this surface, or the other side lies on no part of it: nothing to leave
+                nodes = np.unique(mesh.tris[mine])
+                node_rows.append(np.stack(np.meshgrid(nodes, parts, indexing="ij"), axis=-1).reshape(-1, 2))
+                tri_rows.append(np.stack(np.meshgrid(mine, parts, indexing="ij"), axis=-1).reshape(-1, 2))
+                said.append({"beside": k, "faces": [int(face) for face in np.unique(mesh.tri_face[mine])],
+                             "bodies": [sorted({int(b) for b in mesh.tet_body[part_of_tet == part]}) for part in parts]})
+        return SimpleNamespace(node_rows=np.concatenate(node_rows), tri_rows=np.concatenate(tri_rows), said=said)
+
     def _split_by_parts(self, mesh: Mesh, spans: list[tuple[int, int, int]], s_node: np.ndarray, f_nodes: np.ndarray,
-                        f_group: np.ndarray) -> SimpleNamespace:
+                        f_group: np.ndarray, node_part: np.ndarray | None, left_said: dict[int, list[dict[str, Any]]]) -> SimpleNamespace:
         """The rows in which the force of each surface against itself is summed part by part (``contact_part_kernels``).
 
         A part is a group of elements that shares no node with the rest of the mesh (``part_labels``): one body, or bodies
         that are joined. A surface on two parts or more, up to ``MAX_SPLIT_PARTS``, gets a row per pair of its parts and a
-        row per part for the contacts of that part with itself. ``spans``: (pair, first entry, entries) of each surface.
+        row per part for the contacts of that part with itself. ``spans``: (pair, first entry, entries) of each surface;
+        ``node_part``: the part of every node; ``left_said``: per pair, what it leaves to the pairs beside it (for the report).
         Returns, for the device, ``s_key`` and ``s_part`` per entry, ``f_part`` per facet and the table ``row_of``; for the
         record, the rows of the pairs of parts (``between``) and of the single parts (``within``); the entries the kernel
         runs over (``spans``); and what the report says of each surface (``surfaces``).
         """
         out = SimpleNamespace(s_key=np.zeros(max(len(s_node), 1), np.int32), s_part=np.zeros(max(len(s_node), 1), np.int32),
                               f_part=np.zeros(max(len(f_nodes), 1), np.int32), row_of=[], between=[], within=[], spans=[], surfaces=[])
-        node_part = part_labels(mesh)[1] if spans else None
         rows = 0
         for p, first, count in spans:
             mine, facets = slice(first, first + count), np.flatnonzero(f_group == 2 * p)
             here = np.unique(np.concatenate([node_part[s_node[mine]], node_part[f_nodes[facets, 0]]]))
             n = len(here)
-            said: dict[str, Any] = {"pair": p, "n_parts": n, "parts": [], "why_not": ""}
+            said: dict[str, Any] = {"pair": p, "n_parts": n, "parts": [], "why_not": "", "left_to_pairs": left_said.get(p, [])}
             out.surfaces.append(said)
             if n < 2:
                 said["why_not"] = "the surface lies on one part: it can only touch itself, and that is no force between two parts"
@@ -837,16 +902,22 @@ class ExplicitContact:
         if not near.size:
             return []
         slack = 4.0e-7 * np.abs(x0).max()  # what float32 rounding can move a box
-        bvh = wp.Bvh(wp.array((lo[near] - slack).astype(np.float32), dtype=wp.vec3, device=dev),
-                     wp.array((hi[near] + slack).astype(np.float32), dtype=wp.vec3, device=dev))
-        body = wp.zeros(len(entries), dtype=wp.int32, device=dev)
-        wp.launch(k.inside_tets, dim=len(entries), device=dev, inputs=[
-            bvh.id, wp.array(places, dtype=wp.vec3d, device=dev),
-            wp.array(np.full(len(nodes), -1, np.int32) if self.points else nodes.astype(np.int32), dtype=wp.int32, device=dev),
-            wp.array(node_body[nodes], dtype=wp.int32, device=dev), wp.array(corner[near], dtype=wp.vec3d, device=dev),
-            wp.array(mesh.tets[near][:, :4].astype(np.int32), dtype=wp.int32, device=dev),
-            wp.array(mesh.tet_body[near].astype(np.int32), dtype=wp.int32, device=dev), INSIDE_TOLERANCE, body])
-        inside = body.numpy()
+        inside = np.zeros(len(entries), np.int32)
+        for pick, leave in self._asked_apart(entries):
+            # the entries ``pick`` against the tetrahedra near them, without those of the parts ``leave``
+            use = near[~np.isin(self._tet_part[near], leave)] if len(leave) else near
+            if not use.size or not pick.size:
+                continue
+            bvh = wp.Bvh(wp.array((lo[use] - slack).astype(np.float32), dtype=wp.vec3, device=dev),
+                         wp.array((hi[use] + slack).astype(np.float32), dtype=wp.vec3, device=dev))
+            body = wp.zeros(len(pick), dtype=wp.int32, device=dev)
+            wp.launch(k.inside_tets, dim=len(pick), device=dev, inputs=[
+                bvh.id, wp.array(places[pick], dtype=wp.vec3d, device=dev),
+                wp.array(np.full(len(pick), -1, np.int32) if self.points else nodes[pick].astype(np.int32), dtype=wp.int32, device=dev),
+                wp.array(node_body[nodes[pick]], dtype=wp.int32, device=dev), wp.array(corner[use], dtype=wp.vec3d, device=dev),
+                wp.array(mesh.tets[use][:, :4].astype(np.int32), dtype=wp.int32, device=dev),
+                wp.array(mesh.tet_body[use].astype(np.int32), dtype=wp.int32, device=dev), INSIDE_TOLERANCE, body])
+            inside[pick] = body.numpy()
         out: list[dict[str, Any]] = []
         far = float(np.linalg.norm(x0.max(axis=0) - x0.min(axis=0))) * 1.01
         target, facet_body = self._s_target[entries], mesh.tet_body[mesh.tri_tet[self._f_tri]]
@@ -867,6 +938,20 @@ class ExplicitContact:
                             "against": f"body {int(inside[i])}, nearest CAD face {face} (contact pair {p})", "pair": p, "face": face,
                             "beyond_cutoff": True})
         return out
+
+    def _asked_apart(self, entries: np.ndarray) -> list[tuple[np.ndarray, tuple[int, ...]]]:
+        """The ``entries`` in groups that are not tested against the same parts (``SurfacePair.beside``): (positions in
+        ``entries``, those parts). One group of all of them where no surface has pairs beside it."""
+        if self._skip is None:
+            return [(np.arange(len(entries)), ())]
+        offsets, parts = self._skip
+        unit = entries // POINTS if self.points else entries  # the lists are per triangle with contact at points
+        listed = offsets[unit + 1] > offsets[unit]
+        groups: dict[tuple[int, ...], list[int]] = {}
+        for position in np.flatnonzero(listed):  # the few on a face of a pair
+            u = unit[position]
+            groups.setdefault(tuple(int(part) for part in parts[offsets[u]:offsets[u + 1]]), []).append(int(position))
+        return [(np.flatnonzero(~listed), ()), *((np.array(positions), leave) for leave, positions in groups.items())]
 
     # ---------------------------------------------------------------- the calls of the step loop
     def begin_chunk(self, u, v, dt: float, n: int) -> None:
@@ -898,14 +983,16 @@ class ExplicitContact:
         wp, k, dev = self.wp, self.k, self.dev
         if self.points:
             wp.launch(
-                self.pk.build_point_lists, dim=self.ns, device=dev,
-                inputs=[self.bvh.id, self.sec.nodes, self.e_target, self.e_self, self.q_xy, self.f_nodes, self.f_group, self.f_list,
+                self.pk.point_list_kernels[self.beside], dim=self.ns, device=dev,
+                inputs=[self.bvh.id, self.sec.nodes, self.e_target, self.e_self, self.skip_off, self.skip_part, self.f_mesh_part, self.q_xy,
+                        self.f_nodes, self.f_group, self.f_list,
                         self.prim.nodes, self.xref, self.gid, u, self.par, NORMAL_CONE, always, self.cand, self.cand_d, self.stat],
             )
         else:
             wp.launch(
-                k.build_candidates, dim=self.ns, device=dev,
-                inputs=[self.bvh.id, self.s_cn, self.s_target, self.excl_off, self.excl_node, self.f_nodes, self.f_group, self.f_list,
+                k.candidate_kernels[self.beside], dim=self.ns, device=dev,
+                inputs=[self.bvh.id, self.s_cn, self.s_target, self.excl_off, self.excl_node, self.skip_off, self.skip_part, self.f_mesh_part,
+                        self.f_nodes, self.f_group, self.f_list,
                         self.xref, self.gid, u, self.par, always, self.cand, self.cand_d, self.stat],
             )
         wp.launch(k.snapshot, dim=self.ncn, inputs=[self.gid, u, always, self.stat, self.ub], device=dev)
