@@ -136,7 +136,8 @@ def fin_channel_friction(reynolds: float, diameter_over_length: float, aspect: f
 
     The two formulas are not in order for very short fins: below about 6 hydraulic diameters of length (5.9 for
     flat channels, 5.5 for square ones) the turbulent value at Re 4000 is less than the laminar one at 2300, and
-    the friction then falls across the range. ``heat_sink_estimate`` flags an answer that lies there.
+    the friction then falls across the range. ``heat_sink_estimate`` flags an answer that lies there, and
+    ``fan_operating_point`` a point that it finds where the pressure drop falls.
     """
     low, high = corr.LAMINAR_DUCT_LIMIT, corr.TURBULENT_DUCT_LIMIT
     if reynolds <= low:
@@ -692,6 +693,9 @@ def fan_operating_point(
     cross more than once (a fan with a stall dip) the stable crossing at the highest flow is returned, with a flag.
     A second flag says so when the system curve falls with rising flow between the crossings: the cause can then be
     the system and not the fan (``fin_channel_friction`` of very short fins does that between Re 2300 and 4000).
+    However often they cross, a flag says so when the system curve falls with rising flow at the point that is
+    returned (from one step of the search below it, or to one step above it): the point is then found on a curve that
+    no real resistance has.
     ``max_flow`` bounds the search and is needed only when both curves are functions.
     """
     fan, fan_end = _as_curve(fan_curve, "fan")
@@ -723,7 +727,10 @@ def fan_operating_point(
             flags.append(f"between the crossings the system loses less pressure as the flow rises ({grid[falls[0]]:.4g} to {grid[falls[-1] + 1]:.4g} m^3/s): "
                          "the curves can cross more than once because of that, without a stall of the fan")
     step = grid[1] - grid[0]
+    p = load(q)
+    if p < load(max(q - step, 0.0)) or load(min(q + step, grid[-1])) < p:  # whatever the number of crossings
+        flags.append("the system loses less pressure as the flow rises at this point: a real resistance loses more at a higher flow, "
+                     "so the system curve is not reliable here, and neither is the point found on it")
     if fan(min(q + step, grid[-1])) > fan(max(q - step, 0.0)):
         flags.append("the fan curve rises with flow here: the operating point is in the fan's unstable (stall) region")
-    p = load(q)
     return OperatingPoint(float(q), float(p), float(q * p), tuple(flags))

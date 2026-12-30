@@ -391,6 +391,72 @@ def test_a_fan_that_meets_falling_fins_more_than_once_is_not_blamed_for_a_stall(
     assert on_fins.flags == ("the curves cross more than once: the fan can settle at a lower flow (stall)",)
 
 
+STALL = "the curves cross more than once: the fan can settle at a lower flow (stall)"
+#: What ``fan_operating_point`` says of a point that it finds where the system curve falls.
+FALLS_HERE = ("the system loses less pressure as the flow rises at this point: a real resistance loses more at a higher flow, "
+              "so the system curve is not reliable here, and neither is the point found on it")
+
+
+def test_a_fan_that_meets_falling_fins_once_is_told_that_the_point_is_not_reliable():
+    """A straight fan line meets the short heat sink once, between Re 2300 and 4000, where its pressure drop falls from
+    1.5963 to 1.4421 Pa. Before, such a point came without a word: a falling system was only looked for where the curves
+    cross more than once. Measured: the line from 10 Pa to 0.00375 m^3/s meets the fins at 0.0031598 m^3/s and 1.5739 Pa
+    (Re 2439), the line from 4 Pa to 0.0065 m^3/s at 0.0040853 m^3/s and 1.4859 Pa (Re 3153)."""
+    short, entering = short_sink(), air(293.15, 101325.0)
+
+    def fins(flow):
+        return heat_sink_pressure_drop(short, flow, entering)
+
+    for line, flow, pressure in (([(0.0, 10.0), (0.00375, 0.0)], 0.0031598, 1.5739), ([(0.0, 4.0), (0.0065, 0.0)], 0.0040853, 1.4859)):
+        point = fan_operating_point(line, fins)
+        assert point.flow_rate == pytest.approx(flow, rel=1e-4) and point.pressure == pytest.approx(pressure, rel=1e-4)
+        assert point.flags == (FALLS_HERE,)
+        assert fins(1.001 * point.flow_rate) < point.pressure < fins(0.999 * point.flow_rate)  # less pressure for more air
+    # A line through the pressure drop of the fins at a chosen Reynolds number: 5 times that pressure at no flow, none at 1.25
+    # times that flow. One step of the search is then 1.4 in Re at Re 2300 and 2.5 at Re 4000 (measured), and a point one in Re
+    # inside either end of the falling stretch is told, one outside it is not.
+    said = {}
+    for Re in (1500, 2299, 2301, 3000, 3999, 4001, 6000):
+        flow = at_reynolds(short, Re, entering)
+        point = fan_operating_point([(0.0, 5.0 * fins(flow)), (1.25 * flow, 0.0)], fins)
+        assert point.flow_rate == pytest.approx(flow, rel=1e-11)  # the search stops within 1e-12 of the flow; measured: at most 2.2e-16
+        said[Re] = point.flags
+    assert said == {Re: ((FALLS_HERE,) if 2300 < Re < 4000 else ()) for Re in said}
+    # the fins of the other tests lose more pressure at every higher flow: nothing is said at Re 3000 (14.07 Pa at 0.011244 m^3/s, measured)
+    sink = plain_sink()
+    flow = at_reynolds(sink, 3000, entering)
+    rising = fan_operating_point([(0.0, 5.0 * heat_sink_pressure_drop(sink, flow, entering)), (1.25 * flow, 0.0)], lambda q: heat_sink_pressure_drop(sink, q, entering))
+    assert rising.flow_rate == pytest.approx(flow, rel=1e-11) and rising.flags == ()
+
+
+def test_a_fan_that_meets_falling_fins_three_times_and_settles_where_they_fall_is_told_all_of_it():
+    """The cautions do not stand in for each other. This fan falls steeply, runs flat and falls again, all between Re 2300
+    and 4000 of the short heat sink: it meets the fins at 0.0029385 (Re 2268, stable), 0.0039591 (Re 3055, not stable) and
+    0.0046941 m^3/s (Re 3623, stable), as measured on 200001 points. The highest stable crossing is returned, and it lies
+    where the pressure drop of the fins falls."""
+    short, entering = short_sink(), air(293.15, 101325.0)
+    fan = [(0.0, 4.0), (0.0034, 1.50), (0.0044, 1.49), (0.0049, 1.40), (0.0058, 0.0)]
+    point = fan_operating_point(fan, lambda flow: heat_sink_pressure_drop(short, flow, entering))
+    assert point.flow_rate == pytest.approx(0.0046941, rel=1e-4) and point.pressure == pytest.approx(1.4535, rel=1e-4)
+    assert point.flags == (STALL, "between the crossings the system loses less pressure as the flow rises (0.002981 to 0.004695 m^3/s): "
+                                  "the curves can cross more than once because of that, without a stall of the fan", FALLS_HERE)
+
+
+def test_a_system_that_falls_only_outside_the_crossings_is_not_given_as_their_cause():
+    """'Between the crossings' is what the second caution of a fan that crosses more than once looks at. A fan with a stall
+    dip crosses each of these two systems three times, where both rise; one system falls before the first crossing and
+    one after the last. Looked for over the whole curve, the fall would be given as the cause of the crossings."""
+    dip = [(0.0, 60.0), (0.002, 35.0), (0.004, 45.0), (0.006, 40.0), (0.01, 0.0)]
+    # falls from 0.0005 to 0.001 m^3/s; the curves cross at 0.00186, 0.00264 and 0.00609 m^3/s (measured on the search grid)
+    before = [(0.0, 0.0), (0.0005, 20.0), (0.001, 15.0), (0.002, 36.5), (0.006, 39.5), (0.012, 80.0)]
+    # falls from 0.008 to 0.009 m^3/s; the curves cross at 0.00166, 0.00259 and 0.00608 m^3/s
+    after = [(0.0, 30.0), (0.002, 36.5), (0.006, 39.5), (0.008, 60.0), (0.009, 50.0), (0.012, 80.0)]
+    for system, flow, pressure in ((before, 0.006094, 39.631), (after, 0.006077, 39.700)):
+        point = fan_operating_point(dip, system)
+        assert point.flow_rate == pytest.approx(flow, rel=1e-3) and point.pressure == pytest.approx(pressure, rel=1e-4)
+        assert point.flags == (STALL,)
+
+
 def test_a_fan_settles_at_a_flow_that_moves_smoothly_through_the_change():
     """Straight fan lines from p0 at no flow to nothing at 0.03 m^3/s, p0 from 10 to 60 Pa in steps of 0.1 Pa: the flow at
     which each meets the fins goes from Re 1830 to Re 4637. Before the blend the system curve fell by a third at Re 2300,
