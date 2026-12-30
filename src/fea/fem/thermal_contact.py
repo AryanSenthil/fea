@@ -1095,6 +1095,8 @@ class ThermalContact:
     #: than the mean the shallowest element at the interface is, and how flat the elements of the coarser side are.
     shallowest: float = 1.0
     flat: float = 0.0
+    #: Faces that the contact of the study names and of which no area lies against the other side (``idle_faces``).
+    idle: tuple[int, ...] = ()
 
     @property
     def K(self) -> sp.csr_matrix:
@@ -1180,7 +1182,7 @@ def _gap_text(largest: float, share: float) -> str:
 
 
 def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[int] | None = None, faces_b: Sequence[int] | None = None, *,
-                    touching: bool = False) -> tuple[str, str, str] | None:
+                    touching: bool = False, found: list[Interface] | None = None) -> tuple[str, str, str] | None:
     """Why the heat across one contact cannot be worked out, as (code, what is wrong with it, hint), or None.
 
     The second entry goes on after the name of the contact ("contact 0 ..."). Without the mesh only the contact itself
@@ -1194,7 +1196,9 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
       stack): heat inside a body is conducted by its elements (``contact_same_body``).
     * A contact that can part (frictionless or frictional) has no perfect thermal contact: it must give a
       conductance (``contact_conductance_missing``). This is all that can be said without the mesh.
-    * With ``touching``: ``contact_faces_apart``, or ``contact_faces_covered`` when another part lies between.
+    * With ``touching``: ``contact_faces_apart``, or ``contact_faces_covered`` when another part lies between. The
+      interface that was worked out for this is appended to ``found``, for a caller that goes on with it
+      (``faces_remarks``).
     """
     missing = None
     if contact.kind != "bonded" and contact.conductance is None:
@@ -1244,6 +1248,8 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
         return missing
     if touching and common < smaller:
         face = find_interface(mesh, faces_a, faces_b)
+        if found is not None:
+            found.append(face)
         if not face.touches:
             return _apart(face)
     return None
@@ -1339,6 +1345,27 @@ def perfect_basis(mesh: Mesh, materials: dict[int, Material], interface: Interfa
     return value, shallowest, value * width / k / PERFECT_CONTACT_FACTOR
 
 
+def idle_faces(mesh: Mesh, faces_a: Sequence[int], faces_b: Sequence[int], interfaces: Sequence[Interface],
+               inner: np.ndarray | None = None) -> tuple[int, ...]:
+    """The faces a contact names of which no area lies against the other side: no heat crosses them.
+
+    A face counts when it is a surface with nodes of its own: one that lies inside a part (``inner_triangles``), or
+    whose nodes all belong to the other side (one mesh with it), is not listed. ``interfaces`` are those the contact
+    is held as.
+    """
+    inner = inner_triangles(mesh) if inner is None else inner
+    out = []
+    for ids, others, side in ((faces_a, faces_b, "tri_a"), (faces_b, faces_a, "tri_b")):
+        other_nodes = mesh.face_nodes([int(i) for i in others])
+        met = {int(f) for face in interfaces for f in np.unique(mesh.tri_face[getattr(face, side)])}
+        for f in ids:
+            tri = mesh.face_tris([int(f)])
+            own = tri[~inner[tri] & ~np.isin(mesh.tris[tri], other_nodes).all(axis=1)]
+            if own.size and int(f) not in met:
+                out.append(int(f))
+    return tuple(sorted(set(out)))
+
+
 def _by_body(mesh: Mesh, materials: dict[int, Material], face: Interface, tri_a: np.ndarray,
              tri_b: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]] | None:
     """The two sides of an interface sorted into pairs of bodies, when the bodies of a side do not conduct alike.
@@ -1411,9 +1438,10 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
         perfect = c.conductance is None
         sides = _by_body(mesh, materials, whole, tri_a, tri_b) if perfect else None
         found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label, inner) for a, b in sides) if face.touches]
+        idle = idle_faces(mesh, ids_a, ids_b, found, inner)
         for face in found:
             value, shallowest, flat = perfect_basis(mesh, materials, face) if perfect else (float(c.conductance), 1.0, 0.0)
-            contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found), shallowest, flat))
+            contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found), shallowest, flat, idle))
         if len(found) > 1:
             notes.append(f"contact {k} (bonded, no conductance given) joins bodies that differ in conductivity or in the depth of their "
                          f"elements at the faces: it is held as {len(found)} interfaces, one per pair of bodies, each with the conductance "
@@ -1497,49 +1525,27 @@ def same_faces(contacts: Sequence[ThermalContact]) -> list[tuple[ThermalContact,
     return out
 
 
-def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, when: str = "") -> Check:
-    """What crossed each contact at these temperatures, and what the faces were found to do.
+def faces_remarks(interfaces: Sequence[tuple[str, Interface]], idle: Sequence[tuple[str, Sequence[int]]] = ()) -> list[str]:
+    """What the faces of contacts were found to do that is a warning, one sentence per kind; no temperatures needed.
 
-    Said without a warning: that less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other
-    side. Two faces that overlap in part (a lap joint, a strip across a block) are like that with the right faces
-    named, and a CAD face cannot be named smaller; ``value`` is the least such share of the contacts.
-
-    A warning
-    * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
-    * when area of the faces named lies inside a part (two bodies share their nodes there) and is no surface;
-    * when the elements at a perfect contact are flat (``perfect_basis``) beyond ``FLAT_ELEMENTS_WARN``;
-    * when the faces are apart where they count as touching by more than round-off and more than the curved shape of
-      their triangles explains: whether they count then depends on the element size;
-    * when two contacts join the same faces.
-    ``when`` says which state the temperatures are, for a run in time (" at the end of the run").
+    ``interfaces`` are (the name of a contact, its interface), ``idle`` (the name of a contact, the faces it names of
+    which nothing lies against the other side, see ``idle_faces``). The check on the contacts of a run is made of
+    these sentences (``contact_check``), and the check before a run says the same ones.
     """
-    parts, doubts, lost, hidden, open_gaps, buried, flat = [], [], [], [], [], [], []
-    least = 1.0
-    for c in contacts:
-        face, row = c.interface, c.record(temperature)
-        best = max(face.share_a, face.share_b)
-        least = min(least, best)
-        parts.append(f"{c.name}: {row['heat']:.4g} W{when} from {_names(face.faces_a)} to {_names(face.faces_b)} over "
-                     f"{_area_text(face.area)} ({100.0 * face.share_a:.3g} % of the first, {100.0 * face.share_b:.3g} % of the second), at "
-                     f"{c.conductance:.4g} W/(m^2 K){' for perfect contact' if c.perfect else ''}; "
-                     f"{_gap_text(face.largest_gap, face.gap_share)}.")
-        if best < MATCHED_SHARE_WARN:
-            doubts.append(c.name)
+    lost, hidden, open_gaps, buried = [], [], [], []
+    for name, face in interfaces:
         if face.left_out > LEFT_OUT_ROUND_OFF * face.area:
-            lost.append(f"{_area_text(face.left_out)} of {c.name}, at least {_length_text(face.nearest_left_out)} apart")
+            lost.append(f"{_area_text(face.left_out)} of {name}, at least {_length_text(face.nearest_left_out)} apart")
         if face.screened > LEFT_OUT_ROUND_OFF * face.area:
-            hidden.append(f"{_area_text(face.screened)} of {c.name}")
+            hidden.append(f"{_area_text(face.screened)} of {name}")
         if face.open_share > GAP_ROUND_OFF:
-            open_gaps.append(f"{c.name} (up to {_length_text(face.largest_gap)})")
+            open_gaps.append(f"{name} (up to {_length_text(face.largest_gap)})")
         if face.inner_a + face.inner_b > 0.0:
-            buried.append(f"{_area_text(face.inner_a + face.inner_b)} of {c.name}")
-        if c.perfect and c.flat > FLAT_ELEMENTS_WARN:
-            flat.append(c)
-    said, remarks = [], []  # ``said`` is no warning
-    if doubts:
-        said.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side. "
-                    "That is so for faces that overlap in part; if more of them touches in the model, the faces named are not the ones "
-                    "that touch.")
+            buried.append(f"{_area_text(face.inner_a + face.inner_b)} of {name}")
+    unused = [f"{_names(ids)} of {name}" for name, ids in idle if len(ids)]
+    remarks = []
+    if unused:
+        remarks.append(f"Faces named in a contact lie against nothing of its other side, and no heat crosses them: {'; '.join(unused)}.")
     if lost:
         remarks.append(f"Area that faces the other side within reach of its triangles lies too far from it to count as touching, and "
                        f"passes no heat: {'; '.join(lost)}. If those faces touch in the model, the mesh is too coarse there.")
@@ -1552,6 +1558,47 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
     if buried:
         remarks.append(f"Area of the faces named lies inside a part, where two bodies share their nodes, and is no surface: "
                        f"{'; '.join(buried)}. Nothing lies against it, and it takes no part in the contact.")
+    return remarks
+
+
+def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, when: str = "") -> Check:
+    """What crossed each contact at these temperatures, and what the faces were found to do.
+
+    Said without a warning: that less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other
+    side. Two faces that overlap in part (a lap joint, a strip across a block) are like that with the right faces
+    named, and a CAD face cannot be named smaller; ``value`` is the least such share of the contacts.
+
+    A warning
+    * when a face that a contact names lies against nothing of the other side (``idle_faces``);
+    * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
+    * when area of the faces named lies inside a part (two bodies share their nodes there) and is no surface;
+    * when the elements at a perfect contact are flat (``perfect_basis``) beyond ``FLAT_ELEMENTS_WARN``;
+    * when the faces are apart where they count as touching by more than round-off and more than the curved shape of
+      their triangles explains: whether they count then depends on the element size;
+    * when two contacts join the same faces.
+    ``when`` says which state the temperatures are, for a run in time (" at the end of the run").
+    """
+    parts, doubts, flat = [], [], []
+    least = 1.0
+    for c in contacts:
+        face, row = c.interface, c.record(temperature)
+        best = max(face.share_a, face.share_b)
+        least = min(least, best)
+        parts.append(f"{c.name}: {row['heat']:.4g} W{when} from {_names(face.faces_a)} to {_names(face.faces_b)} over "
+                     f"{_area_text(face.area)} ({100.0 * face.share_a:.3g} % of the first, {100.0 * face.share_b:.3g} % of the second), at "
+                     f"{c.conductance:.4g} W/(m^2 K){' for perfect contact' if c.perfect else ''}; "
+                     f"{_gap_text(face.largest_gap, face.gap_share)}.")
+        if best < MATCHED_SHARE_WARN:
+            doubts.append(c.name)
+        if c.perfect and c.flat > FLAT_ELEMENTS_WARN:
+            flat.append(c)
+    said = []  # no warning
+    if doubts:
+        said.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side. "
+                    "That is so for faces that overlap in part; if more of them touches in the model, the faces named are not the ones "
+                    "that touch.")
+    idle = {c.index: c.idle for c in contacts}  # the interfaces of one contact of the study carry the same list
+    remarks = faces_remarks([(c.name, c.interface) for c in contacts], [(f"contacts[{index}]", ids) for index, ids in idle.items()])
     for c in flat:
         remarks.append(f"{_flat_text(c)} Give the contact a conductance, mesh the bodies with shared nodes, or use elements about as "
                        "deep as wide at the joint.")
@@ -1718,7 +1765,9 @@ __all__ = [
     "contact_refusal",
     "contact_records",
     "element_depth",
+    "faces_remarks",
     "find_interface",
+    "idle_faces",
     "inner_triangles",
     "parts_before_a_run",
     "parts_check",

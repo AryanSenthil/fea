@@ -357,6 +357,34 @@ def test_a_contact_between_two_faces_of_one_body_is_refused():
     assert tc.refusal(study([], [joints[0]])) is None  # without the mesh nothing shows it
 
 
+@pytest.mark.parametrize("lift", [0.003, 0.03])
+def test_a_face_named_in_a_contact_that_lies_against_nothing_is_said(lift):
+    """One contact names the bottoms of two parts. One lies on the block; the other is ``lift`` above it and has a
+    film of its own. Nothing crosses to that part: it stays at the 700 K of its own film (to 1.5e-14), and the check
+    on the contacts names its face. 3 mm above, the block's top still sees it within reach, and the area left out is
+    said as well; 30 mm above nothing was said at all, and the check passed."""
+    mesh = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), box_mesh((0.02, WIDTH, 0.01), (2, 5, 1), origin=(0.0, 0.0, LOWER)),
+                 box_mesh((0.02, WIDTH, 0.01), (2, 5, 1), origin=(0.03, 0.0, LOWER + lift))])
+    on_the_block, above = face(2, Z0), face(3, Z0)
+    conditions = [{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": T_FIXED},
+                  {"kind": "heat_flux", "faces": faces(face(2, Z1), face(3, Z1)), "flux": FLUX},
+                  {"kind": "convection", "faces": faces(face(3, Z1)), "coefficient": 50.0, "ambient_temperature": T_FIXED}]
+    joint = {"kind": "bonded", "faces_a": faces(JOINT[0]), "faces_b": faces(on_the_block, above), "conductance": CONDUCTANCE}
+    system = th.assemble_thermal(mesh, study(conditions, [joint]), {body: material(K_LOWER) for body in (1, 2, 3)})
+    T = th.solve_steady(system)
+    assert system.contacts[0].idle == (above,)
+    assert T[nodes_of(mesh, 3)].max() == pytest.approx(T_FIXED + FLUX / 50.0, rel=ROUND_OFF, abs=0.0)  # 700 K: its own film alone
+    check = tc.contact_check(system.contacts, T)
+    words = f"Faces named in a contact lie against nothing of its other side, and no heat crosses them: face {above} of contacts[0]."
+    assert check.status == "warn" and words in check.message
+    assert ("passes no heat: 10 cm^2 of contacts[0], at least 3 mm apart" in check.message) == (lift == 0.003)
+    assert tc.idle_faces(mesh, [JOINT[0]], [on_the_block, above], [system.contacts[0].interface]) == (above,)
+    # the same contact without that face has nothing to warn of
+    alone = th.assemble_thermal(mesh, study(conditions, [contact(JOINT[0], on_the_block, conductance=CONDUCTANCE)]),
+                                {body: material(K_LOWER) for body in (1, 2, 3)})
+    assert alone.contacts[0].idle == () and tc.contact_check(alone.contacts, th.solve_steady(alone)).status == "pass"
+
+
 def test_one_contact_over_two_joints_of_a_stack_is_refused_with_the_way_out():
     """Three slabs stacked, and ONE contact for both joints: the tops of slabs 1 and 2 against the bottoms of slabs 2
     and 3. Slab 2 has a face on both sides, and the two sides of one contact must belong to different bodies. The
