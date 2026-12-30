@@ -70,13 +70,20 @@ def test_a_face_that_lies_behind_touches_only_as_far_as_two_meshes_overlap():
     """The upper block sunk into the lower one. Behind, the limit is the same tenth of the triangle size (0.09 touches,
     0.11 does not) and also half the depth of the elements at the two faces: two sheets 1 mm thick, one element
     through, touch when they overlap by 0.4 mm and not by 0.6 mm, although both are far below a tenth of their 16.7 mm
-    triangles. That second limit is what keeps the two faces of a thin sheet apart."""
+    triangles. That second limit is what keeps the two faces of a thin sheet apart. The depth that counts is that of the
+    shallower of the two sides, whichever it is: a sheet of 1 mm against one of 3 mm touches at 0.4 mm of overlap and
+    not at 1 mm, which is less than half the depth of the deeper one."""
     near, far = between(lifted(-0.09 * COARSE_SIZE)), between(lifted(-0.11 * COARSE_SIZE))
     assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF) and far.area == 0.0
     thin = dict(lower=(3, 3, 1), upper=(4, 5, 1), heights=(0.001, 0.001))
     near, far = between(lifted(-0.4e-3, **thin)), between(lifted(-0.6e-3, **thin))
     assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF)
     assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF)
+    for heights in ((0.001, 0.003), (0.003, 0.001)):
+        unlike = dict(lower=(3, 3, 1), upper=(4, 5, 1), heights=heights)
+        near, far = between(lifted(-0.4e-3, **unlike)), between(lifted(-1.0e-3, **unlike))
+        assert (near.share_a, near.share_b) == pytest.approx((1.0, 1.0), rel=ROUND_OFF, abs=0.0)  # measured to 3.3e-16
+        assert far.area == 0.0 and far.left_out == pytest.approx(WIDTH**2, rel=ROUND_OFF, abs=0.0)  # measured to 2.0e-15
 
 
 def test_a_gap_that_counts_as_touching_is_stated_and_warned_of():

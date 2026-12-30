@@ -124,12 +124,30 @@ PARTNER_REACH = 0.1
 #: side, ``k / depth`` with the depth of the elements normal to the interface (``perfect_conductance``). What that
 #: costs is held by tests/fem/test_thermal_contact.py, which states the measured figures:
 #: * the temperature jump it leaves is the heat flux over that conductance: a 1/``PERFECT_CONTACT_FACTOR`` of the
-#:   temperature difference across one element at the interface;
+#:   temperature difference across an element of the mean depth at the interface. Where the elements of one body
+#:   are not all as deep, the jump is a larger share of the difference across the shallow ones, and the statement of
+#:   every result gives that share for its own mesh. Bodies of one side with elements of unlike depth get a
+#:   conductance each: a sheet of 0.5 mm beside a block of 20 mm under one contact would otherwise be left with a
+#:   jump of a 24th of the difference across the sheet;
 #: * the condition number of the conduction matrix grows with it;
-#: * the error of a temperature field that is no polynomial stays within 1.25 times that of one mesh that shares its
-#:   nodes, for six pairs of conductivities (equal, and up to 400 to 1 either way) on two mesh sizes;
-#: * the value is a compromise: twice as much breaks that limit on one of those cases, and four tenths of it on another.
+#: * the error of a temperature field that is no polynomial is 1.00 to 1.10 times that of one mesh that shares its
+#:   nodes, for six pairs of conductivities (equal, and up to 400 to 1 either way) on the two meshes of the test and at
+#:   twice their divisions. It does not fall with the mesh as that of one mesh does: the jump falls with the element
+#:   size and the error of one mesh with nearly its cube, so at three times the divisions the ratio is 1.01 to 1.63
+#:   and at four times 1.16 to 2.68 (the error itself still falls);
+#: * elements that are flatter than wide at the interface are tied too stiffly, because the conductance is set by
+#:   their depth: with equal conductivities and elements 1.7, 3.3, 6.7 and 13 times as wide as deep the error is 1.07,
+#:   2.1, 3.8 and 6.4 times that of one mesh, and it grows as layers are added (0.49, 0.57, 0.79, 1.29 K). What counts
+#:   is the side with the wider triangles (``perfect_basis``): flat elements on the finer side alone did nothing in
+#:   the cases measured. The check on the contacts warns above ``FLAT_ELEMENTS_WARN``;
+#: * the value is a compromise: twice as much gives more than 1.25 times the error of one mesh on one of those cases,
+#:   and four tenths of it on another.
 PERFECT_CONTACT_FACTOR = 250.0
+#: Flatness of the elements at a perfect contact (``perfect_basis``; for two sides of one material: their width over
+#: their depth) above which the check on the contacts warns. Measured on ten pairs of conductivities and two pairs
+#: of meshes, as the error over that of one mesh: 0.99 to 1.39 up to a flatness of 1.25, 1.00 to 1.84 at 1.6 to 1.75,
+#: 1.55 to 2.6 at 2.4 to 2.5, and 2.9 to 9.3 at 10. A suggestion for the owner to review.
+FLAT_ELEMENTS_WARN = 2.0
 #: A cut piece smaller than this share of its triangle is rounding, and is left out.
 MIN_PIECE_SHARE = 1e-12
 #: Degree of the rule on a cut piece: exact for the product of two TRI6 shape functions on a flat piece.
@@ -141,6 +159,10 @@ PAIR_CHUNK = 100_000
 SEARCH_BLOCK = 20_000
 #: Pairs of a point and a piece of a nearer surface that are compared at a time.
 SCREEN_CHUNK = 50_000
+#: Depths of the elements at a perfect contact count as unlike beyond this share. Bodies of one side whose mean
+#: depths differ by more get a conductance each (``_by_body``), and the statement names the shallowest element of an
+#: interface when it is shallower than the mean by more.
+UNEVEN_DEPTH = 0.01
 #: A contact of which less than this share of both sides found a partner is reported with a warning.
 MATCHED_SHARE_WARN = 0.5
 #: Area of a contact that was left out, as a share of its conducting area, above which the check warns.
@@ -1056,8 +1078,9 @@ def touching_shares(mesh: Mesh, part: np.ndarray,
 class ThermalContact:
     """One contact of a study as the conduction equations hold it.
 
-    A bonded contact with no conductance whose side holds bodies of different conductivity is held as several of
-    these, one per pair of bodies, each with its own conductance (``pieces`` says how many).
+    A bonded contact with no conductance whose side holds bodies that differ in conductivity, or in the depth of
+    their elements at the interface, is held as several of these, one per pair of bodies, each with its own
+    conductance (``pieces`` says how many).
     """
 
     index: int  # position in ``StudySpec.contacts``
@@ -1066,6 +1089,10 @@ class ThermalContact:
     conductance: float  # W/(m^2 K), the value in the equations
     perfect: bool  # True: a bonded contact with no conductance given, held by ``perfect_conductance``
     pieces: int = 1  # interfaces that this contact of the study is held as
+    #: For perfect contact, what the conductance means on this mesh (``perfect_basis``): how many times shallower
+    #: than the mean the shallowest element at the interface is, and how flat the elements of the coarser side are.
+    shallowest: float = 1.0
+    flat: float = 0.0
 
     @property
     def K(self) -> sp.csr_matrix:
@@ -1090,7 +1117,9 @@ class ThermalContact:
         ``largest_gap_share`` the same as a share of the element size, to be read against ``gap_limit_share``.
         ``left_out`` (m^2) faces the other side within reach of its triangles and lies too far apart to count;
         ``screened`` (m^2) lies behind a nearer part; ``inside_a_part`` (m^2) of the faces named is no surface, because
-        two bodies share their nodes there.
+        two bodies share their nodes there. For perfect contact, ``jump_share`` is the temperature jump as a share of
+        the difference across the shallowest element at the interface, on the side that sets the conductance, and
+        ``flatness`` how flat the elements of the coarser side are (``perfect_basis``).
         """
         face = self.interface
         row: dict[str, Any] = {
@@ -1101,6 +1130,8 @@ class ThermalContact:
             "largest_gap": float(face.largest_gap), "largest_gap_share": float(face.gap_share), "gap_limit_share": GAP_TOLERANCE,
             "left_out": float(face.left_out), "screened": float(face.screened), "inside_a_part": float(face.inner_a + face.inner_b),
         }
+        if self.perfect:
+            row.update(jump_share=self.shallowest / PERFECT_CONTACT_FACTOR, flatness=float(self.flat))
         if temperature is not None and face.area > 0.0:
             mean_a, mean_b = float(face.side_a @ temperature) / face.area, float(face.side_b @ temperature) / face.area
             row.update(heat=self.heat(temperature), temperature_a=mean_a, temperature_b=mean_b)
@@ -1257,25 +1288,58 @@ def perfect_conductance(mesh: Mesh, materials: dict[int, Material], interface: I
     under a heat flux the jump left is a ``PERFECT_CONTACT_FACTOR``-th of the temperature difference across that
     element. One value for the whole interface, so a uniform flux crosses it with a uniform jump.
     """
+    return perfect_basis(mesh, materials, interface)[0]
+
+
+def perfect_basis(mesh: Mesh, materials: dict[int, Material], interface: Interface) -> tuple[float, float, float]:
+    """``perfect_conductance`` with what it means on this mesh: (conductance, shallowest, flat).
+
+    ``shallowest``: the mean depth of the elements at the interface, on the side that sets the conductance, over the
+    depth of the shallowest of them. The jump left is that many ``PERFECT_CONTACT_FACTOR``-ths of the temperature
+    difference across the shallowest element; 1 when all are as deep. ``flat``: how stiffly the conductance ties the
+    side with the wider triangles, the one that follows the other mesh least: the conductance times the mean width of
+    its triangles over its conductivity, over ``PERFECT_CONTACT_FACTOR``. When that side sets the conductance, as it
+    does for two sides of one material, this is the width of its triangles over the depth of its elements.
+    """
     from fea.fem import thermal
 
     per_side = []
     for tri in (interface.tri_a, interface.tri_b):
         bodies = np.unique(mesh.tet_body[mesh.tri_tet[tri]])
         k = min(thermal._conductivity(thermal._material_of(materials, int(body))) for body in bodies)
-        per_side.append(k / element_depth(mesh, tri))
-    return PERFECT_CONTACT_FACTOR * min(per_side)
+        corners = mesh.nodes[mesh.tets[mesh.tri_tet[tri], :4]]
+        volume = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.0
+        area, _ = mesh.tri_areas_normals(tri)
+        mean = float(3.0 * volume.sum() / area.sum())  # ``element_depth``
+        width = float((np.sqrt(2.0 * area) * area).sum() / area.sum())
+        per_side.append((k / mean, mean / float((3.0 * volume / area).min()), width, k))
+    value = PERFECT_CONTACT_FACTOR * min(side[0] for side in per_side)
+    shallowest = min(per_side, key=lambda side: side[0])[1]
+    _, _, width, k = max(per_side, key=lambda side: (side[2], 1.0 / side[3]))  # the coarser side
+    return value, shallowest, value * width / k / PERFECT_CONTACT_FACTOR
 
 
 def _by_body(mesh: Mesh, materials: dict[int, Material], face: Interface, tri_a: np.ndarray,
              tri_b: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]] | None:
-    """The two sides of an interface sorted into pairs of bodies, when a side holds bodies of different conductivity."""
+    """The two sides of an interface sorted into pairs of bodies, when the bodies of a side do not conduct alike.
+
+    That is when they differ in conductivity, or when the elements of one are deeper at the interface than those of
+    another by more than ``UNEVEN_DEPTH``: one conductance for a thin sheet and a thick block would be set by their
+    mean depth, and the jump at the sheet would be a far larger share of the difference across it than stated.
+    """
     from fea.fem import thermal
 
-    def differ(bodies: Sequence[int]) -> bool:
-        return len({thermal._conductivity(thermal._material_of(materials, body)) for body in bodies}) > 1
+    def differ(bodies: Sequence[int], tri: np.ndarray) -> bool:
+        if len(bodies) < 2:
+            return False
+        k = [thermal._conductivity(thermal._material_of(materials, body)) for body in bodies]
+        if len(set(k)) > 1:
+            return True
+        of = mesh.tet_body[mesh.tri_tet[tri]]  # of the triangles that found a partner: a body may have none
+        depth = [element_depth(mesh, tri[of == body]) for body in bodies if (of == body).any()]
+        return len(depth) > 1 and max(depth) > (1.0 + UNEVEN_DEPTH) * min(depth)
 
-    if not differ(face.bodies_a) and not differ(face.bodies_b):
+    if not differ(face.bodies_a, face.tri_a) and not differ(face.bodies_b, face.tri_b):
         return None
     body_a, body_b = mesh.tet_body[mesh.tri_tet[tri_a]], mesh.tet_body[mesh.tri_tet[tri_b]]
     return [(tri_a[body_a == p], tri_b[body_b == q]) for p in face.bodies_a for q in face.bodies_b]
@@ -1287,9 +1351,9 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
     Triangles whose nodes all belong to the other side are one mesh with it already and are left out; a bonded
     contact of which nothing else touches adds nothing. Any other contact is integrated over the area where its faces
     lie against each other; a bonded one with no conductance gets ``perfect_conductance``, one value per pair of
-    bodies when a side holds bodies of different conductivity. Raises ``InputError`` by name for a contact that cannot
-    be honoured (``refusal``), for one whose faces do not touch anywhere, and for one whose faces touch only through
-    another part that lies between them.
+    bodies when a side holds bodies that differ in conductivity or in the depth of their elements there. Raises
+    ``InputError`` by name for a contact that cannot be honoured (``refusal``), for one whose faces do not touch
+    anywhere, and for one whose faces touch only through another part that lies between them.
     """
     problem = refusal(study, mesh)
     if problem is not None:
@@ -1328,11 +1392,12 @@ def assemble_contacts(mesh: Mesh, study: StudySpec, materials: dict[int, Materia
         sides = _by_body(mesh, materials, whole, tri_a, tri_b) if perfect else None
         found = [whole] if sides is None else [face for face in (_interface(mesh, a, b, label, inner) for a, b in sides) if face.touches]
         for face in found:
-            value = perfect_conductance(mesh, materials, face) if perfect else float(c.conductance)
-            contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found)))
+            value, shallowest, flat = perfect_basis(mesh, materials, face) if perfect else (float(c.conductance), 1.0, 0.0)
+            contacts.append(ThermalContact(k, c.kind, face, value, perfect, len(found), shallowest, flat))
         if len(found) > 1:
-            notes.append(f"contact {k} (bonded, no conductance given) joins bodies of different conductivity: it is held as {len(found)} "
-                         "interfaces, one per pair of bodies, each with the conductance that stands for perfect contact between those two")
+            notes.append(f"contact {k} (bonded, no conductance given) joins bodies that differ in conductivity or in the depth of their "
+                         f"elements at the faces: it is held as {len(found)} interfaces, one per pair of bodies, each with the conductance "
+                         "that stands for perfect contact between those two")
         if common:
             notes.append(f"contact {k} joins faces that share {common} of {smaller} nodes: where the nodes are shared the bodies conduct "
                          "as one piece, and the rest is joined across the two meshes")
@@ -1344,6 +1409,15 @@ def _area_text(area: float) -> str:
     return f"{area * 1e4:.4g} cm^2" if area < 1.0 else f"{area:.4g} m^2"
 
 
+def _flat_text(contact: ThermalContact) -> str:
+    """What flat elements at a perfect contact do, as two sentences for a message."""
+    return (f"The elements at {contact.name} are flat for perfect contact: its conductance, which is set by the depth of the "
+            f"elements, is {contact.flat:.3g} times what the width of the triangles of the coarser side would give (for two sides of one "
+            "material, the elements are that many times as wide as deep). The more that is, the more stiffly two meshes that do not "
+            "match are tied, and the error near the joint grows: measured against one mesh that shares its nodes, 1.6 to 2.6 times "
+            "its error at 2.5 and 2.9 to 9.3 times at 10, where up to 1.25 gave no more than 1.4 times.")
+
+
 def statement(contact: ThermalContact) -> str:
     """What was assumed about the heat across one contact, in one paragraph for the list of assumptions."""
     face = contact.interface
@@ -1351,12 +1425,21 @@ def statement(contact: ThermalContact) -> str:
              f"{100.0 * face.share_a:.3g} % of the first and {100.0 * face.share_b:.3g} % of the second. Heat crosses only there. "
              f"{touching_rule()}; {_gap_text(face.largest_gap, face.gap_share)}")
     between = "" if contact.pieces == 1 else (f", here from {_bodies_text(face.bodies_a)} to {_bodies_text(face.bodies_b)} (the contact "
-                                               f"joins bodies of different conductivity and is held as {contact.pieces} interfaces)")
+                                               "joins bodies that differ in conductivity or in the depth of their elements and is held "
+                                               f"as {contact.pieces} interfaces)")
     if contact.perfect:
+        uneven = ""
+        if contact.shallowest > 1.0 + UNEVEN_DEPTH:
+            uneven = (f" That depth is the mean over the interface: the shallowest element there is {contact.shallowest:.3g} times less "
+                      f"deep, and across it the jump is a {PERFECT_CONTACT_FACTOR / contact.shallowest:.3g}th of the difference.")
+        flat = ""
+        if contact.flat > FLAT_ELEMENTS_WARN:
+            flat = f" {_flat_text(contact)}"
         return (f"contacts[{contact.index}] (bonded, no conductance given) is perfect thermal contact between two meshes that share no "
                 f"nodes{between}. It is held by a conductance of {contact.conductance:.4g} W/(m^2 K), {PERFECT_CONTACT_FACTOR:g} times "
                 "that of one element of the less conducting side (its conductivity over the depth of the elements at the interface), so a "
-                f"temperature jump of a {PERFECT_CONTACT_FACTOR:g}th of the difference across one such element is left. {where}.")
+                f"temperature jump of a {PERFECT_CONTACT_FACTOR:g}th of the difference across one such element is left.{uneven}{flat} "
+                f"{where}.")
     closed = "" if contact.kind == "bonded" else (f" The contact is {contact.kind}: it is taken as closed wherever the faces touch in "
                                                    "the mesh, whatever the load does to it.")
     return (f"contacts[{contact.index}] ({contact.kind}) passes heat with the conductance given, {contact.conductance:.4g} W/(m^2 K), the "
@@ -1402,12 +1485,13 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
       then likely not the ones that touch (a small face on a large one is no warning: all of it has a partner);
     * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
     * when area of the faces named lies inside a part (two bodies share their nodes there) and is no surface;
+    * when the elements at a perfect contact are flat (``perfect_basis``) beyond ``FLAT_ELEMENTS_WARN``;
     * when the faces are apart where they count as touching by more than round-off and more than the curved shape of
       their triangles explains: whether they count then depends on the element size;
     * when two contacts join the same faces.
     ``when`` says which state the temperatures are, for a run in time (" at the end of the run").
     """
-    parts, doubts, lost, hidden, open_gaps, buried = [], [], [], [], [], []
+    parts, doubts, lost, hidden, open_gaps, buried, flat = [], [], [], [], [], [], []
     least = 1.0
     for c in contacts:
         face, row = c.interface, c.record(temperature)
@@ -1427,6 +1511,8 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
             open_gaps.append(f"{c.name} (up to {_length_text(face.largest_gap)})")
         if face.inner_a + face.inner_b > 0.0:
             buried.append(f"{_area_text(face.inner_a + face.inner_b)} of {c.name}")
+        if c.perfect and c.flat > FLAT_ELEMENTS_WARN:
+            flat.append(c)
     remarks = []
     if doubts:
         remarks.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side: "
@@ -1443,6 +1529,9 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
     if buried:
         remarks.append(f"Area of the faces named lies inside a part, where two bodies share their nodes, and is no surface: "
                        f"{'; '.join(buried)}. Nothing lies against it, and it takes no part in the contact.")
+    for c in flat:
+        remarks.append(f"{_flat_text(c)} Give the contact a conductance, mesh the bodies with shared nodes, or use elements about as "
+                       "deep as wide at the joint.")
     for first, second, (face_a, face_b) in same_faces(contacts):
         cancels = (f" {(first if first.perfect else second).name} is perfect contact, which leaves nothing of the conductance the other "
                    "gives.") if first.perfect != second.perfect else ""
@@ -1553,6 +1642,7 @@ __all__ = [
     "CAVITY_NOT_FOUND",
     "CHECK_CONTACT",
     "CHECK_PARTS",
+    "FLAT_ELEMENTS_WARN",
     "GAP_ROUND_OFF",
     "GAP_TOLERANCE",
     "MATCHED_SHARE_WARN",
@@ -1569,6 +1659,7 @@ __all__ = [
     "find_interface",
     "inner_triangles",
     "parts_check",
+    "perfect_basis",
     "perfect_conductance",
     "refusal",
     "same_faces",
