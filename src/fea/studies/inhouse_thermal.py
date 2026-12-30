@@ -237,7 +237,7 @@ def _transient(run: Run, thermal: Any, system: Any, capacity: Any, solver: Study
             own = result.dt if result.steps is None or k == 0 else result.steps[k]  # adaptive: the step that ended here
             steps.append(ResultStep(index=len(steps), kind="time", value=time_value, label=f"time {time_value:.6g} s",
                                     node_fields=_fields(run, thermal, system, temperature, reaction),
-                                    meta={"time_step": float(own)}))
+                                    meta={"time_step": float(own), **result.jump_meta(k)}))
         last = result.temperatures[-1]
         # with the rate of the last step as the scheme has it, whatever was stored of the steps before
         # and with the powers as that step took them (a BDF2 step that ends on a jump of a power: from before the jump)

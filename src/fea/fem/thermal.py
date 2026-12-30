@@ -85,6 +85,10 @@ BDF2_START_STEPS = 2
 #: BDF2: a time level is on a jump of a load history when it is within this fraction of the time step of it (the
 #: time levels are sums of steps, so one that should be on a jump can miss it by round-off).
 JUMP_SLACK = 1e-9
+#: Key in the ``meta`` of a result step whose BDF2 time step ended on a jump of a load history: the time of the jump.
+#: The step took the powers from before the jump, so a power of that step is read with ``history_factor`` and
+#: ``before_jump``, not at the time of the step. A step that ended on no jump does not have the key.
+POWERS_BEFORE_JUMP = "powers_before_jump_at"
 #: A relative linear residual above this is logged and noted on the system (not raised).
 RESIDUAL_WARN = 1e-8
 #: A transient notes a load history whose energy, as the time steps see it, is off by more than this fraction.
@@ -473,7 +477,7 @@ class ThermalSystem:
             return self
         terms = [
             t if t.history is None
-            else replace(t, f=(1.0 if time is None else _history_factor(t.history, time, before_jump)) * t.f_full)
+            else replace(t, f=(1.0 if time is None else history_factor(t.history, time, before_jump)) * t.f_full)
             for t in self.terms
         ]
         f_linear = np.zeros(self.n)
@@ -556,7 +560,7 @@ def _history(study: StudySpec, cond: HeatFlow | HeatFluxLoad | InternalHeat, vec
     return {} if cond.amplitude is None else {"history": find_amplitude(study, cond.amplitude), "f_full": vec}
 
 
-def _history_factor(history: Amplitude, time: float, before_jump: bool = False) -> float:
+def history_factor(history: Amplitude, time: float, before_jump: bool = False) -> float:
     """Factor of a load history at ``time`` (``amplitude_value``: at the very time of a jump the point after it counts).
 
     With ``before_jump`` the point before the jump counts there.
@@ -927,6 +931,14 @@ class TransientResult:
         if self.jump_at is not None and not math.isnan(float(self.jump_at[k])):
             return system.at_time(float(self.jump_at[k]), before_jump=True)
         return system.at_time(float(self.times[k]))
+
+    def jump_meta(self, index: int = -1) -> dict[str, float]:
+        """What the result step of a stored time has to carry so that its powers can be worked out later:
+        ``{POWERS_BEFORE_JUMP: time of the jump}`` where its time step ended on a jump of a load history, else nothing."""
+        k = range(len(self.times))[index]
+        if self.jump_at is None or math.isnan(float(self.jump_at[k])):
+            return {}
+        return {POWERS_BEFORE_JUMP: float(self.jump_at[k])}
 
     def reaction_heat(self, index: int = -1) -> np.ndarray:
         """The ``reaction_heat`` result field (n,) in W at a stored time, zero away from fixed temperatures.
@@ -1330,6 +1342,7 @@ __all__ = [
     "HISTORY_ENERGY_WARN",
     "NEWTON_MAX_ITERATIONS",
     "NEWTON_TOLERANCE",
+    "POWERS_BEFORE_JUMP",
     "STEFAN_BOLTZMANN",
     "SURFACE_RULE_DEGREE",
     "TIME_SCHEMES",
@@ -1352,6 +1365,7 @@ __all__ = [
     "heat_flow_vector",
     "heat_flux_ip",
     "heat_flux_nodal",
+    "history_factor",
     "internal_heat_vector",
     "radiation_terms",
     "reaction_heat",
@@ -1687,7 +1701,7 @@ def _heat_input_bdf2(system: ThermalSystem, taken: Sequence[_StepRecord], start:
         if term.history is None:
             continue
         power = float(term.f_full.sum())
-        factors = np.array([_history_factor(term.history, time, before) for _, _, _, time, before in taken])
+        factors = np.array([history_factor(term.history, time, before) for _, _, _, time, before in taken])
         applied, specified = _bdf2_heat(taken, factors), amplitude_integral(term.history, start, end)
         size = max(abs(_bdf2_heat(taken, np.abs(factors))), amplitude_integral(term.history, start, end, magnitude=True))
         error = abs(applied - specified) / size if size > 0.0 else 0.0

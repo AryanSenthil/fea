@@ -123,6 +123,7 @@ class TransientThermalStress:
             step = state.result_step(k, value=float(time), label=f"time {float(time):.6g} s")
             step.kind = "time"
             step.meta["time_step"] = float(self.dt if own is None or k == 0 else own[self.kept[k]])
+            step.meta.update(self.thermal.jump_meta(int(self.kept[k])))  # a BDF2 step that ended on a jump of a power
             steps.append(step)
         return steps
 

@@ -565,6 +565,14 @@ def test_the_heat_balance_of_every_step_closes_with_the_rate_of_the_scheme():
                 assert run.jump_at[at_jump] == 600.0 and np.isnan(np.delete(run.jump_at, at_jump)).all()
                 taken = run.system_at(system, at_jump).terms[2].f.sum(), system.at_time(600.0).terms[2].f.sum()
                 assert taken == (pytest.approx(4.0, rel=1e-12), pytest.approx(1.0, rel=1e-12))  # W: before the jump, after it
+                # what a result step of that time carries, so that its powers can be worked out from the study later
+                assert run.jump_meta(at_jump) == {th.POWERS_BEFORE_JUMP: 600.0} == {"powers_before_jump_at": 600.0}
+                assert all(run.jump_meta(i) == {} for i in range(len(run.times)) if i != at_jump)
+                history_of_power = system.terms[2].history
+                assert th.history_factor(history_of_power, 600.0, before_jump=True) == 1.0 and th.history_factor(history_of_power, 600.0) == 0.25
+                assert th.history_factor(history_of_power, 450.0, before_jump=True) == th.history_factor(history_of_power, 450.0) == 1.0
+            if history == "bends":
+                assert all(run.jump_meta(i) == {} for i in range(len(run.times)))
             closes = []
             for i in range(1, len(run.times)):
                 now = run.system_at(system, i)
@@ -594,7 +602,8 @@ def test_the_heat_balance_of_every_step_closes_with_the_rate_of_the_scheme():
     assert missing.value.code == "rate_not_stored"
     # a run that ends on the jump: its last step took the power from before it, and so does the balance of the end
     ends = th.solve_transient(system, C, initial=300.0, duration=600.0, dt=30.0, output_every=7, scheme=BDF2)
-    assert ends.jump_at[-1] == 600.0 and ends.stats["restarts"] == 0
+    assert ends.jump_at[-1] == 600.0 and ends.stats["restarts"] == 0 and ends.jump_meta() == {th.POWERS_BEFORE_JUMP: 600.0}
+    assert th.solve_transient(system, C, initial=300.0, duration=600.0, dt=30.0).jump_meta() == {}  # backward Euler: after the jump
     assert th.heat_balance(ends.system_at(system), ends.temperatures[-1], capacity=C, rate=ends.rate()).relative < BALANCE_RTOL
     assert ends.stats["heat_input"][0]["specified"] == pytest.approx(4.0 * (150.0 + 300.0), rel=1e-12)
 
