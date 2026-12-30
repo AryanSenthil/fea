@@ -115,3 +115,36 @@ def test_internal_forces_takes_the_plastic_model_and_refuses_bad_input():
     for name in ("double", "float", "Float64", "float16"):
         with pytest.raises(InputError, match="dtype must be 'float32' or 'float64'"):
             internal_forces(mesh, {1: MAT}, np.zeros((mesh.n_nodes, 3)), dtype=name)
+
+
+WIDE_KERNEL = """
+import sys; sys.path.insert(0, sys.argv[1])
+from fea.core import gpu
+from fea.explicit.kernels import kernels
+
+wp = gpu.warp(cpu_only=True)
+single = kernels("float32")
+names = [f"fea_explicit_float32_element_{heat}0{peak}_wide" for heat in (0, 1) for peak in (0, 1)]
+assert not any(wp.get_module(name).kernels for name in names), "kernels() defined a kernel that no run uses"
+kernel = single.wide_kernel(False, True)
+assert kernel is single.wide_kernel(False, True) and kernel is not single.element_kernels[False, False, True]
+assert [len(wp.get_module(name).kernels) for name in names] == [0, 1, 0, 0]
+double = kernels("float64")
+assert all(double.wide_kernel(heat, peak) is double.element_kernels[heat, False, peak] for heat in (False, True) for peak in (False, True))
+"""
+
+
+def test_the_kernel_of_a_plastic_step_is_defined_at_its_first_use():
+    """In single precision a step of the plastic model through ``internal_forces`` has an element kernel of its own
+    (it reads the change of displacement in double precision), by thermal strain and by the highest stress: four
+    kernels that no run uses. Defining the kernels of a precision defines none of them, and asking for one defines
+    that one, once. (Defined with the others, the four cost every single-precision process 0.03 s: measured as 0.125 s
+    against 0.093 s for the definition of the single-precision kernels, the mean of 12 processes each.) In double
+    precision the kernels of the time loop read the change in double precision themselves, and are the ones used."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "src"
+    done = subprocess.run([sys.executable, "-c", WIDE_KERNEL, str(src)], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr

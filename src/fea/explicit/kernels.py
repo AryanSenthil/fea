@@ -597,11 +597,15 @@ def kernels(dtype: str) -> SimpleNamespace:
     #: the element kernel by (thermal strain, stiffness damping, highest stress of every element)
     element_kernels = {(heat, damp, peak): element_kernel(heat, damp, peak)
                        for heat in (False, True) for damp in (False, True) for peak in (False, True)}
-    #: the element kernel of a step of the material law with no time in it, by (thermal strain, highest stress of every
-    #: element): the one that reads the change of displacement of the step in double precision. In double precision
-    #: the kernels of the time loop do, so they are these.
-    wide_kernels = {(heat, peak): element_kernels[heat, False, peak] if S is wp.float64 else element_kernel(heat, False, peak, True)
-                    for heat in (False, True) for peak in (False, True)}
+
+    @build_once
+    def wide_kernel(heat: bool, peak: bool):
+        """The element kernel of a step of the material law with no time in it, without or with thermal strain and
+        without or with the highest stress of every element: the one that reads the change of displacement of the step
+        in double precision. In double precision the kernels of the time loop do, so it is one of them. In single
+        precision it is a kernel of its own, defined at its first use: a run uses none."""
+        return element_kernels[heat, False, peak] if S is wp.float64 else element_kernel(heat, False, peak, True)
+
     element_forces = element_kernels[False, False, True]
     element_forces_heat = element_kernels[True, False, True]
 
@@ -1072,7 +1076,7 @@ def kernels(dtype: str) -> SimpleNamespace:
     return SimpleNamespace(
         S=S, V=V, V4=V4, V6=V6, M=M, E6=E6,
         begin_step=begin_step, kick_drift=kick_drift, element_forces=element_forces, element_forces_heat=element_forces_heat,
-        element_kernels=element_kernels, wide_kernels=wide_kernels,
+        element_kernels=element_kernels, wide_kernel=wide_kernel,
         gather_update=gather_update, slide_project=slide_project,
         follower_clear=follower_clear, pressure_faces=pressure_faces, pressure_gather=pressure_gather,
         moment_rows=moment_rows, moment_blocks=moment_blocks, moment_solve=moment_solve, moment_forces=moment_forces,

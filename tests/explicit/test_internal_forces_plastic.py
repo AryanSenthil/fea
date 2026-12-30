@@ -360,8 +360,9 @@ def test_steps_in_which_nothing_yields_do_not_depend_on_the_way(name, size, dtyp
 #: values, and the plastic strain the turn added.
 #: In single precision a turn this far in one step loses digits that the small steps of a run keep, and it loses the
 #: same ones near, far and long: the element kernel of such a step reads the change of displacement in double
-#: precision and takes its differences inside the element, so neither a move of the body nor the number of its
-#: elements enters, only their shape (these are four times as long as wide; cubes lose a fifth of it, see
+#: precision and takes its differences inside the element, so neither a move of the body this far nor the number of
+#: its elements enters, only their shape (these are four times as long as wide; cubes lose an eighth of it in the
+#: forces and two thirds in the stress, and elements 16 times as long as wide 4.5 times as much in both, see
 #: ``internal_forces``). Read at the nodes in single precision, as a time step reads its velocity, the forces of the
 #: long bar were wrong by 90 % of their size and those of the far one by 5.9 times it; with the mean of the change
 #: taken off first, which is what this step did before, the far one was as the near one and the forces of the long one
@@ -385,8 +386,9 @@ def turn_limit(limits: dict, where: str, dtype: str) -> float:
 @pytest.mark.parametrize("where", ["near", "far", "long"])
 def test_a_rigid_turn_of_yielded_material_turns_its_stress_and_adds_no_plastic_strain(where, dtype):
     """The second step is a turn and a shift of the body as the first step left it. The stress, the forces and the elastic
-    shape change the state holds turn with it, and nothing yields further. Neither how far the body moves nor how many
-    elements it has along enters what single precision loses in such a step."""
+    shape change the state holds turn with it, and nothing yields further. Neither a move of the body by 112 m nor how
+    many elements it has along enters what single precision loses in such a step (``internal_forces`` says from what
+    distance a move does)."""
     mesh = box_mesh((4.0, 0.005, 0.005), (400, 2, 2)) if where == "long" else bar()
     first = homogeneous(mesh, np.eye(3) + np.array([[0.02, 0.012, 0.0], [0.0, -0.008, 0.006], [0.004, 0.0, -0.011]]))
     forces, stress, state = internal_forces(mesh, {1: STEEL}, first, dtype=dtype, options=J2)

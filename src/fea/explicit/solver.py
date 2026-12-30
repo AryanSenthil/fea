@@ -647,7 +647,7 @@ class _Run:
         wp, k, dev = self.wp, self.k, self.dev
         kernel, v = k.element_kernels[self.n_therm > 0, self.beta > 0.0, self.follow_peak], self.v
         if material_step:  # the change of displacement of a whole step is no small number: it is read in double precision
-            kernel, v = k.wide_kernels[self.n_therm > 0, self.follow_peak], self.vel
+            kernel, v = k.wide_kernel(self.n_therm > 0, self.follow_peak), self.vel
         wp.launch(
             kernel, dim=self.ne, device=dev,
             inputs=[self.conn, self.mat, self.model, self.lam, self.mu, self.hard_off, self.hard_eps, self.hard_sig,
@@ -745,7 +745,7 @@ class _Run:
         The kernels of the time loop read the velocity at the nodes in the working precision and take its differences
         inside an element. The change of a whole step may be a far turn of the body or a far move of a part of it, of
         which those differences are a small share, so this step runs the element kernel that reads the change in
-        double precision (``wide_kernels``; in double precision every element kernel does). Read in single precision
+        double precision (``wide_kernel``; in double precision every element kernel does). Read in single precision
         a turn cost the more digits the more elements the body has along (measured on a yielded steel bar turned by
         137 degrees about one end in one step, the mean of the change over the bar taken off first: forces wrong by
         0.37 % of their largest with 2 elements along and by 43 % with 400 of the same elements; read in double
@@ -1051,12 +1051,16 @@ def internal_forces(
       material can carry (``fea.results.yield_limit``). ``state`` holds the values of the integration points.
     * In single precision a run holds the velocity of a time step at the nodes in single precision, which costs its
       small steps nothing. The change of displacement of one call is no small step, so this step reads it in double
-      precision and takes its differences inside each element: a move of a body as a whole costs nothing, however
-      far, and the number of elements of the body does not enter. One call that turns a body far still loses digits
-      in the arithmetic of the element, by the shape of the element (measured on yielded steel turned by 137 degrees
-      in one call: 0.29 % of the forces and 0.11 % of the stress with elements four times as long as wide, 0.04 % and
-      0.07 % with cubes, the same with 48 elements and with 384000; in double precision, the default, 1e-11 on a bar
-      of 2 cm and 6e-9 on one of 4 m).
+      precision and takes its differences inside each element: the number of elements of the body does not enter,
+      and a move of a body as a whole enters only from far off (measured on a bar of 2 cm: the figures below, the
+      same to three digits, for moves up to 10 km; at 1000 km 0.35 % of the forces where it is 0.29 % near, and
+      double precision loses 0.03 % there; at 100,000 km 3 %, in double precision as well). One call that turns a
+      body far still loses digits in the arithmetic of the element, and the more the longer or the flatter the
+      element is (measured on yielded steel turned by 137 degrees in one call, forces and stress: 0.04 % and 0.07 %
+      with cubes, the same with 48 elements and with 384000; 0.29 % and 0.11 % with elements four times as long as
+      wide; 1.3 % and 0.49 % at 16 times; 6.2 % and 3.3 % at 64 times; 3.8 % and 0.66 % with elements 64 times as
+      wide as thick). In double precision, the default, the same turn loses 1e-11 on a bar of 2 cm, 6e-9 on one of
+      4 m, and 2e-10 with the elements 64 times as long as wide.
 
     Elements of a body with an elastic model are evaluated as in any call, and hold zeros in the state.
 
