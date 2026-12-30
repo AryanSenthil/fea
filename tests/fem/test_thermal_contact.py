@@ -714,7 +714,10 @@ def test_the_statement_says_what_was_assumed():
 
 def test_parts_that_share_no_nodes_are_found_and_what_joins_them_is_said():
     """Three blocks stacked, each with its own mesh. With no contact each is on its own and both joints are named; one
-    contact leaves two groups and one joint; two contacts leave nothing to warn of. One mesh has no such check."""
+    contact leaves two groups and one joint; two contacts leave nothing to warn of. One mesh has no such check. The
+    warning is for faces that lie against each other with no contact. Parts that touch nothing are stated: with no
+    warning in a thermal study, where each has its own conditions, and with one in a cooling study, where nothing else
+    tells a part that stands alone. A cavity between the parts is another check, with its own name."""
     mesh = stack(WIDTH, (LOWER, UPPER, 0.01), [COARSE, FINE, (2, 2, 1)])
     groups, part = tc.separate_groups(mesh)
     assert groups == [[1], [2], [3]] and np.array_equal(part + 1, mesh.tet_body)
@@ -746,7 +749,31 @@ def test_parts_that_share_no_nodes_are_found_and_what_joins_them_is_said():
     assert alone.message.endswith(rule) and one.message.endswith(rule)
     cooled = tc.parts_check(mesh, [], cooled=True)  # the cooling study's wording
     assert "each is cooled on its own" in cooled.message and "and they are not cooled there" in cooled.message
-    assert cooled.message.endswith(tc.CAVITY_NOT_FOUND)
+    assert cooled.message.endswith(rule) and tc.CAVITY_NOT_FOUND not in cooled.message
+
+    # parts that touch nothing: the upper block 10 mm above the lower one, each with its own conditions
+    apart = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), box_mesh((WIDTH, WIDTH, UPPER), FINE, origin=(0.0, 0.0, LOWER + 0.01))])
+    said = "They are 2 parts that exchange no heat with each other: each has its temperatures from its own conditions alone."
+    alone = tc.parts_check(apart, [])
+    assert alone.status == "pass" and said in alone.message and alone.details["groups_without_heat_exchange"] == 2
+    assert "No faces of different parts were found to lie against each other." in alone.message
+    in_a_fluid = tc.parts_check(apart, [], cooled=True)
+    assert in_a_fluid.status == "warn" and "each is cooled on its own" in in_a_fluid.message
+    # before a run the same check is made from the faces alone, in the same words
+    _, touching, gaps = tc.touching_shares(mesh, part[mesh.tri_tet])
+    joints = {"none": [], "one": [([face(1, Z1)], [face(2, Z0)])], "both": [([face(1, Z1)], [face(2, Z0)]), ([face(3, Z0)], [face(2, Z1)])]}
+    for name, after in (("none", found()), ("one", one), ("both", both)):
+        before = tc.parts_before_a_run(mesh, joints[name], groups=groups, touching=touching, gaps=gaps)
+        assert (before.status, before.message, before.details) == (after.status, after.message, after.details)
+    # a contact that names a face which lies against nothing joins nothing
+    idle = tc.parts_before_a_run(mesh, [([face(1, Z1)], [face(2, Z0)]), ([face(1, Z0)], [face(3, Z1)])], groups=groups, touching=touching)
+    assert idle.details["groups_without_heat_exchange"] == 2
+    # the cavity: its own check, whenever parts lie against each other
+    cavity = tc.cavity_check(touching)
+    assert cavity.name == tc.CHECK_CAVITY == "cavity_between_parts" and cavity.status == "warn"
+    assert "lie against each other in 2 places (50 cm^2 in all)" in cavity.message and tc.CAVITY_NOT_FOUND in cavity.message
+    assert [row["faces"] for row in cavity.details["touching"]] == [[face(1, Z1), face(2, Z0)], [face(2, Z1), face(3, Z0)]]
+    assert tc.cavity_check({}) is None
 
 
 def test_three_slabs_meshed_apart_are_three_slabs_in_series():
@@ -835,9 +862,10 @@ def test_a_part_that_overlaps_another_in_part_passes_heat_over_the_overlap_alone
         assert T[mesh.face_nodes([face(2, Z1)])].mean() - T_FIXED == pytest.approx(rise, rel=OVERLAP_RTOL)
 
 
-def test_a_contact_of_which_little_touches_is_a_warning():
-    """A long strip that crosses a small block: under half of both faces lie against the other side, so the check asks
-    whether the right faces were named. A small face that lies wholly on a large one is no warning."""
+def test_a_contact_of_which_little_touches_is_said_and_is_no_warning():
+    """A long strip that crosses a small block: under half of both faces lie against the other side (1/5 of the block's
+    top, 1/4 of the strip's foot). The check says so and gives the least share, but it does not warn: these are the
+    faces that touch, and a CAD face cannot be named smaller. It warned once, on every lap joint."""
     strip = box_mesh((0.2, 0.01, 0.01), (8, 1, 1), origin=(-0.075, 0.02, LOWER))
     mesh = join([box_mesh((WIDTH, WIDTH, LOWER), COARSE), strip])
     held = [{"kind": "fixed_temperature", "faces": faces(face(1, Z0)), "temperature": T_FIXED},
@@ -847,5 +875,7 @@ def test_a_contact_of_which_little_touches_is_a_warning():
     interface = system.contacts[0].interface
     assert (interface.share_a, interface.share_b) == pytest.approx((0.05 * 0.01 / WIDTH**2, 0.25), rel=ROUND_OFF)  # measured 4.4e-16
     check = tc.contact_check(system.contacts, T)
-    assert check.status == "warn" and "check that the faces named are the ones that touch" in check.message
-    assert check.value == pytest.approx(0.25, rel=ROUND_OFF) and check.limit == tc.MATCHED_SHARE_WARN  # measured 4.4e-16
+    assert check.status == "pass" and "(20 % of the first, 25 % of the second)" in check.message
+    assert ("Less than 50 % of both sides of contacts[0] lie against the other side. That is so for faces that overlap in part; if "
+            "more of them touches in the model, the faces named are not the ones that touch.") in check.message
+    assert check.value == pytest.approx(0.25, rel=ROUND_OFF, abs=0.0) and check.limit == tc.MATCHED_SHARE_WARN  # measured 4.4e-16

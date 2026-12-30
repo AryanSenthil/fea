@@ -10,7 +10,8 @@ With ``thermal_options.transient`` the same model is followed in time from a uni
 
 Parts that are meshed apart exchange heat only through a contact of the study (``fea.fem.thermal_contact``): with its
 conductance, or as perfect contact when it is bonded and gives none. Where such parts lie against each other they are
-not cooled, with a contact or without; the ``separate_parts`` check names the places no contact joins.
+not cooled, with a contact or without; the ``separate_parts`` check names the places no contact joins. A cavity that
+such parts close between them is not found, and the ``cavity_between_parts`` check warns of it whenever they touch.
 """
 
 from __future__ import annotations
@@ -71,9 +72,10 @@ BAND_LOW_FLOOR = 0.1
 
 
 # ------------------------------------------------------------------ what can run
-#: Refusals that are a mistake in the study, not a limit of this adapter.
+#: Refusals that are a mistake in the study, not a limit of this adapter. Faces of a contact that do not touch are
+#: refused where the interface is worked out (``fea.fem.thermal_contact.assemble_contacts``), as a mistake as well.
 SETUP_ERRORS = frozenset({"missing_environment", "radiation_given_twice", "missing_transient", "contact_conductance_missing",
-                          "contact_on_shared_nodes", "contact_faces_apart"})
+                          "contact_on_shared_nodes", "contact_same_body"})
 #: Key of ``solver.extra`` that asks the heat solver for time steps that adapt. A cooling study in time takes equal steps.
 ADAPTIVE_STEP_OPTION = "adaptive_time_step"
 #: Keys of ``solver.extra`` that belong to this adapter alone; a misspelt one is refused.
@@ -300,13 +302,21 @@ def _parts_check(mesh: Mesh, exposure: Exposure, contacts: list[Any]) -> Check |
     """What the run did with parts of the mesh that share no nodes; None when the mesh is one part.
 
     ``fea.fem.thermal_contact.parts_check`` with what the exposure already found: a warning where two parts lie against
-    each other with no contact (no heat crosses there, and they are not cooled there), when parts are left that
-    exchange no heat with the others, and whenever parts lie against each other: a cavity that they close between them
-    is not found, and its walls are cooled as if open to the fluid.
+    each other with no contact (no heat crosses there, and they are not cooled there), and when parts are left that
+    exchange no heat with the others.
     """
     from fea.fem.thermal_contact import parts_check
 
     return parts_check(mesh, contacts, groups=exposure.separate_groups, touching=exposure.touching, gaps=exposure.gaps, cooled=True)
+
+
+def _cavity_check(exposure: Exposure) -> Check | None:
+    """The warning that a cavity between parts meshed apart is not found, whenever such parts lie against each other
+    (``fea.fem.thermal_contact.cavity_check``); None when none do. It is a check of its own, so that the one on the parts
+    tells a study that lacks a contact from one that does not."""
+    from fea.fem.thermal_contact import cavity_check
+
+    return cavity_check(exposure.touching) if len(exposure.separate_groups) > 1 else None
 
 
 # ------------------------------------------------------------------ what is reported
@@ -372,21 +382,21 @@ def _film_statements(states: Iterable[CoolingConditions], still_without_gravity:
 
 
 def _assumptions(study: StudySpec, mesh: Mesh, geometry: GeometryModel, materials: dict[int, Material],
-                 solved: Solved, notes: list[str], provenance: Provenance, parts: Check | None = None) -> list[Assumption]:
+                 solved: Solved, notes: list[str], provenance: Provenance, parts: Check | None = None,
+                 cavity: Check | None = None) -> list[Assumption]:
     """The study's own list, with its general remarks on cooling replaced by what this run really did.
 
-    ``parts`` is the check on parts that share no nodes. When it warns, what it found is stated: parts that lie against
-    each other can close a cavity that is not found, and where some of them exchange no heat, the general remark that
-    touching bodies conduct heat perfectly is taken out as well. Only the engine's own rows are taken out: a sentence
-    of the owner stays, whatever its words."""
+    ``parts`` is the check on parts that share no nodes. When it warns, some of them exchange no heat: what it found is
+    stated, and the general remark that touching bodies conduct heat perfectly is taken out. ``cavity`` is the warning
+    that a cavity between parts meshed apart is not found, stated as well. Only the engine's own rows are taken out: a
+    sentence of the owner stays, whatever its words."""
     from fea.studies.assumptions import ENGINE_ASSUMPTIONS, collect_assumptions
 
-    said = parts is not None and parts.status == "warn"
-    apart = said and bool(parts.details["groups_without_heat_exchange"] > 1 or parts.details["touching_without_contact"])
+    apart = parts is not None and parts.status == "warn"
     general = [e.key for e in ENGINE_ASSUMPTIONS if e.key.startswith("cooling_") or (apart and e.key == "perfect_thermal_contact")]
     rows = collect_assumptions(study, mesh=mesh, geometry=geometry, materials=materials, provenance=provenance, withdrawn=general)
-    if said:
-        rows.append(Assumption(text=parts.message, source="engine", topic="contact"))
+    rows += [Assumption(text=found.message, source="engine", topic="contact") for found in (parts if apart else None, cavity)
+             if found is not None]
     rows += [a for a in solved.cooling.general_assumptions if a.source != "default"]  # the study's list already states the defaults
     env = study.environment
     rows += _film_statements(solved.states, env.fluid if env is not None and not any(env.gravity) else "", bool(solved.summary.get("transient")))
@@ -621,9 +631,8 @@ def run_cooling_study(
     system, temperature, flux, heat, given_off, own_off = solved.system, solved.temperature, solved.flux, solved.heat, solved.given_off, solved.own_off
 
     checks = [solver_check(solver), *solved.checks]
-    parts = _parts_check(mesh, exposure, system.contacts)
-    if parts is not None:
-        checks.append(parts)
+    parts, cavity = _parts_check(mesh, exposure, system.contacts), _cavity_check(exposure)
+    checks += [found for found in (parts, cavity) if found is not None]
 
     main = solver.main
     solve_device = solver.device_of(main) if main is not None else "cpu"  # the card that ran it, not the configured one
@@ -664,4 +673,4 @@ def run_cooling_study(
         **({"heat_by_contact": heat["by_contact"]} if "by_contact" in heat else {}),
     }
     return ResultSet(study=study.model_dump(mode="json"), steps=solved.steps, provenance=provenance, summary=summary, checks=checks,
-                     assumptions=_assumptions(study, mesh, geometry, materials, solved, notes, provenance, parts))
+                     assumptions=_assumptions(study, mesh, geometry, materials, solved, notes, provenance, parts, cavity))

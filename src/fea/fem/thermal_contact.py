@@ -51,6 +51,7 @@ import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -163,7 +164,8 @@ SCREEN_CHUNK = 50_000
 #: depths differ by more get a conductance each (``_by_body``), and the statement names the shallowest element of an
 #: interface when it is shallower than the mean by more.
 UNEVEN_DEPTH = 0.01
-#: A contact of which less than this share of both sides found a partner is reported with a warning.
+#: A contact of which less than this share of both sides found a partner is named in the check on the contacts. No
+#: warning: faces that overlap in part are like that with the right faces named.
 MATCHED_SHARE_WARN = 0.5
 #: Area of a contact that was left out, as a share of its conducting area, above which the check warns.
 LEFT_OUT_ROUND_OFF = 1e-9
@@ -1188,7 +1190,8 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
 
     * Faces that share nodes are one mesh there, and the temperature cannot jump: a conductance, or a contact that
       can part, has no meaning on them and is refused, not left out without a word (``contact_on_shared_nodes``).
-    * Two faces of one body: heat inside a body is conducted by its elements (``contact_same_body``).
+    * Two faces of one body, or a body with faces on both sides of the contact (one contact over two joints of a
+      stack): heat inside a body is conducted by its elements (``contact_same_body``).
     * A contact that can part (frictionless or frictional) has no perfect thermal contact: it must give a
       conductance (``contact_conductance_missing``). This is all that can be said without the mesh.
     * With ``touching``: ``contact_faces_apart``, or ``contact_faces_covered`` when another part lies between.
@@ -1216,10 +1219,19 @@ def contact_refusal(contact: Any, mesh: Mesh | None = None, faces_a: Sequence[in
                 "and make the contact bonded: bodies that share their nodes conduct as one piece")
     both = sorted(set(_bodies(mesh, faces_a)) & set(_bodies(mesh, faces_b)))
     if both and common < smaller:
+        mine_a, mine_b = ([int(f) for f in side if both[0] in _bodies(mesh, [f])] for side in (faces_a, faces_b))
+        if len(mine_a) == len(faces_a) and len(mine_b) == len(faces_b):
+            return ("contact_same_body",
+                    f"joins {_names(faces_a)} and {_names(faces_b)}, which are both faces of body {both[0]}: heat inside a body is "
+                    "conducted by its own elements, and a contact between two of its faces would be a second path that is not there",
+                    "name faces of two different bodies, or remove the contact")
+        # other bodies are named as well, as in one contact for two joints of a stack: said as it is, with the way out
         return ("contact_same_body",
-                f"joins {_names(faces_a)} and {_names(faces_b)}, which are both faces of body {both[0]}: heat inside a body is conducted "
-                "by its own elements, and a contact between two of its faces would be a second path that is not there",
-                "name faces of two different bodies, or remove the contact")
+                f"joins {_names(faces_a)} and {_names(faces_b)}, and body {both[0]} has faces on both sides ({_names(mine_a)} on the "
+                f"first, {_names(mine_b)} on the second): the two sides of one contact must belong to different bodies, because heat "
+                "inside a body is conducted by its own elements",
+                "give each joint a contact of its own: one contact for each pair of bodies that touch, with faces of the one body on "
+                "its first side and faces of the other on its second")
     if missing is not None:
         return missing
     if touching and common < smaller:
@@ -1480,9 +1492,11 @@ def same_faces(contacts: Sequence[ThermalContact]) -> list[tuple[ThermalContact,
 def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, when: str = "") -> Check:
     """What crossed each contact at these temperatures, and what the faces were found to do.
 
+    Said without a warning: that less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other
+    side. Two faces that overlap in part (a lap joint, a strip across a block) are like that with the right faces
+    named, and a CAD face cannot be named smaller; ``value`` is the least such share of the contacts.
+
     A warning
-    * when less than ``MATCHED_SHARE_WARN`` of both sides of a contact lie against the other side: the faces named are
-      then likely not the ones that touch (a small face on a large one is no warning: all of it has a partner);
     * when area that faces the other side was left out by the rules of touching, or lies behind a nearer part;
     * when area of the faces named lies inside a part (two bodies share their nodes there) and is no surface;
     * when the elements at a perfect contact are flat (``perfect_basis``) beyond ``FLAT_ELEMENTS_WARN``;
@@ -1513,10 +1527,11 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
             buried.append(f"{_area_text(face.inner_a + face.inner_b)} of {c.name}")
         if c.perfect and c.flat > FLAT_ELEMENTS_WARN:
             flat.append(c)
-    remarks = []
+    said, remarks = [], []  # ``said`` is no warning
     if doubts:
-        remarks.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side: "
-                       "check that the faces named are the ones that touch.")
+        said.append(f"Less than {100.0 * MATCHED_SHARE_WARN:g} % of both sides of {' and '.join(doubts)} lie against the other side. "
+                    "That is so for faces that overlap in part; if more of them touches in the model, the faces named are not the ones "
+                    "that touch.")
     if lost:
         remarks.append(f"Area that faces the other side within reach of its triangles lies too far from it to count as touching, and "
                        f"passes no heat: {'; '.join(lost)}. If those faces touch in the model, the mesh is too coarse there.")
@@ -1539,7 +1554,7 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
                        f"{cancels}")
     return Check(name=CHECK_CONTACT, kind="note", status="warn" if remarks else "pass", value=float(least), limit=MATCHED_SHARE_WARN, unit="1",
                  message="Heat crosses between meshes that share no nodes, where the faces of a contact lie against each other. "
-                         + " ".join(parts + remarks) + f" {touching_rule()}.",
+                         + " ".join(parts + said + remarks) + f" {touching_rule()}.",
                  details={"contacts": contact_records(contacts, temperature)})
 
 
@@ -1547,6 +1562,8 @@ def contact_check(contacts: Sequence[ThermalContact], temperature: np.ndarray, w
 #: What a cooling study does not find yet, said in its result whenever parts that are meshed apart lie against each other.
 CAVITY_NOT_FOUND = ("A cavity that parts meshed apart close between them is not found: its walls are cooled as if they were open to "
                     "the fluid.")
+#: The check that says so. It has its own name, so that the check on the parts warns of a missing contact alone.
+CHECK_CAVITY = "cavity_between_parts"
 
 
 def separate_groups(mesh: Mesh) -> tuple[list[list[int]], np.ndarray]:
@@ -1565,14 +1582,16 @@ def parts_check(mesh: Mesh, contacts: Sequence[ThermalContact], *, groups: list[
     """What a run did with parts of the mesh that share no nodes; None when the mesh is one part.
 
     Heat passes between such parts through the contacts alone. A warning where two of them lie against each other
-    with no contact (no heat crosses there), and when parts are left that exchange no heat with the others. The
-    message names the rule for what lies against each other and the largest distance found for every pair.
+    with no contact: no heat crosses there. Parts that exchange no heat with the others are always stated. In a
+    thermal study that is no warning: each part has its own conditions there, and one that has none is refused
+    (``unanchored_thermal``). In a cooling study (``cooled``) it is one, as it was before contacts were taken: every
+    part is cooled by the fluid, so nothing else tells a heat sink that stands alone. The message names the rule for
+    what lies against each other and the largest distance found for every pair.
 
     ``groups`` (the body ids of each part), ``touching`` (the area over which two faces of different parts lie
     against each other) and ``gaps`` (the largest distance found between them), as ``touching_shares`` gives them, are
     worked out here unless the caller has them already. ``cooled``: a fluid cools the parts, and the message says what
-    the finding means for that; such a run also warns whenever parts lie against each other, because a cavity they
-    close between them is not found (``CAVITY_NOT_FOUND``).
+    the finding means for that. A cavity that the parts close between them is another check (``cavity_check``).
     """
     part = None
     if groups is None:
@@ -1624,22 +1643,56 @@ def parts_check(mesh: Mesh, contacts: Sequence[ThermalContact], *, groups: list[
     if not touching:
         text += " No faces of different parts were found to lie against each other."
     text += f" {touching_rule()}."
-    hidden_cavity = cooled and bool(touching)
-    if hidden_cavity:
-        text += f" {CAVITY_NOT_FOUND}"
 
     def row(pair: tuple[int, int], area: float) -> dict[str, Any]:
         gap = gaps.get(pair, Gap(0.0, 0.0, 0.0))
         return {"faces": list(pair), "area": float(area), "largest_gap": float(gap.largest), "largest_gap_share": float(gap.share)}
 
-    return Check(name=CHECK_PARTS, kind="note", status="warn" if loose or islands > 1 or hidden_cavity else "pass", message=text,
+    return Check(name=CHECK_PARTS, kind="note", status="warn" if loose or (cooled and islands > 1) else "pass", message=text,
                  details={"bodies": groups, "groups_without_heat_exchange": islands, "gap_limit_share": GAP_TOLERANCE,
                           "touching_without_contact": [row(pair, area) for pair, area in loose]})
+
+
+def parts_before_a_run(mesh: Mesh, joints: Sequence[tuple[Sequence[int], Sequence[int]]], *, groups: list[list[int]],
+                       touching: dict[tuple[int, int], float], gaps: dict[tuple[int, int], Gap] | None = None,
+                       cooled: bool = False) -> Check | None:
+    """``parts_check`` for a study that has not run: the same finding in the same words, from the faces alone.
+
+    ``joints`` are the face ids of the two sides of every contact that the solver will take. A contact joins two
+    parts where area of its faces was found to lie against each other (``touching``, as ``touching_shares`` gives
+    it): naming a face that touches nothing joins nothing, as in the run.
+    """
+    stand_ins = []
+    for index, (ids_a, ids_b) in enumerate(joints):
+        met = [(a, b) for a in ids_a for b in ids_b if (min(a, b), max(a, b)) in touching]
+        tri_a, tri_b = (np.flatnonzero(np.isin(mesh.tri_face, sorted({pair[side] for pair in met}))) for side in (0, 1))
+        interface = SimpleNamespace(faces_a=tuple(ids_a), faces_b=tuple(ids_b), tri_a=tri_a, tri_b=tri_b)
+        stand_ins.append(SimpleNamespace(index=index, interface=interface))
+    return parts_check(mesh, stand_ins, groups=groups, touching=touching, gaps=gaps, cooled=cooled)
+
+
+def cavity_check(touching: dict[tuple[int, int], float]) -> Check | None:
+    """What a cooling study does not look for where parts that share no nodes lie against each other; None when none do.
+
+    Two such parts can close a cavity between them (a lid on a cup). The search for what the fluid reaches goes part by
+    part, so the walls of that cavity are cooled as if open, and the temperatures come out too low. Whether there is a
+    cavity is not known here: the warning stands for every cooling study whose parts touch, under its own name.
+    """
+    if not touching:
+        return None
+    places = len(touching)
+    text = (f"Parts of the mesh that share no nodes lie against each other in {places} place{'s' if places > 1 else ''} "
+            f"({_area_text(sum(touching.values()))} in all). {CAVITY_NOT_FOUND} The temperatures are then too low. If these parts close "
+            "no cavity, nothing follows from this; if they do, mesh them with shared nodes (mesh.conformal_interfaces), where a closed "
+            "cavity is found.")
+    return Check(name=CHECK_CAVITY, kind="note", status="warn", message=text,
+                 details={"touching": [{"faces": list(pair), "area": float(area)} for pair, area in sorted(touching.items())]})
 
 
 __all__ = [
     "BEHIND_SHARE",
     "CAVITY_NOT_FOUND",
+    "CHECK_CAVITY",
     "CHECK_CONTACT",
     "CHECK_PARTS",
     "FLAT_ELEMENTS_WARN",
@@ -1652,12 +1705,14 @@ __all__ = [
     "Interface",
     "ThermalContact",
     "assemble_contacts",
+    "cavity_check",
     "contact_check",
     "contact_refusal",
     "contact_records",
     "element_depth",
     "find_interface",
     "inner_triangles",
+    "parts_before_a_run",
     "parts_check",
     "perfect_basis",
     "perfect_conductance",

@@ -357,6 +357,29 @@ def test_a_contact_between_two_faces_of_one_body_is_refused():
     assert tc.refusal(study([], [joints[0]])) is None  # without the mesh nothing shows it
 
 
+def test_one_contact_over_two_joints_of_a_stack_is_refused_with_the_way_out():
+    """Three slabs stacked, and ONE contact for both joints: the tops of slabs 1 and 2 against the bottoms of slabs 2
+    and 3. Slab 2 has a face on both sides, and the two sides of one contact must belong to different bodies. The
+    refusal says that, names the two faces of slab 2 and gives the way out; it once said the faces named were 'both
+    faces of body 2', which is not true of the top of slab 1 or the bottom of slab 3. With a contact for each joint the
+    study runs, and all of the 50 W cross each (to 6.2e-14)."""
+    mesh = stack(WIDTH, (LOWER, UPPER, 0.01), [COARSE, FINE, (2, 2, 1)])
+    materials = {**MATERIALS, 3: MATERIALS[1]}
+    tops, bottoms = (face(1, Z1), face(2, Z1)), (face(2, Z0), face(3, Z0))
+    both_joints = {"kind": "bonded", "faces_a": faces(*tops), "faces_b": faces(*bottoms), "conductance": CONDUCTANCE}
+    with pytest.raises(InputError) as e:
+        th.assemble_thermal(mesh, study([], [both_joints]), materials)
+    assert e.value.code == "contact_same_body"
+    assert ("contact 0 joins faces 6, 12 and faces 11, 17, and body 2 has faces on both sides (face 12 on the first, face 11 on the "
+            "second): the two sides of one contact must belong to different bodies") in str(e.value)
+    assert "which are both faces of" not in str(e.value)
+    assert e.value.hint == ("contacts[0]: give each joint a contact of its own: one contact for each pair of bodies that touch, with "
+                            "faces of the one body on its first side and faces of the other on its second")
+    one_each = [contact(tops[0], bottoms[0], conductance=CONDUCTANCE), contact(tops[1], bottoms[1], conductance=CONDUCTANCE)]
+    system, T = through(mesh, one_each, materials, top=face(3, Z1))
+    assert [c.heat(T) for c in system.contacts] == pytest.approx([-FLUX * WIDTH**2] * 2, rel=EXACT_HEAT, abs=0.0)  # measured 6.2e-14
+
+
 # ------------------------------------------------------------------ curved faces and curved rims
 def ring(degrees_per_element: float):
     """Two thin rings meshed apart, the inner one with three elements round the arc and the outer one with four:

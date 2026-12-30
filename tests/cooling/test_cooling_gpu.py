@@ -199,7 +199,8 @@ def test_two_layers_meshed_apart_and_bonded_are_solved_on_the_gpu_as_on_the_cpu(
     assert gpu.steps[0].meta["film_iterations"] == cpu.steps[0].meta["film_iterations"]
     assert {c.name: c.status for c in gpu.checks} == {
         "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
-        "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "warn"}  # the last: a cavity between parts is not looked for
+        "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "pass",
+        "cavity_between_parts": "warn"}  # the last: a cavity between parts is not looked for
     (joint,) = gpu.steps[0].meta["contacts"]
     assert joint["basis"] == "perfect contact" and joint["area"] == pytest.approx(width**2, rel=CONTACT_AREA_RTOL)
     assert joint["conductance"] == pytest.approx(250.0 * ALUMINIUM.conductivity / (layer / 3), rel=CONTACT_AREA_RTOL)  # 1.25e7 W/(m^2 K)
@@ -250,4 +251,4 @@ def test_two_layers_with_a_contact_are_solved_in_time_on_the_gpu_as_on_the_cpu()
                                                                                  rel=CONTACT_HEAT_BOTH_RTOL)
     assert {c.name: c.status for c in gpu.checks} == {
         "solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
-        "thermal_contact": "pass", "separate_parts": "warn"}  # the last: a cavity between parts is not looked for
+        "thermal_contact": "pass", "separate_parts": "pass", "cavity_between_parts": "warn"}  # the last: a cavity between parts is not looked for

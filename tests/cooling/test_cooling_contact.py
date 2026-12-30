@@ -95,14 +95,17 @@ def test_two_slabs_meshed_apart_are_slabs_in_series(parts):
     # the heat that crosses stays inside the model: it is listed, and it is in none of the sums
     assert r.summary["heat_by_contact"] == [{"contact": 0, "faces_a": [JOINT[0]], "faces_b": [JOINT[1]], "heat": row["heat"]}]
     assert r.summary["heat_in"] == pytest.approx(POWER, rel=EXACT) and r.summary["heat_out"] == pytest.approx(POWER, rel=EXACT)
-    # parts that are meshed apart and touch could close a cavity between them, which is not found yet: the check says so
+    # parts that are meshed apart and touch could close a cavity between them, which is not found yet: a check of its own
+    # says so, and the one on the parts passes, because the contact joins all that touches
     assert checks(r) == {"solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
-                         "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "warn"}
+                         "film_uncertainty": "pass", "thermal_contact": "pass", "separate_parts": "pass", "cavity_between_parts": "warn"}
     found = next(c for c in r.checks if c.name == "separate_parts")
     assert found.details["touching_without_contact"] == [] and found.details["groups_without_heat_exchange"] == 1
-    assert found.message.endswith(CAVITY_NOT_FOUND)
+    cavity = next(c for c in r.checks if c.name == "cavity_between_parts")
+    assert CAVITY_NOT_FOUND in cavity.message and "in 1 place (25 cm^2 in all)" in cavity.message
+    assert CAVITY_NOT_FOUND not in found.message
     said = [a.text for a in r.assumptions if a.topic == "contact"]
-    assert found.message in said
+    assert cavity.message in said and found.message not in said
     assert any("passes heat with the conductance given, 800 W/(m^2 K)" in text and "25 cm^2" in text for text in said)
     assert not any("conduct heat perfectly" in text for text in said)  # a resistance was given
 
@@ -161,7 +164,9 @@ def test_faces_that_touch_are_not_cooled(parts):
     said = [a.text for a in without.assumptions if a.topic == "contact"]
     assert check.message in said and not any("conduct heat perfectly" in text for text in said)
     joined = next(c for c in with_joint.checks if c.name == "separate_parts")
-    assert joined.status == "warn" and joined.details["touching_without_contact"] == [] and "No heat crosses there" not in joined.message
+    assert joined.status == "pass" and joined.details["touching_without_contact"] == [] and "No heat crosses there" not in joined.message
+    # the status of the check on the parts tells the study that lacks a contact from the one that has it; the cavity warns in both
+    assert checks(without)["cavity_between_parts"] == checks(with_joint)["cavity_between_parts"] == "warn"
 
 
 def test_a_small_part_on_a_large_one_leaves_the_rest_of_the_face_to_the_air():
@@ -182,7 +187,7 @@ def test_a_small_part_on_a_large_one_leaves_the_rest_of_the_face_to_the_air():
     assert r.summary["heat_by_convection"] == pytest.approx(POWER, rel=EXACT)
     parts_found = next(c for c in r.checks if c.name == "separate_parts")
     assert checks(r)["thermal_contact"] == "pass" and parts_found.details["touching_without_contact"] == []
-    assert parts_found.status == "warn" and parts_found.message.endswith(CAVITY_NOT_FOUND)  # for the cavity alone
+    assert parts_found.status == "pass" and checks(r)["cavity_between_parts"] == "warn"
 
 
 def test_radiation_and_a_contact_are_solved_together(parts):
@@ -221,7 +226,7 @@ def test_in_time_the_heat_that_crosses_is_the_heat_the_far_part_stores(parts):
     assert [step.meta["heat_balance"]["by_contact"][0]["heat"] for step in r.steps[1:]] == crossed
     assert r.summary["heat_by_contact"][0]["heat"] == crossed[-1] and r.summary["energy_imbalance_relative"] < EXACT
     assert checks(r) == {"solver_residual": "pass", "thermal_balance": "pass", "film_iteration": "pass", "film_correlations": "pass",
-                         "thermal_contact": "pass", "separate_parts": "warn"}  # the last for the cavity that is not looked for
+                         "thermal_contact": "pass", "separate_parts": "pass", "cavity_between_parts": "warn"}
     assert "at the end of the run" in next(c for c in r.checks if c.name == "thermal_contact").message
 
 
@@ -270,7 +275,8 @@ def test_a_cavity_that_parts_meshed_apart_close_is_not_found_and_the_result_says
     shared, pocket = solved(*block_part(grid, grid, [0.0, 0.01, 0.03, 0.04], one_piece), [])
     assert len(pocket) == 5 and not set(pocket) & set(films(shared))
     assert any("Not cooled, because they line a closed cavity" in a.text for a in shared.assumptions)
-    assert "separate_parts" not in checks(shared) and not any(CAVITY_NOT_FOUND in a.text for a in shared.assumptions)
+    assert not {"separate_parts", "cavity_between_parts"} & set(checks(shared))
+    assert not any(CAVITY_NOT_FOUND in a.text for a in shared.assumptions)
 
     mesh, model = apart([block_part(grid, grid, [0.0, 0.01, 0.03], cup), box_part((0.06, 0.06, 0.01), (4, 4, 1), (0.0, 0.0, 0.03))])
     rim = next(f.id for f in model.faces if f.body == 1 and f.normal[2] > 0.99 and abs(f.centroid[2] - 0.03) < 1e-9)
@@ -280,8 +286,10 @@ def test_a_cavity_that_parts_meshed_apart_close_is_not_found_and_the_result_says
     assert set(pocket) <= set(rows)  # the defect that is stated: the pocket is cooled
     assert sum(rows[i]["convection"] + rows[i]["radiation"] for i in pocket) == pytest.approx(0.42, abs=0.01)
     found = next(c for c in r.checks if c.name == "separate_parts")
-    assert found.status == "warn" and found.message.endswith(CAVITY_NOT_FOUND) and found.details["touching_without_contact"] == []
-    assert [(a.source, a.topic) for a in r.assumptions if CAVITY_NOT_FOUND in a.text] == [("engine", "contact")]
+    assert found.status == "pass" and found.details["touching_without_contact"] == []
+    cavity = next(c for c in r.checks if c.name == "cavity_between_parts")
+    assert cavity.status == "warn" and CAVITY_NOT_FOUND in cavity.message and "The temperatures are then too low." in cavity.message
+    assert [(a.source, a.topic, a.text) for a in r.assumptions if CAVITY_NOT_FOUND in a.text] == [("engine", "contact", cavity.message)]
     assert any("conduct heat perfectly" in a.text for a in r.assumptions)  # the parts do exchange heat: that remark stands
 
 
@@ -375,3 +383,8 @@ def test_a_contact_that_cannot_be_honoured_is_refused_by_name(parts):
     with pytest.raises(InputError, match="share 49 of 49 nodes") as e:
         run_cooling_study(one, on_shared, MATERIALS, one_model)
     assert e.value.code == "contact_on_shared_nodes" and "conformal_interfaces false" in e.value.hint
+
+    # two faces of one body: a mistake in the study, as in a thermal study, and not a limit of the cooling engine
+    with pytest.raises(InputError, match="which are both faces of body 1") as e:
+        run_cooling_study(mesh, study_of([Contact(faces_a=faces(BOTTOM), faces_b=faces(face(1, Z1)), conductance=CONDUCTANCE)]), MATERIALS, model)
+    assert e.value.code == "contact_same_body" and "name faces of two different bodies" in e.value.hint
