@@ -1329,5 +1329,9 @@ def _power_factor(study: Mapping[str, Any], cond: Mapping[str, Any], step: Resul
         return None
     from fea.core.study import Amplitude
     from fea.fem.loads import amplitude_value
+    from fea.fem.thermal import POWERS_BEFORE_JUMP, history_factor
 
+    jump = step.meta.get(POWERS_BEFORE_JUMP)  # a BDF2 time step that ended on a jump of a history took the powers from before it
+    if isinstance(jump, (int, float)):
+        return history_factor(Amplitude(**history), float(jump), before_jump=True)
     return amplitude_value(Amplitude(**history), float(time))
